@@ -312,7 +312,7 @@ class GradientEditor:
             pending.add_done_callback(self.discard_window)
         self.standby = key, asyncio.create_task(self.prepare_window(desktop, owner))
 
-    async def offer(self, epoch):
+    async def offer(self, epoch, channel='fill'):
         desktop = self.app.desktop
         owner = desktop.target
         def current():
@@ -329,6 +329,13 @@ class GradientEditor:
             status = self.app.bridge._status_snapshot()
             event = {'type':'gradient.offer','epoch':epoch,'theme':status.get('ui_theme') or 'dark-gray',
                      'font':status.get('ui_font_size') or 'small'}
+            snapshot = desktop.menu_layer_context or {}
+            active = desktop.layer_context or {}
+            if (channel in ('fill','stroke') and fresh(active) and
+                    all(snapshot.get(key)==active.get(key) for key in ('session','document_id','layer_ids'))):
+                paint = metadata(snapshot.get('shape_editor')).get(channel, {})
+                if paint.get('kind') == 'gradient':
+                    event['paint'] = paint
             process.stdin.write((json.dumps(event)+'\n').encode())
             await asyncio.wait_for(process.stdin.drain(),2)
 

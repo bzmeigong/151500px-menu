@@ -15,13 +15,14 @@
 #include <vector>
 #include "ScreenSample.h"
 #include "FrameKeyProtocol.h"
+#include "CapsMenuKeys.h"
 #include "GradientNavigation.h"
 #include "TextThumbnailObserver.h"
 
 enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, Ready, Error, Configured, PanelClick, HoldBegin, HoldRelease, HoldCancel, HoldPin, CapsTrace, HookHealth, CapsState, ActivationTrace, SelectAbove, SelectBelow, MoveUp, MoveDown, CopyStyle, PasteStyle, EditStyle, TriggerTrace, ExtendAbove, ExtendBelow, ConvertSmartObject, HoldReveal, SearchLayers, LanguageProtect, LanguageActivity, LanguageEditEnd, SearchTrace, FrameLayers, FrameCommit, FrameRestore, CycleScreenMode, TextThumbnail, TextThumbnailTrace };
 static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace"};
 struct Binding { Action action=None; std::array<int,6> keys{}; int count=0; };
-struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,imeReady=false,typesetOpen=false; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr,imeRoot=nullptr,imeFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0,imeEpoch=0; std::array<Binding,16> bindings{}; bool evidenceFresh=true,frameThread=false; TextThumbnailObserver::Request thumbnail{}; };
+struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,imeReady=false,typesetOpen=false; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr,imeRoot=nullptr,imeFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0,imeEpoch=0; std::array<Binding,16> bindings{}; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
 static TextThumbnailGesture::Clicks thumbnailClicks;
 static TextThumbnailObserver::Observer thumbnailObserver;
 // Opt-in remote clicks qualify only on a matching release in the same verified
@@ -99,6 +100,7 @@ struct KeyMachine {
                 if (b.keys[i]==VK_CAPITAL) {consumed[key]=true;return true;}
             return false;
         }
+        const bool menuKeys=cfg.capsMenuKeys && visible;
         if(key=='F' && cfg.frameThread && (frameChord() || screenChord()) && !visible)return false;
         if(key=='F' && ((!visible && frameChord()) || (held[VK_CONTROL] && (!held[VK_SHIFT] || !visible) && !held[VK_MENU] && !held[VK_LWIN] && !held[VK_RWIN] && !held[VK_CAPITAL]))) {
             if(!cfg.searchAllowed || cfg.textInput || !cfg.evidenceFresh || (cfg.colorEditor && visible))return false;
@@ -108,12 +110,14 @@ struct KeyMachine {
         const Binding* match=nullptr;
         bool tabPrefix=false;
         for (const auto& b:cfg.bindings) {
-            if ((cfg.textInput || (cfg.colorEditor && visible)) && ((b.action>=Select && b.action<=Bottom) || b.action>=SelectAbove)) continue;
+            if (!menuKeys && (cfg.textInput || (cfg.colorEditor && visible)) &&
+                ((b.action>=Select && b.action<=Bottom) || b.action>=SelectAbove)) continue;
             if (!b.count || (!visible && b.action==Hide)) continue;
             for (int i=0;i<b.count-1;++i) if (b.keys[i]==9) tabPrefix=true;
             if (b.keys[b.count-1]!=key) continue;
             bool matches=true;
-            for (int i=0;i<b.count;++i) if (!held[b.keys[i]] && !(b.keys[i]==VK_CAPITAL && visible && cfg.evidenceFresh && !cfg.textInput && !cfg.colorEditor)) matches=false;
+            for (int i=0;i<b.count;++i) if (!held[b.keys[i]] && !(b.keys[i]==VK_CAPITAL && visible &&
+                (menuKeys || (cfg.evidenceFresh && !cfg.textInput && !cfg.colorEditor)))) matches=false;
             for (int m:{16,17,18,91,92}) {
                 bool requested=false;
                 for (int i=0;i<b.count;++i) if (b.keys[i]==m) requested=true;
@@ -129,6 +133,16 @@ struct KeyMachine {
             } }
             else { if (pending!=-1) used=true; if (!repeated) action=match->action; }
             return true;
+        }
+        if(menuKeys && !held[VK_CONTROL] && !held[VK_MENU] && !held[VK_LWIN] && !held[VK_RWIN]){
+            const bool shift=held[VK_SHIFT];
+            if(key=='W' || key=='S')action=key=='W'?(shift?ExtendAbove:SelectAbove):(shift?ExtendBelow:SelectBelow);
+            else if(!shift)action=key=='C'?CopyStyle:key=='V'?PasteStyle:key=='F'?EditStyle:None;
+            if(action!=None){
+                consumed[key]=true;
+                if(pending!=-1)used=true;
+                return true;
+            }
         }
         if (key==9 && !modified() && tabPrefix) { consumed[key]=true; return true; }
         // A configured CapsLock prefix is reserved in PS even if additional
@@ -846,6 +860,8 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         localConfig.searchAllowed=evidence.searchAllowed;localConfig.searchRoot=evidence.searchRoot;localConfig.searchFocus=evidence.searchFocus;localConfig.searchEpoch=evidence.searchEpoch;
         localConfig.imeReady=evidence.imeReady;localConfig.imeRoot=evidence.imeRoot;localConfig.imeFocus=evidence.imeFocus;localConfig.imeEpoch=evidence.imeEpoch;
         localConfig.colorEditor=evidence.colorEditor && menuWindow(foreground);
+        localConfig.capsMenuKeys=down && commandScope && foreground==config.overlay &&
+            GetPropW(foreground,capsMenuKeysProperty)!=nullptr;
         // The hook never waits for the host. A publication authorises a
         // single-key action only when it was produced for this exact input
         // generation, workspace root and focus window; otherwise the key is
@@ -1650,6 +1666,27 @@ static int selfTest() {
             KeyMachine machine;Action result;ref.textInput=guarded==1;ref.colorEditor=guarded==2;
             check(!machine.event(pair.first,true,guarded!=0,ref,true,result,1000) && result==None);
         }
+    }
+    for(const auto [key,operation]:std::array<std::pair<int,Action>,5>{
+        {{'C',CopyStyle},{'V',PasteStyle},{'F',EditStyle},{'W',SelectAbove},{'S',SelectBelow}}}){
+        Config ref;ref.colorEditor=true;ref.textInput=true;ref.evidenceFresh=false;
+        ref.bindings[0]={Toggle,{VK_CAPITAL},1};
+        ref.bindings[1]={operation,{VK_CAPITAL,key},2};
+        for(bool confirmed:{false,true})for(bool heldCaps:{false,true}){
+            KeyMachine machine;Action result;
+            if(heldCaps)check(machine.event(VK_CAPITAL,true,true,ref,false,result,1000) && result==HoldBegin);
+            ref.capsMenuKeys=confirmed;
+            check(machine.event(key,true,true,ref,true,result,1010)==confirmed && result==(confirmed?operation:None));
+            check(machine.event(key,true,true,ref,true,result,1020)==confirmed && result==None);
+            check(machine.event(key,false,false,ref,true,result,1030)==confirmed && result==None);
+        }
+        for(int modifier:{VK_LCONTROL,VK_LMENU}){
+            KeyMachine machine;Action result;machine.seed(modifier);ref.capsMenuKeys=true;
+            check(!machine.event(key,true,true,ref,true,result) && result==None);
+        }
+        KeyMachine extending;Action result;extending.seed(VK_LSHIFT);ref.capsMenuKeys=true;
+        const auto shifted=key=='W'?ExtendAbove:key=='S'?ExtendBelow:None;
+        check(extending.event(key,true,true,ref,true,result)==(shifted!=None) && result==shifted);
     }
     for(int shift:{VK_LSHIFT,VK_RSHIFT}) for(int key:{87,83}) for(bool shiftFirst:{false,true}) {
         Config cfg;cfg.bindings[0]={Toggle,{20},1};

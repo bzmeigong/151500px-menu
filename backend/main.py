@@ -940,7 +940,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 from .gradient_editor import GradientEditor
                 if not getattr(app,'gradient_editor',None):app.gradient_editor=GradientEditor(app)
                 if action=='gradient.offer':
-                    await app.gradient_editor.offer(event_args['menu_epoch'])
+                    await app.gradient_editor.offer(event_args['menu_epoch'],event_args.get('params',{}).get('channel','fill'))
                 else:
                     await app.gradient_editor.open(event_args)
                 return

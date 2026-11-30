@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -529,8 +530,11 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((editor.channel,editor.draft['stroke']['stops'][0]['rgb']),('stroke',[190,25,65]))
 
     async def test_offer_never_reads_photoshop_or_loads_an_expired_menu(self):
+        target={'session':'test','document_id':3,'layer_ids':[4]}
         desktop=SimpleNamespace(visible=True,target=7,menu_epoch=4,color_editor_active=True,
-                                settings={'gradient_direct_overlay':True})
+                                settings={'gradient_direct_overlay':True},
+                                menu_layer_context={**target,'shape_editor':{**BASE,'available':True}},
+                                layer_context={**target,'plugin_time_ms':time.time()*1000})
         bridge=Mock()
         bridge._status_snapshot.return_value={}
         editor=GradientEditor(SimpleNamespace(desktop=desktop,bridge=bridge))
@@ -547,7 +551,12 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await stale
         stream.write.assert_not_called()
         await editor.offer(5)
-        self.assertEqual(json.loads(stream.write.call_args.args[0])['type'],'gradient.offer')
+        event=json.loads(stream.write.call_args.args[0])
+        self.assertEqual(event['type'],'gradient.offer')
+        self.assertEqual(event['paint'],BASE['fill'])
+        desktop.layer_context['layer_ids']=[8]
+        await editor.offer(5)
+        self.assertNotIn('paint',json.loads(stream.write.call_args.args[0]))
         bridge.transport.call.assert_not_called()
         self.assertEqual(editor.phase,'closed')
         self.assertIsNone(editor.preview)

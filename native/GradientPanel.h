@@ -10,6 +10,7 @@ struct GradientPanel {
     static constexpr float fieldWidth=76,minSpan=64;
     Json draft;
     Json clipboard;
+    Json offeredPaint;
     bool clipboardPending=false;
     Json* embeddedPaint=nullptr;
     std::string phase,message;
@@ -79,6 +80,7 @@ struct GradientPanel {
     }
     void open(const Json& state){
         draft=state.at("draft");live=state.value("live",false);
+        offeredPaint=nullptr;refreshBar=true;
         clipboard=state.value("clipboard",Json());
         channel=state.value("channel",std::string())=="stroke" || draft.at("fill").at("kind")!="gradient"?1:0;
         receive(state);
@@ -256,26 +258,31 @@ struct GradientPanel {
     }
     static ImU32 rampColor(const Json& colors,const Json& opacity,float at){
         const auto [left,right]=sampleNeighbors(colors,at);
-        const auto [low,high]=sampleNeighbors(opacity,at);
         const float t=mixAmount(left,right,at);
         const auto& a=left.at("rgb");const auto& b=right.at("rgb");
-        const int alpha=std::lround(float(interpolate(low.at("opacity"),high.at("opacity"),mixAmount(low,high,at)))*2.55f);
+        int alpha=255;
+        if(!opacity.empty()){
+            const auto [low,high]=sampleNeighbors(opacity,at);
+            alpha=std::lround(float(interpolate(low.at("opacity"),high.at("opacity"),mixAmount(low,high,at)))*2.55f);
+        }
         return ImGui::ColorConvertFloat4ToU32({
             float(std::round(interpolate(a[0],b[0],t))/255.),
             float(std::round(interpolate(a[1],b[1],t))/255.),
             float(std::round(interpolate(a[2],b[2],t))/255.),alpha/255.f});
     }
-    void timeline(float scale){
+    void timeline(float scale,bool interactive=true){
         auto* draw=ImGui::GetWindowDrawList();const auto& io=ImGui::GetIO();
-        const ImVec2 at=ImGui::GetCursorScreenPos();const float height=(overlay?13.f:18.f)*scale;
+        const ImVec2 at=ImGui::GetCursorScreenPos();const float height=(overlay || !interactive?13.f:18.f)*scale;
         const float marker=menuGradientHandleSize*scale,width=std::max(marker*3,ImGui::GetContentRegionAvail().x),left=at.x+marker;
         const float trackWidth=width-marker*2,trackRight=left+trackWidth;
         const float rows[]={at.y+height,at.y+height*3};
         const float laneCenter[]={rows[0]+height*.5f,rows[1]+height*.5f};
         const ImVec2 bottom={at.x+width,at.y+height*4};
-        ImGui::InvisibleButton("##gradient-timeline",{width,height*4},ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonMiddle);
-        ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
-        const bool hovered=ImGui::IsItemHovered();
+        if(interactive){
+            ImGui::InvisibleButton("##gradient-timeline",{width,height*4},ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonMiddle);
+            ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
+        }else ImGui::Dummy({width,height*4});
+        const bool hovered=interactive && ImGui::IsItemHovered();
         const auto mouse=io.MousePos;
         auto x=[&](float pos){return left+(pos-start)*trackWidth/span;};
         auto location=[&](float px){return std::clamp(int(std::lround(start+(px-left)*span/trackWidth)),0,end);};
@@ -299,10 +306,10 @@ struct GradientPanel {
             if(hit>=0){select(pressLane,hit,io.KeyCtrl,io.KeyShift);gesture=move;original=paint();appliedDelta=0;}
             else {gesture=box;boxBase=io.KeyCtrl?selection:std::array<uint32_t,2>{};}
         }
-        if(gesture==pan){
+        if(interactive && gesture==pan){
             if(ImGui::IsMouseDown(ImGuiMouseButton_Middle))start=std::clamp(panStart-(mouse.x-press.x)*span/trackWidth,0.f,end-span);
             else gesture=none;
-        }else if(gesture==move || gesture==box){
+        }else if(interactive && (gesture==move || gesture==box)){
             if(!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)){gesture=none;}
             else if(ImGui::IsMouseDown(ImGuiMouseButton_Left)){
                 dragged=dragged || ImGui::IsMouseDragging(ImGuiMouseButton_Left);
@@ -366,7 +373,7 @@ struct GradientPanel {
             }
         }
         draw->AddRect(strip,{trackRight,strip.y+height},border);
-        const int target=overlay?colorTarget():-1;
+        const int target=interactive && overlay?colorTarget():-1;
         for(int lane=0;lane<2;++lane){
             if(!overlay)draw->AddLine({left,laneCenter[lane]},{trackRight,laneCenter[lane]},border);
             for(int i=0;i<int(track(lane).size());++i){
@@ -377,11 +384,11 @@ struct GradientPanel {
                 const float rounding=ImGui::GetStyle().FrameRounding;
                 if(lane==0)ImGui::RenderColorRectWithAlphaCheckerboard(draw,a,b,opacitySwatch(stop),radius,{0,0},rounding);
                 else draw->AddRectFilled(a,b,swatch(stop,neutral),rounding);
-                const bool activeStop=selected(lane,i) || (lane==1 && i==target);
+                const bool activeStop=interactive && (selected(lane,i) || (lane==1 && i==target));
                 draw->AddRect(a,b,activeStop?active:border,rounding,0,activeStop?2*scale:scale);
             }
         }
-        if(gesture==box && dragged){
+        if(interactive && gesture==box && dragged){
             const ImVec2 a={std::min(press.x,mouse.x),std::min(press.y,mouse.y)},b={std::max(press.x,mouse.x),std::max(press.y,mouse.y)};
             draw->AddRectFilled(a,b,ImGui::GetColorU32(ImGuiCol_CheckMark,.16f));draw->AddRect(a,b,active);
         }
@@ -632,6 +639,11 @@ struct GradientPanel {
         if(loading || (ready() && !overlay)){
             MenuControls::panelFrame(ImGui::GetBackgroundDrawList(viewport),at,{at.x+size.x,at.y+size.y},scale);
             MenuControls::detailLine(awaitingPointer?"移入此面板编辑渐变":"正在核对 Photoshop 画布…",scale);
+            if(loading && !ready() && offeredPaint.is_object()){
+                embeddedPaint=&offeredPaint;
+                timeline(scale,false);
+                embeddedPaint=nullptr;
+            }
             if(!awaitingPointer && MenuControls::button("关闭",scale,true))PostMessageW(window,WM_CLOSE,0,0);
             ImGui::End();return;
         }

@@ -22,6 +22,10 @@ struct ClipboardChoicePanel {
         POINT cursor{};
         const bool canHover=enabled && GetCursorPos(&cursor) && GetForegroundWindow()==window;
         const bool moved=cursor.x!=openedAt.x || cursor.y!=openedAt.y;
+        const float dx=cursor.x-center.x,dy=cursor.y-center.y;
+        const bool inDirection=canHover && moved && std::abs(dx)>=std::abs(dy) &&
+            dx*dx+dy*dy>=12*12*scale*scale;
+        const int direction=inDirection?(dx<0?0:1):-1;
         const char* labels[]={"形状填充","图层样式"};
         const int icons[]={37,40};
         const auto origin=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
@@ -35,8 +39,9 @@ struct ClipboardChoicePanel {
                 std::min(center.x+65*scale,origin.x+size.x-inset-width);
             const RECT bounds={LONG(std::lround(left)),LONG(std::lround(center.y-height*.5f)),
                 LONG(std::lround(left+width)),LONG(std::lround(center.y+height*.5f))};
-            const bool hot=canHover && moved && PtInRect(&bounds,cursor) && WindowFromPoint(cursor)==window;
-            if(hot)hovered=i;
+            const bool hit=canHover && moved && PtInRect(&bounds,cursor) && WindowFromPoint(cursor)==window;
+            const bool hot=hit || direction==i;
+            if(hit)hovered=i;
             const ImVec2 a={float(bounds.left),float(bounds.top)},b={float(bounds.right),float(bounds.bottom)};
             MenuControls::surface(draw,a,b,scale);
             MenuControls::segment(draw,a,b,true,true,hot,scale);
@@ -49,7 +54,7 @@ struct ClipboardChoicePanel {
         const float width=body->CalcTextSizeA(body->LegacySize,FLT_MAX,0,caption).x;
         draw->AddText(body,body->LegacySize,{std::round(center.x-width*.5f),std::round(center.y-42*scale)},
             tint(ImGuiCol_Text),caption);
-        if(canHover)drawMenuRingDirection(draw,center,scale,cursor,hovered>=0);
+        if(canHover)drawMenuRingDirection(draw,center,scale,cursor,direction>=0 || hovered>=0);
         drawMenuRingOutline(draw,center,scale);
         if(drawn && hovered>=0){
             active=false;

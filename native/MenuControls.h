@@ -30,6 +30,43 @@ inline void panelFrame(ImDrawList* draw,ImVec2 a,ImVec2 b,float scale) {
     const float inset=menuControlBorder*scale*.5f;
     outline(draw,{a.x+inset,a.y+inset},{b.x-inset,b.y-inset},scale);
 }
+inline bool labeledSliderRail(const char* label,const char* id,float& value,float maximum,const char* format,
+                              ImGuiSliderFlags flags,float railHeight,float labelSpace) {
+    const ImGuiID field=ImGui::GetID(id);
+    const auto origin=ImGui::GetCursorScreenPos();
+    const float width=ImGui::CalcItemWidth()-labelSpace;
+    const float height=ImGui::GetFrameHeight();
+    const ImVec2 railOrigin={origin.x+labelSpace,origin.y};
+    const bool ctrlClick=ImGui::GetIO().KeyCtrl && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        ImGui::IsMouseHoveringRect(railOrigin,{railOrigin.x+width,origin.y+height});
+    const bool editing=ImGui::TempInputIsActive(field) ||
+        (GImGui->NavActivateId==field && (GImGui->NavActivateFlags&ImGuiActivateFlags_PreferInput)) || ctrlClick;
+    auto* draw=ImGui::GetWindowDrawList();
+    const int first=draw->VtxBuffer.Size;
+    ImGui::SetCursorScreenPos(railOrigin);
+    ImGui::SetNextItemWidth(width);
+    if(!editing)ImGui::PushStyleColor(ImGuiCol_Text,ImU32(0));
+    const bool changed=ImGui::SliderFloat(id,&value,0.f,maximum,format,flags);
+    if(!editing)ImGui::PopStyleColor();
+    const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();
+    const ImU32 ink=ImGui::GetColorU32(ImGuiCol_Text);
+    if(editing || ImGui::TempInputIsActive(field)){
+        draw->AddText({origin.x,(a.y+b.y-ImGui::GetFontSize())*.5f},ink,label);
+        return changed;
+    }
+    const float factor=railHeight/std::max(1.f,b.y-a.y);
+    // Only reshape the native rail and grab. Drag mapping, navigation and
+    // the numeric editor continue to use the full native item rectangle.
+    for(int i=first;i<draw->VtxBuffer.Size;++i)
+        draw->VtxBuffer[i].pos.y=b.y+(draw->VtxBuffer[i].pos.y-b.y)*factor;
+
+    char number[48];
+    std::snprintf(number,sizeof(number),format,value);
+    const float textWidth=ImGui::CalcTextSize(number).x;
+    draw->AddText({origin.x,b.y-(railHeight+ImGui::GetFontSize())*.5f},ink,label);
+    draw->AddText({b.x-textWidth,a.y},ink,number);
+    return changed;
+}
 inline void segment(ImDrawList* draw,ImVec2 a,ImVec2 b,bool first,bool last,bool highlighted,float scale,bool vertical=false,ImGuiCol fill=ImGuiCol_ButtonHovered) {
     if(highlighted)draw->AddRectFilled(a,b,ImGui::GetColorU32(fill),ImGui::GetStyle().FrameRounding,
         first && last?ImDrawFlags_RoundCornersAll:first?(vertical?ImDrawFlags_RoundCornersTop:ImDrawFlags_RoundCornersLeft):last?(vertical?ImDrawFlags_RoundCornersBottom:ImDrawFlags_RoundCornersRight):ImDrawFlags_RoundCornersNone);
