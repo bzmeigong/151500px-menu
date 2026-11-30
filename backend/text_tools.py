@@ -1,5 +1,6 @@
 """One selected text layer, read-only preview and explicit single-history commit."""
 import asyncio
+import json
 import math
 import re
 import secrets
@@ -272,17 +273,25 @@ def box_horizontal_shift(value):
     return value
 
 
-def object_text_geometry(raw,canvas,frame,document,style,pdf_bounds=None):
+def axis_aligned_object_bounds(frame,document):
     if (not isinstance(frame,list) or len(frame)!=8 or any(type(value) not in (int,float) or not math.isfinite(value) for value in frame)
             or not isinstance(document,list) or len(document)!=2 or any(type(value) is not int or value<=0 for value in document)):
         return None
+    left,top,right,y1,x2,y2,x3,bottom=frame
+    if right<=left or bottom<=top or max(abs(y1-top),abs(x2-right),abs(x3-left),abs(y2-bottom))>.01:
+        return None
+    return left,top,right,bottom
+
+
+def object_text_geometry(raw,canvas,frame,document,style,pdf_bounds=None):
+    bounds=axis_aligned_object_bounds(frame,document)
+    if bounds is None:return None
     shape=raw['textShape'][0]
     for transform in (raw.get('transform'),shape.get('transform')):
         if transform and any(abs(transform.get(key,expected)-expected)>.00001 for key,expected in (('xx',1),('yy',1),('xy',0),('yx',0),('tx',0),('ty',0))):
             return None
-    left,top,x1,y1,x2,y2,x3,y3=frame
-    width,height=x1-left,y3-top
-    if width<=0 or height<=0 or max(abs(y1-top),abs(x3-left),abs(x2-x1),abs(y2-y3))>.01:return None
+    left,top,right,bottom=bounds
+    width,height=right-left,bottom-top
     if pdf_bounds:
         x,y,right,bottom=pdf_bounds
         horizontal,vertical=width/(right-x),height/(bottom-y)
@@ -383,7 +392,8 @@ class TextTools:
             if isinstance(snapshot,dict) and 'object_xmp' in snapshot:
                 model=text_object.read(snapshot['object_xmp'])
                 table={'text':'','table':model['table'],'table_canvas':[model['canvas'][key] for key in ('width','height','resolution')],
-                       'table_align':model.get('align','left'),'typography_supported':False} if model['schema']==3 else None
+                       'table_align':model.get('align','left'),'table_style':model.get('style',{}),
+                       'typography_supported':False} if model['schema']==3 else None
                 snapshot={**snapshot,**(table if table is not None else {'text':model['layer']['text']['textKey'],'list_xmp':model['layer']['xmp']}),'object_source':model,'object_render':text_object.render_hash(snapshot['object_xmp']),'vector_object':True}
                 canvas=model['canvas']
                 eligible=(snapshot.get('object_proof') is True and model['schema'] in (1,3) and canvas['profile']=='sRGB IEC61966-2.1'
@@ -402,6 +412,12 @@ class TextTools:
                 snapshot['proof_available']=False
             self.snapshot=snapshot
             public={key:value for key,value in snapshot.items() if key not in ('style_source','list_xmp','list_paragraphs','object_xmp','object_source','object_render','object_frame')}
+            if 'table' in snapshot:
+                document=snapshot.get('object_canvas_size')
+                bounds=axis_aligned_object_bounds(snapshot.get('object_frame'),document)
+                if bounds:
+                    box=[value/document[index%2] for index,value in enumerate(bounds)]
+                    if text_canvas.valid_box(box):public['table_frame']=box
             if snapshot.get('typography_supported'):
                 model=snapshot.get('object_source')
                 if model and model['schema']==2:
@@ -458,19 +474,21 @@ class TextTools:
         return await self.apply({'revision':args['revision'],'plan_id':result['plan_id']},menu_guard)
 
     async def table(self,args,menu_guard=None):
-        if not isinstance(args,dict) or not {'revision','cells'}<=set(args)<={'revision','cells','position','layout'}:raise ValueError('表格参数无效')
+        if not isinstance(args,dict) or not {'revision','cells'}<=set(args)<={'revision','cells','position','layout','style'}:raise ValueError('表格参数无效')
         params={'revision':args['revision'],'cells':text_object.table_cells(args['cells'])}
         if 'position' in args:
             if self.snapshot and 'table' in self.snapshot:raise ValueError('已有表格的位置由 Photoshop 图层控制')
             params['position']=text_object.table_position(args['position'])
         if 'layout' in args:params['layout']=text_object.table_layout(args['layout'])
+        if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]))
         key=self.table_proof_key(params)
         return await self._apply(params,'text.object',menu_guard,proof_history=self.proved[1] if self.proved and self.proved[0]==key else None)
 
     @staticmethod
     def table_proof_key(params):
         return (params['revision'],tuple(tuple(row) for row in params['cells']),
-                tuple(params.get('position',())),tuple(sorted(params.get('layout',{}).items())))
+                tuple(params.get('position',())),tuple(sorted(params.get('layout',{}).items())),
+                json.dumps(params.get('style',{}),sort_keys=True))
     async def vector(self,args,menu_guard=None):
         history=None
         if isinstance(args,dict) and set(args)=={'revision','plan_id'}:

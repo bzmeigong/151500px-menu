@@ -109,7 +109,7 @@ static void styledPath(ImDrawList* draw,const FigmaPathCommand* path,int count,I
     if(area<0)std::reverse(draw->_Path.begin(),draw->_Path.end());
     draw->PathFillConcave(ink);
 }
-static void drawStyledMenuIcon(ImDrawList* draw,int icon,ImVec2 at,float size,ImU32 ink,ImU32 surface,bool fineLines=false) {
+static void drawStyledMenuIcon(ImDrawList* draw,int icon,ImVec2 at,float size,ImU32 ink,ImU32 surface,bool fineLines=true) {
     const float unit=size/9;
     const auto fg=ImGui::ColorConvertU32ToFloat4(ink),bg=ImGui::ColorConvertU32ToFloat4(surface);
     auto color=[&](float t){return ImGui::ColorConvertFloat4ToU32({fg.x+(bg.x-fg.x)*t,fg.y+(bg.y-fg.y)*t,fg.z+(bg.z-fg.z)*t,fg.w});};

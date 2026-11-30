@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.142';
+const probeVersion = '0.3.147';
 const session = String(Date.now()) + '-' + Math.random().toString(16).slice(2);
 // Independent read-only mailbox; never enters modal execution or blocks commands.
 const inputTool=(()=>{
@@ -475,8 +475,9 @@ async function probe(reason) {
     try {
       const file = await folder.getEntry('probe-request.json');
       const raw = await file.read();
-      if (raw.length > 4096) return;
+      if (raw.length > 16384) return;
       request = JSON.parse(raw);
+      if (raw.length > 4096 && (request.operation!=='set_label' || request.command!=='gradient.pasteLayers'))return;
     } catch (_) { await idleRead();return; }
     if (request.token !== token || !['inspect','capture','set_label','new_document'].includes(request.operation) ||
         typeof request.id !== 'string' || request.id.length > 128 ||
@@ -576,6 +577,8 @@ async function probe(reason) {
         request={...request,text:input.params};
       }
       if(request.operation==='inspect'&&request.layer_view_inspect===true)response.layer_view=await labels.inspectLayerView();
+      else if(request.operation==='inspect'&&request.clipboard_options!==undefined)
+        response.clipboard_options=await labels.clipboardOptions(request.clipboard_options);
       else if(request.operation==='inspect'&&request.gradient_view_target!==undefined)
         response.gradient_view=await labels.inspectGradientView(request.gradient_view_target);
       else if(request.operation==='inspect'&&request.text_fonts===true)response.fonts=await labels.readTextFonts();

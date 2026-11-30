@@ -471,11 +471,31 @@ static LRESULT state(HWND focus) {
     return value;
 }
 #include "InputContextFrame.h"
+static bool restoreGradientKeyboardFocus(HWND editor){
+    const HWND canvas=GradientNavigation::keyboardCanvas(editor,root);
+    const HWND front=GetForegroundWindow();
+    if(!canvas || !front || !IsWindowEnabled(root) || IsIconic(root) ||
+        GetAncestor(canvas,GA_ROOT)!=front || !ownMenu(editor))return false;
+    DWORD pid=0;
+    if(GetWindowThreadProcessId(canvas,&pid)!=GetCurrentThreadId() || pid!=GetCurrentProcessId() ||
+        canvasTextEditing || compositionActive || entryPending || frameKeyOwned)return false;
+    GUITHREADINFO info{};info.cbSize=sizeof(info);
+    if(!GetGUIThreadInfo(GetCurrentThreadId(),&info) || info.hwndActive!=front || info.hwndCaret ||
+        info.hwndCapture || info.hwndMenuOwner || info.hwndMoveSize || (info.flags&0x1e))return false;
+    const auto focus=GetFocus();
+    if(focus==canvas || (focus && IsChild(canvas,focus)))return true;
+    if(focus && focus!=front && !frameLayerList(focus))return false;
+    if(GetForegroundWindow()!=front || GradientNavigation::keyboardCanvas(editor,root)!=canvas)return false;
+    SetFocus(canvas);
+    return GetForegroundWindow()==front && GetFocus()==canvas;
+}
+
 static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
     if(message==controlMessage && (wParam>>8)==nonce) {
         const auto focus=reinterpret_cast<HWND>(lParam);const auto operation=wParam&255;
         if(operation==9){configureFrameHost(focus);return state(GetFocus());}
         if(operation==10){if(framePressId==static_cast<ULONGLONG>(lParam)){frameKeyOwned=false;frameDrainUp=true;}return state(GetFocus());}
+        if(operation==GradientNavigation::focusCanvasOperation)return restoreGradientKeyboardFocus(focus);
         if(operation==3){restore();restoreFocus(PolicyOff);clearCanvasState(CanvasNone);return state(focus);}
         if(operation==1)return state(focus);
         if(operation==6) {

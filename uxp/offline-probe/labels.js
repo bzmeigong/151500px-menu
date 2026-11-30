@@ -11,7 +11,44 @@ module.exports = function createLabels(ps, session, options={}) {
   const caps=createCapsActions(ps,session,capture,selectionContext,capsTree,captureSelection,nativeSelection);
   const colors = new Set(['none','red','orange','yellowColor','grain','blue','violet','gray','seafoam','indigo','magenta','fuchsia']);
   const shapePaint=createShapePaint(ps,session,capture,selectionContext,options.legacyPreview===true);
-  const paintClipboard=createPaintClipboard(ps,session,captureSelection,selectionContext,creationTree);
+  const paintClipboard=createPaintClipboard(ps,session,captureSelection,selectionContext,creationTree,shapePaint);
+  async function clipboardOptions(mode) {
+    if(!['copy','paste'].includes(mode))throw Error('无效的剪贴板操作');
+    const target=await captureSelection(),doc=ps.app.activeDocument;
+    const layers=Array.from(doc.activeLayers);
+    const copying=mode==='copy';
+    if(!layers.length || copying && layers.length!==1)return {target,commands:[]};
+    const writable=layers.every(layer=>{
+      for(let current=layer;current;current=current.parent){
+        if(current.isBackgroundLayer || current.allLocked || current===layer && (current.locked || current.pixelsLocked ||
+           current.positionLocked || current.transparentPixelsLocked))return false;
+      }
+      return true;
+    });
+    const k=ps.constants.LayerKind;
+    const possibleShape=writable && layers.length<=128 && doc.mode===ps.constants.DocumentMode.RGB &&
+      [ps.constants.BitsPerChannelType.EIGHT,ps.constants.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel) &&
+      (copying || paintClipboard.available()) &&
+      layers.every(layer=>[k.SOLIDFILL,k.GRADIENTFILL,k.PATTERNFILL].includes(layer.kind));
+    let shape=false;
+    if(possibleShape){
+      shape=true;
+      for(let start=0;start<target.layer_ids.length;start+=8){
+        const ids=target.layer_ids.slice(start,start+8);
+        const results=await ps.action.batchPlay(ids.map(id=>({_obj:'get',_target:[{_ref:'property',_property:'hasVectorMask'},
+          {_ref:'layer',_id:id},{_ref:'document',_id:doc.id}],_options:{dialogOptions:'dontDisplay'}})),{});
+        if(results.length!==ids.length || !results.every(item=>item?.hasVectorMask===true)){shape=false;break;}
+      }
+    }
+    const style=copying?(await readLayerEffects(ps,doc,target.layer_ids)).some(row=>
+      Object.keys(row.layerEffects??{}).some(key=>!['_obj','scale'].includes(key))):
+      writable && (caps.styleClipboard() || !shape);
+    const latest=await captureSelection();
+    if(latest.document_id!==target.document_id || latest.active_layer_id!==target.active_layer_id ||
+       latest.layer_ids.join(',')!==target.layer_ids.join(','))throw Error('剪贴板目标已改变');
+    return {target,commands:[...(shape?[copying?'shape.copyPaint':'shape.pastePaint']:[]),
+      ...(style?[copying?'copyStyle':'pasteStyle']:[])]};
+  }
   const stability=createStabilityFixture(ps,session,capture,documentTarget);
   const quickCommands=['layer.new','layer.solid','layer.group','adjustment.curves',
     'adjustment.hueSaturation','adjustment.colorBalance','adjustment.blackWhite'];
@@ -365,7 +402,7 @@ module.exports = function createLabels(ps, session, options={}) {
     if(request.command==='layer.frame')return layerView.frame(request,previewIO);
     if(request.command==='layer.thumbnail')throw Error('非静默缩略图已停用，未提交操作');
     if(request.command==='stability.internal')return stability.execute(request,setLabel);
-    if(['shape.copyPaint','shape.pastePaint'].includes(request.command))return paintClipboard.execute(request);
+    if(['shape.copyPaint','shape.pastePaint','gradient.pasteLayers'].includes(request.command))return paintClipboard.execute(request);
     if(caps.commands.includes(request.command))return caps.execute(request);
     if(request.command==='shape.paint' || request.command==='shape.preview')return shapePaint.apply(request,previewIO);
     const command = request.command || 'label';
@@ -817,7 +854,7 @@ module.exports = function createLabels(ps, session, options={}) {
     return {samples,equivalent:Object.values(samples).every(sample=>signature(sample.value)===signature(samples.dom.value)),
       constant_contract:{layer_kinds:Object.fromEntries(Object.entries(ps.constants.LayerKind))}};
   }
-  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,readText:textTools.read,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
+  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,readText:textTools.read,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
     if(!nativeSelection)return shapePaint.observe(...args);
     // Only explicit optional editor reads enter a short read-only modal scope.
     // Idle selection polling uses batchPlay and never occupies modal execution.
@@ -953,7 +990,14 @@ function createStabilityFixture(ps,session,capture,documentTarget) {
 
 // Session-local native paint clipboard. No pixels, geometry, effects or mask
 // parameters are pasted; native gradient/transparency/dash attributes survive.
-function createPaintClipboard(ps,session,capture,selectionContext,readTree) {
+function implicitShapeStroke(raw) {
+  if(!raw)return true;
+  const width=raw.strokeStyleLineWidth;
+  return raw._obj==='strokeStyle' && raw.strokeEnabled!==true && raw.fillEnabled!==false &&
+    (!width || ['pixelsUnit','pointsUnit'].includes(width._unit) && Math.abs(width._value-1)<=.01);
+}
+
+function createPaintClipboard(ps,session,capture,selectionContext,readTree,shapePaint) {
   let clipboard=null;
   const clone=v=>JSON.parse(JSON.stringify(v));
   const stable=v=>JSON.stringify(v,(k,x)=>x && !Array.isArray(x) && typeof x==='object'?
@@ -967,33 +1011,40 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree) {
     if(values.length!==commands.length || values.some(v=>!v || v._obj==='error'))throw Error(values.find(v=>v?._obj==='error')?.message || '形状外观读写失败');
     return values;
   }
-  function locked(layer){for(let p=layer;p;p=p.parent)if(p.allLocked || p.locked || p.pixelsLocked || p.positionLocked || p.transparentPixelsLocked || p.isBackgroundLayer)return true;return false;}
   function guard(context,request,accepted=false){if(context.isCancelled || !accepted && Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');}
   async function identity(expected){const now=await capture();if(!same(now,expected))throw Error('形状外观目标已改变');return now;}
   async function snapshot(expected,context,request,accepted=false) {
     guard(context,request,accepted);await identity(expected);
     const doc=ps.app.activeDocument;
-    if(doc.mode!==ps.constants.DocumentMode.RGB || ![ps.constants.BitsPerChannelType.EIGHT,ps.constants.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel))throw Error('形状外观仅支持RGB8／16位文档');
+    const gradient=request.command==='gradient.pasteLayers'?request.gradient:null;
+    if(gradient){
+      if(!same(shapePaint.documentColor(doc),gradient.color))throw Error('粘贴渐变需要相同的颜色模式、位深和配置文件');
+    }else if(doc.mode!==ps.constants.DocumentMode.RGB || ![ps.constants.BitsPerChannelType.EIGHT,ps.constants.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel))
+      throw Error('形状外观仅支持RGB8／16位文档');
     const ids=expected.layer_ids;if(!ids.length || ids.length>128)throw Error('请选择1至128个未锁定形状图层');
     const rows=[];
     for(let start=0;start<ids.length;start+=8){guard(context,request,accepted);
       rows.push(...await batch(ids.slice(start,start+8).map(id=>({_obj:'get',_target:target(id,doc.id),_options:{dialogOptions:'dontDisplay'}}))));}
-    if(rows.some((v,i)=>v.layerID!==ids[i] || !v.hasVectorMask || !['solidColorLayer','gradientLayer','patternLayer'].includes(v.adjustment?.[0]?._obj)))
-      throw Error('整批仅支持带矢量蒙版的形状填充图层；未修改');
+    if(rows.some((v,i)=>v.layerID!==ids[i] || (v.hasVectorMask?
+        !['solidColorLayer','gradientLayer','patternLayer'].includes(v.adjustment?.[0]?._obj):
+        gradient?.channel!=='fill' || v.adjustment?.[0]?._obj!=='gradientLayer')))
+      throw Error(gradient?'所选图层须全部支持该渐变通道；未修改':'整批仅支持带矢量蒙版的形状填充图层；未修改');
     const tree=await readTree(doc),parents=new Map(tree.rows.map(v=>[v.layerID,v.parentLayerID>0?v.parentLayerID:null])),descriptors=new Map(rows.map(v=>[v.layerID,v])),checked=new Set();
     async function check(id){if(checked.has(id))return;let row=descriptors.get(id);if(!row){[row]=await batch([{_obj:'get',_target:target(id,doc.id),_options:{dialogOptions:'dontDisplay'}}]);descriptors.set(id,row);}
       const locks=row.layerLocking;if(!locks || row.layerID!==id || locks.protectAll || !tree.groups.get(id) && (row.background || locks.protectComposite || locks.protectPosition || locks.protectTransparency))throw Error('形状或祖先已锁定');
       if(!parents.has(id))throw Error('形状成员已改变');checked.add(id);const parent=parents.get(id);if(parent!==null)await check(parent);}
     for(const id of ids)await check(id);
-    const paths=[];for(let start=0;start<ids.length;start+=8){guard(context,request,accepted);
-      paths.push(...await batch(ids.slice(start,start+8).map(id=>({_obj:'get',_target:[{_ref:'property',_property:'pathContents'},
+    const paths=[],vectorIDs=rows.filter(row=>row.hasVectorMask).map(row=>row.layerID);
+    for(let start=0;start<vectorIDs.length;start+=8){guard(context,request,accepted);
+      paths.push(...await batch(vectorIDs.slice(start,start+8).map(id=>({_obj:'get',_target:[{_ref:'property',_property:'pathContents'},
         {_ref:'path',_enum:'path',_value:'vectorMask'},...target(id,doc.id)],_options:{dialogOptions:'dontDisplay'}}))));}
+    const pathByID=new Map(vectorIDs.map((id,i)=>[id,paths[i]?.pathContents]));
     const orders=new Map();
     for(const row of tree.rows){const parent=parents.get(row.layerID);if(!orders.has(parent))orders.set(parent,[]);orders.get(parent).push(row.layerID);}
     const members=rows.map((v,i)=>{
       const id=ids[i],parent=parents.get(id);
-      if(!paths[i]?.pathContents)throw Error('形状路径读取不完整');
-      return {id,parent,order:orders.get(parent),path:paths[i].pathContents,
+      if(v.hasVectorMask && !pathByID.get(id))throw Error('形状路径读取不完整');
+      return {id,parent,order:orders.get(parent),path:pathByID.get(id)??null,
         invariants:Object.fromEntries(invariantKeys.map(k=>[k,v[k]??null])),
         fill:v.adjustment[0],stroke:v.AGMStrokeStyleInfo??null};
     });
@@ -1007,8 +1058,13 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree) {
   }
   async function execute(request) {
     const copying=request.command==='shape.copyPaint';
-    if(!copying && request.command!=='shape.pastePaint')throw Error('Unknown paint clipboard command');
-    return ps.core.executeAsModal(async context=>{
+    const gradient=request.command==='gradient.pasteLayers';
+    const gradientClipboard=gradient?request.gradient:null;
+    if(!copying && !gradient && request.command!=='shape.pastePaint')throw Error('Unknown paint clipboard command');
+    if(gradient && (!gradientClipboard || !['fill','stroke'].includes(gradientClipboard.channel) ||
+        !gradientClipboard.color || gradientClipboard.paint?.kind!=='gradient'))throw Error('请先复制渐变');
+    let uncertain=false;
+    try{return await ps.core.executeAsModal(async context=>{
       guard(context,request);const expected=request.target;
       if(expected?.session!==session)throw Error('形状剪贴板会话已改变');
       const before=await snapshot(expected,context,request),doc=expected.document_id;
@@ -1019,31 +1075,40 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree) {
         // descriptor is needed when replacing a target's existing stroke.
         const defaultStroke={_obj:'strokeStyle',strokeStyleVersion:2,strokeEnabled:false,fillEnabled:true,
           strokeStyleLineWidth:{_unit:'pixelsUnit',_value:1},strokeStyleContent:{_obj:'solidColorLayer',color:{_obj:'RGBColor',red:0,grain:0,blue:0}}};
-        const next=clone({fill,stroke:stroke??defaultStroke});if(stable(next).length>524288)throw Error('形状外观过于复杂');
+        const next=clone({fill,stroke:stroke??defaultStroke,implicitStroke:stroke===null});
+        if(stable(next).length>524288)throw Error('形状外观过于复杂');
         clipboard=next;return {verified:true,count:1,shape_clipboard_available:true,selection_context:selectionContext()};
       }
-      if(!clipboard)throw Error('请先复制形状填充与描边；重启PS后需要重新复制');
-      const wanted=clone(clipboard);let open=false,uncertain=false,history;
+      if(!gradient && !clipboard)throw Error('请先复制形状填充与描边；重启PS后需要重新复制');
+      const wanted=clone(gradient?gradientClipboard:clipboard);
+      const commands=before.members.map(member=>gradient?shapePaint.gradientPaste(member,wanted):
+        {_obj:'shapeStyle',fillContents:clone(wanted.fill),strokeStyle:clone(wanted.stroke)});
+      let open=false,history;
       try {
         guard(context,request);await identity(expected);
-        history=await context.hostControl.suspendHistory({documentID:doc,name:'粘贴形状填充与描边'});open=true;
+        history=await context.hostControl.suspendHistory({documentID:doc,name:gradient?'粘贴渐变':'粘贴形状填充与描边'});open=true;
         let accepted=false;
-        for(const member of before.members){
+        for(const [index,member] of before.members.entries()){
           guard(context,request,accepted);accepted=true;
           await batch([{_obj:'select',_target:target(member.id,doc),makeVisible:false,_options:{dialogOptions:'dontDisplay'}}]);
           const current=await capture();
           if(current.document_id!==doc || current.active_layer_id!==member.id || current.layer_ids.join(',')!==String(member.id))throw Error('形状粘贴目标已改变');
           await batch([{_obj:'set',_target:[{_ref:'contentLayer',_enum:'ordinal',_value:'targetEnum'}],
-            to:{_obj:'shapeStyle',fillContents:clone(wanted.fill),strokeStyle:clone(wanted.stroke)},_options:{dialogOptions:'dontDisplay'}}]);
+            to:commands[index],_options:{dialogOptions:'dontDisplay'}}]);
         }
         await choose(expected.layer_ids,expected.active_layer_id,doc);
         const after=await snapshot(expected,context,request,true);
         for(let i=0;i<before.members.length;i++){
           const {fill:a,stroke:b,...rest}=after.members[i],{fill,stroke,...original}=before.members[i];
-          if(!same(rest,original) || !same(a,wanted.fill) || !same(b,wanted.stroke))throw Error('形状外观／路径／蒙版／顺序读回不符');
+          const matches=gradient?shapePaint.gradientPasted({fill,stroke},{fill:a,stroke:b},wanted):
+            same(a,wanted.fill) && (same(b,wanted.stroke) || wanted.implicitStroke && implicitShapeStroke(b));
+          if(!same(rest,original) || !matches){
+            if(gradient)throw Error(!same(rest,original)?'渐变粘贴后图层路径、蒙版或顺序读回不符':'粘贴渐变或未编辑通道读回不符');
+            throw Error('形状外观／路径／蒙版／顺序读回不符');
+          }
         }
         guard(context,request,true);open=false;uncertain=true;await context.hostControl.resumeHistory(history,true);uncertain=false;
-        return {verified:true,count:before.members.length,placement_moves:0,shape_clipboard_available:true,selection_context:selectionContext()};
+        return {verified:true,count:before.members.length,placement_moves:0,shape_clipboard_available:clipboard!==null,selection_context:selectionContext()};
       } catch(error){
         if(open)try {
           open=false;await context.hostControl.resumeHistory(history,false);
@@ -1053,9 +1118,13 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree) {
           const restored=await snapshot(expected,{isCancelled:false},{...request,expires_at_ms:Date.now()+30000});
           if(!same(restored,before))uncertain=true;
         }catch(_){uncertain=true;}
-        if(uncertain)error.resultUnknown=true;throw error;
+        throw error;
       }
-    },{commandName:copying?'复制形状填充与描边':'粘贴形状填充与描边',timeOut:0});
+    },{commandName:copying?'复制形状填充与描边':gradient?'粘贴渐变':'粘贴形状填充与描边',timeOut:0});
+    }catch(error){
+      if(!uncertain)throw error;
+      const wrapped=Error(String(error));wrapped.resultUnknown=true;throw wrapped;
+    }
   }
   return {execute,available:()=>clipboard!==null};
 }
@@ -1273,6 +1342,38 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     return (wanted.method===undefined || actual.method===wanted.method) && actual.stops.length===wanted.stops.length && actual.stops.every((s,i)=>{
       const other=wanted.stops[i];return s.location===other.location && sameColor(s,other) && (other.midpoint===undefined || s.midpoint===other.midpoint) && (other.source===undefined || s.source===other.source);
     });
+  }
+  function gradientPaste(member,wanted) {
+    const value={...wanted.paint,enabled:true};
+    validatePaint(value);
+    const onStroke=wanted.channel==='stroke';
+    const previous=onStroke?member.stroke?.strokeStyleContent:member.fill;
+    const next=build(value,previous);
+    if(!member.path)return next;
+    if(onStroke) {
+      if(!member.stroke)throw Error('所选形状缺少原生描边，请先设置描边；未修改');
+      return {_obj:'shapeStyle',strokeStyle:{...member.stroke,strokeEnabled:true,strokeStyleContent:next}};
+    }
+    return {_obj:'shapeStyle',fillContents:next,
+      ...(member.stroke?.fillEnabled===false?{strokeStyle:{...member.stroke,fillEnabled:true}}:{})};
+  }
+  function gradientPasted(before,after,wanted) {
+    const onStroke=wanted.channel==='stroke';
+    if(onStroke){
+      if(!after.stroke || valueKey(before.fill)!==valueKey(after.fill))return false;
+      const {strokeStyleContent,strokeEnabled,...rest}=after.stroke;
+      const {strokeStyleContent:oldContent,strokeEnabled:oldEnabled,...original}=before.stroke;
+      if(valueKey(rest)!==valueKey(original))return false;
+    }else if(!before.stroke && after.stroke){
+      // The shapeStyle setter can initialize Photoshop's previously implicit,
+      // disabled stroke when writing the fill for the first time.
+      if(!implicitShapeStroke(after.stroke))return false;
+    }else if(valueKey(after.stroke)!==valueKey(before.stroke?.fillEnabled===false?
+        {...before.stroke,fillEnabled:true}:before.stroke))return false;
+    const raw=onStroke?after.stroke.strokeStyleContent:after.fill;
+    const parsed=paint(raw);
+    const enabled=onStroke?after.stroke.strokeEnabled===true:after.stroke?.fillEnabled!==false;
+    return parsed?.kind==='gradient' && samePaint({...gradientDetail(parsed,raw),enabled},{...wanted.paint,enabled:true});
   }
   function validateParams(params) {
     if(!params || typeof params.revision!=='string' || params.revision.length>128)throw Error('Missing shape revision');
@@ -1571,7 +1672,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       return summary;
     } catch(error) {if(uncertain)error.resultUnknown=true;throw error;}
   }
-  return {observe,apply,prepareLegacy,finishLegacy};
+  return {observe,apply,prepareLegacy,finishLegacy,documentColor,gradientPaste,gradientPasted};
 }
 
 async function readLayerEffects(ps,doc,ids) {
@@ -1591,6 +1692,7 @@ async function readLayerEffects(ps,doc,ids) {
 
 // Fixed reference-Caps actions. No menu letters, synthetic keys or IME changes.
 function createCapsActions(ps,session,capture,selectionContext,readNativeTree,captureSelection,nativeSelection=false) {
+  let styleClipboard=false;
   // The native strategy prepares fresh feedback after modal exit; its DOM copy is discarded.
   const readFeedback=()=>nativeSelection?null:selectionContext();
   const commands=['moveDocumentTop','moveDocumentBottom','selectAbove','selectBelow','extendAbove','extendBelow','moveUp','moveDown','copyStyle','pasteStyle','editStyle','convertSmartObject','convertSmartObjectsIndividually'];
@@ -1842,6 +1944,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
         if(selecting && (command.startsWith('extend')?actual.layer_ids.some(id=>!after.layer_ids.includes(id)):after.layer_ids.length!==1))throw Error('Layer selection readback mismatch');
         if(!['moveUp','moveDown','moveDocumentTop','moveDocumentBottom'].includes(command) && now.join(',')!==order.join(','))throw Error('Caps layer order changed');
         if(history)await context.hostControl.resumeHistory(history,true);
+        if(command==='copyStyle')styleClipboard=true;
         return {verified:true,count:selected.length,command,selection_context:readFeedback()};
       } catch(error) {
         if(history){try{await context.hostControl.resumeHistory(history,false);}catch(_){error.resultUnknown=true;}}
@@ -1850,7 +1953,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       }
     },{commandName:'Menu '+command,interactive:command==='editStyle',timeOut:0});
   }
-  return {commands,execute};
+  return {commands,execute,styleClipboard:()=>styleClipboard};
 }
 
 // Selected vector masks only. No selection changes, paint setters or per-frame history.

@@ -28,6 +28,7 @@ class PreviewPendingHint {
         std::wstring v(n,0);MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),v.data(),n);return v;
     }
     static std::wstring label(){
+        if(state.value("phase","")=="feedback")return wide(state.value("message",""));
         auto stage=state.value("stage",std::string());
         std::string s=stage=="unknown"?"等待原操作最终结果":stage=="release"?"释放点击保护":stage=="read"?"读取图层":stage=="write"?"写入调整":stage=="verify"?"核验图层":
             stage=="redraw"?"刷新画布":stage=="restore"?"恢复原值":stage=="restore-verify"?"核验恢复结果":
@@ -48,14 +49,18 @@ class PreviewPendingHint {
         auto outline=CreatePen(PS_SOLID,std::max(1,MulDiv(1,dpi,96)),border);auto oldPen=SelectObject(dc,outline);
         int rounding=MulDiv(int(figmaCornerRadius*2),dpi,96);
         RoundRect(dc,0,0,r.right,r.bottom,rounding,rounding);
-        const int stroke=int(std::lround(activity::stroke(float(radius),float(dpi)/96)));
-        auto track=CreatePen(PS_SOLID,stroke,border);SelectObject(dc,track);
-        Ellipse(dc,cx-radius,cy-radius,cx+radius,cy+radius);
-        auto ink=CreatePen(PS_SOLID,stroke,accent);SelectObject(dc,ink);
-        POINT points[activity::segments+1];for(int i=0;i<=activity::segments;++i){float a=activity::angle(now(),i);points[i]={cx+LONG(std::lround(cosf(a)*radius)),cy+LONG(std::lround(sinf(a)*radius))};}
-        Polyline(dc,points,activity::segments+1);SelectObject(dc,oldPen);DeleteObject(outline);DeleteObject(track);DeleteObject(ink);SelectObject(dc,oldBrush);
+        const bool feedback=state.value("phase","")=="feedback";
+        if(!feedback){
+            const int stroke=int(std::lround(activity::stroke(float(radius),float(dpi)/96)));
+            auto track=CreatePen(PS_SOLID,stroke,border);SelectObject(dc,track);
+            Ellipse(dc,cx-radius,cy-radius,cx+radius,cy+radius);
+            auto ink=CreatePen(PS_SOLID,stroke,accent);SelectObject(dc,ink);
+            POINT points[activity::segments+1];for(int i=0;i<=activity::segments;++i){float a=activity::angle(now(),i);points[i]={cx+LONG(std::lround(cosf(a)*radius)),cy+LONG(std::lround(sinf(a)*radius))};}
+            Polyline(dc,points,activity::segments+1);SelectObject(dc,outline);DeleteObject(track);DeleteObject(ink);
+        }
+        SelectObject(dc,oldPen);DeleteObject(outline);SelectObject(dc,oldBrush);
         auto oldFont=SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,text);
-        RECT bounds={pad*2+diameter,0,r.right-pad,r.bottom};auto s=label();
+        RECT bounds={feedback?pad:pad*2+diameter,0,r.right-pad,r.bottom};auto s=label();
         DrawTextW(dc,s.c_str(),-1,&bounds,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
         SelectObject(dc,oldFont);++paints;
     }
@@ -76,6 +81,8 @@ class PreviewPendingHint {
     }
     static void tick(){
         if(!active || !hint)return;
+        const bool feedback=state.value("phase","")=="feedback";
+        if(feedback && now()-renewed>=2000){active=false;hide();return;}
         // Missing progress is never a terminal result. Keep a truthful waiting
         // indicator until explicit completion, while foreground rules still apply.
         if(menu && IsWindowVisible(menu)){trace("menu-reopened");hide();return;}
@@ -96,7 +103,7 @@ class PreviewPendingHint {
         if(!font || next!=dpi){dpi=next;if(font)DeleteObject(font);font=CreateFontW(-MulDiv(fontSize,dpi,96),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");}
         auto dc=GetDC(hint);auto old=SelectObject(dc,font);SIZE size{};auto s=label();GetTextExtentPoint32W(dc,s.c_str(),int(s.size()),&size);SelectObject(dc,old);ReleaseDC(hint,dc);
         int pad=MulDiv(int(menuControlPadding),dpi,96),diameter=MulDiv(int(menuCheckSize),dpi,96);
-        int w=std::min(MulDiv(300,dpi,96),int(size.cx)+3*pad+diameter),h=std::max(MulDiv(int(menuControlHeight),dpi,96),int(size.cy)+2*pad);
+        int w=std::min(MulDiv(300,dpi,96),int(size.cx)+(feedback?2*pad:3*pad+diameter)),h=std::max(MulDiv(int(menuControlHeight),dpi,96),int(size.cy)+2*pad);
         MONITORINFO info{sizeof(info)};GetMonitorInfoW(MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST),&info);
         w=std::min(w,int(info.rcWork.right-info.rcWork.left));h=std::min(h,int(info.rcWork.bottom-info.rcWork.top));
         int x=std::clamp(int(anchor.x+diameter),int(info.rcWork.left),int(info.rcWork.right-w));
@@ -113,8 +120,8 @@ public:
         auto next=v.value("serial",-1LL);if(next<=serial)return;serial=next;
         if(!v.value("active",false)){if(active)trace("producer-ended");active=false;hide();return;}
         auto nextEpoch=v.value("epoch",LPARAM(-1));auto phase=v.value("phase",std::string());
-        if((phase!="commit" && phase!="cancel") || !v.contains("anchor") || v["anchor"].size()!=2)return;
-        if(nextEpoch!=epoch)dismissed=false;
+        if((phase!="commit" && phase!="cancel" && phase!="feedback") || !v.contains("anchor") || v["anchor"].size()!=2)return;
+        if(nextEpoch!=epoch || phase=="feedback")dismissed=false;
         if(!active || state.value("stage",std::string())!=v.value("stage",std::string()) || state.value("done",0)!=v.value("done",0) || state.value("frame",0)!=v.value("frame",0))changed=now();
         if(fontSize!=logicalFont && font){DeleteObject(font);font=nullptr;}
         fontSize=logicalFont;epoch=nextEpoch;state=v;menu=menuWindow;owner=reinterpret_cast<HWND>(v.value("owner",uintptr_t(0)));
@@ -125,7 +132,7 @@ public:
             hint=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOPMOST,wc.lpszClassName,L"151500px-menu preview pending",WS_POPUP|WS_DISABLED,0,0,1,1,nullptr,nullptr,wc.hInstance,nullptr);
             if(!hint)return;SetLayeredWindowAttributes(hint,0,230,LWA_ALPHA);
         }
-        SetTimer(hint,1,50,nullptr);tick();
+        SetTimer(hint,1,phase=="feedback"?150:50,nullptr);tick();
     }
     static void shutdown(){hide();if(hint){DestroyWindow(hint);hint=nullptr;}if(font){DeleteObject(font);font=nullptr;}active=false;testForeground=nullptr;testForegroundMissing=false;testNow=0;serial=-1;epoch=-1;lastTrace.clear();}
     static void selfTest(const char* name){

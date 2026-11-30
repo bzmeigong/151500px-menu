@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 DEFAULT_GRADIENT_TINT = '#58c778'
 DEFAULTS = {"enabled": True, "menu_width": 360, "menu_height": 300, "render_mode":"auto", "remote_compatibility": False,
-            "gradient_layer_tint": DEFAULT_GRADIENT_TINT, "gradient_direct_overlay": False,
+            "gradient_layer_tint": DEFAULT_GRADIENT_TINT, "gradient_direct_overlay": True,
             "right_click_open": False,
             "right_click_hide": False, "open_control_on_start": False, "update_url": "",
             "shortcuts": {"toggle": "capslock", "hide": "esc", "select": "capslock+a",
@@ -44,7 +44,7 @@ def chord(value):
 
 def validate(data):
     if isinstance(data,dict):data={"render_mode":"auto","remote_compatibility":False,"gradient_layer_tint":DEFAULT_GRADIENT_TINT,
-                                  "gradient_direct_overlay":False,**data}
+                                  "gradient_direct_overlay":DEFAULTS['gradient_direct_overlay'],**data}
     if not isinstance(data, dict) or set(data) != set(DEFAULTS):
         raise ValueError("设置字段不完整或包含未知字段")
     result = copy.deepcopy(data)

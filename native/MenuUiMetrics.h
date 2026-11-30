@@ -19,6 +19,17 @@ static constexpr float menuQuickGroupOffset=65.f;
 static constexpr int menuQuickGroupMaxCount=4;
 static constexpr float menuGradientBarHeight=menuControlHeight;
 static constexpr float menuGradientHandleSize=menuCheckSize;
+static constexpr float menuGradientDirectionRadius=10.f;
+static constexpr float menuIconContentForDisplay(int pixelWidth,int pixelHeight) {
+    return std::min(pixelWidth,pixelHeight)<=1080?figmaDisplayIconSize-2.f:figmaDisplayIconSize;
+}
+static_assert(menuIconContentForDisplay(1920,1080)==14.f && menuIconContentForDisplay(3840,2160)==16.f);
+static float menuIconContent=figmaDisplayIconSize;
+static void updateMenuIconContent(HWND window) {
+    MONITORINFO info{sizeof(info)};
+    if(GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&info))
+        menuIconContent=menuIconContentForDisplay(info.rcMonitor.right-info.rcMonitor.left,info.rcMonitor.bottom-info.rcMonitor.top);
+}
 static constexpr float menuGradientOverviewRailHeight=4.f;
 static constexpr float menuGradientEditorHeight=menuGradientBarHeight+menuCompactGap+menuGradientHandleSize;
 

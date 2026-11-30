@@ -159,8 +159,8 @@ class MenuTools:
                 saved=self.text.snapshot
                 background=params.get('background',False)
                 if (not saved or params.get('revision')!=saved['revision'] or set(params)-{'revision','background'}
-                        or type(background) is not bool or background and 'table' in saved):
-                    raise ValueError('请重新读取普通文字目标')
+                        or type(background) is not bool):
+                    raise ValueError('请重新读取当前排版目标')
                 try:
                     memory,result=await text_canvas.read(self.app.runtime,self.app.desktop.target,saved['target'],background=background,
                                                          trace=(epoch,value['request']),legacy_bridge=self.app.bridge)
@@ -178,6 +178,7 @@ class MenuTools:
                         # It can replace this revision only after matching the source.
                         latest=(await asyncio.to_thread(self.app.bridge.transport.call,'inspect',text_inspect=True,text_fast=True))['text']
                         keys=('target','name','object_xmp','proof_size','proof_resolution') if saved.get('vector_object') else ('target','name','text','style_source','resolution','proof_size')
+                        if 'table' in saved:keys+=('object_frame','object_canvas_size')
                         if any(latest.get(k)!=saved.get(k) for k in keys):raise text_canvas.CanvasTargetChanged()
                         await guard()
                         if latest['revision']!=saved['revision']:

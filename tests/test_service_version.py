@@ -32,6 +32,14 @@ class StartupTests(unittest.TestCase):
         self.app.desktop = None
         self.assertFalse(Application.startup_ready(self.app))
 
+    def test_backend_is_ready_with_menu_parked_until_photoshop_runs(self):
+        self.app.desktop.hwnd=None
+        self.app.desktop.process=None
+        self.app.desktop.photoshop_absent=True
+        self.assertTrue(Application.startup_ready(self.app))
+        self.app.desktop.photoshop_absent=False
+        self.assertFalse(Application.startup_ready(self.app))
+
     def test_tray_registration_and_thread_must_be_ready(self):
         self.app.tray.error = 'registration failed'
         self.assertFalse(Application.startup_ready(self.app))

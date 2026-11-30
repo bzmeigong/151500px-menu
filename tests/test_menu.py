@@ -253,3 +253,40 @@ class MenuTests(unittest.TestCase):
         finally:
             desktop.close()
         self.assertFalse(desktop.thread.is_alive())
+
+    def test_menu_host_parks_only_after_confirmed_photoshop_exit_and_idle(self):
+        from unittest.mock import Mock
+        from backend.desktop import Desktop
+
+        desktop=Desktop('http://localhost',lambda action:None)
+        process=desktop.process=Mock()
+        process.poll.return_value=None
+        desktop.menu_thread=Mock()
+        desktop.menu_thread.is_alive.return_value=False
+        desktop._launch_overlay=Mock()
+        try:
+            desktop._apply_menu_host_presence(None)
+            desktop.overlay_can_idle=lambda:False
+            desktop._apply_menu_host_presence(False)
+            desktop.overlay_can_idle=lambda:True
+            desktop.visible=True
+            desktop._apply_menu_host_presence(False)
+            process.stdin.close.assert_not_called()
+            desktop.visible=False
+            desktop._apply_menu_host_presence(False)
+            desktop._apply_menu_host_presence(False)
+            process.stdin.close.assert_called_once()
+            desktop._send_menu_event({'type':'status'})
+            process.stdin.write.assert_not_called()
+            self.assertIs(desktop.overlay_closing,process)
+
+            process.poll.return_value=0
+            desktop._apply_menu_host_presence(False)
+            self.assertIsNone(desktop.process)
+            process.stdout.close.assert_called_once()
+            desktop._launch_overlay.assert_not_called()
+            desktop._apply_menu_host_presence(True)
+            self.assertFalse(desktop.photoshop_absent)
+            desktop._launch_overlay.assert_called_once()
+        finally:
+            desktop.pattern_pool.shutdown()

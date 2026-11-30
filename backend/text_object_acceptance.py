@@ -7,7 +7,7 @@ import re
 import tempfile
 import uuid
 from pathlib import Path
-from . import text_object
+from . import text_canvas, text_object
 from .paths import ROOT
 from .text_plan import compute
 from .settings import atomic_json
@@ -187,7 +187,9 @@ async def run(test):
 
     async def check_table(snapshot,baseline,owned,dpi):
         cells=[['中文','Alpha'],['Beta','第二行']]
-        first={'cells':cells,'layout':{'width':401,'height':186,'align':'center'},'position':[.23,.64]}
+        first={'cells':cells,'layout':{'width':401,'height':186,'align':'center'},'position':[.23,.64],
+               'style':{'mode':'grid','weights':[2,3],'alignments':['inherit','left'],'fill':[233,240,255],
+                        'alternate_fill':[46,65,102],'padding':7,'radius':14}}
         async def write_table(source,params):
             value,_=await place(source,params)
             return value
@@ -195,7 +197,7 @@ async def run(test):
         table=await read()
         xml=table['object_xmp'];frame=object_frame(table)
         model=text_object.read(xml)
-        if model['schema']!=3 or model['table']!=cells or model['align']!='center':
+        if model['schema']!=3 or model['table']!=cells or model['align']!='center' or model['style']!=first['style']:
             raise RuntimeError('表格内容或对齐方式缺失')
         if [model['canvas'][key] for key in ('width','height','resolution')]!=[401,186,dpi]:
             raise RuntimeError('表格画布尺寸未写入')
@@ -204,12 +206,32 @@ async def run(test):
         check_frame(frame,[x,y,x+w,y,x+w,y+h,x,y+h])
         table_state=await native(test,owned+FIXTURE_LAYER_STATE+'return fixtureState(d);')
         table_id=table['target']['active_layer_id']
+        async def check_background():
+            import win32gui, win32process
+            windows=[]
+            def find(hwnd,_):
+                if win32gui.GetClassName(hwnd)=='Photoshop' and win32process.GetWindowThreadProcessId(hwnd)[1]==test.host_pid:
+                    windows.append(hwnd)
+            win32gui.EnumWindows(find,None)
+            if len(windows)!=1 or not text_canvas.connection(test.app.runtime,windows[0]):
+                return {'skipped':'未连接 Photoshop 画布读取组件'}
+            memory,background=await text_canvas.read(test.app.runtime,windows[0],table['target'],background=True,legacy_bridge=bridge)
+            try:
+                width,height=background['width'],background['height']
+                at=(int((y+h/2)*height/1200)*width+int((x+w/2)*width/1500))*4
+                if background['history']!=table_state['history'] or memory[at+3] or not any(memory[3::4]):
+                    raise RuntimeError('表格背景未排除当前表格或未保留源文字图层')
+                return {'width':width,'height':height,'history':background['history'],'table_excluded':True}
+            finally:memory.close()
+        await test.step('text-table-background',check_background)
         edited=[['中文','替换','New'],['Added','末行','尾']]
-        update={'cells':edited,'layout':{'width':438,'height':213,'align':'right'}}
+        update={'cells':edited,'layout':{'width':438,'height':213,'align':'right'},
+                'style':{'mode':'tags','weights':[3,2,4],'alignments':['center','right','inherit'],'fill':[232,249,240],
+                         'alternate_fill':[210,233,245],'padding':11,'radius':20}}
         response=await test.step('text-table-update',lambda:write_table(table,update))
         latest=await read()
         updated=text_object.read(latest['object_xmp'])
-        if (latest['target']!=table['target'] or updated['table']!=edited or updated['align']!='right' or
+        if (latest['target']!=table['target'] or updated['table']!=edited or updated['align']!='right' or updated['style']!=update['style'] or
                 [updated['canvas'][key] for key in ('width','height')]!=[438,213]):
             raise RuntimeError('更新后表格内容、图层或宽高不一致')
         w,h=438*w/401,213*h/186

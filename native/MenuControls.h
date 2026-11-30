@@ -1,7 +1,7 @@
 // Shared Caps/tool surfaces and widgets; inherit the current PS palette.
 namespace MenuControls {
 enum class Emphasis {Accent,Neutral};
-inline bool fineIconLines=false;
+inline bool fineIconLines=true;
 struct IconStyle {
     bool previous;
     explicit IconStyle(bool fine):previous(fineIconLines){fineIconLines=fine;}
@@ -9,6 +9,13 @@ struct IconStyle {
 };
 inline void drawControlIcon(ImDrawList* draw,int icon,ImVec2 position,float size,ImU32 ink,ImU32 surface){
     drawStyledMenuIcon(draw,icon,position,size,ink,surface,fineIconLines);
+}
+inline void iconText(ImDrawList* draw,ImVec2 at,float height,int icon,const char* label,ImFont* font,
+                     float scale,ImU32 ink,ImU32 surface){
+    const float size=figmaBasicIconSize*scale;
+    drawStyledMenuIcon(draw,icon,{at.x+figmaBasicLeftPadding*scale,std::round(at.y+(height-size)*.5f)},size,ink,surface,true);
+    draw->AddText(font,font->LegacySize,{at.x+(figmaBasicLeftPadding+figmaBasicIconSize+figmaBasicIconGap)*scale,
+        std::round(at.y+(height-font->LegacySize)*.5f)},ink,label);
 }
 inline void surface(ImDrawList* draw,ImVec2 a,ImVec2 b,float scale,bool shadow=true) {
     const auto rounding=ImGui::GetStyle().FrameRounding;
@@ -53,7 +60,7 @@ struct PropertyRowSpacing {
 template<class Left,class Right>
 void propertyPair(const char* id,float scale,bool compact,const Left& left,const Right& right){
     const float gap=menuCompactGap*scale;
-    const float minimum=figmaDisplayIconSize*scale+gap+ImGui::GetFrameHeight()+ImGui::CalcTextSize("沿用").x+
+    const float minimum=menuIconContent*scale+gap+ImGui::GetFrameHeight()+ImGui::CalcTextSize("沿用").x+
         2*ImGui::GetStyle().FramePadding.x;
     if(compact && ImGui::GetContentRegionAvail().x<2*minimum+gap){left();right();return;}
     if(compact)ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,{gap*.5f,0});
@@ -96,6 +103,20 @@ inline bool input(const char* id,const char* hint,char* value,size_t capacity,Em
     const bool enter=ImGui::InputTextWithHint(id,hint,value,capacity,ImGuiInputTextFlags_EnterReturnsTrue);
     if(emphasis==Emphasis::Neutral)ImGui::PopStyleColor();
     requireText(value);
+    return enter;
+}
+inline bool gridCellInput(const char* id,char* value,size_t capacity,ImVec2 size,float inset,float em,ImU32 ink) {
+    ImGui::PushFont(menuFont(MenuTextRole::Body),em);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,0.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,0.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{inset,std::max(0.f,(size.y-ImGui::GetFontSize())*.5f)});
+    ImGui::PushStyleColor(ImGuiCol_FrameBg,ImU32(0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,ImU32(0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive,ImU32(0));
+    ImGui::PushStyleColor(ImGuiCol_Text,ink);
+    ImGui::SetNextItemWidth(size.x);
+    const bool enter=ImGui::InputText(id,value,capacity,ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::PopStyleColor(4);ImGui::PopStyleVar(3);ImGui::PopFont();
     return enter;
 }
 inline void propertyInput(const char* id,const char* hint,char* value,size_t capacity,const char* unit,float scale) {
@@ -257,7 +278,7 @@ inline void tip(const char* text,float scale) {
 }
 inline void fieldIcon(const char* label,int icon,float scale,float gap=-1) {
     const auto a=ImGui::GetCursorScreenPos();
-    const float h=ImGui::GetFrameHeight(),glyph=figmaDisplayIconSize*scale;
+    const float h=ImGui::GetFrameHeight(),glyph=menuIconContent*scale;
     ImGui::Dummy({glyph,h});
     const bool disabled=(ImGui::GetItemFlags()&ImGuiItemFlags_Disabled)!=0;
     drawControlIcon(ImGui::GetWindowDrawList(),icon,{a.x,a.y+(h-glyph)*.5f},glyph,
@@ -283,7 +304,7 @@ inline bool check(const char* label,bool& value) {
 }
 inline bool iconButton(const char* label,int icon,float scale,bool compact=false,float height=0) {
     const auto a=ImGui::GetCursorScreenPos();
-    const float side=(compact?menuShortcutHeight:menuControlHeight)*scale,glyph=figmaDisplayIconSize*scale,inset=(side-glyph)*.5f;
+    const float side=(compact?menuShortcutHeight:menuControlHeight)*scale,glyph=menuIconContent*scale,inset=(side-glyph)*.5f;
     const float h=height>0?height:side;
     const ImVec2 b={a.x+side,a.y+h};
     const bool clicked=ImGui::InvisibleButton(label,{side,h},ImGuiButtonFlags_EnableNav);
@@ -340,7 +361,7 @@ bool iconGroup(const char* id,float scale,bool fitContent,const ItemAt& itemAt,c
             const bool seam=(!left && mouse<at.x+scale) || (!right && mouse>=itemEnd.x-scale);
             const auto fill=item.selected && !item.detail.empty()?ImGuiCol_ButtonActive:ImGuiCol_ButtonHovered;
             segment(draw,at,itemEnd,left,right,!disabled && ((!seam && ImGui::IsItemHovered()) || item.selected),scale,false,fill);
-            const float icon=figmaDisplayIconSize*scale;
+            const float icon=menuIconContent*scale;
             const auto ink=ImGui::GetColorU32(disabled?ImGuiCol_TextDisabled:ImGuiCol_Text);
             drawControlIcon(draw,item.glyph,{at.x+(w-icon)*.5f,at.y+(h-icon)*.5f},icon,ink,ImGui::GetColorU32(ImGuiCol_Button));
             if(item.showLabel)draw->AddText({at.x+w,at.y+(h-ImGui::GetTextLineHeight())*.5f},ink,item.title);

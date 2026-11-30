@@ -45,9 +45,15 @@ static int childMenu() {
     WNDCLASSW wc{};wc.lpfnWndProc=menuProcedure;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"PhotoshopMenuImGui";
     if(!RegisterClassW(&wc))return 2;
     auto window=CreateWindowW(wc.lpszClassName,L"Owned input fixture",WS_OVERLAPPEDWINDOW,320,0,240,120,nullptr,nullptr,wc.hInstance,nullptr);
+    WNDCLASSW gradientClass{};gradientClass.lpfnWndProc=DefWindowProcW;gradientClass.hInstance=wc.hInstance;
+    gradientClass.lpszClassName=L"PhotoshopGradientImGui";
+    if(!RegisterClassW(&gradientClass))return 2;
+    auto gradient=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,gradientClass.lpszClassName,L"",
+        WS_POPUP,320,150,120,40,nullptr,nullptr,wc.hInstance,nullptr);
     childEdit=CreateWindowW(L"EDIT",L"",WS_CHILD|WS_VISIBLE,0,0,120,24,window,nullptr,wc.hInstance,nullptr);
-    childContext=ImmCreateContext();if(!window || !childEdit || !childContext)return 3;
+    childContext=ImmCreateContext();if(!window || !gradient || !childEdit || !childContext)return 3;
     ImmAssociateContext(childEdit,childContext);ImmSetOpenStatus(childContext,TRUE);ShowWindow(window,SW_SHOWNOACTIVATE);
+    ShowWindow(gradient,SW_SHOWNOACTIVATE);
     MSG message{};while(GetMessageW(&message,nullptr,0,0)>0){TranslateMessage(&message);DispatchMessageW(&message);}
     ImmDestroyContext(childContext);return 0;
 }
@@ -217,6 +223,25 @@ int main(int argc,char** argv) {
         std::pair<DWORD,HWND*> search{child.dwProcessId,&menu};const auto readyEnd=GetTickCount64()+3000;
         do {EnumWindows(findMenu,reinterpret_cast<LPARAM>(&search));if(menu)break;Sleep(10);}while(GetTickCount64()<readyEnd && WaitForSingleObject(child.hProcess,0)==WAIT_TIMEOUT);
         check(menu!=nullptr,"child menu window readiness");check(ownMenu(menu),"trusted child menu identity");
+        HWND gradient=nullptr;
+        std::pair<DWORD,HWND*> findGradient{child.dwProcessId,&gradient};
+        EnumWindows([](HWND window,LPARAM value)->BOOL {
+            const auto& match=*reinterpret_cast<std::pair<DWORD,HWND*>*>(value);
+            DWORD pid=0;GetWindowThreadProcessId(window,&pid);
+            if(pid!=match.first || !GradientNavigation::windowClass(window,L"PhotoshopGradientImGui"))return TRUE;
+            *match.second=window;return FALSE;
+        },reinterpret_cast<LPARAM>(&findGradient));
+        const auto image=CreateWindowW(L"Static",L"",WS_CHILD|WS_VISIBLE,0,0,30,30,policyCanvas,nullptr,module,nullptr);
+        check(gradient && image && SetPropW(gradient,GradientNavigation::ownerProperty,fixture) &&
+            SetPropW(gradient,GradientNavigation::imageProperty,image),"gradient focus binding fixture");
+        forceForeground(fixture);settledForeground(fixture);
+        SetFocus(edit);check(!command(GradientNavigation::focusCanvasOperation,gradient) && GetFocus()==edit,"gradient took focus from an input");
+        SetFocus(fixture);
+        check(!command(GradientNavigation::focusCanvasOperation,menu) && GetFocus()==fixture,"ordinary menu requested gradient focus");
+        check(command(GradientNavigation::focusCanvasOperation,gradient)==1 && GetFocus()==policyCanvas,"gradient did not restore canvas focus");
+        RemovePropW(gradient,GradientNavigation::imageProperty);SetFocus(fixture);
+        check(!command(GradientNavigation::focusCanvasOperation,gradient) && GetFocus()==fixture,"gradient reused stale canvas focus");
+        ShowWindow(gradient,SW_HIDE);DestroyWindow(image);
         forceForeground(fixture);SetFocus(focus);check((command(2)&15)==3,"menu origin disable");
         testTrace=true;
         for(int i=0;i<50;++i) {

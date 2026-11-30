@@ -9,6 +9,8 @@ struct GradientPanel {
     RECT moveGrip{};
     static constexpr float fieldWidth=76,minSpan=64;
     Json draft;
+    Json clipboard;
+    bool clipboardPending=false;
     Json* embeddedPaint=nullptr;
     std::string phase,message;
     bool live=false,pending=false,dirty=false,released=false,terminal=false,dismissRequested=false;
@@ -77,8 +79,45 @@ struct GradientPanel {
     }
     void open(const Json& state){
         draft=state.at("draft");live=state.value("live",false);
+        clipboard=state.value("clipboard",Json());
         channel=state.value("channel",std::string())=="stroke" || draft.at("fill").at("kind")!="gradient"?1:0;
         receive(state);
+    }
+    void pasteGradient(){
+        auto target=paint();
+        for(const auto* key:{"stops","opacity_stops","method"}) {
+            if(clipboard.contains(key))target[key]=clipboard.at(key);
+            else target.erase(key);
+        }
+        for(auto& [key,value]:target["options"].items())
+            if(clipboard.at("options").contains(key))value=clipboard.at("options").at(key);
+        if(target==paint())return;
+        paint()=std::move(target);
+        selection={};anchorLane=anchorIndex=primaryColor=-1;gesture=none;
+        dirty=released=refreshBar=true;
+    }
+    float clipboardButtons(float scale,float applyLeft,float y){
+        constexpr const char* copyLabel="复制";
+        constexpr const char* pasteLabel="粘贴";
+        const float padding=2*ImGui::GetStyle().FramePadding.x;
+        const float pasteLeft=applyLeft-2*menuPanelGap*scale-ImGui::CalcTextSize(pasteLabel).x-padding;
+        const float copyLeft=pasteLeft-menuDenseGap*scale-ImGui::CalcTextSize(copyLabel).x-padding;
+        ImGui::SetCursorScreenPos({copyLeft,y});
+        ImGui::BeginDisabled(clipboardPending || pending || !paint().contains("options"));
+        if(MenuControls::button(copyLabel,scale,true)){
+            clipboardPending=true;
+            std::cout<<Json{{"type","gradient.copy"},{"channel",channel?"stroke":"fill"},{"draft",draft}}.dump()<<std::endl;
+        }
+        ImGui::EndDisabled();
+        ImGui::SetCursorScreenPos({pasteLeft,y});
+        const auto model=[](const Json& gradient){
+            return gradient.at("stops").front().value("native",Json::object()).value("model",std::string());
+        };
+        const bool compatible=clipboard.is_object() && paint().contains("options") && model(clipboard)==model(paint());
+        ImGui::BeginDisabled(clipboardPending || !compatible);
+        if(MenuControls::button(pasteLabel,scale,true))pasteGradient();
+        ImGui::EndDisabled();
+        return copyLeft;
     }
     void receive(const Json& state){
         phase=state.at("phase").get<std::string>();message=state.value("message","");
@@ -609,6 +648,7 @@ struct GradientPanel {
             ImGui::BeginDisabled(!canEdit);
             if(MenuControls::button("应用",scale,true))finish(true);
             const float applyLeft=ImGui::GetItemRectMin().x;
+            const float copyLeft=clipboardButtons(scale,applyLeft,header.y);
             ImGui::EndDisabled();
             ImGui::SetCursorScreenPos(actions);
             ImGui::BeginDisabled(!canEdit);
@@ -634,8 +674,10 @@ struct GradientPanel {
             if(bothChannels){ImGui::SameLine();channels();}
             ImGui::SameLine();
             if(MenuControls::button(showParameters?"时间轴":"参数",scale,true))showParameters=!showParameters;
+            if(checkLayout && ImGui::GetItemRectMax().x+menuCompactGap*scale>=copyLeft)
+                throw std::runtime_error("Gradient clipboard overlaps the type and parameters controls");
             moveGrip={LONG(ImGui::GetItemRectMax().x-origin.x+menuPanelGap*scale),LONG(header.y-origin.y),
-                LONG(applyLeft-origin.x-menuPanelGap*scale),LONG(ImGui::GetItemRectMax().y-origin.y)};
+                LONG(copyLeft-origin.x-menuPanelGap*scale),LONG(ImGui::GetItemRectMax().y-origin.y)};
             if(!showParameters){
                 timelineZoom();ImGui::SameLine();nodeButtons();
                 if(checkLayout && ImGui::GetItemRectMax().x+menuCompactGap*scale>closeX)

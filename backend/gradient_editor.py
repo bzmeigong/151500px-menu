@@ -145,6 +145,7 @@ class GradientEditor:
         self.live = False
         self.tint = ''
         self.legacy_preview = False
+        self.clipboard = None
 
     def owns_overlay(self, root):
         if root != self.owner or self.phase not in ('editing','preview') or not self.in_scope():
@@ -166,6 +167,24 @@ class GradientEditor:
 
     async def send_state(self, ack=False):
         await self.send({'type':'gradient.state','phase':self.phase,'message':self.message,'ack':ack})
+
+    def clipboard_for_document(self):
+        if self.clipboard and self.clipboard['color'] == json.loads(self.baseline)['color']:
+            return self.clipboard['paint']
+        return None
+
+    async def copy_gradient(self, event):
+        self.require_focus()
+        channel = event.get('channel')
+        if self.phase not in ('editing', 'preview') or channel not in ('fill', 'stroke'):
+            raise ValueError('渐变已结束，无法复制')
+        paint = checked_draft(self.base, event.get('draft'))[channel]
+        if paint['kind'] != 'gradient':
+            raise ValueError('请选择渐变通道')
+        paint = {key:value for key,value in paint.items() if key not in ('width','enabled')}
+        paint['stops'] = [{key:value for key,value in stop.items() if key!='origin'} for stop in paint['stops']]
+        self.clipboard = {'channel':channel, 'paint':paint, 'color':json.loads(self.baseline)['color']}
+        self.app.status_wake.set()
 
     async def read_view(self, restore_tool=None, *, focus_return=False):
         bridge = self.app.bridge
@@ -350,7 +369,7 @@ class GradientEditor:
                 raise RuntimeError('渐变加载已取消')
             await self.send({'type':'gradient.open','phase':self.phase,'message':self.message,'draft':self.draft,
                              'title':self.title,'live':self.live,'theme':self.theme,'font':self.font,'channel':self.channel,
-                             'legacy_preview':self.legacy_preview,
+                             'legacy_preview':self.legacy_preview,'clipboard':self.clipboard_for_document(),
                              'vector':self.vector,'layer_tint':self.tint if len(self.target['layer_ids'])==1 else ''})
             for _ in range(200):
                 if desktop.gui.IsWindowVisible(hwnd):break
@@ -395,6 +414,14 @@ class GradientEditor:
                     view_task = None
                 if action == 'gradient.view':
                     view_task = asyncio.create_task(self.request_view(event))
+                    continue
+                if action == 'gradient.copy':
+                    try:
+                        await self.copy_gradient(event)
+                        message = '已复制渐变'
+                    except (RuntimeError, ValueError, OSError) as error:
+                        message = str(error)
+                    await self.send({'type':'gradient.clipboard','paint':self.clipboard_for_document(),'message':message})
                     continue
                 if action == 'gradient.unavailable':
                     self.message = str(event.get('message', '画布叠加不可用'))[:1000]
@@ -457,7 +484,7 @@ class GradientEditor:
                 await asyncio.wait_for(asyncio.shield(self.task), 8)
                 if self.phase != 'editing':
                     raise RuntimeError('原渐变恢复未确认')
-                self.resume_preview_after_view = True
+                self.resume_preview_after_view = not self.legacy_preview
             if tracking:
                 # Reading through COM while Space is held can interrupt Photoshop's temporary Hand tool.
                 await self.send({'type':'gradient.view','serial':serial,'tracking':True})
@@ -499,7 +526,11 @@ class GradientEditor:
         if tracking:
             response['tracking'] = True
         await self.send(response)
-        if ((entering and not self.initial_preview_attempted or self.resume_preview_after_view) and self.live and view is not None
+        # Legacy COM keeps the Photoshop UI thread in a modal script during
+        # preview. Showing a saved draft must leave that thread available for
+        # the first navigation key. Only a new edit can start that preview.
+        if (not self.legacy_preview and (entering and not self.initial_preview_attempted or self.resume_preview_after_view)
+                and self.live and view is not None
                 and self.phase == 'editing' and not self.cancel_requested and self.draft != self.base):
             self.initial_preview_attempted = True
             self.resume_preview_after_view = False
@@ -687,7 +718,7 @@ class GradientEditor:
                     raise RuntimeError('上次渐变预览正在结束，草稿已保留')
                 if commit:
                     self.phase = 'applying'
-            elif value != self.base and (self.live or commit):
+            elif value != self.base and (commit or self.live and (changed or not self.legacy_preview)):
                 require_available(self.app)
                 await self.app.operation_lock.acquire()
                 try:

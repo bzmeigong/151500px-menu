@@ -50,6 +50,19 @@ class CanvasGeometryTests(unittest.TestCase):
 
 
 class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_saved_table_reads_background_without_its_selected_layer(self):
+        self.app.runtime='test';self.app.desktop.target=1
+        self.app.bridge=Mock()
+        target={'session':'s','document_id':1,'active_layer_id':2,'layer_ids':[2]}
+        self.tools.text.snapshot={'target':target,'table':[['a']],'revision':'r','canvas_history':34}
+        memory=Mock()
+        read=AsyncMock(return_value=(memory,{'history':34,'background':True}))
+        with patch('backend.menu_tools.text_canvas.read',new=read):
+            self.assertEqual(await self.tools.request(self.request('text.canvas',args={'revision':'r','background':True})),
+                             {'history':34,'background':True,'revision':'r'})
+        self.assertEqual(read.await_args.args[2],target)
+        self.assertIs(read.await_args.kwargs['background'],True)
+
     async def test_canvas_history_uses_existing_revision_and_rejects_an_edit(self):
         self.app.runtime='test';self.app.desktop.target=1
         self.tools.text.snapshot={'target':{},'text':'before','revision':'first','canvas_history':34}

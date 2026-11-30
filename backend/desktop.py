@@ -173,17 +173,23 @@ def pie_layout(ps_rect, work_rect, cursor, scale, home=False, color_editor=False
     return bounds, anchor, editor_right
 
 
+def monitor_dpi(monitor):
+    read = ctypes.WinDLL('shcore').GetDpiForMonitor
+    read.argtypes = [W.HANDLE, ctypes.c_int, ctypes.POINTER(W.UINT), ctypes.POINTER(W.UINT)]
+    read.restype = ctypes.c_long
+    x, y = W.UINT(), W.UINT()
+    if read(int(monitor), 0, ctypes.byref(x), ctypes.byref(y)) == 0 and x.value == y.value:
+        return x.value
+    return 0
+
+
 def adjacent_left_work(work, bounds, dpi):
     import win32api
     for monitor, _, rect in win32api.EnumDisplayMonitors():
         if rect[2] != work[0]:continue
         adjacent = win32api.GetMonitorInfo(monitor)['Work']
         if adjacent[2] != work[0] or adjacent[1] > bounds[1] or adjacent[3] < bounds[1]+bounds[3]:continue
-        read = ctypes.WinDLL('shcore').GetDpiForMonitor
-        read.argtypes = [W.HANDLE, ctypes.c_int, ctypes.POINTER(W.UINT), ctypes.POINTER(W.UINT)]
-        read.restype = ctypes.c_long
-        x, y = W.UINT(), W.UINT()
-        if read(int(monitor), 0, ctypes.byref(x), ctypes.byref(y)) == 0 and x.value == y.value == dpi:
+        if monitor_dpi(monitor) == dpi:
             return adjacent
     return None
 
@@ -222,6 +228,9 @@ class Desktop:
         self.stop = threading.Event()
         self.icons = None
         self.process = None
+        self.overlay_closing = None
+        self.photoshop_absent = False
+        self.overlay_can_idle = lambda: True
         self.pattern_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pattern-previews')
         self.pattern_future = None
         self.pattern_host_version = ''
@@ -250,7 +259,7 @@ class Desktop:
         self.layer_monitor=None
         self.layer_wake=threading.Event()
         self.window_wake=threading.Event()
-        self.foreground_changed=None
+        self.status_changed=None
         self.photoshop_foreground=False
         self.layer_context={}
         self.menu_layer_context=None
@@ -280,18 +289,20 @@ class Desktop:
         host = ROOT / "native/HotkeyHost.exe"
         if not host.is_file():
             raise RuntimeError("缺少 Windows 热键组件，请运行 tools/build-hotkey-host.ps1")
+        if not (ROOT / 'native/MenuHost.exe').is_file():
+            raise RuntimeError('缺少原生操作菜单组件，请运行 tools/build-menu-host.ps1')
         self._spawn_native()
         self.thread = threading.Thread(target=self._native_events, name="photoshop-hotkeys", daemon=True)
         self.thread.start()
         self.ready.wait(3)
         if not self.ready.is_set() or self.native.poll() is not None:
             raise RuntimeError("Windows 热键组件未能启动，请查看服务日志")
+        self._sync_menu_host()
         self.monitor = threading.Thread(target=self._monitor, name="photoshop-window", daemon=True)
         self.monitor.start()
         if self.layer_context_provider:
             self.layer_monitor=threading.Thread(target=self._monitor_layer_context,name='photoshop-layer-cache',daemon=True)
             self.layer_monitor.start()
-        self._launch_overlay()
 
     def _spawn_native(self):
         with self.native_lock:
@@ -464,7 +475,7 @@ class Desktop:
         self.photoshop_foreground=foreground
         self.layer_wake.set()
         self.window_wake.set()
-        if self.foreground_changed:self.foreground_changed()
+        if self.status_changed:self.status_changed()
 
     def _read_native_events(self):
         try:
@@ -546,6 +557,9 @@ class Desktop:
             logging.exception("Native hotkey event stream failed")
 
     def _launch_overlay(self):
+        self._reap_parked_overlay()
+        if self.stop.is_set() or self.overlay_closing is not None:
+            return
         if self.process and self.process.poll() is None:
             return
         self.hwnd = None
@@ -561,6 +575,47 @@ class Desktop:
         if not self.menu_ready.wait(5):
             raise RuntimeError('Dear ImGui 菜单未就绪，请查看 overlay.log')
 
+    def _sync_menu_host(self):
+        from .uxp_management import photoshop_running
+
+        try:
+            running = photoshop_running()
+        except OSError:
+            running = None
+        self._apply_menu_host_presence(running)
+
+    def _reap_parked_overlay(self):
+        process = self.overlay_closing
+        if process is not None and process.poll() is not None and not self.menu_thread.is_alive():
+            with self.menu_lock:
+                process.stdout.close()
+                self.process = self.overlay_closing = None
+
+    @window_transition
+    def _apply_menu_host_presence(self, running):
+        if self.stop.is_set():
+            return
+        self._reap_parked_overlay()
+        if running is None:
+            # A failed process snapshot does not establish that Photoshop quit.
+            if self.process is None and not self.photoshop_absent:
+                self._launch_overlay()
+            return
+        changed = self.photoshop_absent == running
+        self.photoshop_absent = not running
+        if changed and self.status_changed:self.status_changed()
+        if running:
+            self._launch_overlay()
+            return
+        with self.menu_lock:
+            if (self.process and self.overlay_closing is None and self.process.poll() is None
+                    and not (self.visible or self.hold_active or self.restore_pending or self.preview_input_guard)
+                    and self.overlay_can_idle()):
+                # MenuHost exits normally on EOF. An earlier window can finish
+                # exiting before a fresh process publishes a new menu window.
+                self.overlay_closing = self.process
+                self.process.stdin.close()
+
     def _menu_events(self, process):
         try:
             for line in process.stdout:
@@ -572,6 +627,7 @@ class Desktop:
                         inset=event.get(key)
                         setattr(self,key,inset if type(inset) is int and 0<inset<310 else None)
                     self.menu_ready.set()
+                    if self.status_changed:self.status_changed()
                 elif event.get('type') == 'graphics':
                     self.graphics=event.get('graphics',{})
                     logging.info('Menu graphics: %s',self.graphics)
@@ -660,9 +716,41 @@ class Desktop:
             self.preview_hint_serial+=1;value['serial']=self.preview_hint_serial
         self._send_menu_event(value)
 
+    @window_transition
+    def clipboard_workspace(self):
+        self.require_action_focus()
+        # The verified scope also permits the Caps popup while it briefly
+        # remains foreground during the handoff back to Photoshop.
+        return self.target
+
+    @window_transition
+    def clipboard_chooser(self, owner, epoch):
+        if self.clipboard_workspace()!=owner or epoch is not None and epoch!=self.menu_epoch:
+            raise RuntimeError('剪贴板目标已改变')
+        if not self.visible:
+            self.open(hold=True,origin=self._clipboard_anchor(owner),keyboard_anchor=True)
+        self.hold_active=False
+        return self.menu_epoch
+
+    @per_monitor_dpi
+    def _clipboard_anchor(self, owner):
+        import win32api
+        x,y=win32api.GetCursorPos()
+        left,top,right,bottom=self.gui.GetWindowRect(owner)
+        if left<=x<right and top<=y<bottom:return x,y
+        return (left+right)//2,(top+bottom)//2
+
+    @window_transition
+    def clipboard_feedback(self, owner, message):
+        if not self.hwnd or not owner or not self._is_photoshop(owner):return
+        self.preview_hint_serial+=1
+        self._send_menu_event({'type':'preview.pending','active':True,'phase':'feedback',
+            'message':str(message)[:160],'epoch':self.menu_epoch,'serial':self.preview_hint_serial,
+            'owner':owner,'anchor':self._clipboard_anchor(owner)})
+
     def _send_menu_event(self, event):
         with self.menu_lock:
-            if self.process and self.process.poll() is None:
+            if self.process and self.process is not self.overlay_closing and self.process.poll() is None:
                 try:
                     self.process.stdin.write(json.dumps(event, ensure_ascii=False) + '\n')
                     self.process.stdin.flush()
@@ -1042,6 +1130,7 @@ class Desktop:
 
     def _monitor(self):
         next_icon_refresh = 0
+        next_host_check = 0
         delay=.1
         while not self.stop.is_set():
             self.window_wake.wait(delay)
@@ -1049,6 +1138,10 @@ class Desktop:
             if self.stop.is_set():break
             delay=.1
             try:
+                now = time.monotonic()
+                if now >= next_host_check or (self.photoshop_absent and self.photoshop_foreground):
+                    next_host_check = now + 2
+                    self._sync_menu_host()
                 panel_target=None
                 with self.window_lock:
                     scoped = self._scope()
@@ -1077,7 +1170,7 @@ class Desktop:
                 self.maintain_preview_input_guard()
                 self._close_completed_menu()
                 if not scoped and not self.visible and not self.preview_input_guard:
-                    delay=2
+                    delay=min(2, max(.1, next_host_check-time.monotonic()))
             except Exception:
                 logging.exception("Window monitor failed")
 
@@ -1206,14 +1299,15 @@ class Desktop:
         self.caption_window = hwnd
         self._refresh_document_name()
         if not self.hwnd or not self.gui.IsWindow(self.hwnd):
+            self.photoshop_absent = False
             self._launch_overlay()
-            raise RuntimeError("操作菜单正在初始化，请稍后再试")
+            if not self.hwnd or not self.gui.IsWindow(self.hwnd):
+                raise RuntimeError("操作菜单正在初始化，请稍后再试")
         u = ctypes.WinDLL("user32", use_last_error=True)
         u.GetDpiForWindow.argtypes, u.GetDpiForWindow.restype = [W.HWND], W.UINT
-        dpi_window = hovered if over_workspace else hwnd
-        scale = (u.GetDpiForWindow(dpi_window) or 96) / 96
         monitor = (win32api.MonitorFromWindow(root,c.MONITOR_DEFAULTTONEAREST) if keyboard_anchor or not over_workspace
                    else win32api.MonitorFromPoint(cursor,c.MONITOR_DEFAULTTONEAREST))
+        scale = (monitor_dpi(monitor) or u.GetDpiForWindow(hwnd) or 96) / 96
         work = win32api.GetMonitorInfo(monitor)["Work"]
         panel = _inspection['panel'] if _inspection else self.panel_context.snapshot(hwnd) if self.panel_context else {'kind': 'generic'}
         self.menu_layer_context=None
@@ -1278,7 +1372,7 @@ class Desktop:
             flags |= layer_flags(self.menu_layer_context)
         if hold:
             flags |= (min(65534,anchor)+1)<<40 | int(editor_right)<<56
-            flags |= int(self.settings.get('gradient_direct_overlay', False))<<57
+            flags |= int(self.settings.get('gradient_direct_overlay', True))<<57
         self.gui.SendMessage(self.hwnd, 0x8011, flags, self.menu_epoch)
         if hold and origin is not None:self.gui.SendMessage(self.hwnd,0x8017,origin[0],origin[1])
         class CopyData(ctypes.Structure):
@@ -1476,6 +1570,9 @@ class Desktop:
         if name in ('shape.paint','shape.copyPaint','shape.pastePaint') and not getattr(self,'color_editor_active',False):
             from .tasks import TaskCancelled
             raise TaskCancelled('形状颜色仅在图层面板菜单可用；本次未修改')
+        if name=='gradient.pasteLayers' and (not self.visible or not self.panel_context or self.panel_context.current['kind']!='layers'):
+            from .tasks import TaskCancelled
+            raise TaskCancelled('请从 Photoshop 图层面板菜单粘贴渐变；本次未修改')
         if self.layer_context_provider:
             from .layer_context import require_menu_target
             require_menu_target(self.menu_layer_context,name,target)

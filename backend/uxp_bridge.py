@@ -204,6 +204,8 @@ class UxpTransport:
                     raise RuntimeError('逐层转换需要更新并重启PS加载UXP0.3.65；未提交操作')
                 if payload.get('command') in ('shape.copyPaint','shape.pastePaint') and version(heartbeat.get('probe_version'))<(0,3,41):
                     raise RuntimeError('复制／粘贴形状外观需要更新并加载UXP0.3.41；未提交操作')
+                if payload.get('command')=='gradient.pasteLayers' and version(heartbeat.get('probe_version'))<(0,3,144):
+                    raise RuntimeError('粘贴渐变需要更新并加载UXP0.3.144；未提交操作')
                 if any('method' in payload.get('paint',{}).get(k,{}) for k in ('fill','stroke')) and version(heartbeat.get('probe_version'))<(0,3,42):
                     raise RuntimeError('感知渐变需要更新并加载UXP0.3.42；未提交操作')
                 if payload.get('paint',{}).get('mask_batch') and version(heartbeat.get('probe_version'))<(0,3,35):
@@ -252,7 +254,9 @@ class UxpTransport:
                     if len(json.dumps(data,ensure_ascii=False).encode('utf-8'))>2097152:raise ValueError('文字对象参数超出上限')
                     atomic_json(folder/('text-object-input-'+identity+'.json'),data)
                 encoded=json.dumps(request,ensure_ascii=False)
-                if len(encoded.encode('utf-8'))>4096:raise ValueError('UXP 请求超出本地协议长度，未提交操作')
+                limit=16384 if (operation=='set_label' and payload.get('command')=='gradient.pasteLayers' and
+                                version(heartbeat.get('probe_version'))>=(0,3,145)) else 4096
+                if len(encoded.encode('utf-8'))>limit:raise ValueError('UXP 请求超出本地协议长度，未提交操作')
                 temporary=folder/(identity+'.tmp')
                 if modifying:self.pending.begin(request,folder,self.task_id)
                 native_exit={'returned':False}
@@ -630,7 +634,7 @@ class UxpBridge(PhotoshopBridge):
             # session/document/active selection inside its modal before writes;
             # another capture IPC would only rediscover the same identity.
             frozen={**frozen_target,'layer_ids':list(frozen_target.get('layer_ids',[]))}
-            return await self._execute_task(action,before_dispatch,capture=lambda:(self._bind_batch_mask_target if action=='shape.pastePaint' and len(frozen['layer_ids'])>1 else self._bind_menu_target)(frozen))
+            return await self._execute_task(action,before_dispatch,capture=lambda:(self._bind_batch_mask_target if action in ('shape.pastePaint','pasteStyle') and len(frozen['layer_ids'])>1 else self._bind_menu_target)(frozen))
         if capture_current and action in DIRECT_CAPS:
             return await self._execute_task(action,before_dispatch,capture=self._prepare_direct_caps,result_target=self._direct_caps_result_target)
         return await super().execute(action,before_dispatch,enqueue=False)
@@ -711,10 +715,13 @@ class UxpBridge(PhotoshopBridge):
         from .text_tools import replace_parameters
         from . import text_object
         params=dict(params);existing=params.pop('object_source',None);render=params.pop('object_render',None)
-        if {'revision','cells'}<=set(params)<={'revision','cells','position','layout'} and isinstance(params['revision'],str):
+        appearance=None
+        if {'revision','cells'}<=set(params)<={'revision','cells','position','layout','style'} and isinstance(params['revision'],str):
             text_object.table_cells(params['cells'])
             if 'position' in params:text_object.table_position(params['position'])
             if 'layout' in params:text_object.table_layout(params['layout'])
+            appearance=params.pop('style',existing.get('style') if isinstance(existing,dict) else None)
+            if appearance is not None:text_object.table_style(appearance,len(params['cells'][0]))
         else:params=replace_parameters(params,allow_xmp=True)
         if existing is not None:
             import re
@@ -736,7 +743,7 @@ class UxpBridge(PhotoshopBridge):
                 from .settings import atomic_json
                 from .text_object_native import invoke
                 try:
-                    prepared=ready['prepared'];model=prepared['source'];encoded=text_object.source(model)
+                    prepared=ready['prepared'];model=prepared['source']
                     if model['schema']==3:
                         layout=params.get('layout',{})
                         if ('position' in params and prepared.get('table_position')!=params['position'] or
@@ -746,6 +753,8 @@ class UxpBridge(PhotoshopBridge):
                         if existing and existing['schema']==3:
                             canvas=existing['canvas']
                             prepared['before_pdf_bounds']=[0,0,canvas['width'],canvas['height']]
+                        if appearance:model={**model,'style':appearance};prepared['source']=model
+                    encoded=text_object.source(model)
                     xml=text_object.write('' if ready['prepared']['kind']=='new-table' else ready['prepared']['before_xmp'],model)
                     edit={key:params[key] for key in ('origins','typography','typography_runs','list_layout') if key in params}
                     if existing and existing['schema']==1:
@@ -824,6 +833,19 @@ class UxpBridge(PhotoshopBridge):
             capture=(lambda:self._bind_batch_mask_target(frozen_target)) if params.get('mask_batch') else (lambda:self._bind_menu_target(frozen_target,**({'focus_guard':focus_guard} if focus_guard else {})))
         if _stability_run:capture=lambda:self._capture_stability(_stability_run)
         return await self._execute_task('shape.paint',before_dispatch,capture=capture,execute=write,interactive=preview is not None)
+
+    async def execute_gradient_paste(self, clipboard, before_dispatch):
+        if self.execution_guard:self.execution_guard()
+        def write(action):
+            if self.focus_guard:self.focus_guard()
+            self.transport.task_id=self._active_task_id;self._uxp_worker_active=True
+            try:
+                response=self.transport.call('set_label',command=action,target=self._captured_target,gradient=clipboard)
+                value=validate(response.get('layer_context'),self._captured_app)
+                self.layer_context=value if fresh(value) else unavailable()
+                return json.dumps(response['result'])
+            finally:self._uxp_worker_active=False
+        return await self._execute_task('gradient.pasteLayers',before_dispatch,capture=self._capture_target,execute=write)
 
     def _capture_stability(self, run):
         target=self.transport.call('inspect',stability_run=run)['stability']['target']

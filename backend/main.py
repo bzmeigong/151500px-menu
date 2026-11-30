@@ -234,7 +234,8 @@ class Application(web.Application):
         if self.no_desktop or os.name != 'nt':
             return True
         desktop, tray = self.desktop, self.tray
-        return bool(desktop and desktop.hwnd and desktop.process and desktop.process.poll() is None
+        return bool(desktop and (desktop.photoshop_absent is True or
+                    desktop.hwnd and desktop.process and desktop.process.poll() is None)
                     and desktop.native and desktop.native.poll() is None and desktop.ready.is_set()
                     and tray and tray.hwnd and tray.ready.is_set() and tray.thread.is_alive() and not tray.error)
 
@@ -335,7 +336,66 @@ class Application(web.Application):
             return heartbeat.get('phase')=='ready' and int(heartbeat['session'].split('-')[0])>=started_at_ms
         except (OSError,ValueError,RuntimeError,KeyError):return False
 
-    async def dispatch(self, action, args):
+    async def clipboard_action(self, name, args):
+        if not self.desktop:return
+        from .operation_target import validate_target
+        from .plugins import version
+        owner=await asyncio.to_thread(self.desktop.clipboard_workspace)
+        epoch=args.get('menu_epoch')
+        if epoch is not None and epoch!=self.desktop.menu_epoch:return
+        try:
+            if name=='clipboard.choice':
+                choice=getattr(self,'_clipboard_choice',None)
+                self._clipboard_choice=None
+                command=args.get('params',{}).get('command')
+                if (not self.desktop.visible or not choice or choice['owner']!=owner or
+                        choice['epoch']!=epoch or command not in choice['commands']):
+                    return
+                target=choice['target']
+            elif not isinstance(self.bridge,UxpBridge) or version(self.bridge._status_snapshot().get('uxp_version') or '0.0.0')<(0,3,147):
+                command,target=name,None
+            else:
+                self.require_uxp_enabled()
+                if self.operation_lock.locked() or self.bridge.busy:
+                    raise RuntimeError('操作进行中，请完成后再使用剪贴板')
+                copying=name=='copyStyle'
+                async with self.operation_lock:
+                    response=await asyncio.to_thread(self.bridge.transport.call,'inspect',
+                        clipboard_options='copy' if copying else 'paste')
+                if await asyncio.to_thread(self.desktop.clipboard_workspace)!=owner:
+                    raise RuntimeError('Photoshop 工作区已改变')
+                if epoch is not None and epoch!=self.desktop.menu_epoch:return
+                options=response['clipboard_options']
+                allowed=('shape.copyPaint','copyStyle') if copying else ('shape.pastePaint','pasteStyle')
+                commands=[command for command in allowed if command in options['commands']]
+                if not commands:
+                    if epoch is not None:await asyncio.to_thread(self.desktop.hide_if_epoch,epoch)
+                    await asyncio.to_thread(self.desktop.clipboard_feedback,owner,
+                        '当前没有可复制的外观或样式' if copying else '请选择可粘贴的未锁定图层')
+                    return
+                target={**validate_target(options['target']),'session':options['target']['session']}
+                if len(commands)==2:
+                    epoch=await asyncio.to_thread(self.desktop.clipboard_chooser,owner,epoch)
+                    self._clipboard_choice={'owner':owner,'epoch':epoch,'target':target,'commands':commands}
+                    self.desktop._send_menu_event({'type':'clipboard.chooser','epoch':epoch,'copying':copying,'commands':commands})
+                    return
+                command=commands[0]
+                # The native style-only shortcut also works on selections
+                # larger than the shape clipboard's 128-member limit.
+                if command=='pasteStyle' and len(target['layer_ids'])>128:
+                    target=None
+            result=await self.dispatch('action.execute',{'name':command,**({'menu_epoch':epoch} if epoch is not None else {})},
+                                       clipboard_context=(owner,target) if target else None)
+            messages={'shape.copyPaint':'已复制形状外观','copyStyle':'已复制图层样式',
+                      'shape.pastePaint':'已粘贴形状外观','pasteStyle':'已粘贴图层样式'}
+            await asyncio.to_thread(self.desktop.clipboard_feedback,owner,
+                result['message'] if result.get('cancelled') else messages[command])
+        except Exception as error:
+            if epoch is not None:await asyncio.to_thread(self.desktop.hide_if_epoch,epoch)
+            await asyncio.to_thread(self.desktop.clipboard_feedback,owner,str(error))
+            raise
+
+    async def dispatch(self, action, args, *, clipboard_context=None):
         if getattr(self,'closing',False) is True and action not in ('status','tasks.list','tasks.get','logs.read','application.update.status'):
             raise RuntimeError('服务正在退出，本次操作未接受')
         if getattr(self,'updating',False) is True and action not in ('status','tasks.list','tasks.get','logs.read','application.update.status'):
@@ -467,7 +527,9 @@ class Application(web.Application):
             label_colors=await asyncio.to_thread(self.label_palette.refresh,status)
             if isinstance(self.bridge,UxpBridge) and not uxp['enabled']:
                 status={**status,'uxp_ready':False,'message':'UXP 执行已禁用'}
+            gradient = getattr(self,'gradient_editor',None)
             value = {"photoshop": status, "actions": ACTIONS, 'recent_documents':recent,
+                     'gradient_clipboard':bool(gradient and gradient.clipboard),
                     "commands": Application.execution_contracts(self),
                     'tasks':self.tasks.snapshot(), 'photoshop_start':self.photoshop_launcher.snapshot(),
                     'language':read_language(self.runtime),
@@ -478,6 +540,7 @@ class Application(web.Application):
                     "application_update": self.application_updates.snapshot(),
                     "uxp_auto_update": self.uxp_auto.snapshot(), "diagnostics": self.diagnostics.snapshot(),
                     "menu": {"ready": bool(self.desktop and self.desktop.hwnd),
+                             "waiting_for_photoshop": bool(self.desktop and self.desktop.photoshop_absent is True),
                              "hwnd": self.desktop.hwnd if self.desktop else None,
                              "pid": self.desktop.process.pid if self.desktop and self.desktop.process else None,
                              "renderer": "Dear ImGui / C++ / DirectX 11",
@@ -558,6 +621,12 @@ class Application(web.Application):
             if name in SHAPE_TOOLS and (not isinstance(self.bridge,UxpBridge) or 'menu_epoch' not in args):
                 raise ValueError('请通过 Photoshop 画布菜单选择形状工具')
             if name in ('layer.frame','shape.paint','shape.copyPaint','shape.pastePaint') and not isinstance(self.bridge,UxpBridge):raise ValueError('形状颜色需要UXP执行插件')
+            gradient_clipboard = None
+            if name=='gradient.pasteLayers':
+                editor = getattr(self,'gradient_editor',None)
+                if not isinstance(self.bridge,UxpBridge) or 'menu_epoch' not in args or not editor or not editor.clipboard:
+                    raise ValueError('请先在渐变编辑中复制，再从 Photoshop 图层菜单粘贴')
+                gradient_clipboard = editor.clipboard
             if name=='editStyle' and not args.get('_wait_for_dialog'):
                 if self._dialog_tasks or self.operation_lock.locked() or self.bridge.busy:
                     raise RuntimeError('请先结束当前操作或关闭图层样式窗口')
@@ -606,7 +675,7 @@ class Application(web.Application):
                         await asyncio.wait_for(asyncio.shield(gradient.task),8)
                     if gradient.phase!='editing' or self.operation_lock.locked() or self.bridge.busy:
                         raise RuntimeError('渐变预览尚未结束，本次未聚焦')
-                    if gradient_preview:gradient.resume_preview_after_view=True
+                    if gradient_preview:gradient.resume_preview_after_view=not gradient.legacy_preview
                 async with self.operation_lock:
                     # Reserve before any awaited focus/target work. A repeat
                     # arriving during that work is rejected, never postponed.
@@ -621,7 +690,9 @@ class Application(web.Application):
                             return {"message":"已忽略旧菜单操作"}
                         frozen_target=None
                         snapshot=getattr(self.desktop,'menu_layer_context',None)
-                        if isinstance(self.bridge,UxpBridge) and 'menu_epoch' in args and snapshot and (len(snapshot.get('layer_ids',[]))==1 or name in ('shape.paint','shape.pastePaint') and snapshot.get('shape_editor',{}).get('mask_batch') is True):
+                        if clipboard_context:
+                            frozen_target=clipboard_context[1]
+                        elif isinstance(self.bridge,UxpBridge) and 'menu_epoch' in args and snapshot and (len(snapshot.get('layer_ids',[]))==1 or name in ('shape.paint','shape.pastePaint') and snapshot.get('shape_editor',{}).get('mask_batch') is True):
                             frozen_target={key:snapshot.get(key) for key in ('session','document_id','layer_ids')}
                             frozen_target['active_layer_id']=(snapshot.get('shape_editor',{}).get('active_layer_id') if name in ('shape.paint','shape.pastePaint') and snapshot.get('shape_editor',{}).get('mask_batch') else snapshot['layer_ids'][0])
                     async def before_dispatch(target):
@@ -632,7 +703,10 @@ class Application(web.Application):
                                 await asyncio.to_thread(self.desktop.require_move_context,name)
                             if 'menu_epoch' in args and args['menu_epoch'] != self.desktop.menu_epoch:
                                 raise TaskCancelled('菜单已重新打开，已取消旧操作')
-                            if 'menu_epoch' in args and hasattr(self.desktop,'require_menu_layer_target'):
+                            if clipboard_context:
+                                if await asyncio.to_thread(self.desktop.clipboard_workspace)!=clipboard_context[0]:
+                                    raise TaskCancelled('剪贴板目标工作区已改变')
+                            elif 'menu_epoch' in args and hasattr(self.desktop,'require_menu_layer_target'):
                                 await asyncio.to_thread(self.desktop.require_menu_layer_target,name,target)
                             if not return_to_menu:await asyncio.to_thread(self.desktop.hide)
                     # Frozen menu targets stay bound; direct UXP Caps actions capture
@@ -644,6 +718,8 @@ class Application(web.Application):
                         result=await self.bridge.execute_frame(None,before_dispatch=before_dispatch,exit_id=exit_id)
                     elif frame_preview:
                         result=await self.bridge.execute_frame(frame_preview,before_dispatch=before_dispatch)
+                    elif gradient_clipboard:
+                        result=await self.bridge.execute_gradient_paste(gradient_clipboard,before_dispatch)
                     elif name=='shape.paint':
                         result=await self.bridge.execute_shape(args.get('params'),before_dispatch=before_dispatch,frozen_target=frozen_target)
                         if return_to_menu:
@@ -846,6 +922,20 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             if action=='isolation.exit':
                 await app.dispatch('action.execute',{'name':'layer.frame','exit_isolation':event_args['params']['id']})
                 return
+            if action in ('copyStyle','pasteStyle','clipboard.choice'):
+                await app.clipboard_action(action,event_args)
+                return
+            if action in ('shape.copyPaint','shape.pastePaint','gradient.pasteLayers') and app.desktop:
+                owner=await asyncio.to_thread(app.desktop.clipboard_workspace)
+                labels={'shape.copyPaint':'已复制形状外观','shape.pastePaint':'已粘贴形状外观','gradient.pasteLayers':'已粘贴渐变'}
+                try:
+                    result=await app.dispatch('action.execute',{**event_args,'name':action})
+                except Exception as error:
+                    await asyncio.to_thread(app.desktop.clipboard_feedback,owner,str(error))
+                    raise
+                await asyncio.to_thread(app.desktop.clipboard_feedback,owner,
+                    result['message'] if result.get('cancelled') else labels[action])
+                return
             if action in ('gradient.offer','gradient.open'):
                 from .gradient_editor import GradientEditor
                 if not getattr(app,'gradient_editor',None):app.gradient_editor=GradientEditor(app)
@@ -902,7 +992,11 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
     try:
         if os.name == "nt" and not no_desktop:
             app.desktop, app.tray = Desktop(f"http://127.0.0.1:{port}", notify, app.preferences.get(), app.runtime), Tray(notify)
-            app.desktop.foreground_changed=lambda:loop.call_soon_threadsafe(app.status_wake.set)
+            app.desktop.status_changed=lambda:loop.call_soon_threadsafe(app.status_wake.set)
+            pending=getattr(getattr(app.bridge,'transport',None),'pending',None)
+            app.desktop.overlay_can_idle=lambda:not (app.bridge.busy or app.operation_lock.locked() or
+                app.stability.active or app.photoshop_launcher.active or app.updating or
+                pending and (pending.value or pending.error))
             app.bridge.focus_guard = app.desktop.require_action_focus
             if isinstance(app.bridge,UxpBridge):app.bridge.document_guard=app.desktop.require_home
             if isinstance(app.bridge,UxpBridge):

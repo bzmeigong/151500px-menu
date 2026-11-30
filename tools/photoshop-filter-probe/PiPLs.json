@@ -1,0 +1,31 @@
+{
+  "PiPLs": [
+    {
+      "Kind": "Filter",
+      "Name": "151500px Text Filter Probe",
+      "Category": "151500px Diagnostics",
+      "Version": 4,
+      "SubVersion": 0,
+      "ComponentVersionShortNum": 1,
+      "ComponentVersionMinorRevNum": 0,
+      "ComponentVersionDotRevNum": 0,
+      "ComponentName": "151500pxTextFilterProbe",
+      "CodeEntryPointWin64": "PluginMain",
+      "EnableInfo": "in (PSHOP_ImageMode, RGBMode)",
+      "HasTerminology": {"ClassID":"Fltr","EventID":"MxFP"}
+    },
+    {
+      "Kind": "Actions",
+      "Name": "151500px Filter Bridge Reply",
+      "Category": "**Hidden**",
+      "Version": 1,
+      "SubVersion": 0,
+      "ComponentVersionShortNum": 1,
+      "ComponentVersionMinorRevNum": 0,
+      "ComponentVersionDotRevNum": 0,
+      "ComponentName": "151500pxTextFilterReply",
+      "CodeEntryPointWin64": "AutoPluginMain",
+      "Persistent": true
+    }
+  ]
+}

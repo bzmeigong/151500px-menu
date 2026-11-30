@@ -130,6 +130,14 @@ class TextObjectTests(unittest.TestCase):
         for align in ('center','right'):
             styled={**model,'align':align}
             self.assertEqual(text_object.read(text_object.write('',styled)),styled)
+        style={'mode':'tags','weights':[2,1],'alignments':['inherit','right'],'fill':[12,130,255],
+               'alternate_fill':[8,15,31],'padding':7,'radius':16}
+        styled={**model,'style':style}
+        self.assertEqual(text_object.read(text_object.write('',styled)),styled)
+        for update in ({'weights':[1]},{'alignments':['left',False]},{'weights':[0,1]},{'fill':[1,2,256]},
+                       {'alternate_fill':[2,4,True]},{'padding':-1},{'radius':-1},{'mode':'freeform'}):
+            with self.subTest(update=update),self.assertRaises(ValueError):
+                text_object.source({**model,'style':{**style,**update}})
         for cells in ([],[[]],[['a'],[]],[['x']*9],[['']]*13,[['a\nb']],[['a'*129]],[[False]]):
             with self.subTest(cells=cells), self.assertRaises(ValueError):
                 text_object.source({**model,'table':cells})
@@ -177,6 +185,19 @@ class TextObjectTests(unittest.TestCase):
 
 
 class TextObjectFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_saved_table_placement_is_relative_to_the_document(self):
+        from backend.text_tools import TextTools
+        target={'session':'s','document_id':1,'active_layer_id':2,'layer_ids':[2]}
+        xml=text_object.write('',{'schema':3,'canvas':SOURCE['canvas'],'table':[['项目','价格']]})
+        xml=xml.replace('</rdf:Description>',f'<pxText:render xmlns:pxText="{text_object.NAMESPACE}">{"a"*64}</pxText:render></rdf:Description>')
+        snapshot={'target':target,'revision':'r','name':'Table','object_xmp':xml,'object_canvas_size':[800,400],
+                  'object_frame':[120,100,520,100,520,260,120,260]}
+        app=SimpleNamespace(bridge=SimpleNamespace(transport=SimpleNamespace(call=Mock(return_value={'session':'s','text':snapshot}))))
+        tools=TextTools(app);tools.available=Mock()
+        self.assertEqual((await tools.read({}))['table_frame'],[.15,.25,.65,.65])
+        snapshot['object_frame'][3]=120
+        self.assertNotIn('table_frame',await tools.read({}))
+
     async def test_object_read_is_private_and_write_uses_one_reserved_native_task(self):
         from backend.text_tools import TextTools
         from backend.text_plan import compute

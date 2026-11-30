@@ -58,6 +58,12 @@ def flags(value):
             (value.get('quick_mask',0)<<32) | (int(value.get('text_source') is True)<<58))
 
 def require_menu_target(value,name,target):
+    if name=='gradient.pasteLayers':
+        if (not value or value.get('kind')!='shape-fill' or value.get('locked') or value.get('background') or
+                not 1<=len(value.get('layer_ids',[]))<=128 or
+                any(value.get(k)!=target.get(k) for k in ('session','document_id','layer_ids'))):
+            raise TaskCancelled('请选择支持渐变的未锁定图层；本次未修改图层')
+        return
     if name in ('shape.paint','shape.copyPaint','shape.pastePaint'):
         from .shape_paint import editor_matches
         if (not value or not editor_matches(value.get('shape_editor',{}),value) or value.get('locked')

@@ -35,11 +35,31 @@ def table_layout(value):
     return value
 
 
+def table_style(value, columns):
+    if not isinstance(value,dict) or set(value)-{'weights','alignments','fill','alternate_fill','padding','radius','mode'}:
+        raise ValueError('表格样式无效')
+    for name,valid in (
+            ('weights',lambda x:type(x) is int and 1<=x<=100000),
+            ('alignments',lambda x:x in ('inherit','left','center','right'))):
+        if name in value and (not isinstance(value[name],list) or len(value[name])!=columns or
+                              not all(valid(x) for x in value[name])):
+            raise ValueError('列宽或列对齐与表格列数不一致')
+    for key in ('fill','alternate_fill'):
+        fill=value.get(key)
+        if fill is not None and (not isinstance(fill,list) or len(fill)!=3 or
+                                 any(type(x) is not int or not 0<=x<=255 for x in fill)):
+            raise ValueError('表格填充色无效')
+    if (value.get('mode','grid') not in ('grid','tags') or
+            any(type(value[key]) is not int or not 0<=value[key]<=15000 for key in ('padding','radius') if key in value)):
+        raise ValueError('表格样式、内边距或圆角无效')
+    return value
+
+
 def source(value):
     if (not isinstance(value,dict) or type(value.get('schema')) is not int or
             not (value['schema']==1 and set(value)=={'schema','canvas','layer'} or
                  value['schema']==2 and set(value)=={'schema','canvas','layer','renderer'} and value['renderer']=='list-v1' or
-                 value['schema']==3 and set(value) in ({'schema','canvas','table'},{'schema','canvas','table','align'}))):
+                 value['schema']==3 and {'schema','canvas','table'}<=set(value)<={'schema','canvas','table','align','style'})):
         raise ValueError('不支持的文字对象源版本')
     canvas=value['canvas']
     if not isinstance(canvas,dict) or set(canvas)!={'width','height','resolution','mode','depth','profile'}:
@@ -53,6 +73,10 @@ def source(value):
     if value['schema']==3:
         table_cells(value['table'])
         if 'align' in value:table_layout({'align':value['align']})
+        if 'style' in value:
+            style=table_style(value['style'],len(value['table'][0]))
+            if style.get('mode')=='tags' and not any(cell.strip() for row in value['table'] for cell in row):
+                raise ValueError('请先输入标签文字')
         return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8')
     layer=value['layer']
     if not isinstance(layer,dict) or set(layer)!={'name','text','xmp'} or not isinstance(layer['name'],str) or len(layer['name'])>2000 or '\0' in layer['name']:

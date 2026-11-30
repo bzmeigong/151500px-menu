@@ -525,7 +525,8 @@ struct GradientCanvasPanel {
         const auto add=[&](Point p,Kind kind,int index,ImU32 fill,double size,int lane=1){handles.push_back({p,kind,index,fill,size,lane});};
         add(c,center,0,accent,radius+view.dpi);
         if(!axis.angular)add(to,range,0,surface,radius);
-        if(!axis.radial)add(c+unit*(3*gap)+normal*(halfWidth+radius+3*gap),direction,0,accent,radius);
+        const double directionRadius=menuGradientDirectionRadius*view.dpi;
+        if(!axis.radial)add(c+unit*(3*gap)+normal*(halfWidth+directionRadius+3*gap),direction,0,accent,directionRadius);
         for(int lane:{0,1}){
             const auto& stops=panel->track(lane);
             for(int i=0;i<int(stops.size());++i){
@@ -665,10 +666,16 @@ struct GradientCanvasPanel {
                 g.FillEllipse(&fill,p.X-r,p.Y-r,r*2,r*2);
                 g.DrawEllipse(&outline,p.X-r,p.Y-r,r*2,r*2);
                 if(h.kind==direction){
-                    const float inner=r*.58f;
-                    Pen arrow(ink(surface),float(view.dpi));
-                    g.DrawArc(&arrow,p.X-inner,p.Y-inner,2*inner,2*inner,215.f,255.f);
-                    g.DrawLine(&arrow,p.X-inner*.34f,p.Y+inner*.94f,p.X+inner*.28f,p.Y+inner*.6f);
+                    const float inner=r*.51f,diagonal=inner*.707107f;
+                    const PointF tip(p.X+diagonal,p.Y-diagonal);
+                    const Color glyph(255,255,255,255);
+                    Pen arrow(glyph,float(1.4*view.dpi));
+                    arrow.SetStartCap(LineCapRound);
+                    g.DrawArc(&arrow,p.X-inner,p.Y-inner,2*inner,2*inner,20.f,295.f);
+                    const PointF head[]={tip,{tip.X-inner*.86f,tip.Y-inner*.11f},
+                        {tip.X-inner*.11f,tip.Y-inner*.86f}};
+                    SolidBrush arrowhead(glyph);
+                    g.FillPolygon(&arrowhead,head,3);
                 }
                 if(region){
                     HRGN dot=CreateEllipticRgn(int(std::ceil(p.X-r)),int(std::ceil(p.Y-r)),int(std::floor(p.X+r))+1,int(std::floor(p.Y+r))+1);

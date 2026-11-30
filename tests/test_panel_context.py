@@ -82,6 +82,7 @@ class PanelContextTests(unittest.TestCase):
             desktop.stop = Mock(is_set=Mock(side_effect=[False,False,True]))
             desktop.window_wake = Mock()
             desktop._scope = Mock(return_value=True)
+            desktop._sync_menu_host = Mock()
             desktop._is_photoshop = Mock(return_value=True)
             desktop._native_config = Mock()
             desktop.gui = SimpleNamespace(GetForegroundWindow=lambda:10)
@@ -125,6 +126,7 @@ class PanelContextTests(unittest.TestCase):
         desktop=Desktop('http://localhost',lambda action:None)
         desktop.window_lock=threading.Lock();desktop.target=10
         desktop.stop=Mock(is_set=Mock(side_effect=[False,False,True]));desktop.window_wake=Mock();desktop._scope=Mock(return_value=True)
+        desktop._sync_menu_host=Mock()
         desktop._is_photoshop=Mock(return_value=True);desktop._native_config=Mock()
         desktop.gui=SimpleNamespace(GetForegroundWindow=lambda:10)
         desktop.panel_context=Mock()
@@ -140,6 +142,7 @@ class PanelContextTests(unittest.TestCase):
         from types import SimpleNamespace
         desktop=Desktop('http://localhost',lambda action:None)
         desktop.target=10;desktop.stop=Mock(is_set=Mock(side_effect=[False,False,True]));desktop.window_wake=Mock()
+        desktop._sync_menu_host=Mock()
         desktop._scope=Mock(return_value=True);desktop._is_photoshop=Mock(return_value=True)
         desktop.gui=SimpleNamespace(GetForegroundWindow=lambda:10)
         desktop.panel_context=Mock();desktop.panel_context.current={'kind':'generic'}

@@ -1,6 +1,6 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
 const source=fs.readFileSync('uxp/offline-probe/labels.js','utf8');
-const code=source.slice(source.indexOf('function createPaintClipboard('),source.indexOf('// Cached vector-paint metadata'));
+const code=source.slice(source.indexOf('function implicitShapeStroke('),source.indexOf('async function readLayerEffects('));
 const copy=v=>JSON.parse(JSON.stringify(v));
 function fixture(n=3){
  let ids=[1],active=1,store=new Map(),histories=0,rollbacks=0,writes=0,backup,failAt=0,cancel=false,failedRollback=false;
@@ -20,12 +20,25 @@ function fixture(n=3){
    if(c._obj==='get' && c._target[0]._property==='pathContents')return {pathContents:{shape:id,nodes:[1,2,3]}};
    if(c._obj==='get')return copy(store.get(id));
    if(c._obj==='select'){active=id;if(c.selectionModifier)ids.push(id);else ids=[id];return {};}
-   if(c._obj==='set'){writes++;if(failAt===writes)return {_obj:'error',message:'injected failure'};const row=store.get(active);row.adjustment=[copy(c.to.fillContents)];row.AGMStrokeStyleInfo=copy(c.to.strokeStyle);return {};}
+   if(c._obj==='set'){
+    writes++;if(failAt===writes)return {_obj:'error',message:'injected failure'};
+    const row=store.get(active),fill=c.to._obj==='shapeStyle'?c.to.fillContents:c.to;
+    if(fill)row.adjustment=[copy(fill)];
+    if(c.to.strokeStyle){
+      row.AGMStrokeStyleInfo=copy(c.to.strokeStyle);
+      if(!row.AGMStrokeStyleInfo.strokeEnabled && !row.AGMStrokeStyleInfo.strokeStyleLineDashSet)
+        row.AGMStrokeStyleInfo.strokeStyleLineDashSet=[];
+    }
+    else if(c.to._obj==='shapeStyle' && !row.AGMStrokeStyleInfo)row.AGMStrokeStyleInfo={
+      _obj:'strokeStyle',strokeEnabled:false,fillEnabled:true,strokeStyleLineWidth:{_unit:'pointsUnit',_value:1}};
+    return {};
+   }
    throw Error(c._obj);
   })}};
- const box={};vm.runInNewContext(code+'this.create=createPaintClipboard;',box);
+ const box={createBatchMasks:()=>({})};vm.runInNewContext(code+'this.create=createPaintClipboard;this.shape=createShapePaint;',box);
  const tree=async()=>({rows:[...store.keys()].map(id=>({layerID:id,parentLayerID:-1})),groups:new Map([...store.keys()].map(id=>[id,false]))});
- const api=box.create(ps,'s',capture,()=>({kind:'shape-fill'}),tree);
+ const context=()=>({kind:'shape-fill'});
+ const api=box.create(ps,'s',capture,context,tree,box.shape(ps,'s',capture,context));
  async function run(command,extra={}){return api.execute({command,target:await capture(),expires_at_ms:Date.now()+10000,...extra});}
  return {api,run,select(v){ids=v.slice();active=v.at(-1);},row:id=>store.get(id),state:()=>({histories,rollbacks,writes,data:copy([...store]),ids:ids.slice(),active}),fail(n,rollback=false){failAt=n;failedRollback=rollback;},cancel(v){cancel=v;},doc};
 }
@@ -54,6 +67,51 @@ async function main(){
   await assert.rejects(f.run(change==='multi-copy'?'shape.copyPaint':'shape.pastePaint',extra));assert.equal(f.state().histories,0);assert.equal(f.state().writes,0);
  }
  const a=fixture(),b=fixture();await a.run('shape.copyPaint');assert(!b.api.available());
+ const gradient={channel:'fill',color:{mode:'RGB',depth:8,profile:null},paint:{kind:'gradient',method:'classic',
+  stops:[{location:0,rgb:[12,23,34],midpoint:37,source:'userStop'},{location:4096,rgb:[65,76,87],midpoint:50,source:'userStop'}],
+  opacity_stops:[{location:0,opacity:42,midpoint:59},{location:4096,opacity:84,midpoint:50}],
+  options:{style:'reflected',angle:38,scale:71,offset_x:3,offset_y:8,reverse:true,dither:true,align:false,smoothness:3000}}};
+ for(const count of [1,3]){
+  const f=fixture();f.select(Array.from({length:count},(_,i)=>i+1));
+  f.row(1).adjustment=[{_obj:'solidColorLayer',color:{_obj:'RGBColor',red:3,grain:4,blue:5}}];
+  if(count>1){f.row(3).hasVectorMask=false;delete f.row(3).AGMStrokeStyleInfo;}
+  const before=f.state();
+  const result=await f.run('gradient.pasteLayers',{gradient});
+  assert.equal(result.count,count);assert.equal(f.state().histories,1);
+  assert.deepEqual(f.state().ids,before.ids);assert.equal(f.state().active,before.active);
+  for(const id of before.ids){
+   const row=f.row(id),old=before.data[id-1][1];
+   assert.equal(row.adjustment[0].type._value,'reflected');
+   assert.equal(row.adjustment[0].gradient.transparency[0].opacity._value,42);
+   assert.equal(row.adjustment[0].gradient.colors[0].midpoint,37);
+   assert.deepEqual(row.AGMStrokeStyleInfo,old.AGMStrokeStyleInfo);
+   assert.equal(row.vectorMaskFeather,old.vectorMaskFeather);
+  }
+ }
+ const stroke=fixture();stroke.select([2,3]);
+ const strokeSource={...gradient,channel:'stroke'},beforeStroke=stroke.state();
+ await stroke.run('gradient.pasteLayers',{gradient:strokeSource});
+ for(const id of [2,3]){
+  assert.deepEqual(stroke.row(id).adjustment,beforeStroke.data[id-1][1].adjustment);
+  assert.equal(stroke.row(id).AGMStrokeStyleInfo.strokeStyleContent.gradient.colors[0].midpoint,37);
+  assert.equal(stroke.row(id).AGMStrokeStyleInfo.strokeStyleLineWidth._value,id);
+ }
+ const guarded=fixture();guarded.select([2,3]);guarded.doc.colorProfileName='Different profile';
+ await assert.rejects(guarded.run('gradient.pasteLayers',{gradient}),/配置文件/);assert.equal(guarded.state().histories,0);
+ guarded.doc.colorProfileName=null;guarded.row(3).hasVectorMask=false;
+ await assert.rejects(guarded.run('gradient.pasteLayers',{gradient:strokeSource}),/渐变通道/);assert.equal(guarded.state().histories,0);
+ const undo=fixture();undo.select([2,3]);const undoBefore=undo.state();undo.fail(2);
+ await assert.rejects(undo.run('gradient.pasteLayers',{gradient}),/injected failure/);
+ assert.equal(undo.state().rollbacks,1);assert.deepEqual(undo.state().data,undoBefore.data);
+ assert.deepEqual(undo.state().ids,undoBefore.ids);
+  const implicit=fixture();delete implicit.row(1).AGMStrokeStyleInfo;
+  await implicit.run('gradient.pasteLayers',{gradient});
+  assert.equal(implicit.row(1).AGMStrokeStyleInfo.strokeEnabled,false);
+  const shapeDefault=fixture();delete shapeDefault.row(1).AGMStrokeStyleInfo;
+  await shapeDefault.run('shape.copyPaint');
+  shapeDefault.select([2,3]);
+  await shapeDefault.run('shape.pastePaint');
+  assert.equal(shapeDefault.row(3).AGMStrokeStyleInfo.strokeEnabled,false);
  console.log('PASS paint clipboard: native gradient/transparency/dashes, 1/2/8/128, one history, exact masks/effects/order, rollback and unknown without replay, locks/type/session/expiry/cancel fences');
 }
 main().catch(e=>{console.error(e);process.exit(1);});

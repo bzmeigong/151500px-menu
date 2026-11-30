@@ -6,6 +6,29 @@ inline constexpr wchar_t imageProperty[]=L"PhotoshopMenu.GradientNavigation.Imag
 inline constexpr wchar_t canvasInputProperty[]=L"PhotoshopMenu.GradientNavigation.CanvasInput.v1";
 inline constexpr wchar_t sampleProperty[]=L"PhotoshopMenu.GradientNavigation.Sample.v1";
 inline constexpr UINT cancelSample=WM_APP+34;
+inline constexpr WPARAM focusCanvasOperation=11;
+
+// Retry briefly for the same foreground/focus pair. A new focus or canvas
+// starts a fresh recovery without sending more requests to a stable control.
+struct FocusRecovery {
+    HWND canvas=nullptr,focus=nullptr;
+    ULONGLONG probeAt=0,postAt=0;
+    unsigned attempts=0;
+    bool due(ULONGLONG now){
+        if(now<probeAt)return false;
+        probeAt=now+120;
+        return true;
+    }
+    void observe(HWND nextCanvas,HWND nextFocus){
+        if(canvas==nextCanvas && focus==nextFocus)return;
+        canvas=nextCanvas;focus=nextFocus;attempts=0;postAt=0;
+    }
+    bool request(ULONGLONG now){
+        if(attempts>=3 || now<postAt)return false;
+        ++attempts;postAt=now+240;
+        return true;
+    }
+};
 
 inline bool editorClass(const wchar_t* name){
     return wcscmp(name,L"PhotoshopMenuImGui")==0 || wcscmp(name,L"PhotoshopGradientImGui")==0 ||
@@ -26,6 +49,16 @@ inline bool postCanvasButton(HWND hit,UINT message,POINT at){
 inline bool windowClass(HWND hwnd,const wchar_t* expected) {
     wchar_t name[32]{};
     return GetClassNameW(hwnd,name,32) && wcscmp(name,expected)==0;
+}
+
+inline HWND keyboardCanvas(HWND editor,HWND owner){
+    if(!editor || !owner || !IsWindowVisible(editor) || !windowClass(editor,L"PhotoshopGradientImGui") ||
+        GetPropW(editor,ownerProperty)!=owner)return nullptr;
+    const auto image=static_cast<HWND>(GetPropW(editor,imageProperty));
+    const auto canvas=GetParent(image);
+    if(!windowClass(image,L"Static") || !IsWindowVisible(image) || !windowClass(canvas,L"PSViewC") ||
+        !IsWindowVisible(canvas) || !IsWindowEnabled(canvas) || GetAncestor(canvas,GA_ROOTOWNER)!=owner)return nullptr;
+    return canvas;
 }
 
 inline HWND findImage(HWND canvas,const RECT& surface,RECT& bounds) {

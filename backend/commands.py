@@ -45,7 +45,8 @@ COMMANDS = {**CAPS_ACTIONS,**ACTIONS, **LABEL_ACTIONS, **QUICK_ACTIONS, **SHAPE_
     'text.replace':{'label':'文本查找替换'},
     'text.split':{'label':'拆分文字图层'},
     'text.object':{'label':'写回矢量文字对象'},
-    'shape.copyPaint':{'label':'复制形状填充与描边'},'shape.pastePaint':{'label':'粘贴形状填充与描边'}}
+    'shape.copyPaint':{'label':'复制形状填充与描边'},'shape.pastePaint':{'label':'粘贴形状填充与描边'},
+    'gradient.pasteLayers':{'label':'粘贴渐变'}}
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,7 @@ REGISTRY = MappingProxyType({
     'text.split':Command('text.split','拆分文字图层','text-style-position-and-order-read-back',channel='uxp-local-files'),
     'text.object':Command('text.object','写回矢量文字对象','vector-pdf-source-metadata-and-selection-read-back',channel='uxp-local-files'),
     **{name:Command(name,COMMANDS[name]['label'],'native-paint-path-mask-order-read-back',channel='uxp-local-files')
-       for name in ('shape.copyPaint','shape.pastePaint')},
+       for name in ('shape.copyPaint','shape.pastePaint','gradient.pasteLayers')},
 })
 
 
