@@ -1,0 +1,69 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from backend import filter_install as filters
+
+
+class FilterInstallTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.host = root / 'Photoshop/Plug-ins'
+        self.host.mkdir(parents=True)
+        self.receiver = root / 'UXP/Plugins/External' / (filters.PLUGIN_ID + '_PS')
+        self.manager = filters.FilterInstall(root, self.receiver)
+        self.index = self.manager.registration.path
+        self.index.parent.mkdir(parents=True)
+        self.index.write_text('{"plugins":[{"pluginId":"another"}]}', 'utf-8')
+
+    def run_check(self, running=False):
+        self.manager.step([self.host], lambda: running)
+        return self.manager.state['phase']
+
+    def test_closed_host_installs_all_and_open_host_only_checks(self):
+        self.assertEqual(self.run_check(True), 'waiting')
+        self.assertEqual(list(self.host.iterdir()), [])
+        self.assertFalse(self.receiver.exists())
+        self.assertEqual(self.run_check(), 'current')
+        files = [self.host / n for n in filters.NATIVE] + [self.receiver / n for n in filters.RECEIVER]
+        for path in files:
+            self.assertEqual(filters.digest(path.name, path.read_bytes()), filters.REVISIONS[path.name][-1])
+        before = [p.stat().st_mtime_ns for p in files + [self.index]]
+        self.assertEqual(self.run_check(True), 'current')
+        self.assertEqual(before, [p.stat().st_mtime_ns for p in files + [self.index]])
+        self.assertEqual(json.loads(self.index.read_bytes())['plugins'][0], {'pluginId':'another'})
+
+    def test_known_old_file_updates_and_foreign_file_is_preserved(self):
+        name = filters.NATIVE[0]
+        path = self.host / name
+        path.write_bytes(b'old')
+        self.assertEqual(self.run_check(), 'error')
+        self.assertEqual(path.read_bytes(), b'old')
+        self.assertFalse(self.receiver.exists())
+        with patch.dict(filters.REVISIONS, {name:(filters.digest(name, b'old'), *filters.REVISIONS[name])}):
+            self.assertEqual(self.run_check(), 'current')
+
+    def test_index_collision_rolls_back_and_retry_finishes(self):
+        with patch.object(self.manager.registration, 'commit', side_effect=RuntimeError('index changed')):
+            self.assertEqual(self.run_check(), 'error')
+        self.assertEqual(list(self.host.iterdir()), [])
+        self.assertEqual(list(self.receiver.iterdir()), [])
+        self.assertEqual(self.run_check(), 'current')
+
+    def test_windows_authorized_copy_uses_selected_native_files(self):
+        plan = filters.native_plan([self.host])
+        filters.authorize_machine_install(plan, lambda:False)
+        self.assertEqual(filters.native_plan([self.host]), [])
+
+    def test_disabled_registration_preserved(self):
+        self.run_check()
+        record = json.loads(self.index.read_bytes())
+        record['plugins'][1]['status'] = 'disabled'
+        self.index.write_text(json.dumps(record), 'utf-8')
+        (self.host / filters.NATIVE[0]).unlink()
+        self.assertEqual(self.run_check(), 'error')
+        self.assertFalse((self.host / filters.NATIVE[0]).exists())

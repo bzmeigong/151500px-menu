@@ -14,7 +14,8 @@ import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
-from .window_icons import WindowIcons
+from .window_icons import WindowIcons, TRAY_ICON_PATH, TRAY_UPDATE_ICON_PATH
+from .version import APP_VERSION
 from .settings import DEFAULTS, chord, ALIASES, MODIFIERS
 from .paths import ROOT, runtime_dir, overlay_command
 from .panel_context import PanelContext, panel_flags
@@ -717,19 +718,27 @@ class Desktop:
         self._send_menu_event(value)
 
     @window_transition
-    def clipboard_workspace(self):
+    @window_transition
+    def clipboard_workspace(self, *, reserve_epoch=None):
         self.require_action_focus()
+        if self.visible and reserve_epoch==self.menu_epoch:
+            self.clipboard_epoch=reserve_epoch
+            self.menu_context_pending=None
+            self.layer_wake.set()
         # The verified scope also permits the Caps popup while it briefly
         # remains foreground during the handoff back to Photoshop.
         return self.target
 
     @window_transition
+    @per_monitor_dpi
     def clipboard_chooser(self, owner, epoch):
         if self.clipboard_workspace()!=owner or epoch is not None and epoch!=self.menu_epoch:
             raise RuntimeError('剪贴板目标已改变')
         if not self.visible:
-            self.open(hold=True,origin=self._clipboard_anchor(owner),keyboard_anchor=True)
+            self._open(hold=True,origin=self._clipboard_anchor(owner),keyboard_anchor=True,clipboard_only=True)
         self.hold_active=False
+        self.clipboard_epoch=self.menu_epoch
+        self.menu_context_pending=None
         return self.menu_epoch
 
     @per_monitor_dpi
@@ -1272,7 +1281,7 @@ class Desktop:
             logging.debug('Document caption unavailable', exc_info=True)
 
     @window_transition
-    def _open(self, context=False, hold=False, origin=None, _inspection=None, keyboard_anchor=False):
+    def _open(self, context=False, hold=False, origin=None, _inspection=None, keyboard_anchor=False, clipboard_only=False):
         open_started = time.perf_counter()
         import win32api
         import win32con as c
@@ -1297,7 +1306,7 @@ class Desktop:
             if not keyboard_anchor:raise RuntimeError("鼠标需要位于 Photoshop 窗口内")
         self.target = root
         self.caption_window = hwnd
-        self._refresh_document_name()
+        if not clipboard_only:self._refresh_document_name()
         if not self.hwnd or not self.gui.IsWindow(self.hwnd):
             self.photoshop_absent = False
             self._launch_overlay()
@@ -1309,9 +1318,10 @@ class Desktop:
                    else win32api.MonitorFromPoint(cursor,c.MONITOR_DEFAULTTONEAREST))
         scale = (monitor_dpi(monitor) or u.GetDpiForWindow(hwnd) or 96) / 96
         work = win32api.GetMonitorInfo(monitor)["Work"]
-        panel = _inspection['panel'] if _inspection else self.panel_context.snapshot(hwnd) if self.panel_context else {'kind': 'generic'}
+        panel = _inspection['panel'] if _inspection else (
+            self.panel_context.snapshot(hwnd) if self.panel_context and not clipboard_only else {'kind': 'generic'})
         self.menu_layer_context=None
-        if self.layer_context_provider and panel.get('kind')!='home':
+        if self.layer_context_provider and not clipboard_only and panel.get('kind')!='home':
             from .layer_context import fresh,unavailable
             self.menu_layer_context=dict(self.layer_context) if fresh(self.layer_context) else unavailable()
         self.menu_context_pending=None
@@ -1359,7 +1369,7 @@ class Desktop:
         self.visible = True
         self.preview_hint_anchor=[bounds[0]+anchor,
             round(bounds[1]+bounds[3]*.5)]
-        self.preview_pending_feedback()
+        if not clipboard_only:self.preview_pending_feedback()
         self.restore_pending = False
         context_ready = time.perf_counter()
         logging.info('Menu panel context: %s', panel)
@@ -1373,15 +1383,17 @@ class Desktop:
         if hold:
             flags |= (min(65534,anchor)+1)<<40 | int(editor_right)<<56
             flags |= int(self.settings.get('gradient_direct_overlay', True))<<57
+        if clipboard_only:flags |= 1<<59
         self.gui.SendMessage(self.hwnd, 0x8011, flags, self.menu_epoch)
-        if hold and origin is not None:self.gui.SendMessage(self.hwnd,0x8017,origin[0],origin[1])
-        class CopyData(ctypes.Structure):
-            _fields_=[('tag',ctypes.c_size_t),('size',W.DWORD),('data',ctypes.c_void_p)]
-        payload=json.dumps(shape,ensure_ascii=False).encode('utf-8')
-        if len(payload)>65534:raise RuntimeError('形状颜色信息超出菜单限制')
-        buffer=ctypes.create_string_buffer(payload)
-        packet=CopyData(0x53485045,len(payload)+1,ctypes.cast(buffer,ctypes.c_void_p))
-        self.gui.SendMessage(self.hwnd,0x4a,0,ctypes.addressof(packet))
+        if not clipboard_only:
+            if hold and origin is not None:self.gui.SendMessage(self.hwnd,0x8017,origin[0],origin[1])
+            class CopyData(ctypes.Structure):
+                _fields_=[('tag',ctypes.c_size_t),('size',W.DWORD),('data',ctypes.c_void_p)]
+            payload=json.dumps(shape,ensure_ascii=False).encode('utf-8')
+            if len(payload)>65534:raise RuntimeError('形状颜色信息超出菜单限制')
+            buffer=ctypes.create_string_buffer(payload)
+            packet=CopyData(0x53485045,len(payload)+1,ctypes.cast(buffer,ctypes.c_void_p))
+            self.gui.SendMessage(self.hwnd,0x4a,0,ctypes.addressof(packet))
         show_popup(self.gui, self.hwnd, root, bounds, activate=not bool(_inspection))
         try:
             if not _inspection:self.gui.SetForegroundWindow(self.hwnd)
@@ -1401,6 +1413,7 @@ class Desktop:
         # Only native success + idle + the 450ms feedback interval qualify.
         # No Photoshop reads or window activation are needed to retire feedback.
         if not self.visible or not self.hwnd or getattr(self,'preview_input_guard',None):return
+        if getattr(self,'clipboard_epoch',None)==self.menu_epoch:return
         preview=getattr(self,'mask_preview',None)
         if preview and not preview.closed:return
         if self.gui.SendMessage(self.hwnd,0x8018,0,0)!=1:return
@@ -1422,7 +1435,8 @@ class Desktop:
     def _cancel_closed_menu_context(self):
         with self.window_lock:
             request=getattr(self,'menu_context_active',None)
-            if not request or self.visible and request['epoch']==self.menu_epoch:return
+            if not request or (self.visible and request['epoch']==self.menu_epoch and
+                               getattr(self,'clipboard_epoch',None)!=self.menu_epoch):return
         cancel=getattr(self,'menu_context_canceller',None)
         if cancel:cancel(request)
         with self.window_lock:
@@ -1765,10 +1779,26 @@ class Desktop:
 
 
 class Tray:
+    UPDATE_MESSAGE = 0x8001  # WM_APP + 1 on the tray's own window
+
     def __init__(self, notify):
         self.notify, self.hwnd = notify, None
         self.ready = threading.Event()
         self.error = ""
+        self.update_version = ""
+
+    def set_update_version(self, version):
+        if self.update_version == version:
+            return
+        self.update_version = version
+        hwnd = self.hwnd
+        if hwnd:
+            import win32gui
+            try:
+                win32gui.PostMessage(hwnd, self.UPDATE_MESSAGE, 0, 0)
+            except win32gui.error:
+                if win32gui.IsWindow(hwnd):
+                    logging.exception("Tray update notification failed")
 
     def start(self):
         self.thread = threading.Thread(target=self._run, name="photoshop-tray", daemon=True)
@@ -1791,8 +1821,12 @@ class Tray:
             icons.u.KillTimer(self.hwnd, 1)
             try:
                 tray_dpi = icons.u.GetDpiForWindow(g.FindWindow('Shell_TrayWnd', None)) or 96
-                tray_icon = icons.load(max(16, round(16 * tray_dpi / 96)))
-                data = (self.hwnd, 1, g.NIF_ICON | g.NIF_MESSAGE | g.NIF_TIP, c.WM_USER + 1, tray_icon, TITLE)
+                version = self.update_version
+                tray_icon = icons.load(max(16, round(16 * tray_dpi / 96)), TRAY_UPDATE_ICON_PATH if version else TRAY_ICON_PATH)
+                tip = f"151500px-menu v{APP_VERSION}"
+                if version:
+                    tip += f"\n可更新至 v{version}"
+                data = (self.hwnd, 1, g.NIF_ICON | g.NIF_MESSAGE | g.NIF_TIP, c.WM_USER + 1, tray_icon, tip)
                 if icon_added:
                     try:
                         g.Shell_NotifyIcon(g.NIM_MODIFY, data)
@@ -1810,7 +1844,7 @@ class Tray:
                         self.error += "; tray retry timer failed"
         def procedure(hwnd, message, wparam, lparam):
             nonlocal retries
-            if message == taskbar_created:
+            if message in (taskbar_created, self.UPDATE_MESSAGE):
                 retries = 5
                 add_icon()
                 return 0
@@ -1823,7 +1857,10 @@ class Tray:
                 elif lparam == c.WM_RBUTTONUP:
                     menu = g.CreatePopupMenu()
                     try:
-                        g.AppendMenu(menu, c.MF_STRING, 1, "打开后台管理")
+                        label = "打开后台管理"
+                        if self.update_version:
+                            label += f"（可更新至 v{self.update_version}）"
+                        g.AppendMenu(menu, c.MF_STRING, 1, label)
                         g.AppendMenu(menu, c.MF_STRING, 2, "退出服务")
                         g.SetForegroundWindow(hwnd)
                         selected = g.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON, *win32api.GetCursorPos(), 0, hwnd, None)

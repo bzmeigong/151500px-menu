@@ -270,6 +270,22 @@ class CapsInputTests(unittest.TestCase):
    d=self.ready(folder);d.hide=Mock();d.visible=False
    d._close_completed_menu();d.hide.assert_not_called();d.gui.SendMessage.assert_not_called()
    d.visible=True;d._scope.return_value=False;d._close_completed_menu();d.hide.assert_called_once_with(restore=False)
+ def test_clipboard_chooser_cancels_old_menu_read_and_blocks_delayed_completion(self):
+  with tempfile.TemporaryDirectory() as folder:
+   d=self.ready(folder);request=d.menu_context_pending;d.menu_context_active=request
+   d.clipboard_workspace=Mock(return_value=120);d.menu_context_canceller=Mock();d.hide=Mock()
+   self.assertEqual(d.clipboard_chooser.__wrapped__.__wrapped__(d,120,7),7)
+   self.assertIsNone(d.menu_context_pending)
+   d._cancel_closed_menu_context();d.menu_context_canceller.assert_called_once_with(request)
+   d._close_completed_menu();d.hide.assert_not_called();d.gui.SendMessage.assert_not_called()
+ def test_clipboard_preflight_releases_only_the_current_menu_read(self):
+  with tempfile.TemporaryDirectory() as folder:
+   d=self.ready(folder);request=d.menu_context_pending;d.require_action_focus=Mock();d.target=120
+   self.assertEqual(d.clipboard_workspace(reserve_epoch=6),120)
+   self.assertIs(d.menu_context_pending,request);self.assertFalse(d.layer_wake.is_set())
+   self.assertEqual(d.clipboard_workspace(reserve_epoch=7),120)
+   self.assertIsNone(d.menu_context_pending);self.assertTrue(d.layer_wake.is_set())
+   self.assertEqual(d.clipboard_epoch,7)
  def test_retired_resume_snapshot_is_dropped_without_epoch_or_host_read(self):
   with tempfile.TemporaryDirectory() as folder:
    d=self.ready(folder);d.menu_context_pending['resume']=True;self.result(folder)

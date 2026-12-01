@@ -2,7 +2,7 @@
 import os
 import unittest
 
-from backend.window_icons import WindowIcons
+from backend.window_icons import WindowIcons, TRAY_ICON_PATH, TRAY_UPDATE_ICON_PATH
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows native icon test')
@@ -20,7 +20,9 @@ class IconTests(unittest.TestCase):
         hwnd = g.CreateWindow(name, name, 0, 0, 0, 0, 0, 0, 0, instance, None)
         try:
             for size in (16, 20, 24, 32, 40, 48, 64, 128, 256):
-                self.assertTrue(icons.load(size))
+                handles = {icons.load(size), icons.load(size, TRAY_ICON_PATH), icons.load(size, TRAY_UPDATE_ICON_PATH)}
+                self.assertEqual(len(handles), 3)
+                self.assertNotIn(0, handles)
             self.assertTrue(icons.apply(hwnd))
             self.assertIn(icons.message(hwnd, 0x7f, 0, 0), icons.handles.values())
             self.assertIn(icons.message(hwnd, 0x7f, 1, 0), icons.handles.values())

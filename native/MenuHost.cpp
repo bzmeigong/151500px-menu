@@ -39,6 +39,7 @@
 #include "StyledMenuIcons.h"
 #include "MenuUiMetrics.h"
 #include "GradientNavigation.h"
+#include "InputContextTsf.h"
 #include "CapsMenuKeys.h"
 #include "MenuShadow.h"
 static constexpr int pieRightInset=int(menuQuickGroupOffset+menuQuickGroupMaxCount*figmaDisplayIconWidth+menuShadow::extent);
@@ -357,6 +358,7 @@ static bool shapeToolHit(int index,POINT point) {
 static bool gradientWindow=false;
 static bool gradientLaunching=false;
 static bool gradientOffered=false,gradientAwaitingPointer=false,gradientPointerWasOutside=false;
+static bool gradientOfferFailed=false;
 static GradientPanel gradientPanel;
 static GradientCanvasPanel gradientCanvas;
 static GradientLayerTint gradientLayerTint;
@@ -522,6 +524,7 @@ static struct GradientOwner {
     HWINEVENTHOOK foregroundHook=nullptr;
     DWORD pid=0;
     bool hidden=false,closeRequested=false;
+    ULONGLONG noForegroundSince=0;
 
     ~GradientOwner(){if(foregroundHook)UnhookWinEvent(foregroundHook);if(process)CloseHandle(process);}
     static void CALLBACK foregroundChanged(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD){
@@ -572,6 +575,12 @@ static struct GradientOwner {
             gradientLayerTint.update(editor,hwnd,uiTheme,gradientLayerColor,gradientPanel.phase=="preview");
         else gradientLayerTint.hide();
         const bool workspaceVisible=usable(),active=foreground(front);
+        // Windows can briefly report no foreground during activation. Suspend
+        // hit testing immediately but let one owner timer elapse before hiding.
+        if(!front && workspaceVisible && !hidden && gradientPanel.overlay && foreground(previousForeground)){
+            if(!noForegroundSince)noForegroundSince=now;
+            if(now-noForegroundSince<80){gradientCanvas.suspendPointer();return;}
+        }else noForegroundSince=0;
         if(!workspaceVisible || gradientPanel.overlay && !active){
             if(!hidden){
                 hidden=true;
@@ -703,6 +712,9 @@ static std::string normalized(std::string value) {
 static ImVec2 basicLabelExtent(int index);
 static float basicTextOffset();
 #include "ShapeColorEditor.h"
+static void drawMenuRingBackground(ImDrawList* draw,ImVec2 center,float scale) {
+    draw->AddCircle(center,15.5f*scale,tint(ImGuiCol_WindowBg),40,7*scale);
+}
 static void drawMenuRingDirection(ImDrawList* draw,ImVec2 center,float scale,POINT cursor,bool selected) {
     const float dx=float(cursor.x)-center.x,dy=float(cursor.y)-center.y;
     if(dx*dx+dy*dy<12*12*scale*scale)return;
@@ -729,7 +741,7 @@ static void publishCapsMenuKeys(bool enabled) {
     else {RemovePropW(window,capsMenuKeysProperty);published=false;}
 }
 static void updateCapsMenuKeys() {
-    publishCapsMenuKeys(!gradientWindow && holdMode && !holdFinished && !clipboardChoice.active &&
+    publishCapsMenuKeys(!gradientWindow && holdMode && !holdFinished && !clipboardChoice.waiting && !clipboardChoice.active &&
         !globalSettings.visible && !shapeEyedropActive && !gradientLaunching && !shapeEditor.dirty &&
         !stabilityInspection && panelKind!=4 && canExecute() && GImGui &&
         !ImGui::IsAnyItemActive() && !GImGui->IO.WantTextInput && !GImGui->PlatformImeData.WantTextInput &&
@@ -1118,7 +1130,8 @@ static void accept(const Json& event) {
     }
     if(type=="gradient.open.failed"){
         if(event.value("epoch",LPARAM(0))==menuEpoch){
-            if(shapeDirectHoverSince)shapePanelOpen=true;
+            if(shapeDirectGradient && shapeHoverMode==1){shapePanelOpen=false;gradientOfferFailed=true;}
+            else if(shapeDirectHoverSince)shapePanelOpen=true;
             gradientOffered=gradientLaunching=false;shapeDirectHoverSince=0;notice=event.value("message","");
         }
         return;
@@ -1145,8 +1158,12 @@ static void accept(const Json& event) {
     if (type=="diagnostic.progress") {DiagnosticHint::update(event);return;}
     if (type=="isolation.tip") {IsolationHintPanel::update(event);return;}
     if(type=="clipboard.chooser"){
-        if(event.value("epoch",LPARAM(-1))==menuEpoch && holdMode && IsWindowVisible(window)){
-            clipboardChoice.open(event);pinned=true;holdFinished=false;ringAngleReady=false;
+        if(event.value("epoch",LPARAM(-1))==menuEpoch && holdMode && IsWindowVisible(window) &&
+           taskRecovery.empty() && !maskPreviewStarted){
+            clipboardChoice.open(event);
+            if(!clipboardChoice.active)return;
+            busyMenuWake=false;
+            pinned=true;holdFinished=false;ringAngleReady=false;
             renderedHit=pendingHit=-1;hoverTip.reset();tipVisual.reset();
         }
         return;
@@ -1235,7 +1252,7 @@ static int holdActionAt(POINT point) {
     if (dx*dx+dy*dy<12*12*scale*scale || (!pinned && !holdMoved)) return -1;
     RECT bounds{};GetWindowRect(window,&bounds);
     if (!PtInRect(&bounds,point)) return -1;
-    if(shapeToolsEnabled() && !shapePanelVisible()){
+    if(shapeToolsEnabled() && !shapeExclusiveEditor()){
         for(int i=0;i<int(shapeToolRows.size());++i)if(PtInRect(&shapeToolRows[i],point))
             return shapeToolHit(i,point)?shapeToolFirst+i:-1;
     }
@@ -1262,12 +1279,13 @@ static int holdActionAt(POINT point) {
 }
 static void setHoldMode(bool enabled) {
     globalSettings.visible=globalSettings.pending=globalSettings.saved=false;
-    gradientOffered=gradientLaunching=false;
+    gradientOffered=gradientLaunching=gradientOfferFailed=false;
     busyMenuWake=enabled && taskBusy && panelKind==2 && !inputFocused;
     holdMode=enabled;holdFinished=false;pinned=false;holdMoved=false;resetMenu();focusSearch=false;
+    if(ImGui::GetCurrentContext())ImGui::ClearActiveID();
     pieStarted=0;pieAnimating=enabled;
     stopShapeEyedrop();
-    ringAngleReady=false;shapeReturning=false;hoverReturnConfirmed=false;shapeHoverReady=false;shapeHoverBounds={};shapePanelOpen=false;shapeModeBounds={};shapeModeRows={};
+    ringAngleReady=false;shapeReturning=false;hoverReturnConfirmed=false;shapeHoverReady=false;shapeHoverBounds={};shapePanelOpen=shapeAutoExpanded=false;shapeModeBounds={};shapeModeRows={};
     shapeHoverEntry=shapeHoverMode=shapePressedEntry=-1;
     clipboardChoice={};
     shapeExpansion={};
@@ -1282,7 +1300,7 @@ static void setHoldMode(bool enabled) {
 }
 static void finishHold(POINT point,bool requireHighlight=false,const POINT* currentOverride=nullptr) {
     if (!holdMode || holdFinished || pinned) return;
-    if(gradientLaunching || gradientOffered){pinned=true;return;}
+    if(gradientLaunching || (gradientOffered && !shapeAutoExpanded)){pinned=true;return;}
     int chosen=holdActionAt(point);
     const int frozenHit=chosen;
     if (requireHighlight && chosen!=renderedHit) chosen=-1;
@@ -1332,9 +1350,8 @@ static void checkGradientCanvasFocus(HWND front,ULONGLONG now){
     }
     const HWND focus=info.hwndFocus;
     if(focus==canvas || (focus && IsChild(canvas,focus))){
-        if(gradientFocusRecovery.attempts)std::cerr<<"Gradient keyboard focus verified on Photoshop canvas\n";
-        gradientFocusRecovery.observe(canvas,canvas);
-        return;
+        // Even an unchanged focus HWND can have a new IME context after editing a field.
+        if(gradientFocusRecovery.canvas==canvas && gradientFocusRecovery.focus==focus && gradientFocusRecovery.attempts)return;
     }
     gradientFocusRecovery.observe(canvas,focus);
     const auto control=static_cast<HWND>(GetPropW(owner,L"PhotoshopMenu.InputContext.Window.v1"));
@@ -1345,14 +1362,48 @@ static void checkGradientCanvasFocus(HWND front,ULONGLONG now){
     static const UINT message=RegisterWindowMessageW(L"PhotoshopMenu.InputContext.Control.v1");
     // The Photoshop thread revalidates foreground, editor identity and input
     // before changing focus. Waiting here would also hold up overlay drawing.
-    if(message)PostMessageW(control,message,(nonce<<8)|GradientNavigation::focusCanvasOperation,reinterpret_cast<LPARAM>(window));
+    if(!message || !PostMessageW(control,message,(nonce<<8)|GradientNavigation::focusCanvasOperation,reinterpret_cast<LPARAM>(window)))
+        --gradientFocusRecovery.attempts;
 }
 
+// The dock sometimes owns focus for a frame after the picker or number field
+// closes. Protect the dock's own input context until Photoshop takes it back.
+static void gradientDockIme(HWND hwnd,bool browsing){
+    static InputContextTsf ime;
+    static HIMC previous=nullptr;
+    static bool checking=false;
+    static ULONGLONG nextCheck=0;
+    if(checking)return;
+    checking=true;
+    if(browsing){
+        if(GetFocus()==hwnd && GetForegroundWindow()==hwnd){
+            if(GetTickCount64()>=nextCheck){
+                nextCheck=GetTickCount64()+100;
+                if(!ime.currentDisabled() && ime.restore())ime.start();
+            }
+            if(HIMC current=ImmGetContext(hwnd)){
+                ImmReleaseContext(hwnd,current);
+                if(auto detached=ImmAssociateContext(hwnd,nullptr))previous=detached;
+            }
+        }
+    }else{
+        ime.restore();nextCheck=0;
+        if(previous){
+            if(auto current=ImmGetContext(hwnd)){ImmReleaseContext(hwnd,current);previous=nullptr;}
+            else{
+                ImmAssociateContext(hwnd,previous);
+                if(auto restored=ImmGetContext(hwnd)){ImmReleaseContext(hwnd,restored);previous=nullptr;}
+            }
+        }
+    }
+    checking=false;
+}
 static void gradientKeyboardFocus(){
     static bool previousInput=false;
     static ULONGLONG returnAt=0;
     const auto now=GetTickCount64();
     const bool input=GImGui->PlatformImeData.WantTextInput;
+    gradientDockIme(window,!input);
     const HWND front=GetForegroundWindow();
     const bool idle=!input && !ImGui::IsAnyMouseDown() && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup);
     const bool returnToHost=idle && front==window && IsWindowEnabled(gradientOwner.hwnd);
@@ -1384,6 +1435,9 @@ static RECT gradientWindowBounds(RECT work,UINT dpi) {
 }
 static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(gradientWindow){
+        if(msg==WM_KILLFOCUS || msg==WM_DESTROY || (msg==WM_SHOWWINDOW && !wp))gradientDockIme(hwnd,false);
+        if(msg==WM_SETFOCUS && gradientPanel.overlay && ImGui::GetCurrentContext())
+            gradientDockIme(hwnd,!GImGui->PlatformImeData.WantTextInput);
         if(gradientAwaitingPointer && (msg==WM_MOUSEMOVE || (msg==WM_TIMER && wp==gradientOwnerTimer))){
             const HWND front=GetForegroundWindow();
             DWORD_PTR valid=0;
@@ -1475,7 +1529,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         POINT point{};GetCursorPos(&point);
         for(int i=0;i<int(shapeModeRows.size());++i){
             const auto& row=shapeModeRows[i];
-            if(PtInRect(&row,point) && (!i || !shapeEditor.vector || point.y>=row.top+scale) &&
+            if(PtInRect(&row,point) && (row.top==shapeModeBounds.top || point.y>=row.top+scale) &&
                (shapeEditor.vector || shapeEditor.current().at("kind")==shapePaintKinds[i])){
                 SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;
             }
@@ -1532,8 +1586,9 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                 shapeEditor.prepare(value.at("shape"));hoverTip.reset();tipVisual.reset();renderedHit=pendingHit=-1;pieReady=false;
                 if(hoverReturn || busyWake){menuEpoch=value.at("next_epoch").get<LPARAM>();shapeReturning=hoverReturnConfirmed=busyMenuWake=false;
                     busyFeedback=taskHasResult=taskFailed=false;completionStarted=0;notice.clear();taskError.clear();previewProgress.clear();
-                    shapePanelOpen=false;shapeExpansion={};shapeHoverReady=false;holdFinished=false;pinned=true;allowed=capable&&!taskBusy;}
-            }else shapeEditor.prepare(value);
+                    shapePanelOpen=shapeAutoExpanded=false;shapeExpansion={};shapeHoverReady=false;holdFinished=false;pinned=true;allowed=capable&&!taskBusy;}
+                if(!shapePanelOpen && !shapeExpansion.epoch)expandCurrentShapeFill();
+            }else {shapeEditor.prepare(value);expandCurrentShapeFill();}
         }
         catch(...) {shapeEditor.prepare(Json{{"available",false}});}
         return TRUE;
@@ -1588,9 +1643,14 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         textSourceLayer=(wp&(1ull<<58))!=0;
         quickMask=static_cast<unsigned>((wp>>32)&127);
         contextMode=(wp&8)!=0;menuEpoch=lp;setHoldMode((wp&16)!=0);
+        if(wp&(1ull<<59)){
+            clipboardChoice.waiting=true;
+            shapeEditor.prepare(Json{{"available",false}});
+            updateCapsMenuKeys();
+        }
         return 0;
     }
-    if (msg==WM_APP+13) {pieAnchorX=-1;shapePanelRight=shapeDirectGradient=false;menuEpoch=lp;setHoldMode(wp!=0);return 0;}
+    if (msg==WM_APP+13) {pieAnchorX=-1;shapePanelRight=false;shapeDirectGradient=true;menuEpoch=lp;setHoldMode(wp!=0);return 0;}
     if (msg==WM_APP+16) {pinned=wp!=0;return 0;}
     if (msg==WM_APP+14) {
         POINT point{};
@@ -2159,16 +2219,15 @@ static void drawActionTip(int action) {
     if(!preview.empty())tipVisual.reset(); // Static preview captures final geometry.
     tipVisual.update(actionTipText(action),target,tipFamily(action),GetTickCount64());
     const auto r=tipVisual.bounds;
-    draw->AddRectFilled({r.x,r.y},{r.z,r.w},menuTipBackground,ImGui::GetStyle().FrameRounding);
-    draw->AddRect({r.x,r.y},{r.z,r.w},menuTipBorder,ImGui::GetStyle().FrameRounding,0,scale);
+    MenuControls::panelFrame(draw,{r.x,r.y},{r.z,r.w},scale);
     // Equal padding at rest; clip only the visual transition, never hit tests.
-    const float padding=6*scale;
+    const float padding=menuControlPadding*scale;
     draw->PushClipRect({r.x+padding,r.y+padding},{r.z-padding,r.w-padding},true);
     auto label=[&](const std::string& value,float alpha) {
         if(value.empty() || alpha<=0)return;
         const auto extent=font->CalcTextSizeA(font->LegacySize,FLT_MAX,0,value.c_str());
         draw->AddText(font,font->LegacySize,{roundf((r.x+r.z-extent.x)*.5f),roundf((r.y+r.w-extent.y)*.5f)},
-            IM_COL32(245,245,245,int(255*alpha)),value.c_str());
+            ImGui::GetColorU32(ImGuiCol_Text,alpha),value.c_str());
     };
     label(tipVisual.previous,1-tipVisual.blend);
     label(tipVisual.text,tipVisual.blend);
@@ -2381,6 +2440,12 @@ static void drawPie() {
     if((panelKind==2 || menuToolsVisible()) && size.x>700*scale)pieCenter.x=pos.x+std::max(size.x*.5f,std::min(650*scale,size.x-270*scale));
     if(panelKind==4)pieCenter.x=pos.x+270*scale;
     if(pieAnchorX>=0)pieCenter.x=pos.x+pieAnchorX;
+    if(clipboardChoice.waiting || clipboardChoice.active){
+        holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};pieReady=false;pieAnimating=false;
+        setOpacity(clipboardChoice.active && IsWindowVisible(window) && !holdFinished?1.f:0.f);
+        if(clipboardChoice.active)clipboardChoice.draw(pieCenter,scale,canExecute() && taskRecovery.empty() && !holdFinished);
+        return;
+    }
     if (!pieStarted) pieStarted=GetTickCount64();
     float elapsed=previewAnimationMs>=0?previewAnimationMs:selfTest?60.f:float(GetTickCount64()-pieStarted);
     const float fac=pieAnimation(elapsed);
@@ -2390,11 +2455,6 @@ static void drawPie() {
     // SetWindowPos(SWP_SHOWWINDOW), our production entry, need not deliver
     // WM_SHOWWINDOW. Query the HWND instead of relying on that message's cache.
     setOpacity(IsWindowVisible(window) && !holdFinished?fac:0.f);
-    if(clipboardChoice.active){
-        holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};pieReady=false;
-        clipboardChoice.draw(pieCenter,scale,!pieAnimating && canExecute() && !holdFinished);
-        return;
-    }
     if(menuToolsVisible()) {
         holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};pieReady=false;
         const bool localEditing=allowed || (capable && showingTextProof());
@@ -2410,7 +2470,7 @@ static void drawPie() {
         if(menuTools.mode!="typeset")drawFooter({document,menuTools.status(),menuTools.error},pos.y+size.y-60*scale);
         return;
     }
-    if(toolEnabled(0) && !shapePanelVisible() && !shapeEyedropActive && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
+    if(toolEnabled(0) && !shapeExclusiveEditor() && !shapeEyedropActive && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
         ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt && !ImGui::GetIO().KeyShift && !ImGui::GetIO().KeySuper &&
         !(GetAsyncKeyState(VK_CAPITAL)&0x8000) && ImGui::IsKeyPressed(ImGuiKey_F,false))menuTools.open("search");
     // Blender 5.2 defaults: 20-unit widgets, pie rows 1.5 widgets high,
@@ -2419,7 +2479,7 @@ static void drawPie() {
     const ImGuiKey numberKeys[]={ImGuiKey_4,ImGuiKey_None,ImGuiKey_8,ImGuiKey_2};
     const ImGuiKey keypadKeys[]={ImGuiKey_Keypad4,ImGuiKey_None,ImGuiKey_Keypad8,ImGuiKey_Keypad2};
     // Direction accelerators are local to an open pie, never global PS keys.
-    if (canExecute() && !shapePanelVisible() && !holdFinished && !ImGui::GetIO().KeyCtrl &&
+    if (canExecute() && !shapeExclusiveEditor() && !holdFinished && !ImGui::GetIO().KeyCtrl &&
         !ImGui::GetIO().KeyAlt && !ImGui::GetIO().KeyShift && !ImGui::GetIO().KeySuper) {
         for (int i:{0,2,3}) if (rowVisible(i) && rowEnabled(i) &&
             (ImGui::IsKeyPressed(numberKeys[i],false) || ImGui::IsKeyPressed(keypadKeys[i],false))) {
@@ -2462,8 +2522,8 @@ static void drawPie() {
     }
     pieReady=!holdFinished;
     drawShapeEditor(shapeAnchor);
-    const bool editing=shapePanelVisible() || shapeReturning ||
-        (shapeDefaultMaskVisible() && (shapeEditor.dirty || maskPreviewStarted));
+    const bool editing=shapeExclusiveEditor() || shapeReturning ||
+        ((shapePanelVisible() || shapeDefaultMaskVisible()) && (shapeEditor.dirty || maskPreviewStarted));
     shapeToolRows={};
     if(editing){holdRows={};labelRows={};quickRows={};capsRows={};}
     drawRecentPresets();
@@ -2497,7 +2557,7 @@ static void drawPie() {
     if(!editing)caption(panelTitle(),pieCenter.y-40*scale);
     // Blender's centre is a 12..19-unit annulus with a direction segment.
     const bool previewWorking=previewProgress.active && previewProgress.stage!="ready" && taskRecovery.empty();
-    if(!editing || previewWorking)draw->AddCircle(pieCenter,15.5f*scale,tint(ImGuiCol_WindowBg),40,7*scale);
+    if(!editing || previewWorking)drawMenuRingBackground(draw,pieCenter,scale);
     if(previewWorking)activity::draw(draw,pieCenter,15.5f*scale,scale,tint(ImGuiCol_Border),tint(ImGuiCol_CheckMark),previewAnimationMs>=0?ULONGLONG(previewAnimationMs):GetTickCount64());
     else if(!editing && !holdFinished)drawMenuRingDirection(draw,pieCenter,scale,cursor,selected>=0);
     if(!editing || previewWorking)drawMenuRingOutline(draw,pieCenter,scale);
@@ -2603,7 +2663,7 @@ static void drawBusyFeedback() {
     if (!feedbackStarted) feedbackStarted=GetTickCount64();
     float fade=selfTest?1.f:pieAnimation(float(GetTickCount64()-feedbackStarted));
     setOpacity(IsWindowVisible(window) && !holdFinished?fade:0.f);
-    draw->AddCircle(pieCenter,15.5f*scale,tint(ImGuiCol_WindowBg),40,7*scale);
+    drawMenuRingBackground(draw,pieCenter,scale);
     if (taskBusy) {
         activity::draw(draw,pieCenter,15.5f*scale,scale,tint(ImGuiCol_Border),tint(ImGuiCol_CheckMark),
             previewAnimationMs>=0?ULONGLONG(previewAnimationMs):GetTickCount64());
@@ -2624,6 +2684,15 @@ static void drawMenu() {
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->Pos);
     ImGui::SetNextWindowSize(ImGui::GetMainViewport()->Size);
     ImGui::SetNextWindowViewport(ImGui::GetMainViewport()->ID);
+    // The chooser is bound to a new backend-verified target. An earlier busy
+    // snapshot may still be in the renderer queue. Keep the chooser pending
+    // while busy and replace the terminal feedback as soon as it clears.
+    const bool clipboardReady=holdMode && clipboardChoice.active && !taskBusy && taskRecovery.empty() && !maskPreviewStarted;
+    if(clipboardChoice.active && !clipboardReady)clipboardChoice.drawn=false;
+    if(clipboardReady && busyFeedback){
+        busyFeedback=taskHasResult=taskFailed=false;
+        completionStarted=0;notice.clear();taskError.clear();previewProgress.clear();
+    }
     const bool feedback=(taskBusy && !showingTextProof()) || busyFeedback;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize,holdMode || feedback?0.f:scale);
     ImGui::Begin("##menu",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings|((holdMode || feedback)?ImGuiWindowFlags_NoBackground:0));
@@ -3356,7 +3425,7 @@ int main() {
                 if(gradientPanel.dismissRequested)hideGradientEditor();
                 if(gradientPanel.editingOpacity())stopGradientSample();
                 if(gradientPanel.overlay && !gradientViewDirty && !gradientOwner.hidden && gradientPanel.editable()){
-                    if(!gradientCanvas.draw(!moving) &&
+                    if(!gradientCanvas.draw(!moving && gradientOwner.foreground(GetForegroundWindow())) &&
                         gradientCanvas.view.current() && gradientPanel.editable()){
                         failGradientOverlay("当前渐变无法在画布上显示控制柄");
                     }
@@ -4636,8 +4705,8 @@ int main() {
                            MenuToolsPanel::canvasCursorHandle(ImGuiMouseCursor_ResizeNS)!=LoadCursorW(nullptr,IDC_SIZENS) ||
                            MenuToolsPanel::canvasCursorHandle(ImGuiMouseCursor_ResizeNESW)!=LoadCursorW(nullptr,IDC_SIZENESW))
                             throw std::runtime_error("Text box cursor did not resolve to its Windows cursor");
-                        if(std::abs(styledIconStroke(1.f,2.f,true)-1.6f)>.001f ||
-                           styledIconStroke(1.f,1.f,true)!=1.f || styledIconStroke(1.f,2.f,false)!=2.f)
+                        if(std::abs(menuIconStroke(1.f,2.f)-1.5f)>.001f ||
+                           menuIconStroke(1.f,1.f)!=1.f || menuIconStroke(.5f,1.f)!=.5f)
                             throw std::runtime_error("Typeset icon strokes lost their panel weight or minimum width");
                         editor.managedList=true;
                         editor.setDraft("9.\tAlpha beta gamma delta epsilon zeta eta theta\n10.\tSecond item");
@@ -5135,6 +5204,18 @@ int main() {
                 if (busyFeedback || !canExecute() || !pieReady || SendMessageW(window,WM_APP+24,0,0))
                     throw std::runtime_error("Explicit reopen inherited completed feedback");
                 std::cout<<"Completion close readiness passed: all five scopes, held/pinned, 450ms delay, busy/failure/unknown/hidden guards, no restore packet, fresh reopen\n";
+                const Json clipboardEvent={{"type","clipboard.chooser"},{"epoch",menuEpoch},{"copying",true},
+                    {"commands",{"shape.copyPaint","copyStyle"}}};
+                taskRecovery="unknown";accept(clipboardEvent);
+                if(clipboardChoice.active)throw std::runtime_error("Clipboard chooser overlaid an unknown Photoshop task");
+                taskRecovery.clear();taskBusy=busyFeedback=taskHasResult=busyMenuWake=true;
+                accept(clipboardEvent);numberFrame(ImGuiKey_None,false);
+                if(!clipboardChoice.active || clipboardChoice.drawn || canExecute())
+                    throw std::runtime_error("Clipboard chooser was lost or became executable during a previous busy snapshot");
+                updateBusy(false);numberFrame(ImGuiKey_None,false);
+                if(!clipboardChoice.active || busyFeedback || busyMenuWake || !canExecute() || pieAnimating ||
+                    ImGui::GetDrawData()->TotalVtxCount<=0)throw std::runtime_error("Completed feedback covered the clipboard chooser");
+                setHoldMode(true);
                 const auto shapeCount=testedActions.size();
                 for(int r=0;r<=255;r+=51)for(int g=0;g<=255;g+=51)for(int b=0;b<=255;b+=51){
                     perceptual::Color source={double(r),double(g),double(b)},back=perceptual::fromLab(perceptual::lab(source));
@@ -5238,7 +5319,7 @@ int main() {
                 capsReady=individualSmartReady=gradientClipboardAvailable=true;numberFrame(ImGuiKey_None,false);
                 const auto maskPanel=shapeEditor.maskBounds,smart=capsRows[10];
                 const float maskRowHeight=shapeMaskControlHeight(menuFont(MenuTextRole::Control)->LegacySize);
-                if(maskPanel.right-maskPanel.left!=shapeModeBounds.right-shapeModeBounds.left ||
+                if(maskPanel.right-maskPanel.left<=shapeModeBounds.right-shapeModeBounds.left ||
                    std::abs(maskPanel.bottom-maskPanel.top-2*maskRowHeight-3*menuCompactGap*scale)>1 ||
                    IsRectEmpty(&gradientPasteBounds) ||
                    maskPanel.top!=holdRows[1].top || std::abs(maskPanel.right-(holdRows[1].left-quickGroupGap*scale))>1 ||
@@ -5254,6 +5335,15 @@ int main() {
                     throw std::runtime_error("Retired mask entry still reacts to pointer movement");
                 capsReady=priorCaps;individualSmartReady=priorSmart;gradientClipboardAvailable=priorGradientClipboard;numberFrame(ImGuiKey_None,false);
                 const auto ordinarySelection=holdRows[0];
+                expandCurrentShapeFill();numberFrame(ImGuiKey_None,false);
+                RECT panelOverlap{};
+                if(!shapeAutoExpanded || shapeHoverMode!=0 || IsRectEmpty(&shapeEditor.bounds) || !IsRectEmpty(&shapeModeRows[0]) ||
+                   IsRectEmpty(&shapeModeRows[1]) || IsRectEmpty(&shapeModeRows[2]) ||
+                   IsRectEmpty(&shapeEditor.maskBounds) || IntersectRect(&panelOverlap,&shapeEditor.bounds,&shapeEditor.maskBounds) ||
+                   !EqualRect(&ordinarySelection,&holdRows[0]) || shapeEditor.draft!=switchDraft || testedMaskEvents.size()!=switchEvents)
+                    throw std::runtime_error("Default fill must show current paint beside ordinary actions with no edits");
+                shapePanelOpen=shapeAutoExpanded=false;shapeExpansion={};shapeHoverMode=-1;
+                numberFrame(ImGuiKey_None,false);
                 const auto other=shapeModeRows[2];
                 const float otherX=(other.left+other.right)*.5f,otherY=(other.top+other.bottom)*.5f;
                 pointer(otherX,otherY);
@@ -5674,7 +5764,10 @@ int main() {
                    featherRect.left!=densityRect.left || featherRect.left<=shapeEditor.maskBounds.left+menuCompactGap*scale ||
                    std::abs(featherRect.bottom-featherRect.top-maskHitHeight)>1 ||
                    std::abs(densityRect.bottom-densityRect.top-maskHitHeight)>1 ||
-                   !EqualRect(&shapeTipRows[13],&featherRect) || !EqualRect(&shapeTipRows[14],&densityRect) ||
+                   shapeEditor.maskNumberBounds[0].left<=featherRect.right || shapeEditor.maskNumberBounds[1].left<=densityRect.right ||
+                   shapeEditor.maskNumberBounds[0].right!=shapeEditor.maskNumberBounds[1].right ||
+                   shapeEditor.maskNumberBounds[0].top!=featherRect.top || shapeEditor.maskNumberBounds[1].top!=densityRect.top ||
+                   shapeTipRows[13].right!=shapeEditor.maskNumberBounds[0].right || shapeTipRows[14].right!=shapeEditor.maskNumberBounds[1].right ||
                    !IsRectEmpty(&shapeEditor.bounds) ||
                    featherRect.top<shapeEditor.maskBounds.top || shapeEditor.maskBounds.bottom>shapeWindow.bottom)
                     throw std::runtime_error("Vector mask sliders are clipped or have no hit bounds");
@@ -5715,9 +5808,15 @@ int main() {
                        shapeEditor.maskBounds.right<=shapeEditor.maskBounds.left || shapeEditor.dirty)
                         throw std::runtime_error("Batch mask panel must show only sliders with untouched mixed values: "+Json{{"ready",shapeEditor.ready()},{"color_right",shapeEditor.bounds.right},{"mask_left",shapeEditor.maskBounds.left},{"mask_right",shapeEditor.maskBounds.right},{"dirty",shapeEditor.dirty},{"draft",shapeEditor.draft},{"want_input",ImGui::GetIO().WantTextInput},{"input_guard",inputFocused}}.dump());
                     const auto batchFeather=shapeEditor.featherBounds;
-                    maskMouse(batchFeather,.5f,false);maskMouse(batchFeather,.5f,true);maskMouse(batchFeather,.7f,true);maskMouse(batchFeather,.7f,false);
+                    maskMouse(batchFeather,.5f,false);maskMouse(batchFeather,.5f,true);
+                    const Json press={{"active",GImGui->ActiveId},{"hovered",GImGui->HoveredId},{"double",ImGui::IsMouseDoubleClicked(0)},
+                        {"owner",ImGui::GetKeyOwner(ImGuiKey_MouseLeft)},{"ctrl",io.KeyCtrl},{"numeric",GImGui->TempInputId}};
+                    maskMouse(batchFeather,.7f,true);maskMouse(batchFeather,.7f,false);
                     if(!shapeEditor.dirty || !shapeEditor.draft["mask"].contains("feather") || shapeEditor.draft["mask"].contains("density") || shapeEditor.draft.contains("fill"))
-                        throw std::runtime_error("Batch feather must not overwrite per-layer density or paint");
+                        throw std::runtime_error("Batch feather must not overwrite per-layer density or paint: "+Json{
+                            {"theme",name},{"draft",shapeEditor.draft},{"rect",{batchFeather.left,batchFeather.top,batchFeather.right,batchFeather.bottom}},
+                            {"point",{io.MousePos.x,io.MousePos.y}},{"over",GImGui->HoveredWindow?GImGui->HoveredWindow->Name:""},
+                            {"press",press}}.dump());
                     const auto batchDensity=shapeEditor.densityBounds;
                     maskMouse(batchDensity,.4f,false);maskMouse(batchDensity,.4f,true);maskMouse(batchDensity,.6f,true);maskMouse(batchDensity,.6f,false);
                     if(!shapeEditor.draft["mask"].contains("density") || testedMaskEvents.back()["params"]!=shapeEditor.draft)
@@ -5850,6 +5949,15 @@ int main() {
                             throw std::runtime_error("Caps release interrupted the pending gradient handoff");
                         testedActions.resize(actions);
                     }
+                    shapeEditor.prepare(fixture);setHoldMode(true);shapeDirectGradient=true;
+                    expandCurrentShapeFill();
+                    pointer(-1000,-1000);
+                    numberFrame(ImGuiKey_None,false);
+                    if(shapePanelOpen || !gradientOffered || gradientLaunching || !IsRectEmpty(&shapeModeRows[1]) ||
+                       IsRectEmpty(&shapeModeRows[0]) || IsRectEmpty(&shapeModeRows[2]) || testedActions.size()!=actions+1 ||
+                       testedActions.back()!="gradient.offer" || testedMaskEvents.size()!=updates)
+                        throw std::runtime_error("Current gradient must offer the dock before hover, without starting an edit");
+                    testedActions.resize(actions);
                     shapeDirectGradient=false;
                 }
                 resetShape();

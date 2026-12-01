@@ -1,5 +1,5 @@
 # Editable hand-stroke PS + MENU identity, based on the user supplied EXE icon.
-param()
+param([ValidateSet('icon','tray','tray-update')][string]$Variant='icon')
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Drawing
 $menuRoot=Split-Path -Parent $PSScriptRoot
@@ -25,8 +25,11 @@ function New-MenuPath([string]$data){
 }
 $menuBitmap=[System.Drawing.Bitmap]::new(1024,1024)
 $menuGraphics=[System.Drawing.Graphics]::FromImage($menuBitmap)
-$menuBackground=[System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml($menuDesign.background))
-$menuInk=[System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml($menuDesign.foreground))
+$menuIsApp=$Variant -eq 'icon'
+$menuBaseColor=if($menuIsApp){$menuDesign.background}else{$menuDesign.tray_background}
+$menuInkColor=if($menuIsApp){$menuDesign.foreground}else{$menuDesign.tray_foreground}
+$menuBackground=[System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml($menuBaseColor))
+$menuInk=[System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml($menuInkColor))
 $menuOutline=New-MenuPath $menuDesign.ps_outline
 $menuBase=[System.Drawing.Drawing2D.GraphicsPath]::new();$menuRadius=[float]$menuDesign.radius;$menuDiameter=2*$menuRadius
 foreach($arc in @(@(0,0,180),@((128-$menuDiameter),0,270),@((128-$menuDiameter),(128-$menuDiameter),0),@(0,(128-$menuDiameter),90))){$menuBase.AddArc([float]$arc[0],[float]$arc[1],$menuDiameter,$menuDiameter,[float]$arc[2],90)}
@@ -43,13 +46,21 @@ try {
   $menuSvg+='<path d="'+$stroke.path+'" fill="none" stroke="'+$menuDesign.foreground+'" stroke-width="'+$stroke.width+'" stroke-linecap="round" stroke-linejoin="round"/>' + "`n"
  }
  $menuSvg+='</svg>' + "`n"
- [System.IO.File]::WriteAllText((Join-Path $menuIconDirectory 'icon.svg'),$menuSvg,[System.Text.UTF8Encoding]::new($false))
+ if($menuIsApp){
+  [System.IO.File]::WriteAllText((Join-Path $menuIconDirectory 'icon.svg'),$menuSvg,[System.Text.UTF8Encoding]::new($false))
+ }elseif($Variant -eq 'tray-update'){
+  $badge=[System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml($menuDesign.tray_update_badge))
+  try {
+   $menuGraphics.FillEllipse($menuBackground,84,0,44,44)
+   $menuGraphics.FillEllipse($badge,88,2,38,38)
+  }finally{$badge.Dispose()}
+ }
  foreach($menuSize in $menuSizes){
   $output=[System.Drawing.Bitmap]::new($menuSize,$menuSize);$graphics=[System.Drawing.Graphics]::FromImage($output);$stream=[System.IO.MemoryStream]::new()
   try {
    $graphics.InterpolationMode=[System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic;$graphics.DrawImage($menuBitmap,0,0,$menuSize,$menuSize)
    $output.Save($stream,[System.Drawing.Imaging.ImageFormat]::Png);$menuPngEntries+=,($stream.ToArray())
-   if($menuSize -eq 256){[System.IO.File]::WriteAllBytes((Join-Path $menuIconDirectory 'icon.png'),$stream.ToArray())}
+   if($menuIsApp -and $menuSize -eq 256){[System.IO.File]::WriteAllBytes((Join-Path $menuIconDirectory 'icon.png'),$stream.ToArray())}
   }finally{$stream.Dispose();$graphics.Dispose();$output.Dispose()}
  }
 }finally{$menuGraphics.Dispose();$menuBitmap.Dispose();$menuBackground.Dispose();$menuInk.Dispose();$menuBase.Dispose();$menuOutline.Dispose()}
@@ -61,6 +72,6 @@ try {
   $menuWriter.Write([uint16]1);$menuWriter.Write([uint16]32);$menuWriter.Write([uint32]$menuPngEntries[$i].Length);$menuWriter.Write([uint32]$offset);$offset+=$menuPngEntries[$i].Length
  }
  foreach($png in $menuPngEntries){$menuWriter.Write([byte[]]$png)};$menuWriter.Flush()
- [System.IO.File]::WriteAllBytes((Join-Path $menuIconDirectory 'icon.ico'),$menuStream.ToArray())
+ [System.IO.File]::WriteAllBytes((Join-Path $menuIconDirectory ($Variant+'.ico')),$menuStream.ToArray())
 }finally{$menuWriter.Dispose();$menuStream.Dispose()}
-Write-Output 'Generated reference-style PS / MENU SVG, PNG and ICO (9 sizes).'
+Write-Output "Generated $Variant.ico (9 sizes)."

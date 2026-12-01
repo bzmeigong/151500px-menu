@@ -103,6 +103,11 @@ static constexpr float figmaBasicTextScale = .95f;
 static constexpr float figmaBasicLeftPadding = 9.0f;
 static constexpr float figmaBasicIconGap = 6.0f;
 static constexpr float figmaBasicRightPadding = 9.0f;
+// Keep linework crisp at small sizes and lighten it consistently at high DPI.
+static constexpr float menuIconStroke(float width,float unit) {
+    const float pixels=width*unit;
+    return std::min(pixels,std::max(1.f,pixels*.75f));
+}
 '''+''.join(blocks)+'''struct FigmaPathCommand {char op;float x,y,x2,y2,x3,y3;};
 '''+''.join(vector_blocks)+'''
 static void drawFigmaSortIcon(ImDrawList* draw,int icon,ImVec2 at,float size,ImU32 ink) {
@@ -145,8 +150,8 @@ static void drawFigmaMenuIcon(ImDrawList* draw,int icon,ImVec2 at,float size,ImU
             draw->AddRectFilled({end,a.y},b,color(r.b));
         }
         if(r.stroke) {
-            const float inset=r.stroke*unit*.5f;
-            draw->AddRect({a.x+inset,a.y+inset},{b.x-inset,b.y-inset},color(r.strokeTone),0,0,r.stroke*unit);
+            const float stroke=menuIconStroke(r.stroke,unit),inset=stroke*.5f;
+            draw->AddRect({a.x+inset,a.y+inset},{b.x-inset,b.y-inset},color(r.strokeTone),0,0,stroke);
         }
     }
 }

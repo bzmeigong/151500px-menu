@@ -1,2 +1,4 @@
 # Keep upstream bytes stable for the pinned vendor SHA256 manifest.
 native/vendor/imgui/** -text
+tools/photoshop-filter-probe/bin/* -text
+tools/photoshop-filter-probe/uxp/* text eol=lf

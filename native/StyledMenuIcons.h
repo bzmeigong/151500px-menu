@@ -1225,9 +1225,6 @@ static constexpr FigmaPathCommand styledPath108_2[] = {
     {'C', 8.00000000f, 4.10000000f, 5.70000000f, 4.10000000f, 5.70000000f, 2.60000000f},
 };
 
-static float styledIconStroke(float width,float unit,bool fineLines) {
-    return fineLines && width>0?std::min(width*unit,std::max(1.f,width*unit*.8f)):width*unit;
-}
 static void styledPath(ImDrawList* draw,const FigmaPathCommand* path,int count,ImVec2 at,float unit,ImU32 ink,float stroke) {
     auto point=[&](float x,float y){return ImVec2{at.x+x*unit,at.y+y*unit};};
     draw->PathClear();
@@ -1245,18 +1242,16 @@ static void styledPath(ImDrawList* draw,const FigmaPathCommand* path,int count,I
     if(area<0)std::reverse(draw->_Path.begin(),draw->_Path.end());
     draw->PathFillConcave(ink);
 }
-static void drawStyledMenuIcon(ImDrawList* draw,int icon,ImVec2 at,float size,ImU32 ink,ImU32 surface,bool fineLines=true) {
+static void drawStyledMenuIcon(ImDrawList* draw,int icon,ImVec2 at,float size,ImU32 ink,ImU32 surface) {
     const float unit=size/9;
     const auto fg=ImGui::ColorConvertU32ToFloat4(ink),bg=ImGui::ColorConvertU32ToFloat4(surface);
     auto color=[&](float t){return ImGui::ColorConvertFloat4ToU32({fg.x+(bg.x-fg.x)*t,fg.y+(bg.y-fg.y)*t,fg.z+(bg.z-fg.z)*t,fg.w});};
     auto p=[&](float x,float y){return ImVec2{at.x+x*unit,at.y+y*unit};};
-    auto strokeWidth=[&](float width){return styledIconStroke(width,unit,fineLines);};
+    auto strokeWidth=[&](float width){return menuIconStroke(width,unit);};
     auto bar=[&](float x,float y,float w,float h,float radius){
         auto a=p(x,y),b=p(x+w,y+h);
-        if(fineLines){
-            if(w<h){const float inset=(w*unit-strokeWidth(w))*.5f;a.x+=inset;b.x-=inset;}
-            else{const float inset=(h*unit-strokeWidth(h))*.5f;a.y+=inset;b.y-=inset;}
-        }
+        if(w<h){const float inset=(w*unit-strokeWidth(w))*.5f;a.x+=inset;b.x-=inset;}
+        else{const float inset=(h*unit-strokeWidth(h))*.5f;a.y+=inset;b.y-=inset;}
         draw->AddRectFilled(a,b,ink,radius*unit);
     };
     switch(icon) {
@@ -1884,12 +1879,12 @@ static void drawStyledPresetIcon(ImDrawList* draw,ImVec2 at,float width,float he
     const float tone=.67431195f;
     const auto fill=ImGui::ColorConvertFloat4ToU32({fg.x+(bg.x-fg.x)*tone,fg.y+(bg.y-fg.y)*tone,fg.z+(bg.z-fg.z)*tone,fg.w});
     const float unit=std::max(width,height)/9;
-    const float stroke=std::min(unit,std::min(width,height)*.5f),inset=stroke*.5f;
+    const float stroke=std::min(menuIconStroke(1.f,unit),std::min(width,height)*.5f),inset=stroke*.5f;
     draw->AddRectFilled(at,{at.x+width,at.y+height},fill);
     draw->AddRect({at.x+inset,at.y+inset},{at.x+width-inset,at.y+height-inset},ink,0,0,stroke);
     if(clipboard) {
         const float clipWidth=std::min(width,4*unit),clipHeight=2*unit;
-        const float clipStroke=std::min(unit,clipWidth*.5f),clipInset=clipStroke*.5f;
+        const float clipStroke=std::min(stroke,clipWidth*.5f),clipInset=clipStroke*.5f;
         const ImVec2 a={at.x+(width-clipWidth)*.5f,at.y-unit},b={a.x+clipWidth,a.y+clipHeight};
         draw->AddRectFilled(a,b,fill,.5f*unit);
         draw->AddRect({a.x+clipInset,a.y+clipInset},{b.x-clipInset,b.y-clipInset},ink,.5f*unit,0,clipStroke);

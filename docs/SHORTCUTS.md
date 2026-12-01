@@ -4,7 +4,13 @@
 
 从 0.4.490 起，打开 Caps 菜单后可直接按 C／V 复制或粘贴、F 打开图层样式、W／S 选择相邻图层、Shift+W／S 扩展选层。菜单处于浏览状态时优先分发快捷键。正在搜索、输入颜色和蒙版数值，或编辑文字时，按键交给当前控件。原输入法和键盘布局由 Windows 保持。
 
+## Photoshop 原生精确光标
+
+在 Photoshop 工作区收起菜单，退出文字或数值输入后，按住 **Ctrl+左 Alt** 再按 **CapsLock**。这会使用 Windows 的原生 CapsLock 事件。以画笔为例，Photoshop 用这个状态在当前画笔光标和精确十字光标之间切换。已有同前缀的自定义组合键优先。[Adobe 光标说明](https://helpx.adobe.com/photoshop/desktop/apply-painting-techniques/brushes-presets/set-cursor-preferences-for-painting-tools.html)
+
 ## Caps 突然无法唤出
+
+「滤镜 → 151500px Diagnostics」来自独立安装的 C++ 实验滤镜。常规安装包的快捷键和 IME 保护由本机后台的原生组件提供。排查时在后台的诊断页检查 Photoshop 输入上下文与钩子状态。
 
 先确认PS主窗口已激活、没有处于输入或原生对话框，且功能已启用。284修正了Shift／Ctrl／Alt实际松开后，组件仍保留旧按下状态导致Caps无匹配动作的问题；主程序更新会同步更新热键组件，UXP沿用0.3.80，不需要重启PS。该修复不放开输入、焦点或忙碌限制；其他原因仍按[Wiki故障排查](https://github.com/mianxiu/151500px-menu/wiki/Troubleshooting)检查。
 

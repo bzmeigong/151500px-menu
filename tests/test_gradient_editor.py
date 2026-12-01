@@ -39,7 +39,7 @@ class GradientEditorTests(unittest.TestCase):
         from backend.settings import Settings
         old = {key:value for key,value in DEFAULTS.items() if key != 'gradient_direct_overlay'}
         self.assertTrue(validate(old)['gradient_direct_overlay'])
-        self.assertFalse(validate({**old, 'gradient_direct_overlay':False})['gradient_direct_overlay'])
+        self.assertTrue(validate({**old, 'gradient_direct_overlay':False})['gradient_direct_overlay'])
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'settings.json'
             settings = Settings(path)

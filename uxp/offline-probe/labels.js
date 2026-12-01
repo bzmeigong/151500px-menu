@@ -14,24 +14,33 @@ module.exports = function createLabels(ps, session, options={}) {
   const paintClipboard=createPaintClipboard(ps,session,captureSelection,selectionContext,creationTree,shapePaint);
   async function clipboardOptions(mode) {
     if(!['copy','paste'].includes(mode))throw Error('无效的剪贴板操作');
-    const target=await captureSelection(),doc=ps.app.activeDocument;
-    const layers=Array.from(doc.activeLayers);
+    const doc=ps.app.activeDocument,document_id=doc.id,layers=Array.from(doc.activeLayers);
+    // A sole selected layer is also the active layer. Reuse the same fresh
+    // DOM read for eligibility and binding, then revalidate after the reads.
+    const single=layers.length===1, id=single?layers[0].id:null;
+    const target=single?{session,document_id,active_layer_id:id,layer_ids:[id]}:await captureSelection();
+    if(target.document_id!==document_id)throw Error('剪贴板目标已改变');
     const copying=mode==='copy';
     if(!layers.length || copying && layers.length!==1)return {target,commands:[]};
-    const writable=layers.every(layer=>{
+    const k=ps.constants.LayerKind;
+    const shapeCandidates=layers.length<=128 && doc.mode===ps.constants.DocumentMode.RGB &&
+      [ps.constants.BitsPerChannelType.EIGHT,ps.constants.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel) &&
+      (copying || paintClipboard.available()) &&
+      layers.every(layer=>[k.SOLIDFILL,k.GRADIENTFILL,k.PATTERNFILL].includes(layer.kind));
+    const writable=(!copying || shapeCandidates) && layers.every(layer=>{
       for(let current=layer;current;current=current.parent){
         if(current.isBackgroundLayer || current.allLocked || current===layer && (current.locked || current.pixelsLocked ||
            current.positionLocked || current.transparentPixelsLocked))return false;
       }
       return true;
     });
-    const k=ps.constants.LayerKind;
-    const possibleShape=writable && layers.length<=128 && doc.mode===ps.constants.DocumentMode.RGB &&
-      [ps.constants.BitsPerChannelType.EIGHT,ps.constants.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel) &&
-      (copying || paintClipboard.available()) &&
-      layers.every(layer=>[k.SOLIDFILL,k.GRADIENTFILL,k.PATTERNFILL].includes(layer.kind));
+    const possibleShape=writable && shapeCandidates;
+    // A copy is single-layer. Ask for effects and vector-mask eligibility in
+    // one host call, with a property read fallback on older descriptors.
+    const effects=copying?(await readLayerEffects(ps,doc,target.layer_ids,possibleShape))[0]:null;
     let shape=false;
-    if(possibleShape){
+    if(possibleShape && typeof effects?.hasVectorMask==='boolean')shape=effects.hasVectorMask;
+    else if(possibleShape){
       shape=true;
       for(let start=0;start<target.layer_ids.length;start+=8){
         const ids=target.layer_ids.slice(start,start+8);
@@ -40,12 +49,17 @@ module.exports = function createLabels(ps, session, options={}) {
         if(results.length!==ids.length || !results.every(item=>item?.hasVectorMask===true)){shape=false;break;}
       }
     }
-    const style=copying?(await readLayerEffects(ps,doc,target.layer_ids)).some(row=>
-      Object.keys(row.layerEffects??{}).some(key=>!['_obj','scale'].includes(key))):
+    const style=copying?Object.keys(effects.layerEffects??{}).some(key=>!['_obj','scale'].includes(key)):
       writable && (caps.styleClipboard() || !shape);
-    const latest=await captureSelection();
-    if(latest.document_id!==target.document_id || latest.active_layer_id!==target.active_layer_id ||
-       latest.layer_ids.join(',')!==target.layer_ids.join(','))throw Error('剪贴板目标已改变');
+    if(single){
+      const current=ps.app.activeDocument,selected=current.activeLayers;
+      if(current.id!==document_id || selected.length!==1 || selected[0].id!==id ||
+         ps.app.activeDocument.id!==document_id)throw Error('剪贴板目标已改变');
+    } else {
+      const latest=await captureSelection();
+      if(latest.document_id!==document_id || latest.active_layer_id!==target.active_layer_id ||
+         latest.layer_ids.join(',')!==target.layer_ids.join(','))throw Error('剪贴板目标已改变');
+    }
     return {target,commands:[...(shape?[copying?'shape.copyPaint':'shape.pastePaint']:[]),
       ...(style?[copying?'copyStyle':'pasteStyle']:[])]};
   }
@@ -1021,7 +1035,9 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
       if(!same(shapePaint.documentColor(doc),gradient.color))throw Error('粘贴渐变需要相同的颜色模式、位深和配置文件');
     }else if(doc.mode!==ps.constants.DocumentMode.RGB || ![ps.constants.BitsPerChannelType.EIGHT,ps.constants.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel))
       throw Error('形状外观仅支持RGB8／16位文档');
-    const ids=expected.layer_ids;if(!ids.length || ids.length>128)throw Error('请选择1至128个未锁定形状图层');
+    const ids=expected.layer_ids,copying=request.command==='shape.copyPaint';
+    if(copying && ids.length!==1)throw Error('复制形状外观需要单选');
+    if(!ids.length || ids.length>128)throw Error('请选择1至128个未锁定形状图层');
     const rows=[];
     for(let start=0;start<ids.length;start+=8){guard(context,request,accepted);
       rows.push(...await batch(ids.slice(start,start+8).map(id=>({_obj:'get',_target:target(id,doc.id),_options:{dialogOptions:'dontDisplay'}}))));}
@@ -1034,6 +1050,11 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
       const locks=row.layerLocking;if(!locks || row.layerID!==id || locks.protectAll || !tree.groups.get(id) && (row.background || locks.protectComposite || locks.protectPosition || locks.protectTransparency))throw Error('形状或祖先已锁定');
       if(!parents.has(id))throw Error('形状成员已改变');checked.add(id);const parent=parents.get(id);if(parent!==null)await check(parent);}
     for(const id of ids)await check(id);
+    if(copying){
+      guard(context,request);await identity(expected);
+      const layer=rows[0];
+      return {members:[{fill:layer.adjustment[0],stroke:layer.AGMStrokeStyleInfo??null}]};
+    }
     const paths=[],vectorIDs=rows.filter(row=>row.hasVectorMask).map(row=>row.layerID);
     for(let start=0;start<vectorIDs.length;start+=8){guard(context,request,accepted);
       paths.push(...await batch(vectorIDs.slice(start,start+8).map(id=>({_obj:'get',_target:[{_ref:'property',_property:'pathContents'},
@@ -1069,7 +1090,6 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
       if(expected?.session!==session)throw Error('形状剪贴板会话已改变');
       const before=await snapshot(expected,context,request),doc=expected.document_id;
       if(copying){
-        if(before.members.length!==1)throw Error('复制形状外观需要单选');
         const {fill,stroke}=before.members[0];
         // Missing native stroke is the standard disabled stroke. A concrete
         // descriptor is needed when replacing a target's existing stroke.
@@ -1675,11 +1695,12 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
   return {observe,apply,prepareLegacy,finishLegacy,documentColor,gradientPaste,gradientPasted};
 }
 
-async function readLayerEffects(ps,doc,ids) {
+async function readLayerEffects(ps,doc,ids,includeVectorMask=false) {
+  const fields=includeVectorMask?['layerID','layerEffects','hasVectorMask']:['layerID','layerEffects'];
   let values;
   try {values=await ps.action.batchPlay(ids.map(id=>({_obj:'multiGet',
     _target:{_ref:[{_ref:'layer',_id:id},{_ref:'document',_id:doc.id}]},
-    extendedReference:[['layerID','layerEffects']],
+    extendedReference:[fields],
     options:{failOnMissingProperty:false,failOnMissingElement:true},_options:{dialogOptions:'dontDisplay'}})),{});}
   catch(_) {} // Read-only compatibility fallback; no modifying command is retried.
   if(!values || Array.isArray(values) && values.some(v=>v?._obj==='error'))values=await ps.action.batchPlay(ids.map(id=>({_obj:'get',
@@ -2488,8 +2509,11 @@ function createTextTools(ps,session,capture,readTree,options={}) {
   async function batch(commands) {
     const rows=await ps.action.batchPlay(commands,{});
     if(!Array.isArray(rows)||rows.length!==commands.length)throw Error('文本读取或写入结果不完整');
-    const failure=rows.find(row=>!row||row._obj==='error');
-    if(rows.some(row=>!row||row._obj==='error'))throw Error((commands[0]._obj==='set'?'文本写入失败：':'文本读取失败：')+(failure?.message||'Photoshop rejected command')+' ('+failure?.result+')');
+    const failed=rows.findIndex(row=>!row||row._obj==='error');
+    if(failed>=0){
+      const failure=rows[failed];
+      throw Error((commands[failed]._obj==='set'?'文本写入失败：':'文本读取失败：')+(failure?.message||'Photoshop rejected command')+' ('+failure?.result+')');
+    }
     return rows;
   }
   const ref=target=>[{_ref:'layer',_id:target.active_layer_id},{_ref:'document',_id:target.document_id}];
@@ -2507,16 +2531,22 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     const [current]=await batch([historyRequest()]);
     return current.ID===before.ID?xmp:null;
   }
-  async function descriptor(target,objects=false,stamp=null) {
+  function descriptorCommands(target) {
     if(target?.session!==session||target.layer_ids.length!==1)throw Error('请单选一个文字图层');
-    const read=[{_obj:'multiGet',_target:{_ref:ref(target)},extendedReference:[['layerID','name','layerKind','layerLocking','textKey']],options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'silent'}},
+    return [{_obj:'multiGet',_target:{_ref:ref(target)},extendedReference:[['layerID','name','layerKind','layerLocking','textKey']],options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'silent'}},
       {_obj:'get',_target:[{_ref:'property',_property:'XMPMetadataAsUTF8'},...ref(target)],_options:{dialogOptions:'silent'}}];
+  }
+  async function descriptor(target,objects=false,stamp=null) {
+    const read=descriptorCommands(target);
     const rows=await batch(stamp?[historyRequest(),...read,historyRequest()]:read);
     const [row,metadata]=stamp?rows.slice(1,3):rows;
     if(stamp){
       if(!Number.isSafeInteger(rows[0].ID)||rows[0].ID!==rows[3].ID)throw Error('读取期间画布已改变，请重新读取');
       stamp.history=rows[0].ID;
     }
+    return checkedDescriptor(target,row,metadata,objects,stamp);
+  }
+  async function checkedDescriptor(target,row,metadata,objects=false,stamp=null) {
     if(metadata.XMPMetadataAsUTF8!==undefined&&typeof metadata.XMPMetadataAsUTF8!=='string')throw Error('图层元数据读取结果无效');
     row.XMPMetadataAsUTF8=metadata.XMPMetadataAsUTF8||'';
     if(row.layerID!==target.active_layer_id||![3,...(objects?[5]:[])].includes(row.layerKind))throw Error('请单选一个文字图层或本工具的文字对象');
@@ -2863,16 +2893,17 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     }
     return true;
   }
-  function textWriter(raw) {
+  function textWriteCommand(raw) {
     const ranges=styleRuns(raw,'paragraphStyleRange');
     const uniform=ranges.every(range=>same(range.paragraphStyle,ranges[0].paragraphStyle));
+    const base=uniform?styleSignature(ranges[0].paragraphStyle):null;
     return value=>{
       const to={...value};
       // The host applies adjacent pair ranges from right to left.
       if(to.kerningRange)to.kerningRange=[...to.kerningRange].reverse();
-      // Rewriting identical inherited paragraphs materializes PS defaults and changes their representation.
-      if(uniform&&value.paragraphStyleRange?.every(range=>same(styleSignature(range.paragraphStyle),styleSignature(ranges[0].paragraphStyle))))delete to.paragraphStyleRange;
-      return batch([{_obj:'set',_target:[{_ref:'textLayer',_enum:'ordinal',_value:'targetEnum'}],to,_options:{dialogOptions:'silent'}}]);
+      // Rewriting identical inherited paragraphs materializes PS defaults.
+      if(uniform&&value.paragraphStyleRange?.every(range=>same(styleSignature(range.paragraphStyle),base)))delete to.paragraphStyleRange;
+      return {_obj:'set',_target:[{_ref:'textLayer',_enum:'ordinal',_value:'targetEnum'}],to,_options:{dialogOptions:'silent'}};
     };
   }
   function layout(raw) {
@@ -3160,7 +3191,10 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     if(!Number.isInteger(scale)||scale<1||scale>8||scale!==1&&(!proof||!Number.isSafeInteger(request.proof_history)))
       throw Error('高清草稿预览缺少有效原尺寸草稿');
     const styles=plannedStyles(params);
-    if(!proof && request.proof_history===undefined && wanted.value.textKey===saved.row.textKey.textKey&&!styles.length&&!params.kerning&&!params.box_size&&!params.list_layout&&(!tagging||params.list_xmp===(saved.row.XMPMetadataAsUTF8||'')))return {verified:true,count:0};
+    if(!proof && request.proof_history===undefined && wanted.value.textKey===saved.row.textKey.textKey&&!styles.length&&!params.kerning&&!params.box_size&&!params.list_layout&&(!tagging||params.list_xmp===(saved.row.XMPMetadataAsUTF8||''))){
+      if(!same(await descriptor(request.target),saved.row))throw Error('文字内容或样式已改变，请重新读取');
+      return {verified:true,count:0};
+    }
     if(proof || request.proof_history!==undefined){
       if((await ps.core.getActiveTool())?.isModal!==false)throw Error('请先完成当前 Photoshop 工具编辑');
     }else await finishEditing(request,saved);
@@ -3179,9 +3213,11 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         // PS24.0 rejects a document-qualified textLayer identifier. The modal
         // fresh capture above binds the active text reference to this exact ID.
         if(params.list_layout){if(!tagging)throw Error('列表排版缺少持久标记');await formatList(before.textKey,wanted.value,params.list_layout,request.target,context);}
-        await textWriter(before.textKey)(wanted.value);
-        if(tagging&&params.list_xmp!==(before.XMPMetadataAsUTF8||''))await batch([{_obj:'set',_target:[{_ref:'property',_property:'XMPMetadataAsUTF8'},...ref(request.target)],to:{_obj:'layer',XMPMetadataAsUTF8:params.list_xmp},_options:{dialogOptions:'silent'}}]);
-        const after=await descriptor(request.target);
+        if(context.isCancelled||Date.now()>request.expires_at_ms||params.list_layout&&!sameTarget(await capture(),request.target))throw Error('文本操作已取消或目标已改变');
+        const writes=[textWriteCommand(before.textKey)(wanted.value)];
+        if(tagging&&params.list_xmp!==(before.XMPMetadataAsUTF8||''))writes.push({_obj:'set',_target:[{_ref:'property',_property:'XMPMetadataAsUTF8'},...ref(request.target)],to:{_obj:'layer',XMPMetadataAsUTF8:params.list_xmp},_options:{dialogOptions:'silent'}});
+        const rows=await batch([...writes,...descriptorCommands(request.target)]);
+        const after=await checkedDescriptor(request.target,rows[writes.length],rows[writes.length+1]);
         if(after.textKey.textKey!==wanted.value.textKey||!stylesMatch(after.textKey,wanted.value,undefined,styles.some(style=>style.fontPostScriptName)?undefined:before.textKey,wanted.origins,params.list_layout)||!same(layout(after.textKey),layout({...before.textKey,...wanted.value})))throw Error('文本或样式读回不一致');
         if((after.XMPMetadataAsUTF8||'')!==(tagging?params.list_xmp:(before.XMPMetadataAsUTF8||'')))throw Error('列表标记读回不一致');
         if(proof){
@@ -3223,6 +3259,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           return {verified:true,restored:true,frame_id:request.id,document_id:doc.id,layer_id:request.target.active_layer_id,
             history:stamp.history,width:width*scale,height:height*scale,scale,...(isolated?{isolated:true}:{})};
         }
+        if(context.isCancelled)throw Error('文本操作已取消');
+        ending=true;
         await context.hostControl.resumeHistory(history,true);snapshot=null;
         return {verified:true,count:wanted.count};
       } catch(error) {
@@ -3283,13 +3321,15 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         if(values.some(value=>!Number.isFinite(value))||values[2]<=values[0]||values[3]<=values[1])throw Error('无法读取独立文字字形（'+phase+'；单位='+keys.map(key=>box?.[key]?._unit||'缺失').join('/')+'；DPI='+doc.resolution+'）');
         return values;
       }
-      let write=textWriter(raw),preparedOriginal=before;
+      let prepareWrite=textWriteCommand(raw);
+      const write=value=>batch([prepareWrite(value)]);
+      let preparedOriginal=before;
       try {
         if(prepared&&prepared.textKey!==before.textKey.textKey) {
-          await textWriter(before.textKey)(prepared);
+          await write(prepared);
           preparedOriginal=await descriptor(request.target);
           if(preparedOriginal.textKey.textKey!==prepared.textKey||!stylesMatch(preparedOriginal.textKey,prepared,resolution)||!same(layout(preparedOriginal.textKey),layout(before.textKey)))throw Error('拆分前的文字或样式读回不一致');
-          raw=preparedOriginal.textKey;write=textWriter(raw);
+          raw=preparedOriginal.textKey;prepareWrite=textWriteCommand(raw);
         }
         for(const group of groups) {
           if(context.isCancelled)throw Error('文本操作已取消');

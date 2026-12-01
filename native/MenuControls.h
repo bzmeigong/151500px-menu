@@ -1,19 +1,16 @@
 // Shared Caps/tool surfaces and widgets; inherit the current PS palette.
 namespace MenuControls {
 enum class Emphasis {Accent,Neutral};
-inline bool fineIconLines=true;
-struct IconStyle {
-    bool previous;
-    explicit IconStyle(bool fine):previous(fineIconLines){fineIconLines=fine;}
-    ~IconStyle(){fineIconLines=previous;}
-};
 inline void drawControlIcon(ImDrawList* draw,int icon,ImVec2 position,float size,ImU32 ink,ImU32 surface){
-    drawStyledMenuIcon(draw,icon,position,size,ink,surface,fineIconLines);
+    drawStyledMenuIcon(draw,icon,position,size,ink,surface);
+}
+inline float controlIconSize(float width,float height,float scale){
+    return std::max(scale,std::min(menuIconContent*scale,std::min(width,height)-2*menuCompactGap*scale));
 }
 inline void iconText(ImDrawList* draw,ImVec2 at,float height,int icon,const char* label,ImFont* font,
                      float scale,ImU32 ink,ImU32 surface){
     const float size=figmaBasicIconSize*scale;
-    drawStyledMenuIcon(draw,icon,{at.x+figmaBasicLeftPadding*scale,std::round(at.y+(height-size)*.5f)},size,ink,surface,true);
+    drawControlIcon(draw,icon,{at.x+figmaBasicLeftPadding*scale,std::round(at.y+(height-size)*.5f)},size,ink,surface);
     draw->AddText(font,font->LegacySize,{at.x+(figmaBasicLeftPadding+figmaBasicIconSize+figmaBasicIconGap)*scale,
         std::round(at.y+(height-font->LegacySize)*.5f)},ink,label);
 }
@@ -31,40 +28,60 @@ inline void panelFrame(ImDrawList* draw,ImVec2 a,ImVec2 b,float scale) {
     outline(draw,{a.x+inset,a.y+inset},{b.x-inset,b.y-inset},scale);
 }
 inline bool labeledSliderRail(const char* label,const char* id,float& value,float maximum,const char* format,
-                              ImGuiSliderFlags flags,float railHeight,float labelSpace) {
+                              ImGuiSliderFlags flags,float railHeight,float labelSpace,float numberSpace,
+                              bool mixed,ImRect& rail,ImRect& number) {
     const ImGuiID field=ImGui::GetID(id);
     const auto origin=ImGui::GetCursorScreenPos();
-    const float width=ImGui::CalcItemWidth()-labelSpace;
+    const auto& style=ImGui::GetStyle();
+    const float gap=style.ItemInnerSpacing.x;
+    const float width=ImGui::CalcItemWidth();
     const float height=ImGui::GetFrameHeight();
-    const ImVec2 railOrigin={origin.x+labelSpace,origin.y};
-    const bool ctrlClick=ImGui::GetIO().KeyCtrl && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-        ImGui::IsMouseHoveringRect(railOrigin,{railOrigin.x+width,origin.y+height});
+    const ImVec2 numberAt={origin.x+width-numberSpace,origin.y};
+    const ImVec2 end={origin.x+width,origin.y+height};
+    const bool inputClick=ImGui::IsMouseHoveringRect(numberAt,end) &&
+        (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) ||
+         ImGui::GetIO().KeyCtrl && ImGui::IsMouseClicked(ImGuiMouseButton_Left));
     const bool editing=ImGui::TempInputIsActive(field) ||
-        (GImGui->NavActivateId==field && (GImGui->NavActivateFlags&ImGuiActivateFlags_PreferInput)) || ctrlClick;
+        (GImGui->NavActivateId==field && (GImGui->NavActivateFlags&ImGuiActivateFlags_PreferInput)) || inputClick;
     auto* draw=ImGui::GetWindowDrawList();
     const int first=draw->VtxBuffer.Size;
-    ImGui::SetCursorScreenPos(railOrigin);
-    ImGui::SetNextItemWidth(width);
-    if(!editing)ImGui::PushStyleColor(ImGuiCol_Text,ImU32(0));
-    const bool changed=ImGui::SliderFloat(id,&value,0.f,maximum,format,flags);
-    if(!editing)ImGui::PopStyleColor();
-    const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();
-    const ImU32 ink=ImGui::GetColorU32(ImGuiCol_Text);
-    if(editing || ImGui::TempInputIsActive(field)){
-        draw->AddText({origin.x,(a.y+b.y-ImGui::GetFontSize())*.5f},ink,label);
-        return changed;
-    }
-    const float factor=railHeight/std::max(1.f,b.y-a.y);
-    // Only reshape the native rail and grab. Drag mapping, navigation and
-    // the numeric editor continue to use the full native item rectangle.
+    ImGui::BeginGroup();
+    ImGui::SetCursorScreenPos({origin.x+labelSpace,origin.y});
+    ImGui::SetNextItemWidth(width-labelSpace-gap-numberSpace);
+    ImGui::PushID(id);
+    if(editing)ImGui::BeginDisabled();
+    ImGui::PushStyleColor(ImGuiCol_Text,ImU32(0));
+    bool changed=ImGui::SliderFloat("##rail",&value,0.f,maximum,format,flags|ImGuiSliderFlags_NoInput);
+    ImGui::PopStyleColor();
+    if(editing)ImGui::EndDisabled();
+    ImGui::PopID();
+    rail={ImGui::GetItemRectMin(),ImGui::GetItemRectMax()};
+    const float centre=origin.y+height*.5f;
+    const float factor=railHeight/std::max(1.f,height);
     for(int i=first;i<draw->VtxBuffer.Size;++i)
-        draw->VtxBuffer[i].pos.y=b.y+(draw->VtxBuffer[i].pos.y-b.y)*factor;
+        draw->VtxBuffer[i].pos.y=centre+(draw->VtxBuffer[i].pos.y-centre)*factor;
 
-    char number[48];
-    std::snprintf(number,sizeof(number),format,value);
-    const float textWidth=ImGui::CalcTextSize(number).x;
-    draw->AddText({origin.x,b.y-(railHeight+ImGui::GetFontSize())*.5f},ink,label);
-    draw->AddText({b.x-textWidth,a.y},ink,number);
+    ImGui::SetCursorScreenPos(numberAt);
+    ImGui::SetNextItemWidth(numberSpace);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{gap*.5f,style.FramePadding.y});
+    if(!editing){
+        for(const auto color:{ImGuiCol_Text,ImGuiCol_FrameBg,ImGuiCol_FrameBgHovered,ImGuiCol_FrameBgActive})
+            ImGui::PushStyleColor(color,ImU32(0));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,0.f);
+    }
+    changed|=ImGui::DragFloat(id,&value,.5f,0.f,maximum,format,flags);
+    number={ImGui::GetItemRectMin(),ImGui::GetItemRectMax()};
+    if(!editing){ImGui::PopStyleVar();ImGui::PopStyleColor(4);}
+    ImGui::PopStyleVar();
+    ImGui::EndGroup();
+    const ImU32 ink=ImGui::GetColorU32(ImGuiCol_Text);
+    const float textY=std::round(origin.y+(height-ImGui::GetFontSize())*.5f);
+    draw->AddText({origin.x,textY},ink,label);
+    if(!editing && !ImGui::TempInputIsActive(field)){
+        char text[48];
+        std::snprintf(text,sizeof(text),mixed && !changed?"混合":format,value);
+        draw->AddText({end.x-gap*.5f-ImGui::CalcTextSize(text).x,textY},ink,text);
+    }
     return changed;
 }
 inline void segment(ImDrawList* draw,ImVec2 a,ImVec2 b,bool first,bool last,bool highlighted,float scale,bool vertical=false,ImGuiCol fill=ImGuiCol_ButtonHovered) {
@@ -302,20 +319,18 @@ inline void textPreview(const char* id,const char* value,float height,const std:
 struct TipStyle {
     explicit TipStyle(float scale) {
         ImGui::PushFont(menuFont(MenuTextRole::Secondary));
-        ImGui::PushStyleColor(ImGuiCol_PopupBg,ImGui::ColorConvertU32ToFloat4(menuTipBackground));
-        ImGui::PushStyleColor(ImGuiCol_Border,ImGui::ColorConvertU32ToFloat4(menuTipBorder));
-        ImGui::PushStyleColor(ImGuiCol_Text,ImGui::ColorConvertU32ToFloat4(menuTipText));
+        ImGui::PushStyleColor(ImGuiCol_PopupBg,ImGui::GetStyleColorVec4(ImGuiCol_WindowBg));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{menuControlPadding*scale,menuControlPadding*scale});
         ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding,ImGui::GetStyle().FrameRounding);
     }
-    ~TipStyle(){ImGui::PopStyleVar(2);ImGui::PopStyleColor(3);ImGui::PopFont();}
+    ~TipStyle(){ImGui::PopStyleVar(2);ImGui::PopStyleColor();ImGui::PopFont();}
 };
 inline void tip(const char* text,float scale) {
     TipStyle style(scale);ImGui::BeginTooltip();ImGui::TextUnformatted(text);ImGui::EndTooltip();
 }
 inline void fieldIcon(const char* label,int icon,float scale,float gap=-1) {
     const auto a=ImGui::GetCursorScreenPos();
-    const float h=ImGui::GetFrameHeight(),glyph=menuIconContent*scale;
+    const float h=ImGui::GetFrameHeight(),glyph=controlIconSize(h,h,scale);
     ImGui::Dummy({glyph,h});
     const bool disabled=(ImGui::GetItemFlags()&ImGuiItemFlags_Disabled)!=0;
     drawControlIcon(ImGui::GetWindowDrawList(),icon,{a.x,a.y+(h-glyph)*.5f},glyph,
@@ -341,8 +356,9 @@ inline bool check(const char* label,bool& value) {
 }
 inline bool iconButton(const char* label,int icon,float scale,bool compact=false,float height=0) {
     const auto a=ImGui::GetCursorScreenPos();
-    const float side=(compact?menuShortcutHeight:menuControlHeight)*scale,glyph=menuIconContent*scale,inset=(side-glyph)*.5f;
+    const float side=(compact?menuShortcutHeight:menuControlHeight)*scale;
     const float h=height>0?height:side;
+    const float glyph=controlIconSize(side,h,scale),inset=(side-glyph)*.5f;
     const ImVec2 b={a.x+side,a.y+h};
     const bool clicked=ImGui::InvisibleButton(label,{side,h},ImGuiButtonFlags_EnableNav);
     buttonCursor();
@@ -398,7 +414,7 @@ bool iconGroup(const char* id,float scale,bool fitContent,const ItemAt& itemAt,c
             const bool seam=(!left && mouse<at.x+scale) || (!right && mouse>=itemEnd.x-scale);
             const auto fill=item.selected && !item.detail.empty()?ImGuiCol_ButtonActive:ImGuiCol_ButtonHovered;
             segment(draw,at,itemEnd,left,right,!disabled && ((!seam && ImGui::IsItemHovered()) || item.selected),scale,false,fill);
-            const float icon=menuIconContent*scale;
+            const float icon=controlIconSize(w,h,scale);
             const auto ink=ImGui::GetColorU32(disabled?ImGuiCol_TextDisabled:ImGuiCol_Text);
             drawControlIcon(draw,item.glyph,{at.x+(w-icon)*.5f,at.y+(h-icon)*.5f},icon,ink,ImGui::GetColorU32(ImGuiCol_Button));
             if(item.showLabel)draw->AddText({at.x+w,at.y+(h-ImGui::GetTextLineHeight())*.5f},ink,item.title);

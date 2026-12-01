@@ -491,7 +491,8 @@ struct GradientPanel {
     }
     void optionValue(const char* label,const char* key,double low,double high,float step,const char* format){
         auto& option=paint()["options"][key];double value=option;
-        ImGui::PushID(label);MenuControls::fieldLabel(label,ImGui::CalcTextSize("起始角度").x+menuDenseGap*scale);
+        ImGui::PushID(label);
+        if(label[0]!='#')MenuControls::fieldLabel(label,ImGui::CalcTextSize("起始角度").x+menuDenseGap*scale);
         if(MenuControls::number("##value",value,fieldWidth*scale,step,low,high,format)){
             option=value;dirty=refreshBar=true;
         }
@@ -639,7 +640,11 @@ struct GradientPanel {
         if(loading || (ready() && !overlay)){
             MenuControls::panelFrame(ImGui::GetBackgroundDrawList(viewport),at,{at.x+size.x,at.y+size.y},scale);
             MenuControls::detailLine(awaitingPointer?"移入此面板编辑渐变":"正在核对 Photoshop 画布…",scale);
-            if(loading && !ready() && offeredPaint.is_object()){
+            if(ready()){
+                // The validated draft can arrive one or more frames before the
+                // canvas view. Keep the rail painted and read-only across that gap.
+                timeline(scale,false);
+            }else if(loading && offeredPaint.is_object()){
                 embeddedPaint=&offeredPaint;
                 timeline(scale,false);
                 embeddedPaint=nullptr;
@@ -692,6 +697,12 @@ struct GradientPanel {
                 LONG(copyLeft-origin.x-menuPanelGap*scale),LONG(ImGui::GetItemRectMax().y-origin.y)};
             if(!showParameters){
                 timelineZoom();ImGui::SameLine();nodeButtons();
+                if(paint().at("options").at("style")!="radial"){
+                    ImGui::SameLine();direction();ImGui::SameLine();
+                    optionValue("##timeline-angle","angle",-360,360,.25f,"%.1f°");
+                    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+                        MenuControls::tip("双击输入角度，按 Enter 确认",scale);
+                }
                 if(checkLayout && ImGui::GetItemRectMax().x+menuCompactGap*scale>closeX)
                     throw std::runtime_error("Gradient dock toolbar overlaps its close button");
                 timeline(scale);

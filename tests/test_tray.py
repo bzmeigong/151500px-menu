@@ -8,11 +8,14 @@ import win32con as c
 import win32gui as g
 
 from backend.desktop import Tray
+from backend.version import APP_VERSION
+from backend.window_icons import TRAY_ICON_PATH, TRAY_UPDATE_ICON_PATH
 
 
 class TrayTests(unittest.TestCase):
-    def run_tray(self, failures, messages):
+    def run_tray(self, failures, messages, cached_version=''):
         tray = Tray(Mock())
+        tray.set_update_version(cached_version)
         icons = Mock()
         icons.u.GetDpiForWindow.return_value = 96
         icons.u.SetTimer.return_value = 1
@@ -22,12 +25,16 @@ class TrayTests(unittest.TestCase):
             state['procedure'] = wc.lpfnWndProc
         def pump():
             for message, wparam in messages:
+                if message == 'update':
+                    tray.set_update_version(wparam)
+                    continue
                 state['procedure'](42, message, wparam, 0)
         with patch('backend.desktop.WindowIcons', return_value=icons), \
              patch.object(g, 'RegisterWindowMessage', return_value=0xc123), \
              patch.object(g, 'RegisterClass', side_effect=register), \
              patch.object(g, 'CreateWindow', return_value=42), \
              patch.object(g, 'FindWindow', return_value=43), \
+             patch.object(g, 'PostMessage', side_effect=lambda *args: state['procedure'](*args)), \
              patch.object(g, 'PumpMessages', side_effect=pump), \
              patch.object(g, 'UnregisterClass'), \
              patch.object(g, 'Shell_NotifyIcon') as notify, \
@@ -40,6 +47,17 @@ class TrayTests(unittest.TestCase):
             notify.side_effect = registration
             tray._run()
         return tray, icons, notify
+
+    def test_cached_update_live_changes_and_explorer_recovery_keep_version_in_hover(self):
+        messages = [('update', '9.0.1'), (0xc123, 0), ('update', '9.0.1'), ('update', '')]
+        tray, icons, notify = self.run_tray([], messages, cached_version='9.0.0')
+        label = f'151500px-menu v{APP_VERSION}'
+        tips = [call.args[1][-1] for call in notify.call_args_list[:-1]]
+        self.assertEqual(tips, [label+'\n可更新至 v9.0.0', label+'\n可更新至 v9.0.1',
+                                label+'\n可更新至 v9.0.1', label])
+        self.assertEqual([call.args for call in icons.load.call_args_list[1:]],
+                         [(16, TRAY_UPDATE_ICON_PATH)] * 3 + [(16, TRAY_ICON_PATH)])
+        self.assertFalse(tray.error)
 
     def test_explorer_restart_readds_icon_without_reopening_control(self):
         tray, icons, notify = self.run_tray([], [(0xc123, 0), (0xc123, 0)])

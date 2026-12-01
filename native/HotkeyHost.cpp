@@ -44,7 +44,7 @@ static int alias(int key) {
 }
 struct KeyMachine {
     std::array<bool,256> physical{}, held{}, consumed{};
-    int pending=-1; bool used=false,searchConsumed=false,frameNative=false,frameSolo=false;
+    int pending=-1; bool used=false,searchConsumed=false,frameNative=false,frameSolo=false,nativeCaps=false;
     ULONGLONG pressTime=0,frameId=0,frameStart=0; int framePhase=2;
     void cancelGesture() { pending=-1; used=true; }
     void seed(int raw) { physical[raw]=held[alias(raw)]=true; }
@@ -60,6 +60,16 @@ struct KeyMachine {
     bool modified() const { return held[16] || held[17] || held[18] || held[91] || held[92]; }
     bool screenChord() const {return held[VK_CONTROL] && held[VK_SHIFT] && !held[VK_MENU] && !held[VK_LWIN] && !held[VK_RWIN] && !held[VK_CAPITAL];}
     bool frameChord() const {return !held[VK_CONTROL] && !held[VK_MENU] && !held[VK_LWIN] && !held[VK_RWIN] && !held[VK_CAPITAL];}
+    bool nativeCapsRequested(const Config& cfg) const {
+        if(!held[VK_CONTROL] || !held[VK_MENU] || physical[VK_RMENU] || held[VK_SHIFT] || held[VK_LWIN] || held[VK_RWIN])return false;
+        for(const auto& binding:cfg.bindings){
+            const auto end=binding.keys.begin()+binding.count;
+            if(std::find(binding.keys.begin(),end,VK_CAPITAL)!=end &&
+               std::find(binding.keys.begin(),end,VK_CONTROL)!=end && std::find(binding.keys.begin(),end,VK_MENU)!=end &&
+               std::find(binding.keys.begin(),end,VK_SHIFT)==end)return false;
+        }
+        return true;
+    }
     bool event(int raw,bool down,bool scope,const Config& cfg,bool visible,Action& action,ULONGLONG now=0,bool reserveOnly=false) {
         action=None; if (raw<0 || raw>=256) return false;
         int key=alias(raw); bool repeated=physical[raw]; physical[raw]=down;
@@ -69,6 +79,17 @@ struct KeyMachine {
             int left=160+(key==17?2:key==18?4:0);
             held[key]=physical[key] || physical[left] || physical[left+1];
         } else held[key]=physical[raw];
+        if(key==VK_CAPITAL && nativeCaps){
+            if(!down)nativeCaps=false;
+            return false;
+        }
+        // Deliberate native Caps toggle. The original down, repeats and up
+        // retain the same owner even if a modifier, focus or settings change.
+        if(key==VK_CAPITAL && down && !repeated && scope && !reserveOnly && cfg.enabled &&
+           !cfg.textInput && !visible && nativeCapsRequested(cfg)){
+            nativeCaps=true;
+            return false;
+        }
         if (!down && consumed[key]) {
             consumed[key]=false;
             if(key=='F'){
@@ -340,7 +361,14 @@ struct InvocationGate {
         if(e.action==HoldCancel){bool close=active && shown;active=false;return close?std::vector<HookEvent>{e}:std::vector<HookEvent>{};}
         if(directCommand(e.action)){
             bool close=active && shown;active=false;
-            if(close){HookEvent hide{};hide.action=HoldCancel;return {hide,e};}
+            if(close){
+                // Clipboard options can take over the existing popup. Closing
+                // it while activation is pending can leave its hidden HWND in
+                // the foreground and invalidate the Photoshop handoff.
+                HookEvent transition{};
+                transition.action=e.action==CopyStyle || e.action==PasteStyle?HoldPin:HoldCancel;
+                return {transition,e};
+            }
         }
         if(e.action==Hide || e.action==Dismiss)active=false;
         return {e};
@@ -1382,6 +1410,28 @@ static int selfTest() {
         check(real.held[VK_MENU]==bool(sampled&48));
         std::cout<<"Modifier reconciliation passed: missed releases, real holds, left/right pairs, consumed modifiers, Caps recovery and OS sampling\n";
     }
+    {
+        Config c;c.enabled=true;c.bindings[0]={Toggle,{VK_CAPITAL},1};
+        c.bindings[1]={CopyStyle,{VK_CAPITAL,'C'},2};
+        Action action;
+        KeyMachine state;state.seed(VK_LCONTROL);state.seed(VK_LMENU);
+        check(!routeKey(state,VK_CAPITAL,true,true,true,c,false,action,1000) && action==None && state.nativeCaps);
+        check(!state.event(VK_LMENU,false,true,c,false,action));
+        check(!state.event(VK_CAPITAL,true,true,c,false,action) && action==None);
+        check(!routeKey(state,VK_CAPITAL,false,false,false,c,true,action,1010) && !state.nativeCaps);
+        check(!state.event(VK_LCONTROL,false,true,c,false,action));
+        check(state.event(VK_CAPITAL,true,true,c,false,action,1020) && action==HoldBegin);
+        check(state.event('C',true,true,c,false,action) && action==CopyStyle);
+        for(int context:{0,1,2,3}){
+            KeyMachine guarded;guarded.seed(VK_LCONTROL);guarded.seed(context==3?VK_RMENU:VK_LMENU);
+            c.textInput=context==2;
+            check(routeKey(guarded,VK_CAPITAL,true,context!=0,true,c,context==1,action,1000) && !guarded.nativeCaps && action==None);
+        }
+        KeyMachine custom;custom.seed(VK_LCONTROL);custom.seed(VK_LMENU);c.textInput=false;
+        c.bindings[2]={PasteStyle,{VK_CONTROL,VK_MENU,VK_CAPITAL,'V'},4};
+        check(custom.event(VK_CAPITAL,true,true,c,false,action) && !custom.nativeCaps && action==None);
+        check(custom.event('V',true,true,c,false,action) && action==PasteStyle);
+    }
     KeyMachine languageKeys;
     check(!textLanguageIntent('T',languageKeys) && textLanguageIntent(VK_F2,languageKeys) && !textLanguageIntent('A',languageKeys));
     check(!languageActivityKey('A',languageKeys) && !languageActivityKey('V',languageKeys) && languageActivityKey(VK_ESCAPE,languageKeys) && !languageActivityKey(VK_SHIFT,languageKeys));
@@ -1466,7 +1516,11 @@ static int selfTest() {
         check(gate.feed(begin).empty());auto tap=gate.feed(up);
         check(tap.size()==2 && tap[0].action==HoldBegin && tap[0].cursor.x==-400 && tap[1].action==HoldPin);
         gate.feed(begin);check(gate.due() && gate.wait()==0 && gate.reveal().action==HoldBegin && !gate.due());
-        auto selected=gate.feed(command);check(selected.size()==2 && selected[0].action==HoldCancel && selected[1].action==CopyStyle);
+        auto selected=gate.feed(command);check(selected.size()==2 && selected[0].action==HoldPin && selected[1].action==CopyStyle);
+        gate.feed(begin);gate.reveal();command.action=PasteStyle;
+        selected=gate.feed(command);check(selected.size()==2 && selected[0].action==HoldPin && selected[1].action==PasteStyle);
+        gate.feed(begin);gate.reveal();command.action=EditStyle;
+        selected=gate.feed(command);check(selected.size()==2 && selected[0].action==HoldCancel && selected[1].action==EditStyle);
         gate.feed(begin);auto moved=gate.feed(move);check(moved.size()==1 && moved[0].action==HoldBegin);
         up.action=HoldRelease;auto released=gate.feed(up);check(released.size()==1 && released[0].action==HoldRelease);
         gate.feed(begin);up.action=HoldCancel;check(gate.feed(up).empty() && !gate.due());

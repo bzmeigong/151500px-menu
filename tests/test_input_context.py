@@ -42,6 +42,7 @@ class NativeContextTransportTests(unittest.TestCase):
     def context(self):
         value=NativeImeContext.__new__(NativeImeContext)
         value.user=SimpleNamespace(GetPropW=Mock(return_value=123));value.command=Mock(return_value=3)
+        value.frame_rejected={}
         return value
 
     def test_nonce_mismatch_cannot_change_another_native_lease(self):
@@ -71,16 +72,17 @@ class NativeContextTransportTests(unittest.TestCase):
         value.read({'root':1,'focus':2,'state':'unknown'});value.read({'root':1,'focus':2,'state':'unknown'})
         self.assertEqual([c.args for c in value.command.call_args_list],[(7,9,77),(7,1,2),(7,1,2)])
         value.frame_host=lambda:88
-        with self.assertRaisesRegex(RuntimeError,'接管未确认'):value.read({'root':1,'focus':2,'state':'unknown'})
+        rejected=value.read({'root':1,'focus':2,'state':'unknown'})
+        self.assertEqual((rejected['frame_binding'],rejected['ime']),('rejected',7))
         self.assertEqual(value.frame_bindings[7],77)
 
     def test_frame_binding_timeout_is_not_republished(self):
         value=self.context();value.control=Mock(return_value=7);value.frame_host=lambda:77;value.frame_bindings={}
-        value.command.side_effect=OSError('timeout');value.user.GetPropW.return_value=0
-        with self.assertRaises(OSError):value.read({'root':1,'focus':2})
+        value.command.side_effect=[OSError('timeout'),3,3];value.user.GetPropW.return_value=0
+        self.assertEqual(value.read({'root':1,'focus':2})['frame_binding'],'pending')
         self.assertEqual(value.frame_bindings[7],('pending',77))
-        with self.assertRaisesRegex(RuntimeError,'不重复发送'):value.read({'root':1,'focus':2})
-        self.assertEqual(value.command.call_count,1)
+        self.assertEqual(value.read({'root':1,'focus':2})['ime'],7)
+        self.assertEqual([c.args for c in value.command.call_args_list],[(7,9,77),(7,1,2),(7,1,2)])
 
     def test_reading_or_changed_layout_cannot_renew_unowned_context(self):
         value=self.context();owned={'identity':[1,2,'time',3],'layout':4,'ime':5,'focus':6,'context_nonce':7}

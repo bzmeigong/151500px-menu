@@ -3,7 +3,7 @@
 #include <oleauto.h>
 #include <olectl.h>
 
-struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink {
+struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink,ITfInputProcessorProfileActivationSink {
     ITfContext* context=nullptr;
     ITfThreadMgr* thread=nullptr;
     ITfCompartmentMgr* compartments=nullptr;
@@ -13,6 +13,8 @@ struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink {
     bool activated=false,changed=false;
     ITfSource *threadSource=nullptr,*keyboardSource=nullptr;
     DWORD threadCookie=TF_INVALID_COOKIE,keyboardCookie=TF_INVALID_COOKIE;
+    DWORD profileCookie=TF_INVALID_COOKIE;
+    unsigned profileChanges=0;
     volatile LONG references=1;
     void (*notify)()=nullptr;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** value) override {
@@ -20,6 +22,7 @@ struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink {
         *value=nullptr;
         if(id==IID_IUnknown || id==IID_ITfThreadMgrEventSink)*value=static_cast<ITfThreadMgrEventSink*>(this);
         else if(id==IID_ITfCompartmentEventSink)*value=static_cast<ITfCompartmentEventSink*>(this);
+        else if(id==IID_ITfInputProcessorProfileActivationSink)*value=static_cast<ITfInputProcessorProfileActivationSink*>(this);
         else return E_NOINTERFACE;
         AddRef();return S_OK;
     }
@@ -33,6 +36,10 @@ struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink {
     HRESULT STDMETHODCALLTYPE OnPushContext(ITfContext*) override{return signal();}
     HRESULT STDMETHODCALLTYPE OnPopContext(ITfContext*) override{return signal();}
     HRESULT STDMETHODCALLTYPE OnChange(REFGUID id) override{return id==GUID_COMPARTMENT_KEYBOARD_DISABLED?signal():S_OK;}
+    HRESULT STDMETHODCALLTYPE OnActivated(DWORD,LANGID,REFCLSID,REFGUID,REFGUID,HKL,DWORD) override {
+        ++profileChanges;
+        return signal();
+    }
     bool watching()const{return threadCookie!=TF_INVALID_COOKIE && keyboardCookie!=TF_INVALID_COOKIE;}
     static bool unwatch(ITfSource*& source,DWORD& cookie,bool invalidated=false) {
         if(!source)return true;
@@ -56,6 +63,28 @@ struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink {
         return context;
     }
     static bool available(){const auto context=current();if(context)context->Release();return context!=nullptr;}
+    enum class Composition { Unavailable, Unknown, Idle, Active };
+    static Composition composition() {
+        auto focused=current();
+        if(!focused)return Composition::Unavailable;
+        ITfContextComposition* compositions=nullptr;
+        const auto queried=focused->QueryInterface(IID_ITfContextComposition,reinterpret_cast<void**>(&compositions));
+        focused->Release();
+        if(queried==E_NOINTERFACE)return Composition::Unavailable;
+        if(FAILED(queried) || !compositions)return Composition::Unknown;
+        IEnumITfCompositionView* enumerator=nullptr;
+        const auto opened=compositions->EnumCompositions(&enumerator);
+        compositions->Release();
+        if(FAILED(opened) || !enumerator)return Composition::Unknown;
+        ITfCompositionView* view=nullptr;
+        ULONG count=0;
+        const auto next=enumerator->Next(1,&view,&count);
+        enumerator->Release();
+        const bool active=next==S_OK && count==1 && view;
+        if(view)view->Release();
+        if(active)return Composition::Active;
+        return next==S_FALSE && !count?Composition::Idle:Composition::Unknown;
+    }
     bool disabled()const {
         if(!keyboard)return true;
         VARIANT value{};const bool ok=SUCCEEDED(keyboard->GetValue(&value)) && value.vt==VT_I4 && value.lVal==1;VariantClear(&value);return ok;
@@ -83,6 +112,10 @@ struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink {
            FAILED(threadSource->AdviseSink(IID_ITfThreadMgrEventSink,static_cast<ITfThreadMgrEventSink*>(this),&threadCookie)) ||
            FAILED(keyboard->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&keyboardSource))) ||
            FAILED(keyboardSource->AdviseSink(IID_ITfCompartmentEventSink,static_cast<ITfCompartmentEventSink*>(this),&keyboardCookie)))return false;
+        // Older providers may only support the focus/compartment observers.
+        DWORD cookie=TF_INVALID_COOKIE;
+        if(SUCCEEDED(threadSource->AdviseSink(IID_ITfInputProcessorProfileActivationSink,
+                static_cast<ITfInputProcessorProfileActivationSink*>(this),&cookie)))profileCookie=cookie;
         return SUCCEEDED(keyboard->SetValue(client,&value)) && disabled();
     }
     bool keyboardInvalidated() const {
@@ -123,6 +156,11 @@ struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink {
         if(changed && !restoreValue())return false;
         changed=false;
         const bool invalidated=keyboardSource && keyboardInvalidated();
+        if(profileCookie!=TF_INVALID_COOKIE){
+            const auto result=threadSource->UnadviseSink(profileCookie);
+            if(FAILED(result) && result!=CONNECT_E_NOCONNECTION)return false;
+            profileCookie=TF_INVALID_COOKIE;
+        }
         if(!unwatch(keyboardSource,keyboardCookie,invalidated) || !unwatch(threadSource,threadCookie))return false;
         if(activated){if(FAILED(thread->Deactivate()))return false;activated=false;}
         if(keyboard)keyboard->Release();

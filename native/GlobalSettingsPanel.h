@@ -54,10 +54,6 @@ struct GlobalSettingsPanel {
             }else{
                 check("enabled","启用菜单与快捷键");
                 check("right_click_hide","在菜单内右键收起");
-                ImGui::TextUnformatted("渐变编辑模式");
-                const char* modes[]={"经典模式","叠加模式"};
-                int mode=draft.at("gradient_direct_overlay").get<bool>()?1:0;
-                if(MenuControls::segments("##gradient-mode",modes,mode,scale,true))draft["gradient_direct_overlay"]=mode==1;
                 std::string tint=draft.at("gradient_layer_tint");
                 bool highlight=!tint.empty();
                 if(MenuControls::check("高亮正在编辑的图层行",highlight)){

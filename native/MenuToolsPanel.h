@@ -2495,7 +2495,6 @@ struct MenuToolsPanel {
         const auto pos=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
         const bool typeset=mode=="typeset";
         MenuControls::PanelStyle controls(scale,false,false,typeset);
-        MenuControls::IconStyle icons(typeset);
         const float gap=menuControlPadding*scale,h=menuControlHeight*scale;
         const float margin=typeset && maximized?0.f:std::min(menuFloatingInset*scale,
             std::max(0.f,(std::min(size.x,size.y)-1.f)*.5f));

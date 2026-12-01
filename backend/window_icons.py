@@ -1,11 +1,12 @@
 """Native icon handles for the notification area."""
 import ctypes
 from ctypes import wintypes as W
-from pathlib import Path
 import threading
 from .paths import ROOT
 
 ICON_PATH = ROOT / "frontend/public/icon.ico"
+TRAY_ICON_PATH = ICON_PATH.with_name("tray.ico")
+TRAY_UPDATE_ICON_PATH = ICON_PATH.with_name("tray-update.ico")
 
 
 class WindowIcons:
@@ -23,14 +24,15 @@ class WindowIcons:
             api = getattr(self.u, name)
             api.argtypes, api.restype = args, result
 
-    def load(self, size):
+    def load(self, size, path=ICON_PATH):
+        key = (path, size)
         with self.lock:
-            if size not in self.handles:
-                handle = self.u.LoadImageW(None, str(ICON_PATH), 1, size, size, 0x10)
+            if key not in self.handles:
+                handle = self.u.LoadImageW(None, str(path), 1, size, size, 0x10)
                 if not handle:
                     raise ctypes.WinError(ctypes.get_last_error())
-                self.handles[size] = handle
-            return self.handles[size]
+                self.handles[key] = handle
+            return self.handles[key]
 
     def message(self, hwnd, message, kind, value):
         result = ctypes.c_size_t()

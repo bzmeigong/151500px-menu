@@ -41,8 +41,8 @@ const original={layerID:11,name:'mixed',layerKind:3,layerLocking:{protectAll:fal
  paragraphStyleRange:[{_obj:'paragraphStyleRange',from:0,to:5,paragraphStyle:{align:'left'}},{_obj:'paragraphStyleRange',from:5,to:9,paragraphStyle:{align:'center'}}],
  antiAlias:{_value:'antiAliasCrisp'},textClickPoint:{x:1,y:2},orientation:'horizontal',textShape:[{char:{_value:'paint'},transform:{xx:1,yy:1}}],warp:{style:'none'},kerningRange:[]}};
 let row=clone(original),target={session:'s',document_id:1,active_layer_id:11,layer_ids:[11]},before,history=0,commits=0,writes=0,failWrite=false,wrongStyle=false,rollbackFail=false,materializeParagraphs=false,wrongXmp=false,fallbackGlyph=false;
-let sceneHistory=72, savedProof=null, proofSaveError=false, normalizeFontTags=false, changeSmartHistory=false;
-const ps={app:{activeDocument:{resolution:72}},core:{getActiveTool:async()=>({classID:"moveTool",isModal:false}),executeAsModal:async fn=>fn({isCancelled:false,hostControl:{suspendHistory:async()=>{history++;before=clone(row);return 'h';},resumeHistory:async(_,commit)=>{if(commit)commits++;else{if(rollbackFail)throw Error('rollback');row=before;}}}})},action:{batchPlay:async commands=>commands.map(c=>{
+let sceneHistory=72, savedProof=null, proofSaveError=false, normalizeFontTags=false, changeSmartHistory=false, commitAckLost=false;
+const ps={app:{activeDocument:{resolution:72}},core:{getActiveTool:async()=>({classID:"moveTool",isModal:false}),executeAsModal:async fn=>fn({isCancelled:false,hostControl:{suspendHistory:async()=>{history++;before=clone(row);return 'h';},resumeHistory:async(_,commit)=>{if(commit){commits++;if(commitAckLost)throw Error('commit acknowledgement lost');}else{if(rollbackFail)throw Error('rollback');row=before;}}}})},action:{batchPlay:async commands=>commands.map(c=>{
  assert.equal(c._options.dialogOptions,'silent');
  if(c._obj==='get'&&c._target[0]._ref==='historyState')return {ID:sceneHistory};
  if(c._obj==='hide'||c._obj==='show'){
@@ -210,11 +210,16 @@ async function request(find,replacement){const read=await tools.read();return {t
  row=clone(original);req=await request('BC猫','尾');await tools.replace(req);assert.equal(row.textKey.textStyleRange.at(-1).textStyle.fontPostScriptName,'Gamma');
  row=clone(original);req=await request('x','y');const oldHistory=history;await tools.replace(req);assert.equal(history,oldHistory);
  req=await request('猫','猫');await tools.replace(req);assert.equal(history,oldHistory);
+ req=await request('猫','猫');row.textKey.textStyleRange[0].textStyle.size=32;
+ await assert.rejects(tools.replace(req),/样式已改变/);assert.equal(history,oldHistory);row=clone(original);
  req=await request('猫','x');row.textKey.textStyleRange[0].textStyle.size=50;const oldWrites=writes;await assert.rejects(tools.replace(req),/样式已改变/);assert.equal(writes,oldWrites);
  row=clone(original);req=await request('猫','x');target.layer_ids=[22];await assert.rejects(tools.replace(req),/单选|改变/);target.layer_ids=[11];
  row=clone(original);req=await request('猫','x');failWrite=true;await assert.rejects(tools.replace(req),/写入失败/);assert.deepEqual(row,original);failWrite=false;
  row=clone(original);req=await request('猫','x');wrongStyle=true;await assert.rejects(tools.replace(req),/读回不一致/);assert.deepEqual(row,original);wrongStyle=false;
  req=await request('猫','x');failWrite=true;rollbackFail=true;await assert.rejects(tools.replace(req),error=>error.resultUnknown===true);failWrite=false;rollbackFail=false;
+ row=clone(original);req=await request('猫','x');commitAckLost=true;
+ await assert.rejects(tools.replace(req),error=>error.resultUnknown===true);
+ assert.equal(row.textKey.textKey,'Ax😀\rBCx');commitAckLost=false;
  row=clone(original);row.textKey.textStyleRange[0].textStyle.fontAvailable=false;await assert.rejects(tools.read(),/缺失字体/);
  row=clone(original);row.textKey.kerningRange=[{from:0,to:1}];await assert.rejects(tools.read(),/字偶样式范围/);
  row=clone(original);row.textKey.textStyleRange[1].from=3;await assert.rejects(tools.read(),/样式范围/);

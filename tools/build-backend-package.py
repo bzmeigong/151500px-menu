@@ -8,6 +8,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from backend.version import APP_VERSION
 from backend.uxp_management import UxpManager
+from backend.filter_install import NATIVE, RECEIVER, REVISIONS, digest
 from PyInstaller.archive.readers import CArchiveReader
 import win32api
 
@@ -26,6 +27,10 @@ archive=CArchiveReader(str(exe));names={n.replace(chr(92),'/'):n for n in archiv
 resources={n for n in names if n.startswith('uxp/offline-probe/')}
 assert resources=={'uxp/offline-probe/'+n for n in ('manifest.json','main.js','labels.js')},resources
 for n in resources:assert archive.extract(names[n])==(ROOT/n).read_bytes()
+for folder, files in [('bin', NATIVE), ('uxp', RECEIVER)]:
+    for filename in files:
+        path = f'tools/photoshop-filter-probe/{folder}/{filename}'
+        assert digest(filename, archive.extract(names[path])) == REVISIONS[filename][-1], path
 for n in ('native/MenuHost.exe','native/HotkeyHost.exe','native/InputContext.dll','native/InputService.dll'):assert archive.extract(names[n])==(ROOT/n).read_bytes(),n
 for filename in ('ControlHost.exe', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll',
                  'WebView2Loader.dll', 'WebView2-LICENSE.txt', 'WebView2-NOTICE.txt'):

@@ -145,6 +145,7 @@ class UxpManagementApiTests(AsyncHTTPTestCase):
         self.bridge=UxpBridge(task_history=base/'data/tasks.json')
         self.bridge.status=AsyncMock(return_value={'connected':False,'execution_backend':'uxp-local-files'})
         app=Application(self.get_http_port(),bridge=self.bridge,runtime=base/'data')
+        app.filter_install.set_enabled(False)
         app.uxp=UxpManager(base/'data',ROOT/'uxp/offline-probe',base/'roaming',running=lambda:False,hosts=lambda p:[])
         # Old enabled preferences must not start PS after install/update either.
         preferences=base/'data/photoshop-start/preferences.json'

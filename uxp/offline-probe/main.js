@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.147';
+const probeVersion = '0.3.150';
 const session = String(Date.now()) + '-' + Math.random().toString(16).slice(2);
 // Independent read-only mailbox; never enters modal execution or blocks commands.
 const inputTool=(()=>{
@@ -198,6 +198,15 @@ function layerReadCheckpoint(poll) {
     await poll();
   };
 }
+async function pendingCommand(folder) {
+  let command;
+  try {command=JSON.parse(await(await folder.getEntry('probe-request.json')).read());}catch(_){return false;}
+  const now=Date.now();
+  return command?.token===token && (!command.session || command.session===session) &&
+    typeof command.id==='string' && !seen.has(command.id) &&
+    ['inspect','capture','set_label','new_document'].includes(command.operation) &&
+    Number.isFinite(command.expires_at_ms) && command.expires_at_ms>=now && command.expires_at_ms<=now+30000;
+}
 async function refreshMenuContext(folder,now) {
   let request;
   try {request=JSON.parse(await (await folder.getEntry('menu-context-request.json')).read());}catch(_){return false;}
@@ -206,22 +215,19 @@ async function refreshMenuContext(folder,now) {
   // Yield only between read-only host calls. Never abandon a Photoshop call
   // or consume/replay an operation here: the next poll owns its normal dispatch.
   const checkpoint=layerReadCheckpoint(async()=>{
-    await readHeartbeat(folder);
-    let current,cancel,command;
-    try {current=JSON.parse(await(await folder.getEntry('menu-context-request.json')).read());}catch(_){}
-    try {cancel=JSON.parse(await(await folder.getEntry('menu-context-cancel.json')).read());}catch(_){}
-    try {command=JSON.parse(await(await folder.getEntry('probe-request.json')).read());}catch(_){}
-    let reason='';
+    let reason=await pendingCommand(folder)?'command':'';
     // expires_at_ms limits acceptance, not an already accepted read. A large
     // snapshot may finish later, with fresh identity/capability validation.
     // Still bound the read itself and yield immediately to close/new commands.
-    if(Date.now()-started>30000)reason='read-timeout';
-    else if(current?.token!==token || current?.session!==session || current?.id!==request.id)reason='superseded';
-    else if(cancel?.token===token && cancel?.session===session && cancel?.id===request.id)reason='closed';
-    else if(command?.token===token && (!command.session || command.session===session) &&
-        typeof command.id==='string' && !seen.has(command.id) &&
-        ['inspect','capture','set_label','new_document'].includes(command.operation) &&
-        Number.isFinite(command.expires_at_ms) && command.expires_at_ms>=Date.now() && command.expires_at_ms<=Date.now()+30000)reason='command';
+    if(!reason){
+      await readHeartbeat(folder);
+      let current,cancel;
+      try {current=JSON.parse(await(await folder.getEntry('menu-context-request.json')).read());}catch(_){}
+      try {cancel=JSON.parse(await(await folder.getEntry('menu-context-cancel.json')).read());}catch(_){}
+      if(Date.now()-started>30000)reason='read-timeout';
+      else if(current?.token!==token || current?.session!==session || current?.id!==request.id)reason='superseded';
+      else if(cancel?.token===token && cancel?.session===session && cancel?.id===request.id)reason='closed';
+    }
     if(reason){const error=Error('Menu read yielded: '+reason);error.menuReadInterrupted=true;
       menuRefreshId=request.id;observation.menu={...observation.menu,interrupted:reason,elapsed_ms:Date.now()-started,completed_at_ms:Date.now()};throw error;}
   });
@@ -452,17 +458,15 @@ async function probe(reason) {
     // the accepted command before optional menu/color reads; capture's short
     // quiet period also protects the following fixed-target write.
     async function idleCheckpoint() {
-        await readHeartbeat(folder);
-        let command,menu;
-        try {command=JSON.parse(await(await folder.getEntry('probe-request.json')).read());}catch(_){}
-        try {menu=JSON.parse(await(await folder.getEntry('menu-context-request.json')).read());}catch(_){}
-        const pendingCommand=command?.token===token && (!command.session || command.session===session) &&
-          typeof command.id==='string' && !seen.has(command.id) &&
-          ['inspect','capture','set_label','new_document'].includes(command.operation) &&
-          Number.isFinite(command.expires_at_ms) && command.expires_at_ms>=Date.now() && command.expires_at_ms<=Date.now()+30000;
-        const pendingMenu=menu?.token===token && menu.session===session && /^[0-9a-f]{32}$/.test(menu.id) &&
-          menu.id!==menuRefreshId && Number.isFinite(menu.expires_at_ms) && menu.expires_at_ms>=Date.now() && menu.expires_at_ms<=Date.now()+10000;
-        if(pendingCommand || pendingMenu){const error=Error('Background read yielded');error.menuReadInterrupted=true;error.reason=pendingCommand?'command':'menu';throw error;}
+        let reason=await pendingCommand(folder)?'command':'';
+        if(!reason){
+          await readHeartbeat(folder);
+          let menu;
+          try {menu=JSON.parse(await(await folder.getEntry('menu-context-request.json')).read());}catch(_){}
+          if(menu?.token===token && menu.session===session && /^[0-9a-f]{32}$/.test(menu.id) &&
+            menu.id!==menuRefreshId && Number.isFinite(menu.expires_at_ms) && menu.expires_at_ms>=Date.now() && menu.expires_at_ms<=Date.now()+10000)reason='menu';
+        }
+        if(reason){const error=Error('Background read yielded');error.menuReadInterrupted=true;error.reason=reason;throw error;}
     }
     async function idleRead() {
       if(now-lastWorkAt<80)return;

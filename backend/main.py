@@ -31,6 +31,7 @@ from .language import read_language, save_language
 from .recent_documents import RecentDocuments
 from .application_updates import ApplicationUpdates
 from .uxp_auto_update import UxpAutoUpdate
+from .filter_install import FilterInstall, PLUGIN_ID as FILTER_ID
 from .diagnostics import Diagnostics,input_report
 from .version_health import VersionHealth
 from .stability import StabilityTest
@@ -212,6 +213,7 @@ class Application(web.Application):
         self.label_palette = LabelPalette()
         self.application_updates = ApplicationUpdates(self.runtime)
         self.uxp_auto=UxpAutoUpdate(self.runtime)
+        self.filter_install = FilterInstall(self.runtime, self.uxp.plugin.with_name(FILTER_ID + '_PS'))
         self.diagnostics=Diagnostics(self.runtime,ROOT/"tools/inspect-panels.ps1",port)
         self.stability=StabilityTest(self)
         self.version_health=VersionHealth(self.runtime)
@@ -296,6 +298,25 @@ class Application(web.Application):
             raise RuntimeError(f'请先完成当前操作或核对未知结果，再{operation}')
         if self.desktop and self.desktop.visible:raise RuntimeError(f'请先收起操作菜单，再{operation}')
 
+    async def sync_filter(self, *, authorize=False, force=False):
+        import time
+        manager = self.filter_install
+        if not isinstance(self.bridge, UxpBridge) or not manager.enabled():
+            return
+        if not force and time.monotonic() < manager.next_check:
+            return
+        try:
+            self.require_update_idle('安装诊断滤镜')
+            if self.closing or self.stability.active:
+                raise RuntimeError('后台正在处理其他操作')
+        except RuntimeError:
+            if authorize:
+                raise
+            return
+        async with self.operation_lock:
+            await asyncio.to_thread(manager.check, authorize)
+            manager.next_check = time.monotonic() + (10 if manager.state['phase'] == 'waiting' else 120)
+
     async def sync_uxp_auto(self, force=False):
         import time
         from .plugins import version
@@ -338,11 +359,14 @@ class Application(web.Application):
 
     async def clipboard_action(self, name, args):
         if not self.desktop:return
+        import time
         from .operation_target import validate_target
         from .plugins import version
-        owner=await asyncio.to_thread(self.desktop.clipboard_workspace)
-        epoch=args.get('menu_epoch')
-        if epoch is not None and epoch!=self.desktop.menu_epoch:return
+        started=time.perf_counter()
+        epoch=args.get('menu_epoch',self.desktop.menu_epoch if self.desktop.visible else None)
+        if epoch is not None and (epoch!=self.desktop.menu_epoch or not self.desktop.visible):return
+        reserve_epoch=epoch if name!='clipboard.choice' and not self.operation_lock.locked() and not self.bridge.busy else None
+        owner=await asyncio.to_thread(self.desktop.clipboard_workspace,reserve_epoch=reserve_epoch)
         try:
             if name=='clipboard.choice':
                 choice=getattr(self,'_clipboard_choice',None)
@@ -350,21 +374,25 @@ class Application(web.Application):
                 command=args.get('params',{}).get('command')
                 if (not self.desktop.visible or not choice or choice['owner']!=owner or
                         choice['epoch']!=epoch or command not in choice['commands']):
+                    logging.info('Clipboard selection ignored: epoch=%s chooser=%s visible=%s',
+                                 epoch,choice['epoch'] if choice else None,self.desktop.visible)
                     return
                 target=choice['target']
-            elif not isinstance(self.bridge,UxpBridge) or version(self.bridge._status_snapshot().get('uxp_version') or '0.0.0')<(0,3,147):
+            elif not isinstance(self.bridge,UxpBridge) or version((await asyncio.to_thread(self.bridge._status_snapshot)).get('uxp_version') or '0.0.0')<(0,3,147):
                 command,target=name,None
             else:
                 self.require_uxp_enabled()
                 if self.operation_lock.locked() or self.bridge.busy:
                     raise RuntimeError('操作进行中，请完成后再使用剪贴板')
                 copying=name=='copyStyle'
+                inspect_started=time.perf_counter()
                 async with self.operation_lock:
                     response=await asyncio.to_thread(self.bridge.transport.call,'inspect',
                         clipboard_options='copy' if copying else 'paste')
+                logging.info('Clipboard %s options completed in %.1fms',name,(time.perf_counter()-inspect_started)*1000)
                 if await asyncio.to_thread(self.desktop.clipboard_workspace)!=owner:
                     raise RuntimeError('Photoshop 工作区已改变')
-                if epoch is not None and epoch!=self.desktop.menu_epoch:return
+                if epoch is not None and (epoch!=self.desktop.menu_epoch or not self.desktop.visible):return
                 options=response['clipboard_options']
                 allowed=('shape.copyPaint','copyStyle') if copying else ('shape.pastePaint','pasteStyle')
                 commands=[command for command in allowed if command in options['commands']]
@@ -378,6 +406,7 @@ class Application(web.Application):
                     epoch=await asyncio.to_thread(self.desktop.clipboard_chooser,owner,epoch)
                     self._clipboard_choice={'owner':owner,'epoch':epoch,'target':target,'commands':commands}
                     self.desktop._send_menu_event({'type':'clipboard.chooser','epoch':epoch,'copying':copying,'commands':commands})
+                    logging.info('Clipboard %s chooser sent in %.1fms',name,(time.perf_counter()-started)*1000)
                     return
                 command=commands[0]
                 # The native style-only shortcut also works on selections
@@ -390,6 +419,7 @@ class Application(web.Application):
                       'shape.pastePaint':'已粘贴形状外观','pasteStyle':'已粘贴图层样式'}
             await asyncio.to_thread(self.desktop.clipboard_feedback,owner,
                 result['message'] if result.get('cancelled') else messages[command])
+            logging.info('Clipboard %s result delivered in %.1fms',command,(time.perf_counter()-started)*1000)
         except Exception as error:
             if epoch is not None:await asyncio.to_thread(self.desktop.hide_if_epoch,epoch)
             await asyncio.to_thread(self.desktop.clipboard_feedback,owner,str(error))
@@ -449,6 +479,12 @@ class Application(web.Application):
             return result
         if action=='diagnostics.status':return self.diagnostics.snapshot()
         if action=='diagnostics.export':return self.diagnostics.export()
+        if action in ('filter.auto', 'filter.authorize'):
+            if action == 'filter.auto':
+                self.filter_install.set_enabled(args.get('enabled'))
+            await self.sync_filter(authorize=action == 'filter.authorize', force=True)
+            await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
+            return self.filter_install.state
         if action=='uxp.auto':
             result=self.uxp_auto.set_enabled(args.get('enabled'))
             await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
@@ -489,6 +525,7 @@ class Application(web.Application):
             return {**result,'message':result.get('message','没有待核对的 UXP 任务')}
         if action=='photoshop.start':
             await self.sync_uxp_auto(force=True)
+            await self.sync_filter(force=True)
             if self.operation_lock.locked() or self.bridge.busy or getattr(self.bridge,'_queue',[]):
                 raise RuntimeError('请等待当前操作结束；启动请求未排队')
             async with self.operation_lock:
@@ -539,6 +576,7 @@ class Application(web.Application):
                     "service": service_identity(),
                     "application_update": self.application_updates.snapshot(),
                     "uxp_auto_update": self.uxp_auto.snapshot(), "diagnostics": self.diagnostics.snapshot(),
+                    "filter_install": {**self.filter_install.state, "enabled": self.filter_install.enabled()},
                     "menu": {"ready": bool(self.desktop and self.desktop.hwnd),
                              "waiting_for_photoshop": bool(self.desktop and self.desktop.photoshop_absent is True),
                              "hwnd": self.desktop.hwnd if self.desktop else None,
@@ -972,6 +1010,8 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             app.status_wake.clear()
             try:await app.sync_uxp_auto()
             except Exception:logging.exception('UXP follow update check failed')
+            try:await app.sync_filter()
+            except Exception:logging.exception('Filter installation check failed')
             try:
                 status=await app.dispatch("status", {})
                 await app.broadcast({"type": "status", "data": status})
@@ -992,6 +1032,8 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
     try:
         if os.name == "nt" and not no_desktop:
             app.desktop, app.tray = Desktop(f"http://127.0.0.1:{port}", notify, app.preferences.get(), app.runtime), Tray(notify)
+            app.tray.set_update_version(app.application_updates.snapshot()['available_version'])
+            app.application_updates.on_checked = app.tray.set_update_version
             app.desktop.status_changed=lambda:loop.call_soon_threadsafe(app.status_wake.set)
             pending=getattr(getattr(app.bridge,'transport',None),'pending',None)
             app.desktop.overlay_can_idle=lambda:not (app.bridge.busy or app.operation_lock.locked() or

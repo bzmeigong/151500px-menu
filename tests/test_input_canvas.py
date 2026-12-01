@@ -91,6 +91,21 @@ class CanvasControlTests(unittest.TestCase):
         controller.canvas_tick(sample,state)
         self.assertEqual(controller.ime.canvas_correct.call_count,1)
 
+    def test_switch_to_non_text_tool_repairs_a_missing_modal_exit(self):
+        controller=self.make();controller.canvas_modal_state=True;controller.canvas_modal_seen=True
+        controller.canvas_state=True;controller.canvas_entry_at=time.monotonic()-1
+        controller.canvas_entry_wall_ms=15;controller.canvas_modal_stamp=20;controller.canvas_entry_tool_seq=3
+        sample={'canvas_text_editing':True,'canvas_entry_pending':False,'canvas_composition':True}
+        state={'classID':'moveTool','isModal':False,'sequence':4,'created_at_ms':21}
+        controller.canvas_tick(sample,state)
+        sample['canvas_composition']=False
+        controller.canvas_tick(sample,{**state,'created_at_ms':19})
+        controller.canvas_tick(sample,{**state,'classID':'typeCreateOrEditTool'})
+        controller.ime.canvas_correct.assert_not_called()
+        controller.canvas_tick(sample,state)
+        controller.ime.canvas_correct.assert_called_once_with(20,False,21)
+        self.assertFalse(controller.canvas_modal_state)
+
     def test_stale_tool_modal_after_exit_does_not_reopen_the_canvas(self):
         controller=self.make();controller.canvas_modal_state=False
         sample={'canvas_text_editing':False,'canvas_entry_pending':False,
@@ -110,6 +125,13 @@ class CanvasControlTests(unittest.TestCase):
         controller.canvas_entry_wall_ms=2
         controller.canvas_tick(sample,{'classID':'moveTool','isModal':False,'sequence':1,'created_at_ms':1})
         controller.ime.canvas_correct.assert_not_called()
+
+    def test_first_poll_after_fast_switch_uses_native_entry_timestamp(self):
+        controller=self.make()
+        sample={'canvas_text_editing':True,'canvas_entry_wall_ms':100}
+        move={'sequence':7,'classID':'moveTool','created_at_ms':110,'isModal':False}
+        controller.canvas_tick(sample,move)
+        controller.ime.canvas_correct.assert_called_once_with(20,False,110)
 
     def test_plugin_session_restart_accepts_a_new_sequence(self):
         controller=self.make()

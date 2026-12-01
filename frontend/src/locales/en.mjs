@@ -1,4 +1,12 @@
 export default {
+  "可更新至": "Update available",
+  "自动安装和更新诊断滤镜": "Automatically install and update the diagnostic filter",
+  "授权安装滤镜": "Authorize filter installation",
+  "未找到支持诊断滤镜的 x64 Photoshop 24 或更高版本": "No supported x64 Photoshop 24 or later installation found",
+  "保存并关闭 Photoshop 后，后台会自动安装诊断滤镜": "Save your work and close Photoshop to install the diagnostic filter automatically",
+  "诊断滤镜及接收端已安装，文件与后台一致": "The diagnostic filter and receiver match the bundled files",
+  "安装诊断滤镜需要目录写入权限": "Installing the diagnostic filter requires write access to the plug-in folder",
+  "诊断滤镜安装未完成": "Diagnostic filter installation did not finish",
   "重启后台": "Restart backend",
   "后台正在重启": "Restarting backend",
   "后台已重新连接": "Backend reconnected",

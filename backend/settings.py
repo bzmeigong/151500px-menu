@@ -58,6 +58,8 @@ def validate(data):
             raise ValueError("开关必须为布尔值")
     # Retain the field for existing settings clients, but never take over PS's menu.
     result['right_click_open'] = False
+    # The compact gradient editor is retained internally for compatibility.
+    result['gradient_direct_overlay'] = True
     for key, low, high in (("menu_width", 300, 1200), ("menu_height", 240, 1000)):
         if type(result[key]) is not int or not low <= result[key] <= high:
             raise ValueError(f"{key} 必须为 {low}–{high} 的整数")

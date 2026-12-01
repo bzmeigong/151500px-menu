@@ -1,6 +1,6 @@
 // Uses the Caps ring and the shared icon-and-text controls.
 struct ClipboardChoicePanel {
-    bool active=false,copying=false,drawn=false;
+    bool waiting=false,active=false,copying=false,drawn=false;
     POINT openedAt{};
     std::array<std::string,2> commands;
 
@@ -12,7 +12,7 @@ struct ClipboardChoicePanel {
            options[1]!=(copying?"copyStyle":"pasteStyle"))return;
         std::copy(options.begin(),options.end(),commands.begin());
         GetCursorPos(&openedAt);
-        drawn=false;
+        waiting=drawn=false;
         active=true;
     }
 
@@ -54,6 +54,7 @@ struct ClipboardChoicePanel {
         const float width=body->CalcTextSizeA(body->LegacySize,FLT_MAX,0,caption).x;
         draw->AddText(body,body->LegacySize,{std::round(center.x-width*.5f),std::round(center.y-42*scale)},
             tint(ImGuiCol_Text),caption);
+        drawMenuRingBackground(draw,center,scale);
         if(canHover)drawMenuRingDirection(draw,center,scale,cursor,direction>=0 || hovered>=0);
         drawMenuRingOutline(draw,center,scale);
         if(drawn && hovered>=0){

@@ -3,7 +3,7 @@ const source=fs.readFileSync('uxp/offline-probe/labels.js','utf8');
 const code=source.slice(source.indexOf('function implicitShapeStroke('),source.indexOf('async function readLayerEffects('));
 const copy=v=>JSON.parse(JSON.stringify(v));
 function fixture(n=3){
- let ids=[1],active=1,store=new Map(),histories=0,rollbacks=0,writes=0,backup,failAt=0,cancel=false,failedRollback=false;
+ let ids=[1],active=1,store=new Map(),histories=0,rollbacks=0,writes=0,pathReads=0,backup,failAt=0,cancel=false,failedRollback=false;
  for(let id=1;id<=n;id++)store.set(id,{layerID:id,layerKind:4,hasVectorMask:true,parentLayerID:-1,
   layerLocking:{protectAll:false,protectComposite:false,protectPosition:false,protectTransparency:false},name:'shape'+id,
   adjustment:[{_obj:'gradientLayer',angle:{_unit:'angleUnit',_value:27+id},gradient:{colors:[{color:{red:20*id}},{color:{red:250}}],transparency:[{opacity:43}]} }],
@@ -17,7 +17,7 @@ function fixture(n=3){
    resumeHistory:async(h,commit)=>{if(!commit){rollbacks++;if(failedRollback)throw Error('rollback unavailable');store=new Map(copy(backup.store));ids=backup.ids;active=backup.active;}}
   }})},action:{batchPlay:async commands=>commands.map(c=>{
    const id=c._target?.find(v=>v._ref==='layer')?._id;
-   if(c._obj==='get' && c._target[0]._property==='pathContents')return {pathContents:{shape:id,nodes:[1,2,3]}};
+   if(c._obj==='get' && c._target[0]._property==='pathContents'){pathReads++;return {pathContents:{shape:id,nodes:[1,2,3]}};}
    if(c._obj==='get')return copy(store.get(id));
    if(c._obj==='select'){active=id;if(c.selectionModifier)ids.push(id);else ids=[id];return {};}
    if(c._obj==='set'){
@@ -40,14 +40,15 @@ function fixture(n=3){
  const context=()=>({kind:'shape-fill'});
  const api=box.create(ps,'s',capture,context,tree,box.shape(ps,'s',capture,context));
  async function run(command,extra={}){return api.execute({command,target:await capture(),expires_at_ms:Date.now()+10000,...extra});}
- return {api,run,select(v){ids=v.slice();active=v.at(-1);},row:id=>store.get(id),state:()=>({histories,rollbacks,writes,data:copy([...store]),ids:ids.slice(),active}),fail(n,rollback=false){failAt=n;failedRollback=rollback;},cancel(v){cancel=v;},doc};
+ return {api,run,select(v){ids=v.slice();active=v.at(-1);},row:id=>store.get(id),pathReads:()=>pathReads,state:()=>({histories,rollbacks,writes,data:copy([...store]),ids:ids.slice(),active}),fail(n,rollback=false){failAt=n;failedRollback=rollback;},cancel(v){cancel=v;},doc};
 }
 async function main(){
  for(const n of [1,2,8,128]){
   const f=fixture(n);assert(!f.api.available());await assert.rejects(f.run('shape.pastePaint'),/先复制/);
-  await f.run('shape.copyPaint');assert(f.api.available());assert.equal(f.state().histories,0);
+  const pathsBeforeCopy=f.pathReads();
+  await f.run('shape.copyPaint');assert(f.api.available());assert.equal(f.state().histories,0);assert.equal(f.pathReads(),pathsBeforeCopy);
   const original=f.state(),wanted=copy(f.row(1));f.select(Array.from({length:n},(_,i)=>i+1));
-  const result=await f.run('shape.pastePaint');assert.equal(result.count,n);assert.equal(f.state().histories,1);assert.equal(f.state().rollbacks,0);
+  const result=await f.run('shape.pastePaint');assert.equal(result.count,n);assert.equal(f.state().histories,1);assert.equal(f.state().rollbacks,0);assert.equal(f.pathReads()-pathsBeforeCopy,2*n);
   for(let id=1;id<=n;id++){const row=f.row(id),old=original.data.find(([key])=>key===id)[1];assert.deepEqual(row.adjustment,wanted.adjustment);assert.deepEqual(row.AGMStrokeStyleInfo,wanted.AGMStrokeStyleInfo);for(const key of ['name','layerEffects','vectorMaskFeather','vectorMaskDensity','userMaskFeather'])assert.deepEqual(row[key],old[key]);}
  }
  for(const rollbackFails of [false,true]){

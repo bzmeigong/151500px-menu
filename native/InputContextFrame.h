@@ -2,7 +2,9 @@
 #include "FrameKeyProtocol.h"
 static HWND frameHost=nullptr,frameLayerClick=nullptr;
 static ULONGLONG frameInputEpoch=1,framePressId=0,framePressTick=0;
-static bool frameKeyOwned=false,frameDrainUp=false,frameTypePending=false;
+static bool frameKeyOwned=false,frameDrainUp=false;
+static ULONGLONG frameTypeUntil=0;
+static bool frameTypePending() {return GetTickCount64()<frameTypeUntil;}
 static UINT frameBeginMessage=0,frameCommitMessage=0,frameRestoreMessage=0,frameReleaseMessage=0;
 static bool frameLayerList(HWND window) {
     if(!window || !IsWindowVisible(window) || GetAncestor(window,GA_ROOTOWNER)!=root)return false;
@@ -28,7 +30,11 @@ static void frameInputChanged(const CWPSTRUCT& event) {
     if(event.hwnd==control)return;
     if(event.message==WM_KEYDOWN && event.wParam!='F'){
         frameLayerClick=nullptr;
-        if(event.wParam=='T' && !(GetKeyState(VK_CONTROL)&0x8000) && !(GetKeyState(VK_MENU)&0x8000)){typeToolKnown=false;frameTypePending=true;}
+        if(focusPolicy && policyTsfForeground() && !canvasTextEditing &&
+           (event.hwnd==root || canvasTarget(event.hwnd)) && event.wParam>='A' && event.wParam<='Z' &&
+           !(event.lParam&(1LL<<30)) && !(GetKeyState(VK_CONTROL)&0x8000) && !(GetKeyState(VK_MENU)&0x8000)){
+            frameTypeUntil=event.wParam=='T'?GetTickCount64()+500:0;
+        }
         ++frameInputEpoch;if(control)SetPropW(control,frameCurrentProp,reinterpret_cast<HANDLE>(frameInputEpoch));return;
     }
     if(event.message==WM_LBUTTONDOWN || event.message==WM_LBUTTONDBLCLK || event.message==WM_RBUTTONDOWN) {
@@ -48,7 +54,7 @@ static bool frameNonInput(bool* executable=nullptr) {
     if(wcscmp(name,L"Edit")==0 || wcscmp(name,L"RichEdit20W")==0 || wcscmp(name,L"RichEdit50W")==0 || wcscmp(name,L"ComboBox")==0)return false;
     if(compositionBusy(focus))return false;
     const bool layer=frameLayerList(focus) || (frameLayerClick && frameLayerList(frameLayerClick) && (focus==root || canvasTarget(focus)));
-    const bool known=layer || (protectedFocus(focus) && typeToolKnown && !canvasTextEditing && !entryPending && !compositionActive);
+    const bool known=layer || (protectedFocus(focus) && typeToolKnown && !frameTypePending() && !canvasTextEditing && !entryPending && !compositionActive);
     if(executable)*executable=known && !info.hwndCapture && !canvasTextEditing && !entryPending;
     return known;
 }

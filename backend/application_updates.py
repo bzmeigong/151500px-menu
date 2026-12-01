@@ -180,6 +180,7 @@ class ApplicationUpdates:
         self.data.setdefault('message','尚未检查 GitHub 正式版本')
         self.progress=0
         self.closing=threading.Event()
+        self.on_checked = None
 
     def change(self, **fields):
         with self.lock:
@@ -190,9 +191,15 @@ class ApplicationUpdates:
         result.update(source=RELEASES,current=self.current,progress=self.progress,
                       supported=os.name=='nt' and bool(getattr(sys,'frozen',False)))
         release=result.get('release')
+        result['available_version'] = ''
         if release:
-            try:result['available']=select_release(self._release_document(release),self.current)['available']
-            except (ValueError,KeyError,TypeError):result['available']=False
+            try:
+                verified = select_release(self._release_document(release), self.current)
+                if verified['available']:
+                    result['available_version'] = verified['version']
+            except (ValueError, KeyError, TypeError):
+                pass
+        result['available'] = bool(result['available_version'])
         stage=result.get('staged')
         if stage:
             try:
@@ -258,6 +265,8 @@ class ApplicationUpdates:
             else:raise
         self.change(release=release,etag=etag,last_checked=time.time(),phase='available' if release['available'] else 'current',
                     message='发现新版，可以下载更新' if release['available'] else '当前已是最新版本',error='')
+        if self.on_checked:
+            self.on_checked(release['version'] if release['available'] else '')
 
     def fetch(self, item, destination=None):
         headers={'User-Agent':'PhotoshopMenu/'+self.current,'Accept':'application/octet-stream'}

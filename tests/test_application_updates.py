@@ -27,6 +27,20 @@ def release(v='0.4.120'):
 
 
 class UpdateValidationTests(unittest.TestCase):
+    def test_tray_version_uses_checked_release_and_revalidates_cache_after_upgrade(self):
+        with tempfile.TemporaryDirectory() as directory:
+            updater = ApplicationUpdates(directory, '0.4.119')
+            updater.on_checked = Mock()
+            stream = io.BytesIO(json.dumps(release()).encode())
+            stream.headers = {}
+            with patch('backend.application_updates.opener', return_value=SimpleNamespace(open=lambda *a, **kw: stream)):
+                updater.check()
+            updater.on_checked.assert_called_once_with('0.4.120')
+            self.assertEqual(ApplicationUpdates(directory, '0.4.119').snapshot()['available_version'], '0.4.120')
+            self.assertEqual(ApplicationUpdates(directory, '0.4.120').snapshot()['available_version'], '')
+            updater.data['release']['asset']['url'] = 'invalid'
+            self.assertEqual(updater.snapshot()['available_version'], '')
+
     def test_rate_limit_uses_small_release_manifest_with_identical_asset_validation(self):
         from urllib.error import HTTPError
         from backend.application_updates import MANIFEST

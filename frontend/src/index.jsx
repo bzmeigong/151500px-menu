@@ -87,13 +87,20 @@ function App() {
       location.reload();
     }
   });
-  function ApplicationUpdate(){return <section>
-    <div class="section-heading"><h2>{t("GitHub 应用更新")}</h2><span class="version-tag">v{state().version || '—'}</span></div>
+  function ApplicationUpdate(){return <section class="update-card">
+    <div class="section-heading"><h2>{t("GitHub 应用更新")}</h2></div>
+    <dl class="update-versions">
+      <div><dt>{t("当前版本")}</dt><dd>{state().version ? 'v'+state().version : '—'}</dd></div>
+      <Show when={appUpdate().release?.version}><div classList={{available:!!appUpdate().available_version}}>
+        <dt>{t(appUpdate().available_version ? "可更新至" : "上次查到的正式版")}</dt><dd>v{appUpdate().available_version || appUpdate().release.version}</dd>
+      </div></Show>
+    </dl>
     <p class="update-message" role="status">{t(appUpdate().message || '尚未检查 GitHub 正式版本')}</p>
-    <Show when={appUpdate().release?.version}><p class="caption">{t("上次查到的正式版")} v{appUpdate().release.version}</p></Show>
     <Show when={appUpdate().error}><p class="error">{t(appUpdate().error)}</p></Show>
     <Show when={appUpdate().phase==='downloading'}><progress aria-label={t("下载进度")} max="100" value={appUpdate().progress || 0}/><p>{appUpdate().progress || 0}%</p></Show>
-    <div class="buttons"><button class="primary" disabled={disabled() || updateBusy()} onClick={()=>perform('application.update.check')}>{t("检查应用更新")}</button><Show when={appUpdate().available || appUpdate().staged}><button disabled={disabled() || updateBusy() || !appUpdate().available} onClick={()=>perform('application.update.download')}>{t("下载并校验")}</button><button disabled={disabled() || updateBusy() || dirty() || !appUpdate().supported || !appUpdate().staged || state().photoshop.busy || state().photoshop_start?.active || state().menu?.visible} onClick={installApplication}>{t("安装并重启后台")}</button></Show></div>
+    <div class="buttons update-actions"><button classList={{primary:!appUpdate().available && !appUpdate().staged}} disabled={disabled() || updateBusy()} onClick={()=>perform('application.update.check')}>{t("检查应用更新")}</button>
+      <Show when={appUpdate().available || appUpdate().staged}><button classList={{primary:appUpdate().available && !appUpdate().staged}} disabled={disabled() || updateBusy() || !appUpdate().available} onClick={()=>perform('application.update.download')}>{t("下载并校验")}</button>
+      <button classList={{primary:!!appUpdate().staged && appUpdate().supported}} disabled={disabled() || updateBusy() || dirty() || !appUpdate().supported || !appUpdate().staged || state().photoshop.busy || state().photoshop_start?.active || state().menu?.visible} onClick={installApplication}>{t("安装并重启后台")}</button></Show></div>
     <label class="option-row"><input type="checkbox" checked={appUpdate().auto_check ?? true} disabled={disabled() || appUpdate().phase==='installing'} onChange={e=>perform('application.update.auto',{enabled:e.target.checked})}/><span>{t("每天检查更新")}</span></label>
     <Show when={appUpdate().last_checked}><p class="caption">{t("上次检查：")}{new Date(appUpdate().last_checked*1000).toLocaleString(state().language || 'zh-CN')}</p></Show>
     <details class="help"><summary>{t("更新说明")}</summary><p>{t("更新只正常重启后台，保留配置与旧版本，不关闭 Photoshop。任务忙碌或结果待核对时拒绝安装，不自动重发操作。")}</p><p>{t("内置 UXP 随应用更新；已安装插件默认在保存并关闭PS后自动跟随较新内置版。")}</p><a href={appUpdate().source || 'https://github.com/mianxiu/151500px-menu/releases'} target="_blank" rel="noreferrer">{t("打开 GitHub Releases")}</a><Show when={!appUpdate().supported}><p>{t("源码运行模式可以检查与下载；自动安装请使用 Windows 发行版。")}</p></Show></details>
@@ -181,7 +188,16 @@ function App() {
     <Show when={health().ready}><p>Photoshop {health().versions.photoshop || '—'} · UXP {health().versions.loaded_uxp || '—'} · {t('应用')} {health().versions.application || '—'}</p><For each={health().findings}>{finding=><p>{t(healthFinding(finding.code))}</p>}</For><p class="caption">{t('上次检查：')}{new Date(state().version_health.checked_at*1000).toLocaleString(state().language || 'zh-CN')}</p></Show>
     <div class="buttons"><button disabled={disabled() || !health().ready} onClick={exportHealth}>{t('导出自检报告')}</button><Show when={health().alert}><button disabled={disabled()} onClick={()=>perform('version.health.acknowledge')}>{t('标为已读')}</button></Show></div>
     <p class="caption">{t('版本变化和异常稳定出现后自动留证，最多保留20份；不写文档、不切换焦点、不上传数据。')}</p></section>;}
-  function UxpFollow(){return <><label class="option-row"><input type="checkbox" checked={state().uxp_auto_update?.enabled ?? true} disabled={disabled()} onChange={e=>perform('uxp.auto',{enabled:e.target.checked})}/><span>{t("Photoshop 关闭后自动更新 UXP")}</span></label><Show when={state().uxp_auto_update?.message}><p class="caption" role="status">{t(state().uxp_auto_update.message)}</p></Show></>;}
+  function UxpFollow(){
+    const filter=()=>state().filter_install;
+    return <>
+      <label class="option-row"><input type="checkbox" checked={state().uxp_auto_update?.enabled ?? true} disabled={disabled()} onChange={e=>perform('uxp.auto',{enabled:e.target.checked})}/><span>{t("Photoshop 关闭后自动更新 UXP")}</span></label>
+      <Show when={state().uxp_auto_update?.message}><p class="caption" role="status">{t(state().uxp_auto_update.message)}</p></Show>
+      <label class="option-row"><input type="checkbox" checked={filter()?.enabled ?? true} disabled={disabled()} onChange={e=>perform('filter.auto',{enabled:e.target.checked})}/><span>{t("自动安装和更新诊断滤镜")}</span></label>
+      <Show when={filter()?.enabled && filter()?.message}><p class="caption" role="status">{t(filter().message)} {filter().detail || ''}</p></Show>
+      <Show when={filter()?.enabled && filter()?.phase==='permission'}><button disabled={disabled()} onClick={()=>perform('filter.authorize')}>{t("授权安装滤镜")}</button></Show>
+    </>;
+  }
   function PhotoshopStartup(){return <>
     <p>{t(state().photoshop_start?.message) || t("等待启动状态")}<Show when={state().photoshop_start?.active}> · {state().photoshop_start?.elapsed_seconds || 0} {t("秒")}</Show></p>
     <p>{t("打开后台或安装／更新插件后，请手动启动 Photoshop。")}</p>
@@ -302,7 +318,10 @@ function App() {
   return <div class="shell">
     <header class="top-bar"><div class="brand"><img src="/icon.png?v=ps-menu-hand-3" alt=""/><strong>151500px-menu</strong></div>
       <nav aria-label={t("主导航")}><For each={pages}>{([name,label])=><a class="button" href={routeHref(name)} aria-current={page()===name?'page':undefined} classList={{selected:page()===name}}>{t(label)}</a>}</For></nav>
-      <div class="header-status"><span class="version-tag">{state().version ? 'v'+state().version : '—'}</span><span classList={{'service-state':true,online:connection()==='connected'}}>{connection()==='connected'?t("后台在线"):connection()==='connecting'?t("正在连接"):t("已断开 · 自动重连")}</span><select aria-label="语言 / Language" value={state().language || 'zh-CN'} disabled={disabled()} onChange={e=>perform('language.set',{language:e.target.value})}><option value="zh-CN">{t("简体中文")}</option><option value="en">English</option></select></div>
+      <div class="header-status"><a class="version-tag version-link" classList={{available:!!appUpdate().available_version}} href={routeHref('maintenance','updates')}
+        aria-label={[t("应用更新"),state().version,appUpdate().available_version && t("可更新至")+' v'+appUpdate().available_version].filter(Boolean).join(' · ')}
+        title={appUpdate().available_version ? t("可更新至")+' v'+appUpdate().available_version : t("应用更新")}>{state().version ? 'v'+state().version : '—'}</a>
+        <span classList={{'service-state':true,online:connection()==='connected'}}>{connection()==='connected'?t("后台在线"):connection()==='connecting'?t("正在连接"):t("已断开 · 自动重连")}</span><select aria-label="语言 / Language" value={state().language || 'zh-CN'} disabled={disabled()} onChange={e=>perform('language.set',{language:e.target.value})}><option value="zh-CN">{t("简体中文")}</option><option value="en">English</option></select></div>
     </header>
     <main aria-label={t(pages.find(([name])=>name===page())?.[1])}>
       <Show when={notice().message}><div classList={{notice:true,error:!notice().ok}} role="status"><span>{t(notice().message)}</span><button class="dismiss" aria-label={t("关闭提示")} onClick={()=>setNotice({message:'',ok:true})}>×</button></div></Show>
@@ -315,10 +334,6 @@ function App() {
 <Show when={page()==='maintenance' && currentTab()==='updates'}><div class="panel-scroll"><ApplicationUpdate/></div></Show>
 <Show when={page()==='settings' && form() && currentTab()==='behavior'}><div class="panel-scroll panel-columns"><section><h2>{t("菜单行为")}</h2><div class="checks"><label><input type="checkbox" checked={form().enabled} onChange={e=>edit('enabled',e.target.checked)}/>{t("启用 Photoshop 操作菜单与快捷键")}</label><label><input type="checkbox" checked={form().right_click_hide} onChange={e=>edit('right_click_hide',e.target.checked)}/>{t("在菜单内右键收起")}</label><label><input type="checkbox" checked={form().open_control_on_start} onChange={e=>edit('open_control_on_start',e.target.checked)}/>{t("启动时打开后台管理窗口")}</label></div></section>
   <section class="gradient-settings"><h2>{t("渐变编辑模式")}</h2>
-    <div class="checks" role="radiogroup" aria-label={t("渐变编辑模式")}>
-      <label><input type="radio" name="gradient-editor-mode" checked={!form().gradient_direct_overlay} onChange={()=>edit('gradient_direct_overlay',false)}/>{t("经典模式")}</label>
-      <label><input type="radio" name="gradient-editor-mode" checked={!!form().gradient_direct_overlay} onChange={()=>edit('gradient_direct_overlay',true)}/>{t("叠加模式")}</label>
-    </div>
     <div class="option-row"><label class="option-row"><input type="checkbox" checked={!!form().gradient_layer_tint} onChange={e=>edit('gradient_layer_tint',e.target.checked?'#58c778':'')}/>{t("高亮正在编辑的图层行")}</label><input type="color" aria-label={t("图层高亮颜色")} value={form().gradient_layer_tint || '#58c778'} disabled={!form().gradient_layer_tint} onInput={e=>edit('gradient_layer_tint',e.target.value)}/></div>
   </section></div></Show>
 <Show when={page()==='settings' && form() && currentTab()==='advanced'}><div class="panel-scroll"><section><h2>{t("渲染与兼容")}</h2><div class="fields"><label>{t("菜单渲染")}<select value={form().render_mode || "auto"} onChange={e=>edit("render_mode",e.target.value)}><option value="auto">{t("自动选择（推荐）")}</option><option value="gpu">{t("GPU（优先硬件）")}</option><option value="cpu">{t("CPU（软件兼容）")}</option></select></label></div><p>{t("自动优先使用GPU，硬件不可用时回退CPU。保存后在菜单收起时切换，不重启PS。")}</p><p>{t("当前渲染：")}{state().menu?.graphics?.active?.toUpperCase() || "—"} {state().menu?.graphics?.adapter || ""}</p></section><section><details class="help"><summary>{t("兼容面板尺寸")}</summary><div class="fields"><label>{t("菜单宽度")}<input type="number" min="300" max="1200" value={form().menu_width} onInput={e=>edit('menu_width',Number(e.target.value))}/></label><label>{t("菜单高度")}<input type="number" min="240" max="1000" value={form().menu_height} onInput={e=>edit('menu_height',Number(e.target.value))}/></label></div><p>{t("仅用于兼容面板；Caps 环绕菜单根据控件自动布局，不受这里的宽高影响。")}</p></details></section><Show when={state().photoshop.execution_backend!=='uxp-local-files'}><section><label>{t("更新清单 HTTPS 地址")}<input type="url" placeholder="https://…/updates.json" value={form().update_url} onInput={e=>edit('update_url',e.target.value)}/></label></section></Show><section><h2>{t("输入保护")}</h2><p>{t("在 Photoshop 前台临时禁用输入法，避免单字母快捷键被输入法吞掉；进入文字输入时恢复。")}</p><details class="help"><summary>{t("诊断详情")}</summary><p>{t("当前通道：")}{state().input_service?.channel==='tsf'?t("系统 TSF 服务"):t("进程内注入")}</p><p class="caption">{t("本机不使用系统 TSF 服务：它只有被选为输入法时才会加载，而那会替换你的中文输入法。输入法保护使用进程内通道。")}</p><Show when={state().input_service?.registered}><p class="caption">{t("检测到已注册的 TSF 服务；它不会被自动加载，可以卸载。")}</p><div class="buttons"><button disabled={disabled()} onClick={()=>perform('input.service.remove')}>{t("卸载输入法服务（管理员）")}</button></div></Show></details></section></div></Show>

@@ -34,6 +34,7 @@ static void closeChild() {
 static LRESULT CALLBACK menuProcedure(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
     if(message==WM_APP+53)return associated(childEdit)==childContext && ImmGetOpenStatus(childContext);
     if(message==WM_APP+54){SetFocus(childEdit);return 1;}
+    if(message==WM_APP+56)return SetForegroundWindow(window);
     if(message==WM_APP+55){
         const auto target=reinterpret_cast<HWND>(wParam);DWORD pid=0;GetWindowThreadProcessId(target,&pid);
         AllowSetForegroundWindow(pid);return SetForegroundWindow(target);
@@ -162,7 +163,7 @@ int main(int argc,char** argv) {
         check(policyCanvasContext && policyDialogContext && policyForeignContext,"policy IME contexts");
         ImmAssociateContext(policyCanvas,policyCanvasContext);ImmAssociateContext(policyDialogView,policyDialogContext);
         auto context=ImmCreateContext();check(context!=nullptr,"IME context");ImmAssociateContext(focus,context);
-        ShowWindow(fixture,SW_SHOWNORMAL);forceForeground(fixture);SetFocus(focus);LockSetForegroundWindow(LSFW_LOCK);
+        ShowWindow(fixture,SW_SHOWNORMAL);settledForeground(fixture);SetFocus(focus);LockSetForegroundWindow(LSFW_LOCK);
         check(GetForegroundWindow()==fixture,"fixture foreground denied");
         const auto layout=GetKeyboardLayout(0);
         auto hook=SetWindowsHookExW(WH_CALLWNDPROC,InputContextHook,nullptr,GetCurrentThreadId());check(hook!=nullptr,"thread hook");
@@ -183,6 +184,9 @@ int main(int argc,char** argv) {
         check(PostMessageW(focus,WM_LBUTTONDOWN,0,0)!=0,"queued mouse message");
         MSG queued{};while(PeekMessageW(&queued,nullptr,0,0,PM_REMOVE)){TranslateMessage(&queued);DispatchMessageW(&queued);}
         check(associated(focus)==context && !disabledWindow,"queued mouse input did not restore before editing");
+        // The click can return the fixture's focus to its top-level window.
+        // Establish the independent keyboard scenario on its intended child.
+        settledForeground(fixture);SetFocus(focus);
         check((command(2)&15)==3,"queued keyboard disable");
         PostMessageW(focus,WM_KEYDOWN,'T',0);
         check(PeekMessageW(&queued,focus,WM_KEYDOWN,WM_KEYDOWN,PM_REMOVE) && disabledWindow==focus,"queued idle T released protection");
@@ -238,17 +242,32 @@ int main(int argc,char** argv) {
         SetFocus(edit);check(!command(GradientNavigation::focusCanvasOperation,gradient) && GetFocus()==edit,"gradient took focus from an input");
         SetFocus(fixture);
         check(!command(GradientNavigation::focusCanvasOperation,menu) && GetFocus()==fixture,"ordinary menu requested gradient focus");
-        check(command(GradientNavigation::focusCanvasOperation,gradient)==1 && GetFocus()==policyCanvas,"gradient did not restore canvas focus");
+        const auto recovered=command(GradientNavigation::focusCanvasOperation,gradient);
+        if(!recovered || GetFocus()!=policyCanvas){
+            GUITHREADINFO info{};info.cbSize=sizeof(info);GetGUIThreadInfo(GetCurrentThreadId(),&info);
+            std::fprintf(stderr,"gradient recovery=%lld canvas=%p expected=%p owned=%d active=%p caret=%p capture=%p flags=%u candidate=%lu composition=%d\n",
+                static_cast<long long>(recovered),GradientNavigation::keyboardCanvas(gradient,fixture),policyCanvas,
+                int(ownMenu(gradient)),info.hwndActive,info.hwndCaret,info.hwndCapture,static_cast<unsigned>(info.flags),
+                static_cast<unsigned long>(candidateLists),int(compositionActive));
+        }
+        check(recovered==1 && GetFocus()==policyCanvas,"gradient did not restore canvas focus");
         RemovePropW(gradient,GradientNavigation::imageProperty);SetFocus(fixture);
         check(!command(GradientNavigation::focusCanvasOperation,gradient) && GetFocus()==fixture,"gradient reused stale canvas focus");
         ShowWindow(gradient,SW_HIDE);DestroyWindow(image);
         forceForeground(fixture);SetFocus(focus);check((command(2)&15)==3,"menu origin disable");
         testTrace=true;
+        LockSetForegroundWindow(LSFW_UNLOCK);
         for(int i=0;i<50;++i) {
-            forceForeground(menu);settledForeground(menu);SendMessageW(menu,WM_APP+54,0,0);
+            check(AllowSetForegroundWindow(child.dwProcessId) && SendMessageW(menu,WM_APP+56,0,0),"fixture could not activate its menu");
+            settledForeground(menu);SendMessageW(menu,WM_APP+54,0,0);
             check((command(1)&130)==130 && associated(focus)==nullptr && SendMessageW(menu,WM_APP+53,0,0),"own menu released PS protection or changed menu IME");
             command(4);SendMessageW(control,WM_TIMER,1,0);check(disabledWindow==focus,"own menu renewal lost lease");
-            SendMessageW(menu,WM_APP+55,reinterpret_cast<WPARAM>(fixture),0);SetFocus(focus);settledForeground(fixture);
+            SendMessageW(menu,WM_APP+55,reinterpret_cast<WPARAM>(fixture),0);settledForeground(fixture);
+            // Drain activation before focusing the child. SetForegroundWindow
+            // can return before the receiving GUI thread has processed WM_ACTIVATE.
+            MSG activation{};
+            PeekMessageW(&activation,nullptr,0,0,PM_NOREMOVE);
+            SetFocus(focus);
             check(GetForegroundWindow()==fixture,"PS return foreground changed");
             {const auto returnState=command(1);const auto returnAssociation=associated(focus);if((returnState&15)!=3 || returnAssociation)std::fprintf(stderr,"loop return state=%llx assoc=%p focus=%p disabled=%p\n",(unsigned long long)returnState,returnAssociation,GetFocus(),disabledWindow);}
             check((command(1)&15)==3 && associated(focus)==nullptr,"PS return exposed an IME gap");
@@ -450,6 +469,18 @@ int main(int argc,char** argv) {
         const auto canvasPump=[&](){MSG queued{};while(PeekMessageW(&queued,nullptr,0,0,PM_REMOVE)){TranslateMessage(&queued);DispatchMessageW(&queued);}};
         const auto canvasPush=[&](UINT operation,LPARAM value){return SendMessageW(control,controlMessage,(12345<<8)|operation,value);};
         const auto canvasStatus=[&](){return SendMessageW(control,controlMessage,(12345<<8)|1,reinterpret_cast<LPARAM>(policyCanvas));};
+        canvasPush(6,0);
+        SendMessageW(policyCanvas,WM_KEYDOWN,'T',0);
+        check(frameTypePending() && typeToolKnown,"T did not arm a temporary canvas entry hint");
+        SendMessageW(policyCanvas,WM_KEYDOWN,'V',0);
+        SendMessageW(policyCanvas,WM_LBUTTONDOWN,0,0);
+        check(!frameTypePending() && !canvasTextEditing && associated(policyCanvas)==nullptr,
+              "T followed by V let IME into a non-text canvas click");
+        SendMessageW(policyCanvas,WM_KEYDOWN,'T',0);
+        frameTypeUntil=GetTickCount64();
+        SendMessageW(policyCanvas,WM_KEYDOWN,'T',1LL<<30);
+        SendMessageW(policyCanvas,WM_LBUTTONDOWN,0,0);
+        check(!frameTypePending() && !canvasTextEditing,"T repeat extended an expired canvas hint");
         check((canvasPush(6,1)>>33&1) && (canvasPush(6,1)>>34&1),"type tool push not visible in state");
         canvasSawContext=false;
         SendMessageW(policyCanvas,WM_LBUTTONDOWN,0,0);
@@ -460,6 +491,13 @@ int main(int argc,char** argv) {
         SendMessageW(policyCanvas,WM_KEYDOWN,VK_ESCAPE,0);canvasPump();
         check(canvasTextEditing && associated(policyCanvas)==policyForeignContext,"Esc with an active composition left editing");
         compositionActive=false;
+        SendMessageW(policyCanvas,WM_IME_NOTIFY,IMN_OPENCANDIDATE,3);
+        SendMessageW(policyCanvas,WM_IME_NOTIFY,IMN_CLOSECANDIDATE,1);
+        SendMessageW(policyCanvas,WM_KEYDOWN,VK_ESCAPE,0);
+        SendMessageW(policyCanvas,WM_KEYDOWN,VK_RETURN,1<<24);
+        SendMessageW(policyCanvas,WM_IME_NOTIFY,IMN_CLOSECANDIDATE,2);
+        canvasPump();
+        check(canvasTextEditing && !candidateLists,"candidate commit queued an edit exit");
         SendMessageW(policyCanvas,WM_KEYDOWN,VK_ESCAPE,0);canvasPump();
         check(!canvasTextEditing && focusCount==1 && associated(policyCanvas)==nullptr,"Esc without a composition did not re-disable");
         check(GetPropW(control,canvasExitTriggerProperty)==reinterpret_cast<HANDLE>(ULONG_PTR(CanvasEsc)),"Esc exit trigger not published");
@@ -500,10 +538,13 @@ int main(int argc,char** argv) {
         check(!canvasTextEditing && focusCount==1,"correction-entry round did not exit");
         check(GetPropW(control,policyTraceCountProperty)!=nullptr,"policy trace was not published");
         check(GetPropW(control,canvasEpochProperty)!=nullptr,"canvas epoch was not published");
+        check(!command(12) && GetPropW(fixture,controlProperty)==control,"shutdown released an active policy");
         HANDLE exited=CreateEventW(nullptr,TRUE,TRUE,nullptr);check(exited!=nullptr,"policy owner exit event");
         HANDLE previousOwner=owner;owner=exited;if(previousOwner)CloseHandle(previousOwner);
         SendMessageW(control,WM_TIMER,1,0);
         check(control==nullptr && !focusPolicy && focusCount==0 && associated(policyCanvas)==policyForeignContext,"owner exit did not restore and detach policy");
+        SendMessageW(fixture,attach,GetCurrentProcessId(),12345);
+        check(control && command(12)==1 && !control && !GetPropW(fixture,controlProperty),"clean shutdown retained the original endpoint");
         UnhookWindowsHookEx(queuedHook);UnhookWindowsHookEx(hook);
         LockSetForegroundWindow(LSFW_UNLOCK);
         if(initialForeground)SetForegroundWindow(initialForeground);

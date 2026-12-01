@@ -86,13 +86,22 @@ section{padding:var(--ui-pad) 0;margin:0 0 var(--ui-group-gap);border-top:1px so
 section:last-child{margin-bottom:0}
 .panel-scroll>section{width:100%}
 .panel-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:calc(var(--ui-pad)*2);align-content:start;align-items:start}
-.connection-card{padding:var(--ui-pad);border:1px solid var(--ui-border);border-radius:var(--ui-radius);background:color-mix(in srgb,var(--ui-fill) 45%,var(--ui-background))}
+.connection-card,.update-card{padding:calc(var(--ui-pad)*2);border:1px solid var(--ui-border);border-radius:var(--ui-radius);background:color-mix(in srgb,var(--ui-fill) 45%,var(--ui-background))}
+.update-versions{display:flex;flex-wrap:wrap;gap:var(--ui-group-gap) calc(var(--ui-pad)*4);margin:var(--ui-pad) 0;padding:var(--ui-pad) 0;border-block:1px solid var(--ui-border)}
+.update-versions dt{font-size:var(--ui-secondary-size);line-height:var(--ui-secondary-line);color:var(--ui-muted)}
+.update-versions dd{margin:var(--ui-gap) 0 0;font-size:var(--ui-emphasis-size);line-height:var(--ui-emphasis-line);font-variant-numeric:tabular-nums}
+.update-versions .available dd{color:var(--ui-accent)}
+.update-card .update-actions{margin:var(--ui-group-gap) 0}
+.version-link{display:inline-flex;align-items:center;gap:var(--ui-gap);min-height:var(--ui-control-height);padding-inline:var(--ui-gap);border-radius:var(--ui-radius);text-decoration:none;font-variant-numeric:tabular-nums}
+.version-link:hover{background:var(--ui-hover);color:var(--ui-text)}
+.version-link.available::after{content:"";width:6px;height:6px;flex:none;border-radius:50%;background:var(--ui-danger)}
 .connection-title,.document-line,.quick-links{display:flex;align-items:center;flex-wrap:wrap;gap:var(--ui-group-gap)}
 .connection-title h2{font-size:var(--ui-title-size);line-height:var(--ui-title-line)}
-.document-line{justify-content:space-between;margin:var(--ui-gap) 0}
+.document-line{justify-content:space-between;margin:var(--ui-group-gap) 0}
 .document-line .document-name{flex:1;min-width:12ch;margin:0}
 .document-line .caption{flex:none;margin:0}
-.quick-links a{display:inline-flex;align-items:center;min-height:var(--ui-control-height);padding-inline:var(--ui-gap)}
+.quick-links a{display:inline-flex;align-items:center;min-height:var(--ui-control-height);padding-inline:var(--ui-pad);border:1px solid var(--ui-border);border-radius:var(--ui-radius);text-decoration:none}
+.quick-links a:hover{background:var(--ui-hover)}
 .section-heading>.buttons{margin:0;justify-content:flex-end}
 .version-list{list-style:none;padding:0;margin:var(--ui-gap) 0}
 .version-list li{display:flex;align-items:center;justify-content:space-between;gap:var(--ui-group-gap);min-height:var(--ui-control-height);padding:var(--ui-gap) 0;border-bottom:1px solid var(--ui-border)}
@@ -108,7 +117,7 @@ section:last-child{margin-bottom:0}
 .status-grid span{display:block;color:var(--ui-muted);font-size:var(--ui-secondary-size);line-height:var(--ui-secondary-line);margin-bottom:4px}
 .status-grid strong{display:block;font-size:var(--ui-body-size);line-height:var(--ui-body-line);font-weight:var(--ui-weight-medium);overflow-wrap:anywhere}
 .buttons{display:flex;align-items:center;flex-wrap:wrap;gap:var(--ui-gap);margin-top:var(--ui-gap)}
-.primary{background:var(--ui-active);border-color:var(--ui-border)}
+.primary:not(:disabled){background:var(--ui-active);border-color:var(--ui-accent)}
 .danger,.error{color:var(--ui-danger)}
 .fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--ui-group-gap);margin-top:var(--ui-gap)}
 .shortcut-fields{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -171,7 +180,11 @@ pre{background:var(--ui-fill);color:var(--ui-text);white-space:pre-wrap;overflow
 .task-record th,.task-record td{padding:6px 12px 6px 0;text-align:left;border-bottom:1px solid var(--ui-border)}
 @media(max-width:680px){
  .top-bar{flex-wrap:wrap}
- nav{flex-basis:100%;order:1}
+ nav{flex-basis:100%;order:1;flex-wrap:nowrap;overflow-x:auto}
+ nav a.button,.subtabs a.button{flex-shrink:0}
+ .header-status{max-width:100%;flex-wrap:wrap}
+ .connection-card,.update-card{padding:var(--ui-pad)}
+ .section-heading>.buttons{justify-content:flex-start}
 }
 @media(max-width:720px){.shortcut-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:650px){

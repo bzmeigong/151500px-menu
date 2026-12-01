@@ -121,7 +121,9 @@ class InputMethod(InputLanguage):
         self.focus_policy=False;self.policy_window=0;self.policy_identity=None;self.policy_failures=0
         self.canvas_tool=None;self.canvas_focus=0;self.canvas_state=False
         self.canvas_entry_at=None;self.canvas_entry_wall_ms=0;self.canvas_modal_seen=False;self.canvas_modal_state=False
+        self.canvas_modal_stamp=0
         self.canvas_entry_tool_seq=0;self.canvas_last_seq=None;self.canvas_last_correct_enter=None
+        self.canvas_tool_history=()
         self.modal_events_seen=0;self.canvas_timeouts=0
         self.report={'state':'unknown','scope':'photoshop-temporary-ime','layout_requests':0,
                      'disable_requests':0,'restore_requests':0,'focus_policy':False,'policy_windows':0,
@@ -274,6 +276,10 @@ class InputMethod(InputLanguage):
         if not self.focus_policy or not self.policy_window or not isinstance(tool,dict):return
         classID=tool.get('classID')
         if not isinstance(classID,str):return
+        if tool.get('sequence') and (not self.canvas_tool_history or
+                tool['sequence']!=self.canvas_tool_history[-1]['sequence']):
+            snapshot={key:tool.get(key) for key in ('sequence','created_at_ms','classID','isModal')}
+            self.canvas_tool_history=(*self.canvas_tool_history[-19:],snapshot)
         active=type_tool(classID)
         if active==self.canvas_tool:return
         try:
@@ -291,33 +297,41 @@ class InputMethod(InputLanguage):
         self.modal_events_seen+=1
         enter=detail['state']=='enter'
         self.canvas_modal_state=enter
+        self.canvas_modal_stamp=detail['created_at_ms']
         if enter:self.canvas_modal_seen=True
         try:self.ime.canvas_correct(self.policy_window,enter,detail['created_at_ms'])
         except Exception as error:self.report['canvas_correction_error']=type(error).__name__
         if not enter:self.canvas_entry_at=None
 
     def canvas_tick(self,sample,tool_state):
-        """Require a newer non-modal snapshot before reclaiming a pending entry."""
+        """Restore shortcut protection from fresh tool evidence after editing."""
         if not self.focus_policy or not self.policy_window:return sample
         editing=bool(sample.get('canvas_text_editing'))
         if editing:
             if self.canvas_state is not True:
                 self.canvas_state=True;self.canvas_entry_at=time.monotonic()
-                self.canvas_entry_wall_ms=time.time()*1000
+                native_entry=sample.get('canvas_entry_wall_ms')
+                self.canvas_entry_wall_ms=native_entry or time.time()*1000
                 self.canvas_modal_seen=self.canvas_modal_state
-                self.canvas_entry_tool_seq=tool_state.get('sequence',0) if tool_state else 0
-            if tool_state and tool_state.get('sequence',0)>self.canvas_entry_tool_seq and tool_state.get('isModal'):
-                self.canvas_modal_seen=True
-            if (sample.get('canvas_entry_pending') and not self.canvas_modal_seen and
-                    tool_state and tool_state.get('sequence',0)>self.canvas_entry_tool_seq and
-                    tool_state.get('created_at_ms',0)>self.canvas_entry_wall_ms and
-                    tool_state.get('isModal') is False and self.canvas_entry_at is not None and
-                    time.monotonic()-self.canvas_entry_at>=.8):
+                # The first poll can already contain the post-edit tool change.
+                self.canvas_entry_tool_seq=(tool_state.get('sequence',0) if tool_state and
+                    (not native_entry or tool_state.get('created_at_ms',0)<=native_entry) else 0)
+            if (tool_state and tool_state.get('sequence',0)>self.canvas_entry_tool_seq and
+                    tool_state.get('created_at_ms',0)>max(self.canvas_entry_wall_ms,self.canvas_modal_stamp) and
+                    tool_state.get('isModal') is False and not sample.get('canvas_composition') and
+                    (sample.get('canvas_entry_pending') and not self.canvas_modal_seen or
+                     isinstance(tool_state.get('classID'),str) and not type_tool(tool_state['classID'])) and
+                    self.canvas_entry_at is not None and
+                    (not type_tool(tool_state.get('classID')) or time.monotonic()-self.canvas_entry_at>=.8)):
                 try:
-                    self.ime.canvas_correct(self.policy_window,False,time.time()*1000)
+                    self.ime.canvas_correct(self.policy_window,False,tool_state['created_at_ms'])
+                    self.canvas_modal_state=False
                     self.canvas_timeouts+=1
                 except Exception as error:self.report['canvas_correction_error']=type(error).__name__
                 self.canvas_entry_at=None
+            elif (tool_state and tool_state.get('sequence',0)>self.canvas_entry_tool_seq and
+                  tool_state.get('isModal') and type_tool(tool_state.get('classID'))):
+                self.canvas_modal_seen=True
         else:
             self.canvas_state=False;self.canvas_entry_at=None;self.canvas_modal_seen=False
         # A modal text edit with the canvas still disabled is a missed entry.
@@ -339,6 +353,9 @@ class InputMethod(InputLanguage):
             status=self.ime.command(self.policy_window,1,self.canvas_focus,timeout=250)
             row=self.ime.canvas_diagnostics(self.policy_window,status,self.canvas_focus)
             row['timeouts']=self.canvas_timeouts;row['modal_events']=self.modal_events_seen
+            row['tool_history']=list(self.canvas_tool_history)
+            row['capture_wall_ms']=int(time.time()*1000)
+            if hasattr(self,'tick'):row['capture_tick_ms']=self.tick()
             return row
         except Exception as error:return {'available':False,'error_type':type(error).__name__}
 
@@ -359,7 +376,7 @@ class InputMethod(InputLanguage):
             self.report['policy_error']='restore-unconfirmed'
             return False
         self.focus_policy=False;self.policy_window=0;self.policy_identity=None
-        self.canvas_tool=None;self.canvas_state=False;self.canvas_modal_state=False
+        self.canvas_tool=None;self.canvas_state=False;self.canvas_modal_state=False;self.canvas_modal_stamp=0
         self.canvas_entry_at=None
         self.report.pop('policy_error',None)
         self.report.update(focus_policy=False,policy_windows=0,policy_residual=False,
@@ -392,8 +409,10 @@ class InputMethod(InputLanguage):
             if type(status) is int and status&1 and status&0x100 and not status&8 and not status&0x200:
                 self.focus_policy=True;self.policy_window=window;self.policy_identity=identity
                 self.policy_failures=0
-                self.canvas_tool=None;self.canvas_state=False;self.canvas_modal_state=False
+                self.report.pop('policy_error',None)
+                self.canvas_tool=None;self.canvas_state=False;self.canvas_modal_state=False;self.canvas_modal_stamp=0
                 self.canvas_last_seq=None;self.modal_events_seen=0;self.canvas_entry_at=None
+                self.canvas_tool_history=()
                 self.policy_fields(sample,status)
             else:
                 self.policy_failures+=1
@@ -459,7 +478,7 @@ class InputMethod(InputLanguage):
                                             'policy_tick','policy_age_ms','context_nonce','context_revision','native_restored',
                                             'tsf_disabled','native_events','native_menu_held'):
                                     if key in early:sample[key]=early[key]
-                        except Exception as error:self.report['policy_error']=type(error).__name__
+                        except Exception as error:self.report['policy_error']=str(error) or type(error).__name__
                     state_reader=getattr(self.desktop,'input_tool_state',None)
                     tool_state=state_reader() if sample.get('root') and state_reader else None
                     self.push_type_tool(tool_state)
@@ -599,6 +618,7 @@ class InputMethod(InputLanguage):
                         ime_open=sample.get('ime_open'),keyboard_layout=sample.get('layout'),focus_class=sample.get('class'),
                         tsf_disabled=sample.get('tsf_disabled'),
                         native_events=sample.get('native_events'),context_revision=sample.get('context_revision'),
+                        frame_binding=sample.get('frame_binding'),
                         own_menu_held=menu_held,focus_policy=self.focus_policy if self.focus_policy else bool(sample.get('focus_policy')),
                         policy_windows=sample.get('policy_windows',0),policy_reason=sample.get('policy_reason',0),
                         policy_residual=bool(sample.get('policy_residual')),policy_age_ms=sample.get('policy_age_ms'),

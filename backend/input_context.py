@@ -66,32 +66,39 @@ class NativeImeContext:
         if not nonce:raise RuntimeError('PS输入保护身份已失效')
         return win32gui.SendMessageTimeout(window,self.message,(nonce<<8)|operation,focus,2,timeout)[1]
 
+    def sync_frame_binding(self,window):
+        host=self.frame_host()
+        previous=self.frame_bindings.get(window)
+        if isinstance(previous,tuple):
+            wanted=previous[1]
+            if (self.user.GetPropW(window,'PhotoshopMenu.FrameKey.Host.v1') or 0)!=wanted:
+                return 'pending'
+            self.frame_bindings[window]=wanted
+        if self.frame_bindings.get(window)==host:return 'confirmed'
+        if self.frame_rejected.get(window)==host:return 'rejected'
+        self.frame_bindings[window]=('pending',host)
+        try:self.command(window,9,host)
+        except Exception:return 'pending'
+        actual=self.user.GetPropW(window,'PhotoshopMenu.FrameKey.Host.v1') or 0
+        self.frame_bindings[window]=actual
+        if actual!=host:
+            self.frame_rejected[window]=host
+            return 'rejected'
+        self.frame_rejected.pop(window,None)
+        return 'confirmed'
+
     def read(self,sample):
         value={**sample,'ime':None,'ime_open':None}
         if not sample.get('root'):return value
         window=self.control(sample)
         if not window:return value
         if getattr(self,'frame_host',None):
-            host=self.frame_host();previous=self.frame_bindings.get(window)
-            if isinstance(previous,tuple):
-                wanted=previous[1]
-                if (self.user.GetPropW(window,'PhotoshopMenu.FrameKey.Host.v1') or 0)!=wanted:
-                    raise RuntimeError('PS线程F配置结果待核对，不重复发送')
-                self.frame_bindings[window]=wanted
-            if self.frame_bindings.get(window)!=host:
-                if getattr(self,'frame_rejected',{}).get(window)==host:raise RuntimeError('PS线程F接管已拒绝，请正常重启PS')
-                self.frame_bindings[window]=('pending',host)
-                self.command(window,9,host)
-                actual=self.user.GetPropW(window,'PhotoshopMenu.FrameKey.Host.v1') or 0
-                if actual!=host:
-                    self.frame_bindings[window]=actual
-                    if not hasattr(self,'frame_rejected'):self.frame_rejected={}
-                    self.frame_rejected[window]=host
-                    raise RuntimeError('PS线程F接管未确认，请正常重启PS')
-                self.frame_bindings[window]=host
+            value['frame_binding']=self.sync_frame_binding(window)
         status=self.command(window,1,sample['focus'])
         if not status&1 or status&8:raise RuntimeError('PS输入上下文恢复待核对')
         tick=self.user.GetPropW(window,'PhotoshopMenu.InputContext.PolicyTick.v1') or 0
+        if status>>32&1:
+            value['canvas_entry_wall_ms']=self.user.GetPropW(window,'PhotoshopMenu.InputContext.Canvas.EntryWallMs.v1') or 0
         value.update(ime=window,ime_open=int(bool(status&4)),native_restored=bool(status&16),tsf_disabled=bool(status&32),native_events=bool(status&64),
                      native_menu_held=bool(status&128),context_nonce=self.user.GetPropW(window,'PhotoshopMenu.InputContext.Nonce.v1'),
                      context_revision=self.user.GetPropW(window,'PhotoshopMenu.InputContext.Revision.v1') or 0,
@@ -128,6 +135,7 @@ class NativeImeContext:
         row={'available':True,'canvas_text_editing':bool(status>>32&1),'type_tool_active':bool(status>>33&1),
              'type_tool_known':bool(status>>34&1),'composition_active':bool(status>>35&1),
              'entry_pending':bool(status>>36&1),
+             'profile_events_subscribed':bool(status>>37&1),
              'entry_tick_ms':prop('PhotoshopMenu.InputContext.Canvas.EntryTick.v1'),
              'entry_trigger':prop('PhotoshopMenu.InputContext.Canvas.EntryTrigger.v1'),
              'exit_tick_ms':prop('PhotoshopMenu.InputContext.Canvas.ExitTick.v1'),
@@ -138,7 +146,7 @@ class NativeImeContext:
         count=prop('PhotoshopMenu.InputContext.PolicyTrace.Count.v1')
         row['policy_trace_count']=count
         row['policy_trace']=[]
-        head=count%20
+        head=max(0,count-20)%20
         for offset in range(min(count,20)):
             index=(head+offset)%20
             packed=prop('PhotoshopMenu.InputContext.PolicyTrace.%d.v1'%index)
@@ -179,6 +187,13 @@ class NativeImeContext:
         return ImeContext.observe_owned(self,owned)
 
     def close(self):
+        import win32gui,win32process
+        for identity,window in self.controls.items():
+            if (win32gui.IsWindow(window) and win32gui.GetClassName(window)=='PhotoshopMenu.InputContext.v1' and
+                    list(win32process.GetWindowThreadProcessId(window))==[identity[3],identity[1]] and
+                    self.user.GetPropW(window,'PhotoshopMenu.InputContext.Owner.v1')==os.getpid()):
+                try:self.command(window,12,0,timeout=250)
+                except Exception:pass  # The owner's timer retains responsibility for cleanup.
         for hooks in self.hooks.values():
             for hook in hooks:self.user.UnhookWindowsHookEx(hook)
         self.hooks.clear()
