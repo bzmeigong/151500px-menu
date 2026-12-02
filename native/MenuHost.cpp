@@ -4428,7 +4428,10 @@ int main() {
                             io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);movePointer(inside);
                             if(editor.canvasTextActive || editor.canvasCursor!=ImGuiMouseCursor_TextInput || GImGui->PlatformImeData.WantTextInput)
                                 throw std::runtime_error("Hovering the body must show only an I-beam");
-                            io.AddKeyEvent(ImGuiKey_Space,true);boxFrame();leftButton(true);
+                            io.AddKeyEvent(ImGuiKey_Space,true);boxFrame();
+                            if(editor.navigationPointer!=CanvasPointer::hand)throw std::runtime_error("Space did not show the open hand");
+                            leftButton(true);
+                            if(editor.navigationPointer!=CanvasPointer::grabbing)throw std::runtime_error("Dragging did not close the hand");
                             movePointer({inside.x+16*scale,inside.y+4*scale});leftButton(false);
                             io.AddKeyEvent(ImGuiKey_Space,false);boxFrame();
                             if(editor.canvasPan.x<15*scale || editor.canvasTextActive)
@@ -4444,19 +4447,43 @@ int main() {
                             if(editor.canvasTextActive || GImGui->PlatformImeData.WantTextInput)
                                 throw std::runtime_error("Clicking canvas space kept the body in text entry");
                             const std::string savedDraft=editor.draft;
-                            io.AddKeyEvent(ImGuiKey_F,true);boxFrame();io.AddKeyEvent(ImGuiKey_F,false);boxFrame();
+                            io.AddKeyEvent(ImGuiKey_F,true);boxFrame();
+                            if(editor.navigationPointer!=CanvasPointer::focus)throw std::runtime_error("F did not show the focus cursor");
+                            io.AddKeyEvent(ImGuiKey_F,false);boxFrame();
                             if(editor.canvasZoom<=1 || editor.canvasTextActive)
                                 throw std::runtime_error("F did not frame the text from browse mode");
                             const float focusedZoom=editor.canvasZoom;
-                            io.AddKeyEvent(ImGuiKey_Z,true);boxFrame();leftButton(true);leftButton(false);
+                            io.AddKeyEvent(ImGuiKey_Z,true);boxFrame();
+                            if(editor.navigationPointer!=CanvasPointer::zoom)throw std::runtime_error("Z did not show the magnifier");
+                            leftButton(true);leftButton(false);
                             io.AddKeyEvent(ImGuiKey_Z,false);boxFrame();
                             if(editor.canvasZoom<=focusedZoom || editor.canvasTextActive || editor.draft!=savedDraft)
                                 throw std::runtime_error("Z-click did not zoom independently of the body");
                             editor.scopedStyles=true;
-                            io.AddKeyEvent(ImGuiKey_R,true);boxFrame();leftButton(true);movePointer({outside.x+24*scale,outside.y+18*scale});
+                            const auto beforePan=editor.canvasPan;
+                            const float beforeZoom=editor.canvasZoom;
+                            io.AddKeyEvent(ImGuiKey_R,true);boxFrame();
+                            if(editor.navigationPointer!=CanvasPointer::rotate)throw std::runtime_error("R did not show its own cursor");
+                            leftButton(true);movePointer({outside.x+24*scale,outside.y+18*scale});
+                            io.AddKeyEvent(ImGuiMod_Shift,true);boxFrame();
+                            if(std::abs(std::remainder(editor.canvasAngle,15.f))>.001f)throw std::runtime_error("Shift rotation did not snap");
+                            io.AddKeyEvent(ImGuiMod_Shift,false);boxFrame();
                             leftButton(false);io.AddKeyEvent(ImGuiKey_R,false);boxFrame();
                             if(editor.canvasAngle==0 || editor.canvasTextActive || editor.draft!=savedDraft)
                                 throw std::runtime_error("R-drag did not rotate independently of the body");
+                            const auto anchor=CanvasViewTransform({},-editor.canvasAngle).apply(editor.canvasPan);
+                            if(editor.canvasZoom!=beforeZoom || std::hypot(anchor.x-beforePan.x,anchor.y-beforePan.y)>.01f ||
+                                CanvasViewTransform::turn({30,0},{-30,0},5)!=0 ||
+                                std::abs(CanvasViewTransform::turn({70,0},{0,70},5)-90)>.001f)
+                                throw std::runtime_error("Rotation moved the viewport pivot, changed scale or flipped across the center");
+                            for(UINT dpi:{96u,192u}){
+                                std::set<HCURSOR> cursors;
+                                for(const auto tool:{CanvasPointer::focus,CanvasPointer::zoom,CanvasPointer::rotate,CanvasPointer::hand,CanvasPointer::grabbing}){
+                                    const auto handle=canvasNavigationCursor(tool,dpi);
+                                    if(!handle || !cursors.insert(handle).second || canvasNavigationCursor(tool,dpi)!=handle)
+                                        throw std::runtime_error("Navigation cursor is missing, shared or uncached");
+                                }
+                            }
                             ImGui::ClearActiveID();
                             std::cerr<<"Typeset browse, text input, F/Z/R and Space-drag passed\n";
                             continue;

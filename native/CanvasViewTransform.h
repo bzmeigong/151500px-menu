@@ -18,6 +18,13 @@ struct CanvasViewTransform {
     std::array<ImVec2,4> quad(ImVec2 min,ImVec2 max)const{
         return {apply(min),apply({max.x,min.y}),apply(max),apply({min.x,max.y})};
     }
+    static float turn(ImVec2 from,ImVec2 to,float deadZone){
+        if(std::hypot(from.x,from.y)<=deadZone || std::hypot(to.x,to.y)<=deadZone)return 0;
+        const float cross=from.x*to.y-from.y*to.x,dot=from.x*to.x+from.y*to.y;
+        // A pointer sample can jump across the pivot. Start a new arc on the far side.
+        if(dot<0 && std::abs(cross)<=deadZone*std::hypot(to.x-from.x,to.y-from.y))return 0;
+        return std::atan2(cross,dot)*(180.f/IM_PI);
+    }
     ImGuiMouseCursor resizeCursor(int handle)const{
         const float x=handle==2?0.f:handle&4?-1.f:1.f;
         const float y=handle&2?1.f:0.f;
