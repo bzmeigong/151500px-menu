@@ -26,8 +26,8 @@ function New-MenuPath([string]$data){
 $menuBitmap=[System.Drawing.Bitmap]::new(1024,1024)
 $menuGraphics=[System.Drawing.Graphics]::FromImage($menuBitmap)
 $menuIsApp=$Variant -eq 'icon'
-$menuBaseColor=if($menuIsApp){$menuDesign.background}else{$menuDesign.tray_background}
-$menuInkColor=if($menuIsApp){$menuDesign.foreground}else{$menuDesign.tray_foreground}
+$menuBaseColor=$menuDesign.background
+$menuInkColor=$menuDesign.foreground
 $menuBackground=[System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml($menuBaseColor))
 $menuInk=[System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml($menuInkColor))
 $menuOutline=New-MenuPath $menuDesign.ps_outline

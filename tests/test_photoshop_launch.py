@@ -77,6 +77,7 @@ class LaunchTests(unittest.IsolatedAsyncioTestCase):
         app.preferences.data['open_control_on_start']=False
         app.sync_uxp_auto=AsyncMock()
         app.application_updates=Mock(periodic=AsyncMock(),close=AsyncMock())
+        app.application_updates.snapshot.return_value={'available_version':''}
         app.control=Mock();app.listen=Mock();app.stop_event.set()
         with patch('backend.main.Application',return_value=app), \
              patch('backend.main.Desktop'),patch('backend.main.Tray') as tray, \

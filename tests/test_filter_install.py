@@ -80,12 +80,49 @@ class FilterInstallTest(unittest.TestCase):
         self.assertFalse(self.receiver.exists())
         self.assertEqual(list(self.host.iterdir()), [])
 
+    def test_denied_temp_creation_returns_after_one_open(self):
+        with patch.object(filters.os, 'open', side_effect=PermissionError('access denied')) as create:
+            with self.assertRaises(PermissionError):
+                filters.create_plugin_temp(self.host / filters.NATIVE[0])
+        self.assertEqual(create.call_count, 1)
+        self.assertEqual(list(self.host.iterdir()), [])
+
+    def test_cancelled_auto_consent_survives_restart_and_explicit_retry_installs(self):
+        create = filters.create_plugin_temp
+        def deny_native(path):
+            if path.parent == self.host:
+                raise PermissionError(13, 'denied', str(path))
+            return create(path)
+        with patch.object(filters, 'create_plugin_temp', side_effect=deny_native):
+            with patch.object(filters, 'authorize_machine_install', side_effect=RuntimeError('cancelled')) as prompt:
+                self.assertEqual(self.run_check(), 'permission')
+                self.manager = filters.FilterInstall(self.manager.settings.parent, self.receiver)
+                self.assertEqual(self.run_check(), 'permission')
+                prompt.assert_called_once()
+                self.assertFalse(self.receiver.exists())
+            self.manager.step([self.host], lambda:False, authorize=True)
+        self.assertEqual(self.manager.state['phase'], 'current')
+        self.assertFalse(self.manager.consent_pending.exists())
+        self.assertFalse(filters.native_plan([self.host]))
+
+    def test_receiver_denial_does_not_prompt_for_machine_access(self):
+        create = filters.create_plugin_temp
+        def deny_receiver(path):
+            if path.parent == self.receiver:
+                raise PermissionError(13, 'denied', str(path))
+            return create(path)
+        with patch.object(filters, 'create_plugin_temp', side_effect=deny_receiver), \
+                patch.object(filters, 'authorize_machine_install') as prompt:
+            self.assertEqual(self.run_check(), 'permission')
+            prompt.assert_not_called()
+        self.assertEqual(list(self.host.iterdir()), [])
+
 
 class FilterSchedulingTest(unittest.IsolatedAsyncioTestCase):
     async def test_open_photoshop_scan_leaves_caps_operation_lock_available(self):
         from backend.main import Application, UxpBridge
         started, finish = threading.Event(), threading.Event()
-        def scan(*, inspect_only):
+        def scan(*, inspect_only, authorize):
             self.assertTrue(inspect_only)
             started.set()
             self.assertTrue(finish.wait(5))
@@ -102,3 +139,27 @@ class FilterSchedulingTest(unittest.IsolatedAsyncioTestCase):
         finally:
             finish.set()
             await task
+
+    async def test_closed_host_install_wait_never_owns_caps_lock(self):
+        from backend.main import Application, UxpBridge
+        started, finish = threading.Event(), threading.Event()
+        def check(authorize=False, *, inspect_only=False):
+            if not inspect_only:
+                started.set()
+                self.assertTrue(finish.wait(5))
+        manager = Mock(next_check=0, state={'phase':'waiting'}, check=check)
+        app = SimpleNamespace(bridge=Mock(spec=UxpBridge), filter_install=manager,
+                              operation_lock=asyncio.Lock(), filter_lock=asyncio.Lock(),
+                              uxp=SimpleNamespace(running=lambda: False), closing=False,
+                              stability=SimpleNamespace(active=False), require_update_idle=Mock())
+        task = asyncio.create_task(Application.sync_filter(app))
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 3))
+            self.assertTrue(app.filter_installing)
+            async with asyncio.timeout(1):
+                async with app.operation_lock:
+                    self.assertFalse(task.done())
+        finally:
+            finish.set()
+            await task
+        self.assertFalse(app.filter_installing)

@@ -7,7 +7,15 @@ import copy
 import json
 import os
 from pathlib import Path
-import tempfile
+from uuid import uuid4
+
+
+def create_plugin_temp(destination):
+    # mkstemp can retry a Windows ACL denial as a name collision. O_EXCL
+    # preserves ownership of this one file and reports access denial at once.
+    path = destination.parent / ('PS.menu-' + uuid4().hex + '.tmp')
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0)
+    return os.open(path, flags, 0o600), path
 
 
 def unique_object(pairs):
@@ -88,7 +96,7 @@ class UxpRegistration:
         if current != raw: raise RuntimeError('UXP 加载索引已被其他程序修改，请刷新后重试；未覆盖')
         if data is None: return
         content = (json.dumps(data,ensure_ascii=False,indent=2)+'\n').encode('utf-8')
-        fd, temp = tempfile.mkstemp(prefix='PS.menu-',suffix='.tmp',dir=self.path.parent)
+        fd, temp = create_plugin_temp(self.path)
         try:
             with os.fdopen(fd,'wb') as stream: stream.write(content);stream.flush();os.fsync(stream.fileno())
             if self.path.read_bytes() != raw: raise RuntimeError('UXP 加载索引已被其他程序修改，请刷新后重试；未覆盖')

@@ -1,4 +1,6 @@
 export default {
+  "请在后台点击「授权安装滤镜」重试": "Choose Authorize filter installation to try again.",
+  "请在 Windows 授权窗口确认安装诊断滤镜": "Confirm the diagnostic filter installation in the Windows permission dialog.",
   "可更新至": "Update available",
   "自动安装和更新诊断滤镜": "Automatically install and update the diagnostic filter",
   "授权安装滤镜": "Authorize filter installation",

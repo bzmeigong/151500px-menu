@@ -5,13 +5,12 @@ import os
 from pathlib import Path
 import stat
 import struct
-import tempfile
 
 from .paths import ROOT
 from .photoshop_version import exe_version, installed_paths, version_tuple
 from .settings import atomic_json
 from .uxp_management import photoshop_running
-from .uxp_registration import UxpRegistration
+from .uxp_registration import UxpRegistration, create_plugin_temp
 
 
 BUNDLE = ROOT / 'tools/photoshop-filter-probe'
@@ -90,7 +89,7 @@ def changes(folder, names, source):
 def replace_file(path, expected, content):
     plain_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, suffix='.tmp')
+    fd, temporary = create_plugin_temp(path)
     try:
         with os.fdopen(fd, 'wb') as stream:
             if content is not None:
@@ -110,13 +109,20 @@ def replace_file(path, expected, content):
         Path(temporary).unlink(missing_ok=True)
 
 
+class FilterWriteDenied(PermissionError):
+    """The destination whose ordinary write failed, after rollback."""
+
+
 def install(plan, running, register=lambda: None):
     written = []
     try:
         for path, before, payload in plan:
             if running():
                 raise RuntimeError('请关闭 Photoshop，后台会继续安装滤镜')
-            replace_file(path, before, payload)
+            try:
+                replace_file(path, before, payload)
+            except PermissionError as error:
+                raise FilterWriteDenied(error.errno, str(error), str(path)) from error
             written.append((path, before, payload))
             if path.read_bytes() != payload:
                 raise RuntimeError(f'滤镜安装校验失败：{path}')
@@ -164,6 +170,7 @@ def authorize_machine_install(plan, running):
 class FilterInstall:
     def __init__(self, runtime, receiver):
         self.settings = runtime / 'filter-auto-install.json'
+        self.consent_pending = runtime / 'filter-consent-pending.json'
         self.receiver = receiver
         self.registration = UxpRegistration(receiver.parents[2] / 'PluginsInfo/v1/PS.json', receiver, PLUGIN_ID)
         self.next_check = 0
@@ -183,8 +190,10 @@ class FilterInstall:
         atomic_json(self.settings, {'enabled': enabled})
         self.next_check = 0
         self.state = {'phase': 'idle' if enabled else 'disabled', 'message': ''}
+        if enabled:
+            self.consent_pending.unlink(missing_ok=True)
 
-    def step(self, folders, running, authorize=False):
+    def step(self, folders, running, authorize=False, *, inspect_only=False):
         try:
             if not folders:
                 self.state = {'phase': 'unsupported', 'message': '未找到支持诊断滤镜的 x64 Photoshop 24 或更高版本'}
@@ -199,13 +208,33 @@ class FilterInstall:
                 raise ValueError(index['error'] or '滤镜接收端在 Photoshop 中已禁用')
             registration = self.registration.prepare(manifest)
             if native or receiver or registration[1] is not None:
-                if running():
+                if self.consent_pending.exists() and not authorize:
+                    self.state = {'phase': 'permission', 'message': '请在后台点击「授权安装滤镜」重试'}
+                    return
+                if inspect_only or running():
                     self.state = {'phase': 'waiting', 'message': '保存并关闭 Photoshop 后，后台会自动安装诊断滤镜'}
                     return
-                if native and authorize:
-                    authorize_machine_install(native, running)
+                try:
+                    install(native + receiver, running, lambda: self.registration.commit(registration))
+                except FilterWriteDenied as error:
+                    if Path(error.filename) not in {path for path, _, _ in native} or running():
+                        raise
+                    # Record before opening Windows UI. Cancellation or a service
+                    # restart must not open another prompt on the next poll.
+                    atomic_json(self.consent_pending, {'pending': True})
+                    self.state = {'phase': 'authorizing', 'message': '请在 Windows 授权窗口确认安装诊断滤镜'}
+                    try:
+                        authorize_machine_install(native_plan(folders), running)
+                    except Exception as cause:
+                        self.state = {'phase': 'permission', 'message': '请在后台点击「授权安装滤镜」重试', 'detail': str(cause)}
+                        return
                     native = native_plan(folders)
-                install(native + receiver, running, lambda: self.registration.commit(registration))
+                    if native:
+                        raise RuntimeError('授权后滤镜文件校验未通过')
+                    receiver = changes(self.receiver, RECEIVER, BUNDLE / 'uxp')
+                    install(receiver, running, lambda: self.registration.commit(registration))
+            if not inspect_only:
+                self.consent_pending.unlink(missing_ok=True)
             self.state = {'phase': 'current', 'message': '诊断滤镜及接收端已安装，文件与后台一致'}
         except PermissionError as error:
             self.state = {'phase': 'permission', 'message': '安装诊断滤镜需要目录写入权限', 'detail': str(error)}
@@ -214,9 +243,6 @@ class FilterInstall:
 
     def check(self, authorize=False, *, inspect_only=False):
         try:
-            # The first pass can run alongside Caps. Even if PS exits during
-            # discovery, it may only report which components are missing.
-            running = (lambda: True) if inspect_only else photoshop_running
-            self.step(supported_folders(installed_paths()), running, authorize)
+            self.step(supported_folders(installed_paths()), photoshop_running, authorize, inspect_only=inspect_only)
         except Exception as error:
             self.state = {'phase': 'error', 'message': '诊断滤镜安装未完成', 'detail': str(error)}

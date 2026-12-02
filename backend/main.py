@@ -209,6 +209,7 @@ class Application(web.Application):
         self.panel_lock = asyncio.Lock()
         self.operation_lock = asyncio.Lock()
         self.filter_lock = asyncio.Lock()
+        self.filter_installing = False
         self._dialog_tasks=set()
         self.recent_documents = RecentDocuments()
         self.label_palette = LabelPalette()
@@ -289,6 +290,8 @@ class Application(web.Application):
             raise RuntimeError('颜色验收的原稿恢复或正常退出仍待核对；未接受新的PS操作')
 
     def require_update_idle(self, operation='安装应用更新', *, resume_recovery=False):
+        if getattr(self,'filter_installing',False):
+            raise RuntimeError('请先完成或取消滤镜安装，再'+operation)
         stability=getattr(self,'stability',None)
         if stability and (stability.report.get('original_restore_pending') or stability.report.get('normal_quit',{}).get('phase') in ('submitted','unknown')):
             raise RuntimeError(f'请先核对原稿恢复或正常退出，再{operation}')
@@ -309,7 +312,7 @@ class Application(web.Application):
                 return
             if not force and time.monotonic() < manager.next_check:
                 return
-            await asyncio.to_thread(manager.check, inspect_only=True)
+            await asyncio.to_thread(manager.check, authorize=authorize, inspect_only=True)
             if manager.state['phase'] == 'waiting' and not await asyncio.to_thread(self.uxp.running):
                 try:
                     self.require_update_idle('安装诊断滤镜')
@@ -319,8 +322,13 @@ class Application(web.Application):
                     if authorize:
                         raise
                     return
-                async with self.operation_lock:
+                # Filter files and Windows consent have their own lock. Keep
+                # plugin maintenance exclusive without occupying the Caps lock.
+                self.filter_installing = True
+                try:
                     await asyncio.to_thread(manager.check, authorize)
+                finally:
+                    self.filter_installing = False
             manager.next_check = time.monotonic() + (10 if manager.state['phase'] == 'waiting' else 120)
 
     async def sync_uxp_auto(self, force=False):
@@ -351,7 +359,7 @@ class Application(web.Application):
         pending=getattr(getattr(self.bridge,'transport',None),'pending',None)
         blocked=bool(self.bridge.busy or getattr(self.bridge,'_queue',[]) or self.photoshop_launcher.active or
                      pending and (pending.value or pending.error) or self.desktop and self.desktop.visible)
-        if self.operation_lock.locked() or self.updating or self.closing:return
+        if self.operation_lock.locked() or self.updating or self.closing or self.filter_installing:return
         async with self.operation_lock:
             await asyncio.to_thread(self.uxp_auto.step,self.uxp,blocked)
 
@@ -530,6 +538,8 @@ class Application(web.Application):
             await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
             return {**result,'message':result.get('message','没有待核对的 UXP 任务')}
         if action=='photoshop.start':
+            if self.filter_installing:
+                raise RuntimeError('请先完成或取消滤镜安装，再启动 Photoshop')
             await self.sync_uxp_auto(force=True)
             await self.sync_filter(force=True)
             if self.operation_lock.locked() or self.bridge.busy or getattr(self.bridge,'_queue',[]):
@@ -552,7 +562,7 @@ class Application(web.Application):
         if action in ('uxp.install','uxp.enable','uxp.disable','uxp.uninstall','uxp.rollback','uxp.apply-language','uxp.repair-registration'):
             if self.stability.report.get('original_restore_pending') or self.stability.report.get('normal_quit',{}).get('phase') in ('submitted','unknown'):
                 raise RuntimeError('原稿恢复或正常退出仍待核对；未修改UXP插件')
-            if self.photoshop_launcher.active or self.operation_lock.locked() or self.bridge.busy or getattr(self.bridge,'_queue',[]):
+            if self.filter_installing or self.photoshop_launcher.active or self.operation_lock.locked() or self.bridge.busy or getattr(self.bridge,'_queue',[]):
                 raise RuntimeError('请等待图层操作结束后再管理 UXP 插件；本次请求未排队')
             async with self.operation_lock:
                 if action=='uxp.install':result=await asyncio.to_thread(self.uxp.install,args.get('token'),args.get('photoshop_exe') or None)
@@ -881,6 +891,7 @@ class Application(web.Application):
             asyncio.get_running_loop().call_later(.2, self.stop_event.set)
             return {'message': '后台正在重启，原任务将继续核对' if resume else '后台正在重启'}
         if action == "service.quit":
+            if self.filter_installing:raise RuntimeError('请先完成或取消滤镜安装，再退出后台')
             if self.operation_lock.locked() or self.bridge.busy:raise RuntimeError("请先关闭图层样式窗口或等待操作结束，再退出后台")
             # Let the response reach the browser before closing sockets.
             asyncio.get_running_loop().call_later(.2, self.stop_event.set)

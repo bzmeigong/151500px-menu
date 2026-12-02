@@ -177,7 +177,7 @@ $taskExitCode = $LASTEXITCODE
 
 ### Figma 来源与 UI 验证
 
-- 应用品牌图标按用户2026-10-14指定，使用参考EXE的手写PS／MENU、深蓝底色／蓝紫笔触；可编辑几何和来源在native/app-icon-design.json，通过tools/generate-icons.ps1统一生成SVG、PNG、ICO。菜单操作图标继续遵循本节Figma家族规范。
+- 应用品牌图标按用户2026-10-14指定，保留参考 EXE 的手写 PS／MENU。按用户 2026-12-02 要求，后台网页、窗口、程序和托盘统一采用现行托盘的蓝底与浅色笔触，更新红点只用于托盘更新状态；可编辑几何和来源在native/app-icon-design.json，通过tools/generate-icons.ps1统一生成SVG、PNG、ICO。菜单操作图标继续遵循本节Figma家族规范。
 
 - 完整本地参考为.local/design/151500PX.figma-export.zip，旧JSON仅为历史参考；可向生成器显式传入新版导出路径。原稿不随公开仓库／发行包分发。优先复用与操作语义对应的原始几何，并在native/figma-menu-provenance.json记录节点、源文件哈希及适配；不能拿无关操作图标替代，也不能把整页预览当作运行界面资源。
 - 完整ZIP已补齐矢量路径。直接复用相邻图层选择、色相饱和度、同父组顶部／底部四枚；缺少的空白图层、纯色、打组、曲线、色彩平衡、黑白以及组内选择／首页新建采用同风格补绘。数据保存在native/figma-inspired-icons.json，生成可编辑SVG和原生几何，来源记录明确区分原组件与风格扩展，不冒称补绘来自原导出；以后新增对应原资源时重新核对。
