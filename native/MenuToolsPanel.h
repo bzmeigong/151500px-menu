@@ -44,7 +44,6 @@ struct MenuToolsPanel {
     CanvasState canvasState=CanvasState::idle;
     std::string canvasMessage;
     bool fallbackDraftActive=false,firstEditable=false,imeComposing=false;
-    bool autoFocusPending=false;
     ULONGLONG openedAt=0;
     std::array<float,4> textBox{};
     std::array<float,2> sourceBoxSize{},draftBoxSize{};
@@ -83,8 +82,10 @@ struct MenuToolsPanel {
     inline static constexpr const char* tableColumnAlignKeys[]={"inherit","left","center","right"};
     float canvasZoom=1,canvasAngle=0;
     ImVec2 canvasPan{},panGestureStart{},panBefore{};
-    bool canvasZoomMode=false,canvasZoomDragging=false;
+    bool canvasZoomMode=false,canvasZoomDragging=false,canvasRotating=false;
     ImVec2 canvasZoomStart{};
+    ImVec2 rotationStart{};
+    float rotationStartAngle=0;
     int styleScope=0,leadingMode=0,paragraphAlign=0,backgroundMode=0;
     inline static constexpr const char* alignmentKeys[]={"left","center","right","justifyLeft","justifyCenter","justifyRight","justifyAll"};
     inline static constexpr const char* enumKeys[]={"autoKern","fontCaps","baseline","underline","strikethrough","figureStyle",
@@ -176,7 +177,7 @@ struct MenuToolsPanel {
         const auto rgb=value.value("rgb",std::array<float,3>{1,1,1});
         std::copy(rgb.begin(),rgb.end(),backgroundRgb);
         canvasZoom=value.value("zoom",1.f);canvasPan={};canvasAngle=0;
-        canvasZoomMode=canvasZoomDragging=false;
+        canvasZoomMode=canvasZoomDragging=canvasRotating=canvasPanning=false;
         const int scope=value.value("scope",0);
         scopeExplicit=scope!=0;styleScope=std::max(0,scope-1);
         editorStyleRange={-1,-1,-1,-1};
@@ -987,6 +988,8 @@ struct MenuToolsPanel {
     bool nativeCanvasCursor=false;
     static HCURSOR canvasCursorHandle(ImGuiMouseCursor cursor){
         switch(cursor){
+        case ImGuiMouseCursor_TextInput:return LoadCursorW(nullptr,IDC_IBEAM);
+        case ImGuiMouseCursor_Hand:return LoadCursorW(nullptr,IDC_HAND);
         case ImGuiMouseCursor_ResizeEW:return LoadCursorW(nullptr,IDC_SIZEWE);
         case ImGuiMouseCursor_ResizeNS:return LoadCursorW(nullptr,IDC_SIZENS);
         case ImGuiMouseCursor_ResizeNWSE:return LoadCursorW(nullptr,IDC_SIZENWSE);
@@ -1114,6 +1117,9 @@ struct MenuToolsPanel {
             reset();active=ready=focus=true;mode=event.at("mode").get<std::string>();
             if(mode=="typeset"){
                 openedAt=GetTickCount64();
+                const HWND owner=GetWindow(window,GW_OWNER),front=GetForegroundWindow();
+                if(!selfTest && owner && front!=window && (front==owner || GetAncestor(front,GA_ROOTOWNER)==owner))
+                    SetForegroundWindow(window);
                 traceTypeset("opened");
                 loadViewSettings(event.value("view_settings",Json::object()));
                 styleLibrary=event.value("style_library",Json::object());
@@ -1163,7 +1169,6 @@ struct MenuToolsPanel {
             for(const auto& row:results.at("items")){requireText(row.at("name"));requireText(row.at("document_name"));}
         } else if(action=="text.read") {
             traceTypeset("text-received");
-            autoFocusPending=mode=="typeset" && revision.empty();
             showCanvasSource=editingCanvasResult=false;
             clearPreview();
             canvasState=CanvasState::idle;canvasMessage.clear();fallbackDraftActive=false;
@@ -1198,7 +1203,6 @@ struct MenuToolsPanel {
             for(int index=1;index<IM_ARRAYSIZE(tableAlignKeys);++index)if(align==tableAlignKeys[index])tableAlign=index;
             tableWidth[0]=tableHeight[0]=0;
             tablePosition={.5f,.5f};tablePlaced=tableObject;tableFocus=tableEditing=false;tableCell=-1;tableLayoutGeneration=-1;
-            if(tableObject)autoFocusPending=false;
             if(tableObject){
                 cells=result.at("table").get<decltype(cells)>();
                 for(const auto& row:cells)for(const auto& cell:row)requireText(cell);
@@ -2711,7 +2715,6 @@ struct MenuToolsPanel {
                         [&](size_t i){
                             if(!i && editingCanvasResult)changedText();
                             editingCanvasResult=false;showCanvasSource=i==1;
-                            if(showCanvasSource)restoreDraftFocus=true;
                         },true);
                     ImGui::EndDisabled();
                 }
@@ -2757,14 +2760,6 @@ struct MenuToolsPanel {
                     ImGui::TextWrapped("表格变换无法对齐文档背景，可切换透明或纯色背景。");
                 }
                 const auto extent=ImGui::GetContentRegionAvail(),p=ImGui::GetCursorScreenPos();
-                if(autoFocusPending && available && hostForeground && canvasState!=CanvasState::waiting && !revision.empty()){
-                    autoFocusPending=false;
-                    if(!ImGui::IsAnyItemActive() && (selfTest || GetForegroundWindow()==window ||
-                       (IsWindowVisible(window) && SetForegroundWindow(window) && GetForegroundWindow()==window))){
-                        restoreDraftFocus=true;
-                        focusText=canIsolate;
-                    }
-                }
                 if(textTab==6){
                     canvasTextActive=fallbackDraftActive=false;
                     drawTableCanvas(scale,pasteboardColor,available && hostForeground && (!pending || editableRead));
@@ -2786,16 +2781,39 @@ struct MenuToolsPanel {
                     const auto pointer=io.MousePos;
                     const bool hovered=ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows|ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)
                         && ImGui::IsMouseHoveringRect(p,end);
+                    if(!hostForeground)canvasPanning=canvasRotating=canvasZoomDragging=false;
                     if(!hostForeground || (canvasZoomMode && !composingText() &&
                        (ImGui::IsKeyPressed(ImGuiKey_Escape,false) || ImGui::IsMouseClicked(ImGuiMouseButton_Right))))
                         canvasZoomMode=canvasZoomDragging=false;
-                    const bool zooming=canvasZoomMode;
+                    // The editor owns these view shortcuts only between text edits.
+                    // ImGui assigns a window move ID to a drag starting on empty canvas.
+                    const bool canvasDrag=canvasRotating || canvasZoomDragging || canvasPanning;
+                    const bool ownsBlankDrag=canvasDrag && GImGui->ActiveIdWindow && GImGui->ActiveId==GImGui->ActiveIdWindow->MoveId;
+                    const bool browse=available && hostForeground && (!ImGui::IsAnyItemActive() || ownsBlankDrag) && !restoreDraftFocus &&
+                        !resizeHandle && !io.KeyMods && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) && !composingText();
+                    if(browse && editingOnCanvas() && ImGui::IsKeyPressed(ImGuiKey_F,false))focusText=true;
+                    const bool hand=browse && ImGui::IsKeyDown(ImGuiKey_Space);
+                    const bool rotate=browse && editingOnCanvas() && scopedStyles && canvasGlyphTarget.prepare(device) &&
+                        ImGui::IsKeyDown(ImGuiKey_R);
+                    const bool zooming=!hand && !rotate && (canvasZoomMode || (browse && ImGui::IsKeyDown(ImGuiKey_Z)));
                     const ImVec2 center={p.x+extent.x*.5f,p.y+extent.y*.5f};
                     const ImVec2 zoomEnd={std::clamp(pointer.x,p.x,end.x),std::clamp(pointer.y,p.y,end.y)};
+                    if(!rotate || !ImGui::IsMouseDown(ImGuiMouseButton_Left))canvasRotating=false;
+                    if(rotate && hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
+                        canvasRotating=true;rotationStart=pointer;rotationStartAngle=canvasAngle;
+                    }
+                    if(canvasRotating && ImGui::IsMouseDragging(ImGuiMouseButton_Left,2*scale)){
+                        const ImVec2 pivot={center.x+canvasPan.x,center.y+canvasPan.y};
+                        const ImVec2 from={rotationStart.x-pivot.x,rotationStart.y-pivot.y},to={pointer.x-pivot.x,pointer.y-pivot.y};
+                        const float turn=std::hypot(from.x,from.y)<12*scale?(pointer.x-rotationStart.x)*.5f/scale:
+                            std::atan2(from.x*to.y-from.y*to.x,from.x*to.x+from.y*to.y)*(180.f/IM_PI);
+                        canvasAngle=std::remainder(rotationStartAngle+turn,360.f);
+                    }
+                    if((hand || rotate) && hovered)canvasCursor=ImGuiMouseCursor_Hand;
                     if(zooming && hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
                         canvasZoomDragging=true;canvasZoomStart=zoomEnd;
                     }
-                    if(zooming && (hovered || canvasZoomDragging))canvasCursor=ImGuiMouseCursor_ResizeAll;
+                    if((zooming && hovered) || canvasZoomDragging)canvasCursor=ImGuiMouseCursor_ResizeAll;
                     if(canvasZoomDragging && !ImGui::IsMouseDown(ImGuiMouseButton_Left)){
                         canvasZoomDragging=false;
                         const float width=std::abs(canvasZoomStart.x-zoomEnd.x),height=std::abs(canvasZoomStart.y-zoomEnd.y);
@@ -2803,6 +2821,12 @@ struct MenuToolsPanel {
                             const float next=std::clamp(canvasZoom*std::min(extent.x/width,extent.y/height),.25f,8.f);
                             canvasPan={(center.x+canvasPan.x-(canvasZoomStart.x+zoomEnd.x)*.5f)*next/canvasZoom,
                                 (center.y+canvasPan.y-(canvasZoomStart.y+zoomEnd.y)*.5f)*next/canvasZoom};
+                            canvasZoom=next;canvasZoomMode=false;changedView();
+                        }else if(zooming && hovered && width<6*scale && height<6*scale){
+                            const float next=std::min(8.f,canvasZoom*1.2f);
+                            const float ratio=next/canvasZoom;
+                            canvasPan={pointer.x-center.x+(center.x+canvasPan.x-pointer.x)*ratio,
+                                pointer.y-center.y+(center.y+canvasPan.y-pointer.y)*ratio};
                             canvasZoom=next;canvasZoomMode=false;changedView();
                         }
                     }
@@ -2890,7 +2914,7 @@ struct MenuToolsPanel {
                             if(resizeHandle&2)draftBoxSize[1]=std::clamp(resizeStartSize[1]+dy,1.f,100000.f);
                             if(draftBoxSize!=before || draftBoxOffset!=offsetBefore){updateHandles();changedText();canvasInteraction=ImGui::GetTime();}
                         }
-                        if(resizable && hovered && !canvasPanning && !zooming){
+                        if(resizable && hovered && !canvasPanning && !zooming && !hand && !rotate && !canvasZoomDragging){
                             const float hit=2*grip;
                             if(planePointer.y>=textAt.y-hit && planePointer.y<=textEnd.y+hit){
                                 if(boxShiftSupported && std::abs(planePointer.x-textAt.x)<=hit)gripHover=4;
@@ -2904,9 +2928,16 @@ struct MenuToolsPanel {
                         }
                     }
                     const bool onText=editingOnCanvas() && ImRect(textAt,textEnd).Contains(planePointer);
-                    if(hovered && !resizeHandle && !zooming && (ImGui::IsMouseClicked(ImGuiMouseButton_Middle) ||
-                       (!onText && ImGui::IsMouseClicked(ImGuiMouseButton_Left)))){
+                    if(hovered && !resizeHandle && !zooming && !rotate && !canvasZoomDragging && (ImGui::IsMouseClicked(ImGuiMouseButton_Middle) ||
+                       ((hand || !onText) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)))){
                         canvasPanning=true;panGestureStart=io.MousePos;panBefore=canvasPan;
+                    }
+                    const bool navigating=zooming || canvasZoomDragging || rotate || hand || canvasPanning;
+                    if(canvasPanning)canvasCursor=ImGuiMouseCursor_Hand;
+                    else if(available && hostForeground && hovered && onText && !navigating)canvasCursor=ImGuiMouseCursor_TextInput;
+                    if(hovered && canvasTextActive && ((ImGui::IsMouseClicked(0) && (!onText || resizeHandle)) ||
+                       ImGui::IsMouseClicked(ImGuiMouseButton_Middle))){
+                        ImGui::ClearActiveID();restoreDraftFocus=false;
                     }
                     if((hovered && onText && ImGui::IsMouseDown(ImGuiMouseButton_Left)) || restoreDraftFocus ||
                        (canvasTextActive && (io.InputQueueCharacters.Size || ImGui::IsKeyPressed(ImGuiKey_Backspace) ||
@@ -2950,7 +2981,7 @@ struct MenuToolsPanel {
                             canvasPicking=pickFromLayout=false;
                             if(styled){
                                 drawCanvasSelection(*draw,view,textAt,factor,ink,false);
-                                if(available && hostForeground && hovered && onText && !resizeHandle && !zooming &&
+                                if(available && hostForeground && hovered && onText && !resizeHandle && !navigating &&
                                    ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
                                     const int byte=canvasByteAt({(planePointer.x-textAt.x)/factor.x,(planePointer.y-textAt.y)/factor.y},resultValue);
                                     continueTextResult(true);
@@ -2966,8 +2997,8 @@ struct MenuToolsPanel {
                             ImGui::SetCursorScreenPos(rotated?p:textAt);
                             ImGui::PushID(int(menuEpoch));ImGui::PushID(draftBufferId);
                             const float em=canvasEm>0?std::clamp(canvasEm*imageSize.y,4.f,192.f):menuFont(MenuTextRole::Body)->LegacySize;
-                            if(!io.MouseDown[0] || resizeHandle || !styled || zooming)canvasPicking=false;
-                            if(styled && !resizeHandle && !zooming && hovered && onText && ImGui::IsMouseClicked(0)){
+                            if(!io.MouseDown[0] || resizeHandle || !styled || navigating)canvasPicking=false;
+                            if(styled && !resizeHandle && !navigating && hovered && onText && ImGui::IsMouseClicked(0)){
                                 canvasPicking=ImGui::GetMouseClickedCount(0)==1;
                                 const int at=canvasByteAt({(planePointer.x-textAt.x)/factor.x,(planePointer.y-textAt.y)/factor.y});
                                 canvasSelectionAnchor=io.KeyShift?(cursorPos==selectionStart?selectionEnd:selectionStart):at;
@@ -2979,18 +3010,16 @@ struct MenuToolsPanel {
                             pickFromLayout=canvasPicking && !composingText();
                             if(pickFromLayout)canvasPickedByte=canvasByteAt({(planePointer.x-textAt.x)/factor.x,(planePointer.y-textAt.y)/factor.y});
                             if(restoreDraftFocus)ImGui::SetKeyboardFocusHere();
-                            if(rotated && !zooming && !onText && hovered && ImGui::IsMouseClicked(0) && wasTextActive && !composingText())
-                                ImGui::ClearActiveID();
                             // A rotated text box uses the layout hit-test above. Hide
                             // its backing input's unrotated pointer hit area.
-                            if(rotated || zooming)ImGui::GetIO().MousePos={-FLT_MAX,-FLT_MAX};
+                            if(rotated || navigating)ImGui::GetIO().MousePos={-FLT_MAX,-FLT_MAX};
                             ImGui::BeginDisabled(resizeHandle!=0);
                             if(MenuControls::canvasText("##draft",draft,sizeof(draft),{textEnd.x-textAt.x,textEnd.y-textAt.y},
                                 em,ink,canvasWrap,!styled,draftCallback,this,scopedStyles)){
                                 checkpointDraft(styleAnchor.c_str());changedText();
                             }
                             canvasTextActive=ImGui::IsItemActive();
-                            if(rotated || zooming)ImGui::GetIO().MousePos=pointer;
+                            if(rotated || navigating)ImGui::GetIO().MousePos=pointer;
                             pickFromLayout=false;
                             ImGui::EndDisabled();
                             if(styled){

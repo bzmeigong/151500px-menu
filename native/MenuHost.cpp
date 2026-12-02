@@ -1366,17 +1366,19 @@ static void checkGradientCanvasFocus(HWND front,ULONGLONG now){
         --gradientFocusRecovery.attempts;
 }
 
-// The dock sometimes owns focus for a frame after the picker or number field
-// closes. Protect the dock's own input context until Photoshop takes it back.
-static void gradientDockIme(HWND hwnd,bool browsing){
+// A MenuHost process owns one main HWND. Protect its input context while
+// navigating and return the same context to the next editable field.
+static void windowNavigationIme(HWND hwnd,bool browsing){
     static InputContextTsf ime;
     static HIMC previous=nullptr;
     static bool checking=false;
+    static bool engaged=false;
     static ULONGLONG nextCheck=0;
-    if(checking)return;
+    if(checking || (!browsing && !engaged))return;
     checking=true;
     if(browsing){
         if(GetFocus()==hwnd && GetForegroundWindow()==hwnd){
+            engaged=true;
             if(GetTickCount64()>=nextCheck){
                 nextCheck=GetTickCount64()+100;
                 if(!ime.currentDisabled() && ime.restore())ime.start();
@@ -1387,7 +1389,7 @@ static void gradientDockIme(HWND hwnd,bool browsing){
             }
         }
     }else{
-        ime.restore();nextCheck=0;
+        const bool restoredTsf=ime.restore();nextCheck=0;
         if(previous){
             if(auto current=ImmGetContext(hwnd)){ImmReleaseContext(hwnd,current);previous=nullptr;}
             else{
@@ -1395,6 +1397,7 @@ static void gradientDockIme(HWND hwnd,bool browsing){
                 if(auto restored=ImmGetContext(hwnd)){ImmReleaseContext(hwnd,restored);previous=nullptr;}
             }
         }
+        engaged=!restoredTsf || previous!=nullptr;
     }
     checking=false;
 }
@@ -1403,7 +1406,7 @@ static void gradientKeyboardFocus(){
     static ULONGLONG returnAt=0;
     const auto now=GetTickCount64();
     const bool input=GImGui->PlatformImeData.WantTextInput;
-    gradientDockIme(window,!input);
+    windowNavigationIme(window,!input);
     const HWND front=GetForegroundWindow();
     const bool idle=!input && !ImGui::IsAnyMouseDown() && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup);
     const bool returnToHost=idle && front==window && IsWindowEnabled(gradientOwner.hwnd);
@@ -1434,10 +1437,10 @@ static RECT gradientWindowBounds(RECT work,UINT dpi) {
     return {x,y,x+width,y+height};
 }
 static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    if(msg==WM_KILLFOCUS || msg==WM_DESTROY || (msg==WM_SHOWWINDOW && !wp))windowNavigationIme(hwnd,false);
     if(gradientWindow){
-        if(msg==WM_KILLFOCUS || msg==WM_DESTROY || (msg==WM_SHOWWINDOW && !wp))gradientDockIme(hwnd,false);
         if(msg==WM_SETFOCUS && gradientPanel.overlay && ImGui::GetCurrentContext())
-            gradientDockIme(hwnd,!GImGui->PlatformImeData.WantTextInput);
+            windowNavigationIme(hwnd,!GImGui->PlatformImeData.WantTextInput);
         if(gradientAwaitingPointer && (msg==WM_MOUSEMOVE || (msg==WM_TIMER && wp==gradientOwnerTimer))){
             const HWND front=GetForegroundWindow();
             DWORD_PTR valid=0;
@@ -1714,6 +1717,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         if(msg==WM_SETFOCUS){
             if(const auto ime=ImmGetContext(hwnd))ImmReleaseContext(hwnd,ime);
             else ImmAssociateContextEx(hwnd,nullptr,IACE_DEFAULT);
+            windowNavigationIme(hwnd,!GImGui->PlatformImeData.WantTextInput);
         }else if(msg==WM_KILLFOCUS || msg==WM_IME_ENDCOMPOSITION)menuTools.imeComposing=false;
         if(GetFocus()==hwnd && GImGui->PlatformImeData.WantTextInput){
             if(msg==WM_IME_STARTCOMPOSITION)menuTools.imeComposing=true;
@@ -3431,7 +3435,10 @@ int main() {
                     }
                 }
                 else if(!gradientGeometryCheck && gradientCanvas.visual && IsWindowVisible(gradientCanvas.visual))gradientCanvas.hide();
-            }else {drawMenu();updateCapsMenuKeys();}
+            }else {
+                drawMenu();updateCapsMenuKeys();
+                windowNavigationIme(window,menuToolsVisible() && menuTools.mode=="typeset" && !GImGui->PlatformImeData.WantTextInput);
+            }
             ImGui::Render();
             lastVisibleVertices=ImGui::GetDrawData()->TotalVtxCount;
             ++renderedFrames;
@@ -4371,7 +4378,7 @@ int main() {
                         editor.closeFontSamples();
                         ImGui::ClearActiveID();std::cout<<"Font menu passed: background raster, visible row cache, hover hit, face and weight selection\n";
                     }
-                    {
+                    for(bool navigationOnly:{true,false}){
                         MenuToolsPanel editor;editor.active=editor.ready=true;editor.mode="typeset";editor.revision="box";
                         editor.canvasTextFrame=editor.canvasWrap=true;
                         editor.boxShiftSupported=true;
@@ -4414,6 +4421,46 @@ int main() {
                         }
                         if(!frame||!body||!properties||!options||!canvas||!toolbar || properties->ScrollMax.y<=0 || options->Pos.y+options->Size.y>=body->Pos.y+body->Size.y)
                             throw std::runtime_error("Typeset did not leave separate space for the scrollable properties and pinned action");
+                        if(navigationOnly){
+                            const auto movePointer=[&](ImVec2 point){io.AddMousePosEvent(point.x,point.y);boxFrame();};
+                            const auto leftButton=[&](bool down){io.AddMouseButtonEvent(0,down);boxFrame();};
+                            const ImVec2 inside=frame->Rect().GetCenter(),outside={canvas->InnerClipRect.Min.x+2*scale,inside.y};
+                            io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);movePointer(inside);
+                            if(editor.canvasTextActive || editor.canvasCursor!=ImGuiMouseCursor_TextInput || GImGui->PlatformImeData.WantTextInput)
+                                throw std::runtime_error("Hovering the body must show only an I-beam");
+                            io.AddKeyEvent(ImGuiKey_Space,true);boxFrame();leftButton(true);
+                            movePointer({inside.x+16*scale,inside.y+4*scale});leftButton(false);
+                            io.AddKeyEvent(ImGuiKey_Space,false);boxFrame();
+                            if(editor.canvasPan.x<15*scale || editor.canvasTextActive)
+                                throw std::runtime_error("Space-drag over text did not pan in browse mode");
+                            editor.canvasPan={};boxFrame();movePointer(inside);leftButton(true);leftButton(false);
+                            if(!editor.canvasTextActive || !GImGui->PlatformImeData.WantTextInput)
+                                throw std::runtime_error("Clicking the body did not start text input");
+                            io.AddKeyEvent(ImGuiKey_Z,true);io.AddInputCharactersUTF8("z中");boxFrame();
+                            io.AddKeyEvent(ImGuiKey_Z,false);boxFrame();
+                            if(std::string(editor.draft).find("z中")==std::string::npos || editor.canvasZoom!=1)
+                                throw std::runtime_error("Editing consumed the canvas shortcut or dropped text");
+                            movePointer(outside);leftButton(true);leftButton(false);boxFrame();
+                            if(editor.canvasTextActive || GImGui->PlatformImeData.WantTextInput)
+                                throw std::runtime_error("Clicking canvas space kept the body in text entry");
+                            const std::string savedDraft=editor.draft;
+                            io.AddKeyEvent(ImGuiKey_F,true);boxFrame();io.AddKeyEvent(ImGuiKey_F,false);boxFrame();
+                            if(editor.canvasZoom<=1 || editor.canvasTextActive)
+                                throw std::runtime_error("F did not frame the text from browse mode");
+                            const float focusedZoom=editor.canvasZoom;
+                            io.AddKeyEvent(ImGuiKey_Z,true);boxFrame();leftButton(true);leftButton(false);
+                            io.AddKeyEvent(ImGuiKey_Z,false);boxFrame();
+                            if(editor.canvasZoom<=focusedZoom || editor.canvasTextActive || editor.draft!=savedDraft)
+                                throw std::runtime_error("Z-click did not zoom independently of the body");
+                            editor.scopedStyles=true;
+                            io.AddKeyEvent(ImGuiKey_R,true);boxFrame();leftButton(true);movePointer({outside.x+24*scale,outside.y+18*scale});
+                            leftButton(false);io.AddKeyEvent(ImGuiKey_R,false);boxFrame();
+                            if(editor.canvasAngle==0 || editor.canvasTextActive || editor.draft!=savedDraft)
+                                throw std::runtime_error("R-drag did not rotate independently of the body");
+                            ImGui::ClearActiveID();
+                            std::cerr<<"Typeset browse, text input, F/Z/R and Space-drag passed\n";
+                            continue;
+                        }
                         const auto activateIcon=[&](ImGuiWindow* child,const char* group,int index,const char* label){
                             const ImGuiID groupID=child==toolbar?ImHashStr(group,0,toolbar->GetID("##canvas-toolbar")):child->GetID(group);
                             ImGui::ActivateItemByID(ImHashStr(label,0,ImHashData(&index,sizeof(index),groupID)));boxFrame();
@@ -4574,9 +4621,8 @@ int main() {
                             activateIcon(toolbar,"##canvas-text-content",1,"原草稿");
                             if(editor.showsCanvasResult() || editor.planId!="current-result")
                                 throw std::runtime_error("Showing the source invalidated the current result");
-                            // Let the source input claim its requested focus
-                            // before queuing another navigation activation.
                             boxFrame();boxFrame();
+                            if(editor.canvasTextActive)throw std::runtime_error("Showing the source started text input");
                             ImGui::ClearActiveID();
                             activateIcon(toolbar,"##canvas-text-content",0,"处理结果");
                             if(!editor.showsCanvasResult())throw std::runtime_error("Processed canvas did not restore: source="+
@@ -4672,10 +4718,10 @@ int main() {
                             throw std::runtime_error("Text layout or width changed when placing the caret: shaped="+std::to_string(styled!=nullptr)+
                                 " reused="+std::to_string(reused)+" focus="+std::to_string(editor.canvasTextActive));
                         ImGui::ClearActiveID();boxFrame();
-                        editor.autoFocusPending=true;boxFrame();boxFrame();
-                        if(editor.autoFocusPending || !editor.canvasTextActive || editor.canvasZoom<=1 ||
+                        activateIcon(toolbar,"##canvas-orientation",3,"聚焦文字");boxFrame();
+                        if(editor.canvasTextActive || editor.canvasZoom<=1 ||
                            (editor.canvasPan.x==0 && editor.canvasPan.y==0))
-                            throw std::runtime_error("Typeset did not auto-focus the text frame and caret");
+                            throw std::runtime_error("Framing the text must leave the caret inactive");
                         activateIcon(toolbar,"##canvas-orientation",2,"右转");
                         if(editor.canvasAngle!=90.f || editor.localLayout.front().text.Get()!=styled ||
                            editor.draftBoxSize!=dimensions)
