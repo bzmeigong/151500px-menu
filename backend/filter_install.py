@@ -212,8 +212,11 @@ class FilterInstall:
         except Exception as error:
             self.state = {'phase': 'error', 'message': '诊断滤镜安装未完成', 'detail': str(error)}
 
-    def check(self, authorize=False):
+    def check(self, authorize=False, *, inspect_only=False):
         try:
-            self.step(supported_folders(installed_paths()), photoshop_running, authorize)
+            # The first pass can run alongside Caps. Even if PS exits during
+            # discovery, it may only report which components are missing.
+            running = (lambda: True) if inspect_only else photoshop_running
+            self.step(supported_folders(installed_paths()), running, authorize)
         except Exception as error:
             self.state = {'phase': 'error', 'message': '诊断滤镜安装未完成', 'detail': str(error)}

@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.150';
+const probeVersion = '0.3.151';
 const session = String(Date.now()) + '-' + Math.random().toString(16).slice(2);
 // Independent read-only mailbox; never enters modal execution or blocks commands.
 const inputTool=(()=>{
@@ -198,14 +198,20 @@ function layerReadCheckpoint(poll) {
     await poll();
   };
 }
-async function pendingCommand(folder) {
-  let command;
-  try {command=JSON.parse(await(await folder.getEntry('probe-request.json')).read());}catch(_){return false;}
-  const now=Date.now();
-  return command?.token===token && (!command.session || command.session===session) &&
-    typeof command.id==='string' && !seen.has(command.id) &&
-    ['inspect','capture','set_label','new_document'].includes(command.operation) &&
-    Number.isFinite(command.expires_at_ms) && command.expires_at_ms>=now && command.expires_at_ms<=now+30000;
+// Rejected packets stay on disk for their owner, but cannot reserve the host.
+async function readCommand(folder) {
+  try {
+    const raw=await (await folder.getEntry('probe-request.json')).read();
+    if(raw.length>16384)return null;
+    const command=JSON.parse(raw);
+    if(!command || raw.length>4096 && !(command.operation==='set_label' && command.command==='gradient.pasteLayers'))return null;
+    if(command.token!==token || command.session && command.session!==session ||
+       !['inspect','capture','set_label','new_document'].includes(command.operation) ||
+       typeof command.id!=='string' || command.id.length>128 || seen.has(command.id) ||
+       !Number.isFinite(command.expires_at_ms) || command.expires_at_ms>Date.now()+30000)return null;
+    if(['set_label','new_document'].includes(command.operation) && !/^[0-9a-f]{32}$/.test(command.id))return null;
+    return command;
+  }catch(_){return null;}
 }
 async function refreshMenuContext(folder,now) {
   let request;
@@ -215,21 +221,24 @@ async function refreshMenuContext(folder,now) {
   // Yield only between read-only host calls. Never abandon a Photoshop call
   // or consume/replay an operation here: the next poll owns its normal dispatch.
   const checkpoint=layerReadCheckpoint(async()=>{
-    let reason=await pendingCommand(folder)?'command':'';
+    await readHeartbeat(folder);
+    let current,cancel;
+    try {current=JSON.parse(await(await folder.getEntry('menu-context-request.json')).read());}catch(_){}
+    try {cancel=JSON.parse(await(await folder.getEntry('menu-context-cancel.json')).read());}catch(_){}
+    const command=await readCommand(folder);
+    let reason='';
     // expires_at_ms limits acceptance, not an already accepted read. A large
     // snapshot may finish later, with fresh identity/capability validation.
     // Still bound the read itself and yield immediately to close/new commands.
-    if(!reason){
-      await readHeartbeat(folder);
-      let current,cancel;
-      try {current=JSON.parse(await(await folder.getEntry('menu-context-request.json')).read());}catch(_){}
-      try {cancel=JSON.parse(await(await folder.getEntry('menu-context-cancel.json')).read());}catch(_){}
-      if(Date.now()-started>30000)reason='read-timeout';
-      else if(current?.token!==token || current?.session!==session || current?.id!==request.id)reason='superseded';
-      else if(cancel?.token===token && cancel?.session===session && cancel?.id===request.id)reason='closed';
-    }
+    if(Date.now()-started>30000)reason='read-timeout';
+    else if(current?.token!==token || current?.session!==session || current?.id!==request.id)reason='superseded';
+    else if(cancel?.token===token && cancel?.session===session && cancel?.id===request.id)reason='closed';
+    else if(command && command.expires_at_ms>=Date.now())reason='command';
     if(reason){const error=Error('Menu read yielded: '+reason);error.menuReadInterrupted=true;
-      menuRefreshId=request.id;observation.menu={...observation.menu,interrupted:reason,elapsed_ms:Date.now()-started,completed_at_ms:Date.now()};throw error;}
+      // A competing command may arrive before any usable selection was published.
+      // Leave this still-open read eligible for the next idle poll in that case.
+      if(reason!=='command')menuRefreshId=request.id;
+      observation.menu={...observation.menu,interrupted:reason,elapsed_ms:Date.now()-started,completed_at_ms:Date.now()};throw error;}
   });
   let context;
   try {
@@ -458,15 +467,14 @@ async function probe(reason) {
     // the accepted command before optional menu/color reads; capture's short
     // quiet period also protects the following fixed-target write.
     async function idleCheckpoint() {
-        let reason=await pendingCommand(folder)?'command':'';
-        if(!reason){
-          await readHeartbeat(folder);
-          let menu;
-          try {menu=JSON.parse(await(await folder.getEntry('menu-context-request.json')).read());}catch(_){}
-          if(menu?.token===token && menu.session===session && /^[0-9a-f]{32}$/.test(menu.id) &&
-            menu.id!==menuRefreshId && Number.isFinite(menu.expires_at_ms) && menu.expires_at_ms>=Date.now() && menu.expires_at_ms<=Date.now()+10000)reason='menu';
-        }
-        if(reason){const error=Error('Background read yielded');error.menuReadInterrupted=true;error.reason=reason;throw error;}
+        await readHeartbeat(folder);
+        let menu;
+        const command=await readCommand(folder);
+        try {menu=JSON.parse(await(await folder.getEntry('menu-context-request.json')).read());}catch(_){}
+        const pendingCommand=command && command.expires_at_ms>=Date.now();
+        const pendingMenu=menu?.token===token && menu.session===session && /^[0-9a-f]{32}$/.test(menu.id) &&
+          menu.id!==menuRefreshId && Number.isFinite(menu.expires_at_ms) && menu.expires_at_ms>=Date.now() && menu.expires_at_ms<=Date.now()+10000;
+        if(pendingCommand || pendingMenu){const error=Error('Background read yielded');error.menuReadInterrupted=true;error.reason=pendingCommand?'command':'menu';throw error;}
     }
     async function idleRead() {
       if(now-lastWorkAt<80)return;
@@ -475,33 +483,13 @@ async function probe(reason) {
       await updateLayerContext(folder,now,false,null,idleCheckpoint);
       await refreshMetadata(folder,idleCheckpoint);
     }
-    let request;
-    try {
-      const file = await folder.getEntry('probe-request.json');
-      const raw = await file.read();
-      if (raw.length > 16384) return;
-      request = JSON.parse(raw);
-      if (raw.length > 4096 && (request.operation!=='set_label' || request.command!=='gradient.pasteLayers'))return;
-    } catch (_) { await idleRead();return; }
-    if (request.token !== token || !['inspect','capture','set_label','new_document'].includes(request.operation) ||
-        typeof request.id !== 'string' || request.id.length > 128 ||
-        seen.has(request.id) || !Number.isFinite(request.expires_at_ms) ||
-        request.expires_at_ms > Date.now() + 30000) {
-      // Metadata DOM reads are comparatively costly. Pending work takes
-      // priority; a short quiet period also lets capture's write arrive before
-      // an unrelated cache refresh. Execution still rechecks fresh eligibility.
-      await idleRead();
-      return;
-    }
-    // A previous host's mailbox must remain untouched, but must not starve
-    // fresh read-only snapshots after a normal Photoshop restart.
-    if(request.session && request.session!==session){await idleRead();return;}
+    let request=await readCommand(folder);
+    if(!request){await idleRead();return;}
     const modifying=['set_label','new_document'].includes(request.operation);
     const textReceipt=request.session===session && /^[0-9a-f]{32}$/.test(request.id) &&
       request.operation==='inspect' && request.text_inspect===true && request.text_fast===true && request.text_read_receipt===true
       ?'text-read-'+request.id+'-response.json':null;
     if(modifying) {
-      if(!/^[0-9a-f]{32}$/.test(request.id))return;
       // A durable accepted/final receipt survives plugin reload. Its presence
       // consumes this ID even if no final result could be recorded.
       try {await folder.getEntry('result-'+request.id+'.json');seen.add(request.id);return;}

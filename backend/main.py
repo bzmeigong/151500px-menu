@@ -208,6 +208,7 @@ class Application(web.Application):
         self.control = ControlWindow(f"http://127.0.0.1:{port}", self.runtime)
         self.panel_lock = asyncio.Lock()
         self.operation_lock = asyncio.Lock()
+        self.filter_lock = asyncio.Lock()
         self._dialog_tasks=set()
         self.recent_documents = RecentDocuments()
         self.label_palette = LabelPalette()
@@ -298,23 +299,28 @@ class Application(web.Application):
             raise RuntimeError(f'请先完成当前操作或核对未知结果，再{operation}')
         if self.desktop and self.desktop.visible:raise RuntimeError(f'请先收起操作菜单，再{operation}')
 
-    async def sync_filter(self, *, authorize=False, force=False):
+    async def sync_filter(self, *, authorize=False, force=False, enabled=None):
         import time
         manager = self.filter_install
-        if not isinstance(self.bridge, UxpBridge) or not manager.enabled():
-            return
-        if not force and time.monotonic() < manager.next_check:
-            return
-        try:
-            self.require_update_idle('安装诊断滤镜')
-            if self.closing or self.stability.active:
-                raise RuntimeError('后台正在处理其他操作')
-        except RuntimeError:
-            if authorize:
-                raise
-            return
-        async with self.operation_lock:
-            await asyncio.to_thread(manager.check, authorize)
+        async with self.filter_lock:
+            if enabled is not None:
+                manager.set_enabled(enabled)
+            if not isinstance(self.bridge, UxpBridge) or not manager.enabled() or self.closing:
+                return
+            if not force and time.monotonic() < manager.next_check:
+                return
+            await asyncio.to_thread(manager.check, inspect_only=True)
+            if manager.state['phase'] == 'waiting' and not await asyncio.to_thread(self.uxp.running):
+                try:
+                    self.require_update_idle('安装诊断滤镜')
+                    if self.closing or self.stability.active:
+                        raise RuntimeError('后台正在处理其他操作')
+                except RuntimeError:
+                    if authorize:
+                        raise
+                    return
+                async with self.operation_lock:
+                    await asyncio.to_thread(manager.check, authorize)
             manager.next_check = time.monotonic() + (10 if manager.state['phase'] == 'waiting' else 120)
 
     async def sync_uxp_auto(self, force=False):
@@ -365,8 +371,7 @@ class Application(web.Application):
         started=time.perf_counter()
         epoch=args.get('menu_epoch',self.desktop.menu_epoch if self.desktop.visible else None)
         if epoch is not None and (epoch!=self.desktop.menu_epoch or not self.desktop.visible):return
-        reserve_epoch=epoch if name!='clipboard.choice' and not self.operation_lock.locked() and not self.bridge.busy else None
-        owner=await asyncio.to_thread(self.desktop.clipboard_workspace,reserve_epoch=reserve_epoch)
+        owner=await asyncio.to_thread(self.desktop.clipboard_workspace)
         try:
             if name=='clipboard.choice':
                 choice=getattr(self,'_clipboard_choice',None)
@@ -480,9 +485,10 @@ class Application(web.Application):
         if action=='diagnostics.status':return self.diagnostics.snapshot()
         if action=='diagnostics.export':return self.diagnostics.export()
         if action in ('filter.auto', 'filter.authorize'):
-            if action == 'filter.auto':
-                self.filter_install.set_enabled(args.get('enabled'))
-            await self.sync_filter(authorize=action == 'filter.authorize', force=True)
+            if action == 'filter.auto' and type(args.get('enabled')) is not bool:
+                raise ValueError('滤镜自动安装选项无效')
+            await self.sync_filter(authorize=action == 'filter.authorize', force=True,
+                                   enabled=args.get('enabled') if action == 'filter.auto' else None)
             await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
             return self.filter_install.state
         if action=='uxp.auto':
@@ -1005,13 +1011,17 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             await app.broadcast({"type": "notice", "scope": "interaction", "ok": False, "message": str(exc)})
     def notify(action):
         loop.call_soon_threadsafe(lambda: asyncio.create_task(notification(action)))
+    async def poll_filter():
+        while not app.stop_event.is_set():
+            try:await app.sync_filter()
+            except Exception:logging.exception('Filter installation check failed')
+            try:await asyncio.wait_for(app.stop_event.wait(),10)
+            except asyncio.TimeoutError:pass
     async def poll_status():
         while not app.stop_event.is_set():
             app.status_wake.clear()
             try:await app.sync_uxp_auto()
             except Exception:logging.exception('UXP follow update check failed')
-            try:await app.sync_filter()
-            except Exception:logging.exception('Filter installation check failed')
             try:
                 status=await app.dispatch("status", {})
                 await app.broadcast({"type": "status", "data": status})
@@ -1028,7 +1038,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 await asyncio.wait_for(app.status_wake.wait(),15 if idle else 3)
             except asyncio.TimeoutError:
                 pass
-    status_task = None
+    status_task = filter_task = None
     try:
         if os.name == "nt" and not no_desktop:
             app.desktop, app.tray = Desktop(f"http://127.0.0.1:{port}", notify, app.preferences.get(), app.runtime), Tray(notify)
@@ -1071,6 +1081,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 await app.dispatch("control.open", {})
         await app.sync_uxp_auto(force=True)
         status_task = asyncio.create_task(poll_status())
+        filter_task = asyncio.create_task(poll_filter())
         app.application_updates.schedule=asyncio.create_task(app.application_updates.periodic())
         await app.photoshop_launcher.resume()
         print(f"151500px-menu：http://127.0.0.1:{port}", flush=True)
@@ -1080,6 +1091,9 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
         reopen_control = bool(app.control.process and app.control.process.poll() is None)
     finally:
         app.closing=True
+        app.stop_event.set()
+        if filter_task:
+            await filter_task
         await app.diagnostics.close()
         await app.stability.close()
         await app.version_health.close()

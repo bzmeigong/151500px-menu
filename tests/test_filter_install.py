@@ -1,8 +1,11 @@
+import asyncio
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from backend import filter_install as filters
 
@@ -67,3 +70,35 @@ class FilterInstallTest(unittest.TestCase):
         (self.host / filters.NATIVE[0]).unlink()
         self.assertEqual(self.run_check(), 'error')
         self.assertFalse((self.host / filters.NATIVE[0]).exists())
+
+    def test_discovery_cannot_install_if_photoshop_exits_during_scan(self):
+        with patch.object(filters, 'installed_paths', return_value=[]), \
+                patch.object(filters, 'supported_folders', return_value=[self.host]), \
+                patch.object(filters, 'photoshop_running', return_value=False):
+            self.manager.check(inspect_only=True)
+        self.assertEqual(self.manager.state['phase'], 'waiting')
+        self.assertFalse(self.receiver.exists())
+        self.assertEqual(list(self.host.iterdir()), [])
+
+
+class FilterSchedulingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_open_photoshop_scan_leaves_caps_operation_lock_available(self):
+        from backend.main import Application, UxpBridge
+        started, finish = threading.Event(), threading.Event()
+        def scan(*, inspect_only):
+            self.assertTrue(inspect_only)
+            started.set()
+            self.assertTrue(finish.wait(5))
+        manager = Mock(next_check=0, state={'phase':'waiting'}, check=scan)
+        app = SimpleNamespace(bridge=Mock(spec=UxpBridge), filter_install=manager,
+                              operation_lock=asyncio.Lock(), filter_lock=asyncio.Lock(),
+                              uxp=SimpleNamespace(running=lambda: True), closing=False)
+        task = asyncio.create_task(Application.sync_filter(app))
+        try:
+            self.assertTrue(await asyncio.to_thread(started.wait, 3))
+            async with asyncio.timeout(1):
+                async with app.operation_lock:
+                    self.assertFalse(task.done())
+        finally:
+            finish.set()
+            await task

@@ -85,7 +85,13 @@ async function main(){
    await h.poll();await settle();
    assert.equal(h.result().menu_phase,incoming==='none'?'completed':'reading');
    assert.ok(h.control.cancelChecks<=3,'Fast checkpoints repeatedly hit the same files');
-   if(incoming==='command'){await h.poll();assert.equal(h.control.captures,1);}
+   if(incoming==='command'){
+    await h.poll();assert.equal(h.control.captures,1);
+    h.control.beforeCheck=null;h.control.now+=100;
+    await h.poll();await settle();
+    assert.equal(h.result().menu_phase,'completed','An open Caps menu must finish its first layer read after a command');
+    assert.equal(h.result().mask,15);assert.equal(h.control.captures,1);
+   }
   }
  }
  h=await host();h.request('b'.repeat(32),{token:'wrong'});await h.poll();await settle();assert.equal(h.files.has('menu-context-result.json'),false);
@@ -140,6 +146,13 @@ async function main(){
  h.files.set('probe-request.json',oldPacket);h.request();await h.poll();await settle();
  assert.equal(h.result().menu_phase,'completed');assert.equal(h.control.writes,undefined);
  assert.equal(h.files.get('probe-request.json'),oldPacket);assert.equal(h.files.has('result-'+ '7'.repeat(32)+'.json'),false);
+ for(const fields of [{padding:'x'.repeat(16400)},{padding:'x'.repeat(4100)},{id:'invalid-write-id'}]){
+  h=await host();h.control.kind='pixel';
+  const rejected=JSON.stringify({token:'token',session:h.control.session,id:'7'.repeat(32),operation:'set_label',expires_at_ms:h.control.now+9000,...fields});
+  h.files.set('probe-request.json',rejected);h.request();await h.poll();await settle();
+  assert.equal(h.result().menu_phase,'completed','A rejected packet must not starve a fresh Caps read');
+  assert.equal(h.control.writes,undefined);assert.equal(h.files.get('probe-request.json'),rejected);
+ }
  // Expired unseen mutation receives a matching failure, never a write;
  // accepted/other-session records remain untouched.
  h=await host();const expiredId='9'.repeat(32);

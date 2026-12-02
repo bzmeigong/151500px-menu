@@ -718,13 +718,8 @@ class Desktop:
         self._send_menu_event(value)
 
     @window_transition
-    @window_transition
-    def clipboard_workspace(self, *, reserve_epoch=None):
+    def clipboard_workspace(self):
         self.require_action_focus()
-        if self.visible and reserve_epoch==self.menu_epoch:
-            self.clipboard_epoch=reserve_epoch
-            self.menu_context_pending=None
-            self.layer_wake.set()
         # The verified scope also permits the Caps popup while it briefly
         # remains foreground during the handoff back to Photoshop.
         return self.target
@@ -739,6 +734,7 @@ class Desktop:
         self.hold_active=False
         self.clipboard_epoch=self.menu_epoch
         self.menu_context_pending=None
+        self.layer_wake.set()
         return self.menu_epoch
 
     @per_monitor_dpi

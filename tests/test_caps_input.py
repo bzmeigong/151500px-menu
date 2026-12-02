@@ -278,14 +278,13 @@ class CapsInputTests(unittest.TestCase):
    self.assertIsNone(d.menu_context_pending)
    d._cancel_closed_menu_context();d.menu_context_canceller.assert_called_once_with(request)
    d._close_completed_menu();d.hide.assert_not_called();d.gui.SendMessage.assert_not_called()
- def test_clipboard_preflight_releases_only_the_current_menu_read(self):
+ def test_clipboard_preflight_preserves_the_current_menu_read(self):
   with tempfile.TemporaryDirectory() as folder:
    d=self.ready(folder);request=d.menu_context_pending;d.require_action_focus=Mock();d.target=120
-   self.assertEqual(d.clipboard_workspace(reserve_epoch=6),120)
-   self.assertIs(d.menu_context_pending,request);self.assertFalse(d.layer_wake.is_set())
-   self.assertEqual(d.clipboard_workspace(reserve_epoch=7),120)
-   self.assertIsNone(d.menu_context_pending);self.assertTrue(d.layer_wake.is_set())
-   self.assertEqual(d.clipboard_epoch,7)
+   d.menu_context_active=request;d.menu_context_canceller=Mock()
+   self.assertEqual(d.clipboard_workspace(),120)
+   self.assertIs(d.menu_context_pending,request)
+   d._cancel_closed_menu_context();d.menu_context_canceller.assert_not_called()
  def test_retired_resume_snapshot_is_dropped_without_epoch_or_host_read(self):
   with tempfile.TemporaryDirectory() as folder:
    d=self.ready(folder);d.menu_context_pending['resume']=True;self.result(folder)
