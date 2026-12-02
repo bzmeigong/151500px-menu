@@ -736,7 +736,7 @@ class UxpBridge(PhotoshopBridge):
         def write(_):
             nonlocal proof_frame
             if guard:guard()
-            application=self._application()
+            application=running_application(self._application)
             self.transport.task_id=self._active_task_id;self._uxp_worker_active=True
             def native(folder,request,ready):
                 import hashlib

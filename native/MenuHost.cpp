@@ -4421,6 +4421,13 @@ int main() {
                         }
                         if(!frame||!body||!properties||!options||!canvas||!toolbar || properties->ScrollMax.y<=0 || options->Pos.y+options->Size.y>=body->Pos.y+body->Size.y)
                             throw std::runtime_error("Typeset did not leave separate space for the scrollable properties and pinned action");
+                        canvas->Scroll={150*scale,60*scale};
+                        ImGui::SetScrollX(canvas,150*scale);
+                        ImGui::SetScrollY(canvas,60*scale);
+                        boxFrame();
+                        if(canvas->Scroll.x!=0 || canvas->Scroll.y!=0 ||
+                           std::abs(body->Pos.x-canvas->Rect().Max.x)>menuControlPadding*scale+2)
+                            throw std::runtime_error("Typeset canvas viewport shifted away from the options");
                         if(navigationOnly){
                             const auto movePointer=[&](ImVec2 point){io.AddMousePosEvent(point.x,point.y);boxFrame();};
                             const auto leftButton=[&](bool down){io.AddMouseButtonEvent(0,down);boxFrame();};

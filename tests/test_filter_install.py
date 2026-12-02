@@ -50,6 +50,18 @@ class FilterInstallTest(unittest.TestCase):
         with patch.dict(filters.REVISIONS, {name:(filters.digest(name, b'old'), *filters.REVISIONS[name])}):
             self.assertEqual(self.run_check(), 'current')
 
+    def test_two_installations_are_reported_separately_even_with_auto_install_off(self):
+        self.assertEqual(self.run_check(), 'current')
+        second=self.host.parent.parent/'Photoshop 2025'/'Plug-ins'
+        second.mkdir(parents=True)
+        self.manager.set_enabled(False)
+        self.manager.step([self.host,second], lambda:False, inspect_only=True)
+        result=self.manager.inspection
+        self.assertEqual(result['installation'],'partial')
+        self.assertEqual([(host['name'],host['installation']) for host in result['hosts']],
+                         [('Photoshop','installed'),('Photoshop 2025','missing')])
+        self.assertEqual(list(second.iterdir()),[])
+
     def test_upgrade_enables_legacy_disabled_filter_once_and_respects_later_choices(self):
         manager = self.manager
         manager.settings.write_text('{"enabled":false,"other":1}', 'utf-8')

@@ -203,6 +203,23 @@ function App() {
     <p>{t("打开后台或安装／更新插件后，请手动启动 Photoshop。")}</p>
   </>;}
   const managedBusy=()=>disabled() || state().photoshop.busy || state().photoshop_start?.active;
+  function InstallBadge(props){
+    const labels={installed:'已安装',missing:'未安装',partial:'安装不完整',outdated:'待更新',unknown:'尚未核实',invalid:'需要检查',unsupported:'不适用'};
+    return <span classList={{'status-pill':true,good:props.status==='installed',warn:['missing','partial','outdated','invalid'].includes(props.status)}}>{t(labels[props.status] || labels.unknown)}</span>;
+  }
+  function ComponentStatus(){
+    const uxp=()=>state().uxp;
+    const filter=()=>state().filter_install;
+    return <section class="component-status">
+      <div class="section-heading"><h2>{t("组件安装")}</h2><Show when={page()==='overview'}><a href={routeHref('plugins','installed')}>{t("插件管理")}</a></Show></div>
+      <div class="install-row"><strong>{t("UXP 执行插件")}</strong><InstallBadge status={uxp()?.installation}/>
+        <small>{uxp()?.version && 'v'+uxp().version}</small></div>
+      <div class="install-row"><strong>{t("诊断滤镜")}</strong><InstallBadge status={filter()?.installation}/></div>
+      <Show when={filter()?.hosts?.length>1}><ul class="version-list"><For each={filter().hosts}>{host=><li><span title={host.path}>{host.name}</span><InstallBadge status={host.installation}/></li>}</For></ul></Show>
+      <Show when={filter()?.enabled && ['permission','authorizing','waiting'].includes(filter()?.phase)}><p class="caption">{t(filter().message)}</p></Show>
+      <Show when={filter()?.phase==='error'}><p class="error">{t(filter().message)} {filter().detail}</p></Show>
+    </section>;
+  }
   function Overview(){return <div class="panel-scroll">
     <section class="connection-card">
     <div class="section-heading"><div class="connection-title"><h2>{t("Photoshop 连接")}</h2><span classList={{'status-pill':true,good:state().photoshop.connected && state().photoshop.uxp_ready && !state().photoshop.busy,warn:state().photoshop.busy}}>{!state().photoshop.connected?t("未连接"):state().photoshop.busy?t("操作进行中"):state().photoshop.uxp_ready?t("已就绪"):t("等待插件加载")}</span></div>
@@ -216,6 +233,7 @@ function App() {
     <Show when={!state().photoshop.status_fresh}><p class="error">{t("状态等待更新 · 显示缓存")}</p></Show>
     <details class="help"><summary>{t("连接详情")}</summary><PhotoshopStartup/><dl class="info-list"><div><dt>{t("当前面板：")}</dt><dd>{t(state().menu?.panel_context?.label) || t("通用操作")}</dd></div><div><dt>{t("上次读取：")}</dt><dd>{state().photoshop.status_updated_at ? new Date(state().photoshop.status_updated_at).toLocaleTimeString(state().language || 'zh-CN') : '—'}</dd></div><div><dt>{t("程序：")}</dt><dd>{state().service?.executable || t("此服务未提供程序路径")}</dd></div></dl><p>{t(state().desktop)}</p><Show when={state().tray_error}><p class="error">{t("托盘：")}{state().tray_error}</p></Show><div class="buttons"><button class="danger" disabled={managedBusy()} onClick={()=>perform('service.quit')}>{t("退出后台服务")}</button></div></details>
     </section>
+    <ComponentStatus/>
     <div class="quick-links"><a href={routeHref('settings','keys')}>{t("设置快捷键")}</a><a href={routeHref('plugins','installed')}>{t("切换 Photoshop 版本")}</a><a href={routeHref('maintenance','logs')}>{t("查看日志")}</a></div>
   </div>;}
   function PhotoshopComDefault(){
@@ -240,8 +258,8 @@ function App() {
       </>}</Show>
     </section>;
   }
-  function UxpInstalled(){return <div class="panel-scroll panel-columns"><PhotoshopComDefault/><section>
-    <div class="section-heading"><h2>{t("UXP 插件管理")}</h2><span classList={{'status-pill':true,good:state().uxp?.installed && !state().uxp?.error && state().uxp?.enabled,warn:!!state().uxp?.error}}>{!state().uxp?.installed?t("未安装"):state().uxp?.error?t("需要检查"):state().uxp?.enabled?t("已启用"):t("已暂停")}</span></div>
+  function UxpInstalled(){return <div class="panel-scroll panel-columns"><ComponentStatus/><PhotoshopComDefault/><section>
+    <div class="section-heading"><h2>{t("UXP 插件管理")}</h2><InstallBadge status={state().uxp?.installation}/></div>
     <strong class="plugin-name">{state().uxp?.name || state().uxp?.desired_name}</strong>
     <p>{!state().uxp?.installed || state().uxp?.error?t('尚未安装可用插件'):!state().uxp?.enabled?t('新菜单／快捷键操作已停止接受'):state().photoshop.connected && state().photoshop.uxp_ready && !state().photoshop_start?.active?t('Photoshop 已加载，可执行操作'):t('已安装，等待 Photoshop 加载')}</p>
     <Show when={state().uxp?.error}><p class="error">{t(state().uxp.error)}</p></Show>

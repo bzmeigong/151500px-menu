@@ -266,6 +266,7 @@ class Desktop:
         self.menu_layer_context=None
         self.thumbnail_allowed=None
         self.thumbnail_window=None
+        self.thumbnail_docked_window=None
         self.thumbnail_target=None
         self.thumbnail_generation=0
         self.thumbnail_read=None
@@ -908,6 +909,8 @@ class Desktop:
                 if epoch is not None and (not self.visible or self.menu_epoch != epoch):
                     raise RuntimeError('菜单已关闭或重新打开')
                 self.require_action_focus()
+                if selected_text and selected_text.get('thumbnail_owner') and selected_text['thumbnail_owner']!=self.target:
+                    raise RuntimeError('双击后活动 Photoshop 已改变')
                 if input_guard is not None:
                     if (not isinstance(input_guard,dict) or set(input_guard)!={'root','focus','epoch'} or
                         any(type(input_guard[k]) is not int or input_guard[k]<(0 if k=='epoch' else 1) for k in input_guard)):
@@ -1052,8 +1055,8 @@ class Desktop:
                 self.preview_input_guard or not self.panel_context or not self.menu_context_requester or self.menu_context_active):
             return None
         import win32api
-        owner=self.gui.GetForegroundWindow()
-        if not owner or self._workspace_root(owner)!=owner:return None
+        owner=self._workspace_root(self.gui.GetForegroundWindow())
+        if not owner:return None
         hovered=self.gui.WindowFromPoint(win32api.GetCursorPos())
         now=time.monotonic()
         panel=0
@@ -1068,7 +1071,17 @@ class Desktop:
         if (not fresh(current) or current.get('kind')!='smart' or current.get('locked') or len(current.get('layer_ids',[]))!=1):
             return {'config':[owner,panel,0,0]} if panel else None
         selection=(current['session'],current['document_id'],current['layer_ids'][0])
-        stamp=self._text_thumbnail_source_stamp(selection,now,refresh=bool(panel))
+        # Pre-arm the actual Layers list for an already selected object. Waiting
+        # for hover can lose the first physical down of a fast double-click.
+        if not panel:
+            cached=self.thumbnail_docked_window
+            if not cached or cached[0]!=owner or now>=cached[2]:
+                cached=(owner,self.panel_context.docked_layer_list_window(owner),now+1)
+                self.thumbnail_docked_window=cached
+            panel=cached[1]
+        observed=self.thumbnail_source
+        renew=bool(observed and observed[0]==selection and observed[1])
+        stamp=self._text_thumbnail_source_stamp(selection,now,refresh=bool(panel==hovered) or renew)
         if not panel:return {'config':[0,0,0,0]}
         age=time.time()*1000-stamp
         if not 0<=age<=1500:return {'config':[owner,panel,0,0]}
@@ -1119,19 +1132,27 @@ class Desktop:
         return observed[1] if observed and observed[0]==selection else 0
 
     @window_transition
-    def require_text_thumbnail(self,event):
-        candidate=self.thumbnail_target
+    def require_text_thumbnail(self,event,*,accepted=None):
         now=self._thumbnail_tick()
-        if (not self.thumbnail_allowed or not self.thumbnail_allowed() or not candidate or self.visible or self.preview_input_guard or
+        if (not self.thumbnail_allowed or not self.thumbnail_allowed() or self.visible or self.preview_input_guard or
                 any(type(event.get(key)) is not int for key in ('root','hwnd','identity','tick')) or not event['identity'] or
-                candidate['config'][:3]!=[event['root'],event['hwnd'],event['identity']] or
-                not 0<=now-event['tick']<=400 or now>candidate['config'][3] or self.gui.GetForegroundWindow()!=event['root']):return None
+                self._workspace_root(self.gui.GetForegroundWindow())!=event['root']):return None
+        if accepted is None:
+            candidate=self.thumbnail_target
+            if (not candidate or candidate['config'][:3]!=[event['root'],event['hwnd'],event['identity']] or
+                    not 0<=now-event['tick']<=400 or now>candidate['config'][3]):return None
+            selection=candidate['selection']
+        else:
+            # The gesture already passed admission. The XMP read can take longer
+            # than a click, and moving the pointer away is normal after release.
+            if accepted['thumbnail_owner']!=event['root'] or event['identity']!=self.thumbnail_generation:return None
+            selection=(accepted['session'],accepted['document_id'],accepted['layer_ids'][0])
         value=dict(self.layer_context)
         if (not fresh(value) or value.get('locked') or value.get('kind')!='smart' or
-                len(value.get('layer_ids',[]))!=1 or (value.get('session'),value.get('document_id'),value['layer_ids'][0])!=candidate.get('selection')):
+                len(value.get('layer_ids',[]))!=1 or (value.get('session'),value.get('document_id'),value['layer_ids'][0])!=selection):
             return None
         self.require_action_focus()
-        return {**value,'text_source':True}
+        return {**value,'text_source':True,'thumbnail_owner':event['root']}
 
     def _monitor(self):
         next_icon_refresh = 0

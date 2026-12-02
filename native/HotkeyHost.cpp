@@ -1006,13 +1006,13 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
                 if(thumbnailClicks.tracking())thumbnailClicks.move(point,GetSystemMetrics(SM_CXDOUBLECLK)/2,GetSystemMetrics(SM_CYDOUBLECLK)/2);
             } else if(index==0 && !(mouse.flags&LLMHF_INJECTED)) {
                 const bool scoped=config.enabled && !config.editorInput && !keys.modified() && !config.guardPanel &&
-                    foreground==request.owner && request.panel && !IsWindowVisible(config.overlay) &&
+                    TextThumbnailObserver::foregroundWorkspace(foreground,request.owner) && request.panel && !IsWindowVisible(config.overlay) &&
                     !IsWindowVisible(config.gradient) && WindowFromPoint(mouse.pt)==request.panel &&
                     thumbnailFocusReady(request.owner,request.panel,up);
                 const auto panel=scoped?reinterpret_cast<std::uintptr_t>(request.panel):0;
                 const auto target=scoped?thumbnailObserver.current(request,lastInputTick):TextThumbnailGesture::Target{};
                 const auto timeout=GetDoubleClickTime();
-                if(foreground==request.owner && WindowFromPoint(mouse.pt)==request.panel) {
+                if(TextThumbnailObserver::foregroundWorkspace(foreground,request.owner) && WindowFromPoint(mouse.pt)==request.panel) {
                     const auto next=(head.load(std::memory_order_relaxed)+1)%queue.size();
                     if(next!=tail.load(std::memory_order_acquire)) {
                         HookEvent event{};event.action=TextThumbnailTrace;event.hwnd=request.panel;event.cursor=mouse.pt;

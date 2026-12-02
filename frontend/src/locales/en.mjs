@@ -1,4 +1,12 @@
 export default {
+  "已安装": "Installed",
+  "安装不完整": "Partially installed",
+  "待更新": "Update needed",
+  "尚未核实": "Not verified",
+  "不适用": "Not applicable",
+  "组件安装": "Installed components",
+  "UXP 执行插件": "UXP executor",
+  "诊断滤镜": "Diagnostic filter",
   "请在后台点击「授权安装滤镜」重试": "Choose Authorize filter installation to try again.",
   "请在 Windows 授权窗口确认安装诊断滤镜": "Confirm the diagnostic filter installation in the Windows permission dialog.",
   "可更新至": "Update available",

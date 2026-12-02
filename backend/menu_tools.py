@@ -62,7 +62,7 @@ class MenuTools:
             # This read recalculates the real Photoshop target and validates the
             # XMP. The native pixels alone never authorize opening or writing.
             verified=await TextTools(self.app).read({},fast=True)
-            current=await asyncio.to_thread(desktop.require_text_thumbnail,event)
+            current=await asyncio.to_thread(desktop.require_text_thumbnail,event,accepted=context)
             keys=('session','document_id','layer_ids')
             if current is None or not verified.get('vector_object') or any(
                     verified['target'].get(key)!=context.get(key) or current.get(key)!=context.get(key) for key in keys):return

@@ -480,7 +480,9 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         self.bridge._application.side_effect=None
         verify_fixture=Mock()
-        await self.bridge.execute_text_object(self.target,params,_fixture_guard=verify_fixture)
+        with patch('backend.uxp_bridge.running_application',return_value=Mock()) as attach:
+            await self.bridge.execute_text_object(self.target,params,_fixture_guard=verify_fixture)
+        attach.assert_called_once_with(self.bridge._application)
 
         self.assertEqual(verify_fixture.call_count,2)
         self.bridge.focus_guard.assert_called_once()

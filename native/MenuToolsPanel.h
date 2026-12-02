@@ -2746,6 +2746,9 @@ struct MenuToolsPanel {
                     ImGui::EndChild();
                 }
                 ImGui::SameLine();
+                // Only canvasPan moves this viewport. ImGui can otherwise scroll the
+                // child to reveal an off-screen text caret, leaving a bare strip.
+                ImGui::SetNextWindowScroll({0,0});
                 ImGui::BeginChild("##layout-canvas",{centerWidth,bodyHeight},
                     ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
                 const bool processedCanvas=showsCanvasResult();

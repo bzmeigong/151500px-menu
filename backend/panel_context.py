@@ -153,6 +153,16 @@ class PanelContext:
         gui.EnumChildWindows(palette,collect,None)
         return found[0] if len(found)==1 else 0
 
+    def docked_layer_list_window(self, root):
+        candidates=[]
+        def collect(child,_):
+            if (self.gui.GetClassName(child)=='PSViewC' and self.gui.IsWindowVisible(child)
+                    and self.gui.GetDlgCtrlID(child)==0):
+                candidates.append(child)
+        self.gui.EnumChildWindows(root,collect,None)
+        matches=[child for child in candidates if self.layer_list_window(child,root)==child]
+        return matches[0] if len(matches)==1 else 0
+
     def home_visible(self, root):
         found = False
         def collect(hwnd, unused):

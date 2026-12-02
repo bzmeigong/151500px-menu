@@ -50,7 +50,7 @@ inline bool smartBadge(const Pixels& pixels,const Rect& bounds,double scale) {
     return false;
 }
 
-inline std::optional<Rect> selectedSmartThumbnail(const Pixels& pixels,Point cursor,double scale) {
+inline std::optional<Rect> matchThumbnail(const Pixels& pixels,Point cursor,double scale) {
     if(!pixels.data || scale<1 || scale>3 || cursor.x<1 || cursor.y<1 || cursor.x>=pixels.width || cursor.y>=pixels.height)
         return {};
     const auto px=[&](double dip){return int(std::lround(dip*scale));};
@@ -90,6 +90,16 @@ inline std::optional<Rect> selectedSmartThumbnail(const Pixels& pixels,Point cur
         }
     }
     return found;
+}
+
+inline std::optional<Rect> selectedSmartThumbnail(const Pixels& pixels,Point cursor,double dpiScale) {
+    if(auto hit=matchThumbnail(pixels,cursor,dpiScale))return hit;
+    // Photoshop's 100% and 200% interface sizes can differ from monitor DPI.
+    // Each candidate must still pass the full selected outline and badge test.
+    for(double assetScale:{1.,2.})
+        if(assetScale!=dpiScale)
+            if(auto hit=matchThumbnail(pixels,cursor,assetScale))return hit;
+    return {};
 }
 
 }

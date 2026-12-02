@@ -824,7 +824,7 @@
         if(failure)throw failure;
     }
     function currentSourceStamp(){
-        if(proof||source.schema!==1||app.version!=='24.0.1')return null;
+        if(proof||source.schema!==1)return null;
         try{
             var canvas=source.canvas,count=doc.historyStates.length,limit=app.preferences.numberOfHistoryStates;
             // Adding and undoing a temporary step would otherwise discard redo

@@ -177,6 +177,7 @@ class FilterInstall:
         self.registration = UxpRegistration(receiver.parents[2] / 'PluginsInfo/v1/PS.json', receiver, PLUGIN_ID)
         self.next_check = 0
         self.state = {'phase': 'idle', 'message': ''}
+        self.inspection = {'hosts': [], 'installation': 'unknown'}
 
     def read_settings(self):
         try:
@@ -215,19 +216,30 @@ class FilterInstall:
             self.consent_pending.unlink(missing_ok=True)
 
     def step(self, folders, running, authorize=False, *, inspect_only=False):
+        hosts = []
         try:
             if not folders:
+                self.inspection = {'hosts': [], 'installation': 'unsupported'}
                 self.state = {'phase': 'unsupported', 'message': '未找到支持诊断滤镜的 x64 Photoshop 24 或更高版本'}
                 return
             if self.receiver.is_dir() and any(p.name not in RECEIVER for p in self.receiver.iterdir()):
                 raise ValueError(f'滤镜接收端目录含有其他文件，已保留：{self.receiver}')
-            native = native_plan(folders)
+            native = []
+            for folder in folders:
+                plan = changes(folder, NATIVE, BUNDLE / 'bin')
+                hosts.append({'path': str(folder), 'name': folder.parent.name,
+                              'installation': self.file_status(plan, len(NATIVE))})
+                native.extend(plan)
             receiver = changes(self.receiver, RECEIVER, BUNDLE / 'uxp')
             manifest = json.loads((BUNDLE / 'uxp/manifest.json').read_bytes())
             index = self.registration.status(manifest)
             if index['state'] in ('invalid', 'disabled'):
                 raise ValueError(index['error'] or '滤镜接收端在 Photoshop 中已禁用')
             registration = self.registration.prepare(manifest)
+            installation = self.file_status(native + receiver, len(folders) * len(NATIVE) + len(RECEIVER))
+            if installation == 'installed' and registration[1] is not None:
+                installation = 'partial'
+            self.inspection = {'hosts': list(hosts), 'installation': installation}
             if native or receiver or registration[1] is not None:
                 if self.consent_pending.exists() and not authorize:
                     self.state = {'phase': 'permission', 'message': '请在后台点击「授权安装滤镜」重试'}
@@ -256,14 +268,27 @@ class FilterInstall:
                     install(receiver, running, lambda: self.registration.commit(registration))
             if not inspect_only:
                 self.consent_pending.unlink(missing_ok=True)
+            self.inspection = {'hosts': [dict(item, installation='installed') for item in hosts], 'installation': 'installed'}
             self.state = {'phase': 'current', 'message': '诊断滤镜及接收端已安装，文件与后台一致'}
         except PermissionError as error:
+            self.inspection = {'hosts': hosts, 'installation': 'unknown'}
             self.state = {'phase': 'permission', 'message': '安装诊断滤镜需要目录写入权限', 'detail': str(error)}
         except Exception as error:
+            self.inspection = {'hosts': hosts, 'installation': 'unknown'}
             self.state = {'phase': 'error', 'message': '诊断滤镜安装未完成', 'detail': str(error)}
 
     def check(self, authorize=False, *, inspect_only=False):
         try:
             self.step(supported_folders(installed_paths()), photoshop_running, authorize, inspect_only=inspect_only)
         except Exception as error:
+            self.inspection = {'hosts': [], 'installation': 'unknown'}
             self.state = {'phase': 'error', 'message': '诊断滤镜安装未完成', 'detail': str(error)}
+
+    @staticmethod
+    def file_status(plan, count):
+        if not plan:
+            return 'installed'
+        missing = sum(before is None for _, before, _ in plan)
+        if missing == count:
+            return 'missing'
+        return 'partial' if missing else 'outdated'

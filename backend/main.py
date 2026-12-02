@@ -315,11 +315,14 @@ class Application(web.Application):
             except (OSError, ValueError) as error:
                 manager.state = {'phase': 'error', 'message': '无法读取或更新滤镜自动安装设置', 'detail': str(error)}
                 return
-            if not install_enabled:
-                return
             if not force and time.monotonic() < manager.next_check:
                 return
             await asyncio.to_thread(manager.check, authorize=authorize, inspect_only=True)
+            if not install_enabled:
+                manager.next_check = time.monotonic() + 120
+                if manager.state['phase'] in ('waiting', 'permission'):
+                    manager.state = {'phase': 'disabled', 'message': ''}
+                return
             if manager.state['phase'] == 'waiting' and not await asyncio.to_thread(self.uxp.running):
                 try:
                     self.require_update_idle('安装诊断滤镜')
@@ -599,7 +602,7 @@ class Application(web.Application):
                     "service": service_identity(),
                     "application_update": self.application_updates.snapshot(),
                     "uxp_auto_update": self.uxp_auto.snapshot(), "diagnostics": self.diagnostics.snapshot(),
-                    "filter_install": {**self.filter_install.state, "enabled": self.filter_install.enabled()},
+                    "filter_install": {**self.filter_install.state, **self.filter_install.inspection, "enabled": self.filter_install.enabled()},
                     "menu": {"ready": bool(self.desktop and self.desktop.hwnd),
                              "waiting_for_photoshop": bool(self.desktop and self.desktop.photoshop_absent is True),
                              "hwnd": self.desktop.hwnd if self.desktop else None,

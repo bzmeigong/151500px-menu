@@ -9,6 +9,18 @@
 
 namespace TextThumbnailObserver {
 
+inline bool foregroundWorkspace(HWND foreground,HWND owner) {
+    if(!foreground || !owner)return false;
+    if(foreground==owner)return true;
+    if(GetAncestor(foreground,GA_ROOTOWNER)!=owner || !IsWindowEnabled(owner))return false;
+    wchar_t name[32]{};
+    GetClassNameW(foreground,name,32);
+    if(wcscmp(name,L"OWL.Dock") && wcscmp(name,L"OWL.DocumentWindow"))return false;
+    DWORD pid=0,ownerPid=0;
+    GetWindowThreadProcessId(foreground,&pid);GetWindowThreadProcessId(owner,&ownerPid);
+    return pid && pid==ownerPid;
+}
+
 struct Request {
     HWND owner=nullptr,panel=nullptr;
     std::uint64_t identity=0,expires=0;
@@ -30,7 +42,7 @@ class Observer {
 
     static Target read(const Request& request) {
         if(!request.identity || !request.panel || !request.owner || GetTickCount64()>request.expires ||
-           GetForegroundWindow()!=request.owner || !IsWindowVisible(request.panel))return {};
+           !foregroundWorkspace(GetForegroundWindow(),request.owner) || !IsWindowVisible(request.panel))return {};
         POINT cursor{};
         RECT panel{};
         if(!GetCursorPos(&cursor) || !GetWindowRect(request.panel,&panel) || !PtInRect(&panel,cursor) ||
@@ -39,8 +51,7 @@ class Observer {
         static const auto windowDpi=reinterpret_cast<WindowDpi>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"GetDpiForWindow"));
         const auto dpi=windowDpi?windowDpi(request.panel):0;
         if(dpi<96 || dpi>288)return {};
-        const int radius=MulDiv(82,dpi,96);
-        if(cursor.x>=panel.left+MulDiv(180,dpi,96))return {};
+        const int radius=std::max(164,MulDiv(82,dpi,96));
         const int left=std::max(static_cast<int>(panel.left),static_cast<int>(cursor.x)-radius);
         const int top=std::max(static_cast<int>(panel.top),static_cast<int>(cursor.y)-radius);
         const int right=std::min(static_cast<int>(panel.right),static_cast<int>(cursor.x)+radius);
@@ -65,7 +76,7 @@ class Observer {
             GdiFlush();
             const auto hit=TextThumbnailHit::selectedSmartThumbnail({static_cast<const std::uint32_t*>(bytes),width,height},
                 {static_cast<int>(cursor.x)-left,static_cast<int>(cursor.y)-top},dpi/96.0);
-            if(hit && GetForegroundWindow()==request.owner && WindowFromPoint(cursor)==request.panel)
+            if(hit && foregroundWorkspace(GetForegroundWindow(),request.owner) && WindowFromPoint(cursor)==request.panel)
                 result=Target{request.identity,reinterpret_cast<std::uintptr_t>(request.panel),left+hit->left,top+hit->top,left+hit->right,top+hit->bottom};
         }
         if(previous && previous!=HGDI_ERROR)SelectObject(scratch,previous);

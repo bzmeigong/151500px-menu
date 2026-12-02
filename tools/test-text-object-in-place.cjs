@@ -126,6 +126,12 @@ assert.equal(unknown.proofUnknown, true);
 const production = fixture({documentName: 'editable.psd'});
 production.inPlaceFixture = undefined;
 assert.deepEqual([...vm.runInContext(renderOwned, production)], [41, 42]);
+for (const host of ['23.3.0','24.7.5','25.5.1','27.0.0']) {
+    const other = fixture({documentName: 'editable.psd'});
+    other.app.version = host;
+    other.inPlaceFixture = undefined;
+    assert.deepEqual([...vm.runInContext(renderOwned, other)], [41, 42]);
+}
 for (const options of [{limit: 2}, {fileExists: false}, {unsaved: true}]) {
     const fallback = fixture(options);
     fallback.inPlaceFixture = undefined;

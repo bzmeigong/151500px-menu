@@ -173,8 +173,41 @@ class LayerContextTests(unittest.TestCase):
             self.assertEqual(desktop._text_thumbnail_candidate(None)['config'],[10,20,0,0])
             desktop.thumbnail_window=None
             desktop.panel_context.layer_list_window.return_value=0
+            desktop.panel_context.docked_layer_list_window.return_value=0
             desktop._text_thumbnail_source_stamp.return_value=self.now
             self.assertEqual(desktop._text_thumbnail_candidate(None)['config'],[0,0,0,0])
+            desktop.gui.WindowFromPoint.return_value=10
+            desktop.thumbnail_docked_window=None
+            desktop.panel_context.docked_layer_list_window.return_value=25
+            desktop.thumbnail_source=(('one',12,2),self.now)
+            candidate=desktop._text_thumbnail_candidate(None)
+            self.assertEqual(candidate['config'][:2],[10,25])
+            self.assertGreater(candidate['config'][2],0)
+            self.assertTrue(desktop._text_thumbnail_source_stamp.call_args.kwargs['refresh'])
+
+    def test_thumbnail_click_uses_fresh_selection_after_slow_read_and_checks_workspace(self):
+        desktop=Desktop('http://localhost',Mock())
+        desktop.gui=Mock()
+        desktop.gui.GetForegroundWindow.return_value=11
+        desktop._workspace_root=lambda hwnd:10 if hwnd in (10,11) else hwnd
+        desktop.require_action_focus=Mock()
+        desktop.thumbnail_allowed=lambda:True
+        desktop.thumbnail_generation=7
+        desktop.thumbnail_target={'config':[10,20,7,1650],'selection':('one',12,2)}
+        desktop.layer_context={**self.value,'kind':'smart'}
+        event={'root':10,'hwnd':20,'identity':7,'tick':1000}
+        desktop._thumbnail_tick=lambda:1020
+        accepted=desktop.require_text_thumbnail(event)
+        self.assertEqual(accepted['thumbnail_owner'],10)
+        desktop._thumbnail_tick=lambda:2000
+        desktop.thumbnail_target=None
+        self.assertIsNone(desktop.require_text_thumbnail(event))
+        self.assertIsNotNone(desktop.require_text_thumbnail(event,accepted=accepted))
+        desktop.gui.GetForegroundWindow.return_value=99
+        self.assertIsNone(desktop.require_text_thumbnail(event,accepted=accepted))
+        desktop.gui.GetForegroundWindow.return_value=11
+        desktop.layer_context={**desktop.layer_context,'session':'other'}
+        self.assertIsNone(desktop.require_text_thumbnail(event,accepted=accepted))
 
     def test_native_mouse_activation_wakes_thumbnail_observer_before_ime(self):
         d=Desktop('http://localhost',Mock())
