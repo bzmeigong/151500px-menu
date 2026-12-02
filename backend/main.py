@@ -308,7 +308,14 @@ class Application(web.Application):
         async with self.filter_lock:
             if enabled is not None:
                 manager.set_enabled(enabled)
-            if not isinstance(self.bridge, UxpBridge) or not manager.enabled() or self.closing:
+            if not isinstance(self.bridge, UxpBridge) or self.closing:
+                return
+            try:
+                install_enabled = manager.enable_after_update()
+            except (OSError, ValueError) as error:
+                manager.state = {'phase': 'error', 'message': '无法读取或更新滤镜自动安装设置', 'detail': str(error)}
+                return
+            if not install_enabled:
                 return
             if not force and time.monotonic() < manager.next_check:
                 return

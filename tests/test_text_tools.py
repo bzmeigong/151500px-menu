@@ -304,3 +304,17 @@ class TextToolsTests(unittest.IsolatedAsyncioTestCase):
         tools=TextTools(SimpleNamespace(bridge=SimpleNamespace(transport=SimpleNamespace(call=Mock(return_value=value)))));tools.available=Mock()
         with self.assertRaisesRegex(RuntimeError,'会话不一致'):await tools.read({})
         self.assertIsNone(tools.snapshot)
+
+    async def test_paragraph_metrics_use_source_pixels_at_document_resolution(self):
+        raw={'textStyleRange':[{'from':0,'to':1,'textStyle':{'size':{'_unit':'pixelsUnit','_value':28}}}],
+             'paragraphStyleRange':[{'from':0,'to':1,'paragraphStyle':{}}]}
+        snapshot={'text':'a','name':'body','revision':'x','typography_supported':True,'resolution':144,
+                  'box_size':[240,160],'style_source':raw,
+                  'target':{'session':'s','document_id':1,'active_layer_id':2,'layer_ids':[2]}}
+        bridge=SimpleNamespace(transport=SimpleNamespace(call=Mock(return_value={'session':'s','text':snapshot})))
+        tools=TextTools(SimpleNamespace(bridge=bridge));tools.available=Mock()
+        received=await tools.read({})
+        self.assertEqual((received['box_size'],received['box_font_pixels']),([240,160],28))
+        self.assertEqual(received['styles']['size'],'14')
+        snapshot['box_size']=None
+        self.assertNotIn('box_font_pixels',await tools.read({}))

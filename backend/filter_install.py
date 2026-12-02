@@ -7,10 +7,12 @@ import stat
 import struct
 
 from .paths import ROOT
+from .plugins import version
 from .photoshop_version import exe_version, installed_paths, version_tuple
 from .settings import atomic_json
 from .uxp_management import photoshop_running
 from .uxp_registration import UxpRegistration, create_plugin_temp
+from .version import APP_VERSION
 
 
 BUNDLE = ROOT / 'tools/photoshop-filter-probe'
@@ -176,18 +178,37 @@ class FilterInstall:
         self.next_check = 0
         self.state = {'phase': 'idle', 'message': ''}
 
+    def read_settings(self):
+        try:
+            data = json.loads(self.settings.read_text('utf-8'))
+        except FileNotFoundError:
+            return {'enabled': True}
+        if not isinstance(data, dict) or type(data.get('enabled')) is not bool:
+            raise ValueError('滤镜自动安装设置无效')
+        return data
+
     def enabled(self):
         try:
-            return json.loads(self.settings.read_text('utf-8')).get('enabled') is True
-        except FileNotFoundError:
-            return True
+            return self.read_settings()['enabled']
         except (ValueError, OSError):
             return False
+
+    def enable_after_update(self):
+        """Called under the filter lock by the running service, including offline upgrades."""
+        data = self.read_settings()
+        if 'backend_version' in data and version(data['backend_version']) >= version(APP_VERSION):
+            return data['enabled']
+        # Old settings had only an enabled flag. The first upgraded service
+        # consumes that migration once, before any Windows prompt can start.
+        self.consent_pending.unlink(missing_ok=True)
+        atomic_json(self.settings, {**data, 'enabled': True, 'backend_version': APP_VERSION})
+        self.next_check = 0
+        return True
 
     def set_enabled(self, enabled):
         if type(enabled) is not bool:
             raise ValueError('滤镜自动安装选项无效')
-        atomic_json(self.settings, {'enabled': enabled})
+        atomic_json(self.settings, {'enabled': enabled, 'backend_version': APP_VERSION})
         self.next_check = 0
         self.state = {'phase': 'idle' if enabled else 'disabled', 'message': ''}
         if enabled:

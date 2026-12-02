@@ -148,6 +148,34 @@ class LayerContextTests(unittest.TestCase):
         self.assertEqual(d.input_focus.focus_changed.call_count,3)
         self.assertFalse(d.photoshop_foreground)
 
+    def test_thumbnail_arms_by_panel_and_fresh_text_source_across_host_versions(self):
+        desktop=Desktop('http://localhost',Mock())
+        desktop.gui=Mock()
+        desktop.gui.GetForegroundWindow.return_value=10
+        desktop.gui.WindowFromPoint.return_value=20
+        desktop.gui.GetClassName.return_value='PSViewC'
+        desktop._workspace_root=lambda hwnd:hwnd
+        desktop.thumbnail_allowed=lambda:True
+        desktop.menu_context_requester=Mock()
+        desktop.panel_context=Mock()
+        desktop.panel_context.layer_list_window.return_value=20
+        desktop.layer_context={**self.value,'kind':'smart'}
+        desktop._text_thumbnail_source_stamp=Mock(return_value=self.now)
+        desktop._thumbnail_tick=lambda:1000
+        with patch.dict('sys.modules',{'win32api':Mock()}):
+            for host in ('23.3.0','24.0.1','24.7.5','25.5.1','27.0.0',''):
+                with self.subTest(host=host):
+                    desktop.pattern_host_version=host
+                    candidate=desktop._text_thumbnail_candidate(None)
+                    self.assertEqual(candidate['selection'],('one',12,2))
+                    self.assertGreater(candidate['config'][2],0)
+            desktop._text_thumbnail_source_stamp.return_value=0
+            self.assertEqual(desktop._text_thumbnail_candidate(None)['config'],[10,20,0,0])
+            desktop.thumbnail_window=None
+            desktop.panel_context.layer_list_window.return_value=0
+            desktop._text_thumbnail_source_stamp.return_value=self.now
+            self.assertEqual(desktop._text_thumbnail_candidate(None)['config'],[0,0,0,0])
+
     def test_native_mouse_activation_wakes_thumbnail_observer_before_ime(self):
         d=Desktop('http://localhost',Mock())
         d.gui=SimpleNamespace(GetForegroundWindow=Mock(side_effect=[42,42,17,17]))

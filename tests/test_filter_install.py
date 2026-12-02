@@ -50,6 +50,28 @@ class FilterInstallTest(unittest.TestCase):
         with patch.dict(filters.REVISIONS, {name:(filters.digest(name, b'old'), *filters.REVISIONS[name])}):
             self.assertEqual(self.run_check(), 'current')
 
+    def test_upgrade_enables_legacy_disabled_filter_once_and_respects_later_choices(self):
+        manager = self.manager
+        manager.settings.write_text('{"enabled":false,"other":1}', 'utf-8')
+        manager.consent_pending.write_text('{"pending":true}', 'utf-8')
+        self.assertTrue(manager.enable_after_update())
+        self.assertFalse(manager.consent_pending.exists())
+        self.assertEqual(manager.read_settings(),
+                         {'enabled': True, 'other': 1, 'backend_version': filters.APP_VERSION})
+        manager.consent_pending.touch()
+        restarted = filters.FilterInstall(manager.settings.parent, self.receiver)
+        self.assertTrue(restarted.enable_after_update())
+        self.assertTrue(manager.consent_pending.exists())
+        restarted.set_enabled(False)
+        self.assertFalse(manager.enable_after_update())
+        with patch.object(filters, 'APP_VERSION', '0.4.9'):
+            self.assertFalse(manager.enable_after_update())
+        with patch.object(filters, 'APP_VERSION', '0.5.0'):
+            self.assertTrue(manager.enable_after_update())
+            self.assertFalse(manager.consent_pending.exists())
+            self.assertEqual(self.run_check(True), 'waiting')
+            self.assertEqual(self.run_check(), 'current')
+
     def test_index_collision_rolls_back_and_retry_finishes(self):
         with patch.object(self.manager.registration, 'commit', side_effect=RuntimeError('index changed')):
             self.assertEqual(self.run_check(), 'error')
@@ -119,6 +141,16 @@ class FilterInstallTest(unittest.TestCase):
 
 
 class FilterSchedulingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_migration_does_not_interrupt_photoshop_start(self):
+        from backend.main import Application, UxpBridge
+        manager = Mock()
+        manager.enable_after_update.side_effect = ValueError('invalid settings')
+        app = SimpleNamespace(bridge=Mock(spec=UxpBridge), filter_install=manager,
+                              filter_lock=asyncio.Lock(), closing=False)
+        await Application.sync_filter(app, force=True)
+        self.assertEqual(manager.state['phase'], 'error')
+        manager.check.assert_not_called()
+
     async def test_open_photoshop_scan_leaves_caps_operation_lock_available(self):
         from backend.main import Application, UxpBridge
         started, finish = threading.Event(), threading.Event()

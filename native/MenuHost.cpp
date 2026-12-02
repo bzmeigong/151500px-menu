@@ -4711,6 +4711,22 @@ int main() {
                         editor.managedList=true;
                         editor.setDraft("9.\tAlpha beta gamma delta epsilon zeta eta theta\n10.\tSecond item");
                         editor.styleDraft={};editor.sourceStyles=Json{{"size","12"}};
+                        editor.sourceBoxSize=editor.draftBoxSize={92,200};editor.boxFontPixels=12;
+                        UINT32 referenceLines=0;
+                        for(float viewportWidth:{70.f,270.f}){
+                            ImGui::NewFrame();
+                            ImGui::SetNextWindowSize({viewportWidth,140});
+                            ImGui::Begin("##body-width-test",nullptr,ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoDecoration);
+                            editor.drawDraft(110);
+                            ImGui::End();ImGui::Render();finishPlatformFrame();
+                            DWRITE_TEXT_METRICS metrics{};
+                            if(!editor.localDraftReady || editor.localDraftWidth!=92 || editor.localDraftEm!=12 ||
+                               FAILED(editor.localLayout[0].text->GetMetrics(&metrics)) || metrics.lineCount<2 ||
+                               (referenceLines && referenceLines!=metrics.lineCount))
+                                throw std::runtime_error("Body input wrapped at viewport width instead of the Photoshop paragraph width");
+                            referenceLines=metrics.lineCount;
+                        }
+                        editor.boxFontPixels=0;
                         if(!editor.layoutLocalDraft(92,200,12) || editor.localLayout.size()!=2)
                             throw std::runtime_error("List draft did not shape");
                         const auto& firstList=editor.localLayout[0];
@@ -4718,7 +4734,7 @@ int main() {
                         DWRITE_TEXT_METRICS listMetrics{};
                         if(!firstList.marker.text || !secondList.marker.text || firstList.start!=3 ||
                            firstList.x!=secondList.x || firstList.x<=firstList.marker.x || firstList.x>=32 ||
-                           FAILED(firstList.text->GetMetrics(&listMetrics)) || listMetrics.lineCount<2 ||
+                           FAILED(firstList.text->GetMetrics(&listMetrics)) || listMetrics.lineCount!=referenceLines ||
                            editor.canvasByteAt({firstList.marker.x,firstList.marker.y+3})!=0 ||
                            editor.canvasByteAt({firstList.x+.1f,firstList.y+3})!=3)
                             throw std::runtime_error("List marker, hanging column or selection hit geometry is invalid");

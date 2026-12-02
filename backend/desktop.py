@@ -1048,7 +1048,7 @@ class Desktop:
 
     @per_monitor_dpi
     def _text_thumbnail_candidate(self,previous):
-        if (self.pattern_host_version!='24.0.1' or not self.thumbnail_allowed or not self.thumbnail_allowed() or self.visible or
+        if (not self.thumbnail_allowed or not self.thumbnail_allowed() or self.visible or
                 self.preview_input_guard or not self.panel_context or not self.menu_context_requester or self.menu_context_active):
             return None
         import win32api

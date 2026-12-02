@@ -48,6 +48,7 @@ struct MenuToolsPanel {
     ULONGLONG openedAt=0;
     std::array<float,4> textBox{};
     std::array<float,2> sourceBoxSize{},draftBoxSize{};
+    float boxFontPixels=0;
     float draftBoxOffset=0;
     Json objectTextFrame=nullptr;
     int resizeHandle=0;
@@ -630,6 +631,7 @@ struct MenuToolsPanel {
     int localDraftGeneration=-1;
     std::string localLayoutPlan;
     float localDraftWidth=0,localDraftHeight=0,localDraftEm=0;
+    ImU32 localDraftInk=0;
     bool localDraftReady=false;
     std::vector<FontSampleRaster::DraftLayout> localLayout;
     int canvasSelectionAnchor=0,canvasPickedByte=0;
@@ -670,14 +672,14 @@ struct MenuToolsPanel {
         if(length)MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),result.data(),length);
         return result;
     }
-    bool layoutLocalDraft(float width,float height,float em,bool processed=false){
+    bool layoutLocalDraft(float width,float height,float em,bool processed=false,ImU32 bodyInk=0){
         auto* painter=scopedStyles?canvasGlyphTarget.prepare(device):nullptr;
         if(!painter)return false;
         const std::string_view plan=processed?std::string_view(planId):std::string_view{};
-        if(localDraftGeneration==draftGeneration && std::string_view(localLayoutPlan)==plan && width==localDraftWidth && height==localDraftHeight && localDraftEm==em)
+        if(localDraftGeneration==draftGeneration && std::string_view(localLayoutPlan)==plan && width==localDraftWidth && height==localDraftHeight && localDraftEm==em && localDraftInk==bodyInk)
             return localDraftReady;
         localDraftGeneration=draftGeneration;localDraftWidth=width;localDraftHeight=height;localDraftEm=em;
-        localLayoutPlan=plan;
+        localLayoutPlan=plan;localDraftInk=bodyInk;
         const std::string_view text=processed?std::string_view(resultValue):std::string_view(draft);
         const auto positions=textUnitPositions(text);
         const auto unitsAt=[&](int byte){return int(std::lower_bound(positions.begin(),positions.end(),byte)-positions.begin());};
@@ -751,6 +753,10 @@ struct MenuToolsPanel {
                     {float((rgb>>16)&255)/255,float((rgb>>8)&255)/255,float(rgb&255)/255},
                     at("syntheticBold",offset)=="开启",at("syntheticItalic",offset)=="开启",
                     at("underline",offset)=="开启",at("strikethrough",offset)=="开启",{}};
+                if(bodyInk){
+                    const auto color=ImGui::ColorConvertU32ToFloat4(bodyInk);
+                    run.rgb={color.x,color.y,color.z};
+                }
                 for(const auto& feature:features){
                     const auto value=at(feature.key,offset);
                     if(value=="开启" || value=="关闭")run.features.push_back({feature.tag,value=="开启"?1u:0u});
@@ -769,7 +775,7 @@ struct MenuToolsPanel {
             if(last==length)break;
             first=last+1;
         }
-        return localDraftReady=fontRaster.layoutDraft(paragraphs,width,height,em,canvasWrap,*painter,localLayout);
+        return localDraftReady=fontRaster.layoutDraft(paragraphs,width,height,em,hasParagraphMetrics() || canvasWrap,*painter,localLayout);
     }
     int canvasByteAt(ImVec2 point,std::string_view text)const{
         const auto row=std::lower_bound(localLayout.begin(),localLayout.end(),point.y,
@@ -845,7 +851,8 @@ struct MenuToolsPanel {
         },&glyphs,sizeof(glyphs));
         draw.AddCallback(ImDrawCallback_ResetRenderState,nullptr);
     }
-    void drawCanvasSelection(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,ImU32 ink,bool focus){
+    void drawCanvasSelection(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,ImU32 ink,bool focus,bool followCaret=false){
+        const float clipHeight=localDraftInk && !localLayout.empty()?std::max(localDraftHeight,localLayout.back().bottom):localDraftHeight;
         const UINT32 lo=draftUnits(std::min(selectionStart,selectionEnd)),hi=draftUnits(std::max(selectionStart,selectionEnd));
         const auto transform=[&](float x,float y){return ImVec2{at.x+x*factor.x,at.y+y*factor.y};};
         if(focus && hi>lo){
@@ -861,14 +868,14 @@ struct MenuToolsPanel {
                 if(SUCCEEDED(span.text->HitTestTextRange(first-span.start,last-first,span.x,span.y,boxes.data(),count,&count)))
                     for(const auto& box:boxes){
                         const ImRect clipped({std::max(0.f,box.left),std::max(0.f,box.top)},
-                            {std::min(localDraftWidth,box.left+box.width),std::min(localDraftHeight,box.top+box.height)});
+                            {std::min(localDraftWidth,box.left+box.width),std::min(clipHeight,box.top+box.height)});
                         if(clipped.Min.x>=clipped.Max.x || clipped.Min.y>=clipped.Max.y)continue;
                         const auto points=view.quad(transform(clipped.Min.x,clipped.Min.y),transform(clipped.Max.x,clipped.Max.y));
                         draw.AddQuadFilled(points[0],points[1],points[2],points[3],background);
                     }
             }
         }
-        drawGlyphs(draw,view,at,factor,localDraftWidth,localDraftHeight,localLayout);
+        drawGlyphs(draw,view,at,factor,localDraftWidth,clipHeight,localLayout);
         if(!focus)return;
         const UINT32 unit=draftUnits(cursorPos);
         const auto row=std::lower_bound(localLayout.begin(),localLayout.end(),unit,
@@ -880,6 +887,8 @@ struct MenuToolsPanel {
         float x=0,y=0;DWRITE_HIT_TEST_METRICS hit{};
         if(FAILED(span.text->HitTestTextPosition(pos-(trailing?1:0),trailing,&x,&y,&hit)))return;
         const auto top=view.apply(transform(span.x+x,span.y+y)),bottom=view.apply(transform(span.x+x,span.y+y+hit.height));
+        if(followCaret)ImGui::ScrollToRect(ImGui::GetCurrentWindow(),ImRect(top,{top.x+1,bottom.y}),
+            ImGuiScrollFlags_KeepVisibleEdgeX|ImGuiScrollFlags_KeepVisibleEdgeY);
         const auto& state=GImGui->InputTextState;
         if(!ImGui::GetIO().ConfigInputTextCursorBlink || state.CursorAnim<=0 || std::fmod(state.CursorAnim,1.2f)<=.8f)
             draw.AddLine(top,bottom,ink);
@@ -1178,6 +1187,7 @@ struct MenuToolsPanel {
             canvasTextFrame=canvasTextActive=false;
             const auto boxSize=result.value("box_size",Json(nullptr));
             sourceBoxSize=draftBoxSize=boxSize.is_array()?boxSize.get<std::array<float,2>>():std::array<float,2>{};draftBoxOffset=0;
+            boxFontPixels=result.value("box_font_pixels",0.f);
             boxShiftSupported=result.value("box_shift_supported",false);
             objectTextFrame=result.value("object_text_frame",Json(nullptr));resizeHandle=0;
             tableObject=result.contains("table");
@@ -1792,14 +1802,53 @@ struct MenuToolsPanel {
     bool editingOnCanvas()const{
         return mode=="typeset" && canvasTextFrame && thumbnail && textTab!=6 && !fallbackDraftActive;
     }
+    bool hasParagraphMetrics()const{
+        return boxFontPixels>0 && draftBoxSize[0]>0 && draftBoxSize[1]>0;
+    }
     bool drawDraft(float height) {
         ImGui::PushID(int(menuEpoch));
         ImGui::PushID(draftBufferId);
-        if(restoreDraftFocus)ImGui::SetKeyboardFocusHere();
-        if(MenuControls::multiline("##draft",draft,sizeof(draft),height,draftCallback,this)){
-            checkpointDraft(styleAnchor.c_str());changedText();
+        bool active;
+        if(hasParagraphMetrics()){
+            // Lay out in Photoshop source pixels. Only the viewport scrolls when the panel is narrow.
+            MenuTextStyle body(MenuTextRole::Body);
+            ImGui::BeginChild("##body-viewport",{-1,height},ImGuiChildFlags_Borders,ImGuiWindowFlags_HorizontalScrollbar);
+            const ImVec2 origin=ImGui::GetCursorScreenPos();
+            const float em=ImGui::GetFontSize(),zoom=em/boxFontPixels;
+            const auto ink=ImGui::GetColorU32(ImGuiCol_Text);
+            const bool styled=layoutLocalDraft(draftBoxSize[0],draftBoxSize[1],boxFontPixels,false,ink);
+            const float contentHeight=styled && !localLayout.empty()?std::max(draftBoxSize[1],localLayout.back().bottom):draftBoxSize[1];
+            const ImVec2 size={std::max(1.f,draftBoxSize[0]*zoom),std::max(em,contentHeight*zoom)};
+            const int before=cursorPos;
+            const auto pointer=ImGui::GetIO().MousePos;
+            if(!ImGui::IsMouseDown(0))canvasPicking=false;
+            if(styled && ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+               ImGui::IsMouseHoveringRect(origin,{origin.x+size.x,origin.y+size.y})){
+                canvasPicking=ImGui::GetMouseClickedCount(0)==1;
+                const int at=canvasByteAt({(pointer.x-origin.x)/zoom,(pointer.y-origin.y)/zoom});
+                canvasSelectionAnchor=ImGui::GetIO().KeyShift?(cursorPos==selectionStart?selectionEnd:selectionStart):at;
+            }
+            pickFromLayout=styled && canvasPicking && !composingText();
+            if(pickFromLayout)canvasPickedByte=canvasByteAt({(pointer.x-origin.x)/zoom,(pointer.y-origin.y)/zoom});
+            if(restoreDraftFocus)ImGui::SetKeyboardFocusHere();
+            if(MenuControls::canvasText("##draft",draft,sizeof(draft),size,em,ink,true,!styled,draftCallback,this,false)){
+                checkpointDraft(styleAnchor.c_str());changedText();
+            }
+            active=ImGui::IsItemActive();
+            pickFromLayout=false;
+            if(styled){
+                // Keep overset paragraphs editable here even though the document clips them.
+                drawCanvasSelection(*ImGui::GetWindowDrawList(),CanvasViewTransform({},0),origin,{zoom,zoom},ink,
+                    active && localDraftGeneration==draftGeneration,active && cursorPos!=before);
+            }
+            ImGui::EndChild();
+        }else{
+            if(restoreDraftFocus)ImGui::SetKeyboardFocusHere();
+            if(MenuControls::multiline("##draft",draft,sizeof(draft),height,draftCallback,this)){
+                checkpointDraft(styleAnchor.c_str());changedText();
+            }
+            active=ImGui::IsItemActive();
         }
-        const bool active=ImGui::IsItemActive();
         ImGui::PopID();ImGui::PopID();
         return active;
     }
@@ -2812,12 +2861,13 @@ struct MenuToolsPanel {
                     const ImVec2 inputEnd={min.x+textBox[2]*imageSize.x,min.y+textBox[3]*imageSize.y};
                     ImVec2 textAt=inputStart,textEnd=inputEnd;
                     std::array<ImVec2,5> handles{};
-                    const bool resizable=editingOnCanvas() && canvasWrap && sourceBoxSize[0]>0 && sourceBoxSize[1]>0 &&
-                        inputEnd.x>inputStart.x && inputEnd.y>inputStart.y && (!pending || pendingAction=="text.preview" || pendingAction=="text.proof");
+                    const bool paragraphBox=editingOnCanvas() && canvasWrap && sourceBoxSize[0]>0 && sourceBoxSize[1]>0 &&
+                        inputEnd.x>inputStart.x && inputEnd.y>inputStart.y;
+                    const bool resizable=paragraphBox && (!pending || pendingAction=="text.preview" || pendingAction=="text.proof");
                     if(!resizable || !ImGui::IsMouseDown(ImGuiMouseButton_Left))resizeHandle=0;
                     const float grip=3.f*scale;
                     int gripHover=0;
-                    if(resizable){
+                    if(paragraphBox){
                         const ImVec2 pixelsPerUnit={(inputEnd.x-inputStart.x)/sourceBoxSize[0],(inputEnd.y-inputStart.y)/sourceBoxSize[1]};
                         const auto updateHandles=[&]{
                             textAt.x=inputStart.x+draftBoxOffset*pixelsPerUnit.x;
@@ -2840,7 +2890,7 @@ struct MenuToolsPanel {
                             if(resizeHandle&2)draftBoxSize[1]=std::clamp(resizeStartSize[1]+dy,1.f,100000.f);
                             if(draftBoxSize!=before || draftBoxOffset!=offsetBefore){updateHandles();changedText();canvasInteraction=ImGui::GetTime();}
                         }
-                        if(hovered && !canvasPanning && !zooming){
+                        if(resizable && hovered && !canvasPanning && !zooming){
                             const float hit=2*grip;
                             if(planePointer.y>=textAt.y-hit && planePointer.y<=textEnd.y+hit){
                                 if(boxShiftSupported && std::abs(planePointer.x-textAt.x)<=hit)gripHover=4;
@@ -2890,8 +2940,10 @@ struct MenuToolsPanel {
                         const float draftEm=canvasEm>0?canvasEm*layoutHeight:menuFont(MenuTextRole::Body)->LegacySize;
                         const float boxWidth=(textBox[2]-textBox[0])*visibleSize.x;
                         const float boxHeight=(textBox[3]-textBox[1])*layoutHeight;
-                        const bool styled=layoutLocalDraft(resizable?boxWidth*draftBoxSize[0]/sourceBoxSize[0]:boxWidth,
-                            resizable?boxHeight*draftBoxSize[1]/sourceBoxSize[1]:boxHeight,draftEm,processedCanvas);
+                        const bool styled=paragraphBox && hasParagraphMetrics()
+                            ?layoutLocalDraft(draftBoxSize[0],draftBoxSize[1],boxFontPixels,processedCanvas)
+                            :layoutLocalDraft(paragraphBox?boxWidth*draftBoxSize[0]/sourceBoxSize[0]:boxWidth,
+                                paragraphBox?boxHeight*draftBoxSize[1]/sourceBoxSize[1]:boxHeight,draftEm,processedCanvas);
                         const ImVec2 factor=styled?ImVec2{(textEnd.x-textAt.x)/localDraftWidth,(textEnd.y-textAt.y)/localDraftHeight}:ImVec2{1,1};
                         const auto ink=canvasEm>0?canvasInk:ImGui::GetColorU32(ImGuiCol_Text);
                         if(processedCanvas){

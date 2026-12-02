@@ -442,6 +442,14 @@ class TextTools:
                                 size,public['object_text_frame']=geometry
                                 if size and snapshot.get('box_resize_available'):public['box_size']=snapshot['box_size']=size
                     public['styles']=summarize_ranges(ranges)
+                    if public.get('box_size'):
+                        resolution=model['canvas']['resolution'] if model else snapshot['resolution']
+                        try:
+                            em=float(ranges['textStyle'][0]['values']['size'])*resolution/72
+                        except (ValueError, TypeError, KeyError):
+                            em=0
+                        if math.isfinite(em) and em>0:
+                            public['box_font_pixels']=em
                     if snapshot.get('typography_runs_supported'):public['style_ranges']=ranges
                     if snapshot.get('opentype_supported'):
                         fallback=raw['textStyleRange'][0]['textStyle'].get('baseParentStyle')
