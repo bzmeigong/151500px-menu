@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.151';
+const probeVersion = '0.3.153';
 const session = String(Date.now()) + '-' + Math.random().toString(16).slice(2);
 // Independent read-only mailbox; never enters modal execution or blocks commands.
 const inputTool=(()=>{
@@ -213,13 +213,13 @@ async function readCommand(folder) {
     return command;
   }catch(_){return null;}
 }
-async function refreshMenuContext(folder,now) {
+async function refreshMenuContext(folder,now,onCommand) {
   let request;
   try {request=JSON.parse(await (await folder.getEntry('menu-context-request.json')).read());}catch(_){return false;}
   if(request.token!==token || request.session!==session || !/^[0-9a-f]{32}$/.test(request.id) || request.id===menuRefreshId || !Number.isFinite(request.expires_at_ms) || request.expires_at_ms<now || request.expires_at_ms>now+10000)return false;
   const started=Date.now(),generation=contextGeneration;
   // Yield only between read-only host calls. Never abandon a Photoshop call
-  // or consume/replay an operation here: the next poll owns its normal dispatch.
+  // or consume/replay an operation here: the dispatcher must read it again.
   const checkpoint=layerReadCheckpoint(async()=>{
     await readHeartbeat(folder);
     let current,cancel;
@@ -237,7 +237,8 @@ async function refreshMenuContext(folder,now) {
     if(reason){const error=Error('Menu read yielded: '+reason);error.menuReadInterrupted=true;
       // A competing command may arrive before any usable selection was published.
       // Leave this still-open read eligible for the next idle poll in that case.
-      if(reason!=='command')menuRefreshId=request.id;
+      if(reason==='command')onCommand();
+      else menuRefreshId=request.id;
       observation.menu={...observation.menu,interrupted:reason,elapsed_ms:Date.now()-started,completed_at_ms:Date.now()};throw error;}
   });
   let context;
@@ -466,6 +467,7 @@ async function probe(reason) {
     // A chord may follow Caps after its menu request was published. Service
     // the accepted command before optional menu/color reads; capture's short
     // quiet period also protects the following fixed-target write.
+    let commandYielded=false;
     async function idleCheckpoint() {
         await readHeartbeat(folder);
         let menu;
@@ -474,17 +476,25 @@ async function probe(reason) {
         const pendingCommand=command && command.expires_at_ms>=Date.now();
         const pendingMenu=menu?.token===token && menu.session===session && /^[0-9a-f]{32}$/.test(menu.id) &&
           menu.id!==menuRefreshId && Number.isFinite(menu.expires_at_ms) && menu.expires_at_ms>=Date.now() && menu.expires_at_ms<=Date.now()+10000;
-        if(pendingCommand || pendingMenu){const error=Error('Background read yielded');error.menuReadInterrupted=true;error.reason=pendingCommand?'command':'menu';throw error;}
+        if(pendingCommand || pendingMenu){
+          if(pendingCommand)commandYielded=true;
+          const error=Error('Background read yielded');error.menuReadInterrupted=true;error.reason=pendingCommand?'command':'menu';throw error;
+        }
     }
     async function idleRead() {
       if(now-lastWorkAt<80)return;
-      if(await refreshMenuContext(folder,now))return;
+      if(await refreshMenuContext(folder,now,()=>{commandYielded=true;}))return;
       if(await refreshLayerSearch(folder,now,idleCheckpoint))return;
       await updateLayerContext(folder,now,false,null,idleCheckpoint);
       await refreshMetadata(folder,idleCheckpoint);
     }
     let request=await readCommand(folder);
-    if(!request){await idleRead();return;}
+    if(!request){
+      await idleRead();
+      if(!commandYielded)return;
+      request=await readCommand(folder);
+      if(!request)return;
+    }
     const modifying=['set_label','new_document'].includes(request.operation);
     const textReceipt=request.session===session && /^[0-9a-f]{32}$/.test(request.id) &&
       request.operation==='inspect' && request.text_inspect===true && request.text_fast===true && request.text_read_receipt===true

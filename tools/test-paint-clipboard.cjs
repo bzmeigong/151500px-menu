@@ -3,7 +3,8 @@ const source=fs.readFileSync('uxp/offline-probe/labels.js','utf8');
 const code=source.slice(source.indexOf('function implicitShapeStroke('),source.indexOf('async function readLayerEffects('));
 const copy=v=>JSON.parse(JSON.stringify(v));
 function fixture(n=3){
- let ids=[1],active=1,store=new Map(),histories=0,rollbacks=0,writes=0,pathReads=0,backup,failAt=0,cancel=false,failedRollback=false;
+ let ids=[1],active=1,store=new Map(),histories=0,rollbacks=0,writes=0,pathReads=0,treeReads=0,backup,failAt=0,cancel=false,failedRollback=false;
+ let selectCalls=0,combinedReads=0,drift=0;
  for(let id=1;id<=n;id++)store.set(id,{layerID:id,layerKind:4,hasVectorMask:true,parentLayerID:-1,
   layerLocking:{protectAll:false,protectComposite:false,protectPosition:false,protectTransparency:false},name:'shape'+id,
   adjustment:[{_obj:'gradientLayer',angle:{_unit:'angleUnit',_value:27+id},gradient:{colors:[{color:{red:20*id}},{color:{red:250}}],transparency:[{opacity:43}]} }],
@@ -15,11 +16,13 @@ function fixture(n=3){
   core:{executeAsModal:async fn=>fn({get isCancelled(){return cancel;},hostControl:{
    suspendHistory:async()=>{histories++;backup={store:copy([...store]),ids:ids.slice(),active};return 1;},
    resumeHistory:async(h,commit)=>{if(!commit){rollbacks++;if(failedRollback)throw Error('rollback unavailable');store=new Map(copy(backup.store));ids=backup.ids;active=backup.active;}}
-  }})},action:{batchPlay:async commands=>commands.map(c=>{
+  }})},action:{batchPlay:async commands=>{
+   if(commands.length===2 && commands.every(c=>c._obj==='get') && commands[1]._target[0]._property==='pathContents')combinedReads++;
+   return commands.map(c=>{
    const id=c._target?.find(v=>v._ref==='layer')?._id;
    if(c._obj==='get' && c._target[0]._property==='pathContents'){pathReads++;return {pathContents:{shape:id,nodes:[1,2,3]}};}
    if(c._obj==='get')return copy(store.get(id));
-   if(c._obj==='select'){active=id;if(c.selectionModifier)ids.push(id);else ids=[id];return {};}
+   if(c._obj==='select'){selectCalls++;active=id;if(c.selectionModifier)ids.push(id);else ids=[id];return {};}
    if(c._obj==='set'){
     writes++;if(failAt===writes)return {_obj:'error',message:'injected failure'};
     const row=store.get(active),fill=c.to._obj==='shapeStyle'?c.to.fillContents:c.to;
@@ -31,26 +34,41 @@ function fixture(n=3){
     }
     else if(c.to._obj==='shapeStyle' && !row.AGMStrokeStyleInfo)row.AGMStrokeStyleInfo={
       _obj:'strokeStyle',strokeEnabled:false,fillEnabled:true,strokeStyleLineWidth:{_unit:'pointsUnit',_value:1}};
+    if(drift){ids=[drift];active=drift;}
     return {};
    }
    throw Error(c._obj);
-  })}};
+  });}}};
  const box={createBatchMasks:()=>({})};vm.runInNewContext(code+'this.create=createPaintClipboard;this.shape=createShapePaint;',box);
- const tree=async()=>({rows:[...store.keys()].map(id=>({layerID:id,parentLayerID:-1})),groups:new Map([...store.keys()].map(id=>[id,false]))});
+ const tree=async()=>{treeReads++;return {rows:[...store.keys()].map(id=>({layerID:id,parentLayerID:-1})),groups:new Map([...store.keys()].map(id=>[id,false]))};};
  const context=()=>({kind:'shape-fill'});
  const api=box.create(ps,'s',capture,context,tree,box.shape(ps,'s',capture,context));
  async function run(command,extra={}){return api.execute({command,target:await capture(),expires_at_ms:Date.now()+10000,...extra});}
- return {api,run,select(v){ids=v.slice();active=v.at(-1);},row:id=>store.get(id),pathReads:()=>pathReads,state:()=>({histories,rollbacks,writes,data:copy([...store]),ids:ids.slice(),active}),fail(n,rollback=false){failAt=n;failedRollback=rollback;},cancel(v){cancel=v;},doc};
+ return {api,run,select(v){ids=v.slice();active=v.at(-1);},row:id=>store.get(id),pathReads:()=>pathReads,treeReads:()=>treeReads,state:()=>({histories,rollbacks,writes,selectCalls,combinedReads,data:copy([...store]),ids:ids.slice(),active}),fail(n,rollback=false){failAt=n;failedRollback=rollback;},driftTo(id){drift=id;},cancel(v){cancel=v;},doc};
 }
 async function main(){
  for(const n of [1,2,8,128]){
   const f=fixture(n);assert(!f.api.available());await assert.rejects(f.run('shape.pastePaint'),/先复制/);
-  const pathsBeforeCopy=f.pathReads();
+  const pathsBeforeCopy=f.pathReads(),treesBeforeCopy=f.treeReads();
   await f.run('shape.copyPaint');assert(f.api.available());assert.equal(f.state().histories,0);assert.equal(f.pathReads(),pathsBeforeCopy);
+  assert.equal(f.treeReads(),treesBeforeCopy,'Copy on a root shape does not scan unrelated layers');
   const original=f.state(),wanted=copy(f.row(1));f.select(Array.from({length:n},(_,i)=>i+1));
   const result=await f.run('shape.pastePaint');assert.equal(result.count,n);assert.equal(f.state().histories,1);assert.equal(f.state().rollbacks,0);assert.equal(f.pathReads()-pathsBeforeCopy,2*n);
+  if(n===1){assert.equal(f.state().selectCalls,0);assert.equal(f.state().combinedReads,2);}
   for(let id=1;id<=n;id++){const row=f.row(id),old=original.data.find(([key])=>key===id)[1];assert.deepEqual(row.adjustment,wanted.adjustment);assert.deepEqual(row.AGMStrokeStyleInfo,wanted.AGMStrokeStyleInfo);for(const key of ['name','layerEffects','vectorMaskFeather','vectorMaskDensity','userMaskFeather'])assert.deepEqual(row[key],old[key]);}
  }
+ const changed=fixture();await changed.run('shape.copyPaint');changed.select([2]);
+ const beforeDrift=changed.state();changed.driftTo(3);
+ await assert.rejects(changed.run('shape.pastePaint'),/目标已改变/);
+ assert.equal(changed.state().rollbacks,1);assert.equal(changed.state().writes,1);
+ assert.deepEqual(changed.state().data,beforeDrift.data);assert.deepEqual(changed.state().ids,beforeDrift.ids);
+ const nested=fixture();nested.row(1).parentLayerID=2;
+ nested.row(2).layerSection={_value:'layerSectionStart'};nested.row(2).layerLocking.protectAll=true;
+ await assert.rejects(nested.run('shape.copyPaint'),/祖先已锁定/);assert(!nested.api.available());
+ nested.row(2).layerLocking.protectAll=false;
+ await nested.run('shape.copyPaint');assert(nested.api.available());assert.equal(nested.treeReads(),0);
+ const legacy=fixture();delete legacy.row(1).parentLayerID;
+ await legacy.run('shape.copyPaint');assert(legacy.api.available());assert.equal(legacy.treeReads(),1);
  for(const rollbackFails of [false,true]){
   const f=fixture();await f.run('shape.copyPaint');f.select([2,3]);const before=f.state();f.fail(2,rollbackFails);
   await assert.rejects(f.run('shape.pastePaint'),e=>rollbackFails?e.resultUnknown===true:!e.resultUnknown);

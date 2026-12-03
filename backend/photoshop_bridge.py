@@ -234,7 +234,7 @@ class PhotoshopBridge:
         self._captured_app, self._captured_target = app, actual
         return dict(expected)
 
-    async def _execute_task(self, action, before_dispatch=None, task_id=None, binding=None, capture=None, execute=None, interactive=False, result_target=None, channel=None):
+    async def _execute_task(self, action, before_dispatch=None, task_id=None, binding=None, capture=None, execute=None, interactive=False, result_target=None, channel=None, frozen_clipboard=False):
         command = validate_command(action)
         if self.closed:
             raise RuntimeError("服务正在退出")
@@ -242,7 +242,7 @@ class PhotoshopBridge:
             raise RuntimeError("上一项操作尚未完成，请稍后再试")
         self.busy = True
         if task_id:self.tasks.update(task_id,'capturing',wait_reason='',message='开始重新核验固定目标')
-        else:task_id = self.tasks.create(action, command.label, **({'channel':channel} if channel else {}))
+        else:task_id = self.tasks.create(action, command.label, persist=not frozen_clipboard, **({'channel':channel} if channel else {}))
         self._active_task_id = task_id
         future = None
         dispatched = False
@@ -269,14 +269,17 @@ class PhotoshopBridge:
             self.last_error = str(error) if error else ""
             self._queue_changed.set()
         try:
-            await self.tasks.flush()
+            # Clipboard preflight has already read the target from UXP. Its
+            # local binding cannot modify Photoshop. Save that target and the
+            # running state in one durable record before dispatching the write.
+            if not frozen_clipboard:await self.tasks.flush()
             self._check_cancel(task_id)
             future = asyncio.get_running_loop().run_in_executor(self.executor, self._capture_queued_target, binding) if binding else asyncio.get_running_loop().run_in_executor(self.executor, capture or self._capture_target)
             target = await asyncio.wait_for(asyncio.shield(future), self.operation_timeout)
             self._check_cancel(task_id)
-            self.tasks.update(task_id, 'capturing', target=target)
             logging.info('Operation target captured: action=%s target=%s', action, target)
-            self.tasks.update(task_id, 'running')
+            if not frozen_clipboard:self.tasks.update(task_id, 'capturing', target=target)
+            self.tasks.update(task_id, 'running', **({'target':target} if frozen_clipboard else {}))
             await self.tasks.flush()
             # Recheck the menu session after the durable-write wait, so opening
             # a new menu while disk I/O completes cancels the old operation.

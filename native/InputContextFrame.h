@@ -33,7 +33,8 @@ static void frameInputChanged(const CWPSTRUCT& event) {
         if(focusPolicy && policyTsfForeground() && !canvasTextEditing &&
            (event.hwnd==root || canvasTarget(event.hwnd)) && event.wParam>='A' && event.wParam<='Z' &&
            !(event.lParam&(1LL<<30)) && !(GetKeyState(VK_CONTROL)&0x8000) && !(GetKeyState(VK_MENU)&0x8000)){
-            frameTypeUntil=event.wParam=='T'?GetTickCount64()+500:0;
+            frameTypeUntil=event.wParam=='T' &&
+                !(GetKeyState(VK_LWIN)&0x8000) && !(GetKeyState(VK_RWIN)&0x8000)?GetTickCount64()+500:0;
         }
         ++frameInputEpoch;if(control)SetPropW(control,frameCurrentProp,reinterpret_cast<HANDLE>(frameInputEpoch));return;
     }

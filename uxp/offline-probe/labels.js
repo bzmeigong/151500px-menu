@@ -1020,6 +1020,9 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
   const invariantKeys=['layerKind','hasVectorMask','hasUserMask','userMaskFeather','userMaskDensity','vectorMaskFeather','vectorMaskDensity',
     'layerEffects','fillOpacity','opacity','mode','group','visible','name','layerLocking'];
   const target=(id,doc)=>[{_ref:'layer',_id:id},{_ref:'document',_id:doc}];
+  const describe=(id,doc)=>({_obj:'get',_target:target(id,doc),_options:{dialogOptions:'dontDisplay'}});
+  const vectorPath=(id,doc)=>({_obj:'get',_target:[{_ref:'property',_property:'pathContents'},
+    {_ref:'path',_enum:'path',_value:'vectorMask'},...target(id,doc)],_options:{dialogOptions:'dontDisplay'}});
   async function batch(commands) {
     const values=await ps.action.batchPlay(commands,{});
     if(values.length!==commands.length || values.some(v=>!v || v._obj==='error'))throw Error(values.find(v=>v?._obj==='error')?.message || '形状外观读写失败');
@@ -1027,6 +1030,11 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
   }
   function guard(context,request,accepted=false){if(context.isCancelled || !accepted && Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');}
   async function identity(expected){const now=await capture();if(!same(now,expected))throw Error('形状外观目标已改变');return now;}
+  function checkLock(row,id,group) {
+    const locks=row.layerLocking;
+    if(!locks || row.layerID!==id || locks.protectAll || !group && (row.background || locks.protectComposite || locks.protectPosition || locks.protectTransparency))
+      throw Error('形状或祖先已锁定');
+  }
   async function snapshot(expected,context,request,accepted=false) {
     guard(context,request,accepted);await identity(expected);
     const doc=ps.app.activeDocument;
@@ -1038,27 +1046,53 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
     const ids=expected.layer_ids,copying=request.command==='shape.copyPaint';
     if(copying && ids.length!==1)throw Error('复制形状外观需要单选');
     if(!ids.length || ids.length>128)throw Error('请选择1至128个未锁定形状图层');
-    const rows=[];
-    for(let start=0;start<ids.length;start+=8){guard(context,request,accepted);
-      rows.push(...await batch(ids.slice(start,start+8).map(id=>({_obj:'get',_target:target(id,doc.id),_options:{dialogOptions:'dontDisplay'}}))));}
+    const rows=[],paths=[];
+    if(request.command==='shape.pastePaint' && ids.length===1){
+      // Shape paste requires a vector mask. Both reads use the same fixed ID
+      // and can be obtained together without changing selection or history.
+      guard(context,request,accepted);
+      const [row,path]=await batch([describe(ids[0],doc.id),vectorPath(ids[0],doc.id)]);
+      rows.push(row);paths.push(path);
+    }else{
+      for(let start=0;start<ids.length;start+=8){guard(context,request,accepted);
+        rows.push(...await batch(ids.slice(start,start+8).map(id=>describe(id,doc.id))));}
+    }
     if(rows.some((v,i)=>v.layerID!==ids[i] || (v.hasVectorMask?
         !['solidColorLayer','gradientLayer','patternLayer'].includes(v.adjustment?.[0]?._obj):
         gradient?.channel!=='fill' || v.adjustment?.[0]?._obj!=='gradientLayer')))
       throw Error(gradient?'所选图层须全部支持该渐变通道；未修改':'整批仅支持带矢量蒙版的形状填充图层；未修改');
+    if(copying){
+      // A copy needs the fresh source and its actual ancestor locks. The
+      // rest of the document is only needed for paste's order/undo checks.
+      const layer=rows[0],seen=new Set();
+      let row=layer,id=ids[0];
+      while(!seen.has(id) && seen.size<64){
+        const group=id!==ids[0];
+        if(group && row.layerSection?._value!=='layerSectionStart')break;
+        checkLock(row,id,group);
+        if(row.parentLayerID===-1){
+          await identity(expected);guard(context,request);
+          return {members:[{fill:layer.adjustment[0],stroke:layer.AGMStrokeStyleInfo??null}]};
+        }
+        if(!Number.isInteger(row.parentLayerID) || row.parentLayerID<=0)break;
+        seen.add(id);id=row.parentLayerID;guard(context,request);
+        [row]=await batch([{_obj:'get',_target:target(id,doc.id),_options:{dialogOptions:'dontDisplay'}}]);
+      }
+      // Older descriptors can omit ancestry. Use the existing validated tree.
+    }
     const tree=await readTree(doc),parents=new Map(tree.rows.map(v=>[v.layerID,v.parentLayerID>0?v.parentLayerID:null])),descriptors=new Map(rows.map(v=>[v.layerID,v])),checked=new Set();
     async function check(id){if(checked.has(id))return;let row=descriptors.get(id);if(!row){[row]=await batch([{_obj:'get',_target:target(id,doc.id),_options:{dialogOptions:'dontDisplay'}}]);descriptors.set(id,row);}
-      const locks=row.layerLocking;if(!locks || row.layerID!==id || locks.protectAll || !tree.groups.get(id) && (row.background || locks.protectComposite || locks.protectPosition || locks.protectTransparency))throw Error('形状或祖先已锁定');
+      checkLock(row,id,tree.groups.get(id));
       if(!parents.has(id))throw Error('形状成员已改变');checked.add(id);const parent=parents.get(id);if(parent!==null)await check(parent);}
     for(const id of ids)await check(id);
     if(copying){
-      guard(context,request);await identity(expected);
+      await identity(expected);guard(context,request);
       const layer=rows[0];
       return {members:[{fill:layer.adjustment[0],stroke:layer.AGMStrokeStyleInfo??null}]};
     }
-    const paths=[],vectorIDs=rows.filter(row=>row.hasVectorMask).map(row=>row.layerID);
-    for(let start=0;start<vectorIDs.length;start+=8){guard(context,request,accepted);
-      paths.push(...await batch(vectorIDs.slice(start,start+8).map(id=>({_obj:'get',_target:[{_ref:'property',_property:'pathContents'},
-        {_ref:'path',_enum:'path',_value:'vectorMask'},...target(id,doc.id)],_options:{dialogOptions:'dontDisplay'}}))));}
+    const vectorIDs=rows.filter(row=>row.hasVectorMask).map(row=>row.layerID);
+    if(!paths.length)for(let start=0;start<vectorIDs.length;start+=8){guard(context,request,accepted);
+      paths.push(...await batch(vectorIDs.slice(start,start+8).map(id=>vectorPath(id,doc.id))));}
     const pathByID=new Map(vectorIDs.map((id,i)=>[id,paths[i]?.pathContents]));
     const orders=new Map();
     for(const row of tree.rows){const parent=parents.get(row.layerID);if(!orders.has(parent))orders.set(parent,[]);orders.get(parent).push(row.layerID);}
@@ -1088,6 +1122,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
     try{return await ps.core.executeAsModal(async context=>{
       guard(context,request);const expected=request.target;
       if(expected?.session!==session)throw Error('形状剪贴板会话已改变');
+      if(!copying && !gradient && !clipboard)throw Error('请先复制形状填充与描边；重启PS后需要重新复制');
       const before=await snapshot(expected,context,request),doc=expected.document_id;
       if(copying){
         const {fill,stroke}=before.members[0];
@@ -1099,7 +1134,6 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
         if(stable(next).length>524288)throw Error('形状外观过于复杂');
         clipboard=next;return {verified:true,count:1,shape_clipboard_available:true,selection_context:selectionContext()};
       }
-      if(!gradient && !clipboard)throw Error('请先复制形状填充与描边；重启PS后需要重新复制');
       const wanted=clone(gradient?gradientClipboard:clipboard);
       const commands=before.members.map(member=>gradient?shapePaint.gradientPaste(member,wanted):
         {_obj:'shapeStyle',fillContents:clone(wanted.fill),strokeStyle:clone(wanted.stroke)});
@@ -1107,16 +1141,20 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
       try {
         guard(context,request);await identity(expected);
         history=await context.hostControl.suspendHistory({documentID:doc,name:gradient?'粘贴渐变':'粘贴形状填充与描边'});open=true;
+        const singlePaste=!gradient && before.members.length===1;
         let accepted=false;
         for(const [index,member] of before.members.entries()){
-          guard(context,request,accepted);accepted=true;
-          await batch([{_obj:'select',_target:target(member.id,doc),makeVisible:false,_options:{dialogOptions:'dontDisplay'}}]);
+          guard(context,request,accepted);
+          if(!singlePaste)await batch([{_obj:'select',_target:target(member.id,doc),makeVisible:false,_options:{dialogOptions:'dontDisplay'}}]);
           const current=await capture();
-          if(current.document_id!==doc || current.active_layer_id!==member.id || current.layer_ids.join(',')!==String(member.id))throw Error('形状粘贴目标已改变');
+          if(current.session!==session || current.document_id!==doc || current.active_layer_id!==member.id || current.layer_ids.join(',')!==String(member.id))throw Error('形状粘贴目标已改变');
+          guard(context,request,accepted);accepted=true;
           await batch([{_obj:'set',_target:[{_ref:'contentLayer',_enum:'ordinal',_value:'targetEnum'}],
             to:commands[index],_options:{dialogOptions:'dontDisplay'}}]);
         }
-        await choose(expected.layer_ids,expected.active_layer_id,doc);
+        // A single target stays selected. The post-write snapshot verifies
+        // this and rolls back if Photoshop returned a different selection.
+        if(!singlePaste)await choose(expected.layer_ids,expected.active_layer_id,doc);
         const after=await snapshot(expected,context,request,true);
         for(let i=0;i<before.members.length;i++){
           const {fill:a,stroke:b,...rest}=after.members[i],{fill,stroke,...original}=before.members[i];

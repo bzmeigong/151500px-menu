@@ -319,11 +319,13 @@ inline void textPreview(const char* id,const char* value,float height,const std:
 struct TipStyle {
     explicit TipStyle(float scale) {
         ImGui::PushFont(menuFont(MenuTextRole::Secondary));
-        ImGui::PushStyleColor(ImGuiCol_PopupBg,ImGui::GetStyleColorVec4(ImGuiCol_WindowBg));
+        ImGui::PushStyleColor(ImGuiCol_PopupBg,menuTipBackground);
+        ImGui::PushStyleColor(ImGuiCol_Text,menuTipText);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,{menuControlPadding*scale,menuControlPadding*scale});
         ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding,ImGui::GetStyle().FrameRounding);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize,0.f);
     }
-    ~TipStyle(){ImGui::PopStyleVar(2);ImGui::PopStyleColor();ImGui::PopFont();}
+    ~TipStyle(){ImGui::PopStyleVar(3);ImGui::PopStyleColor(2);ImGui::PopFont();}
 };
 inline void tip(const char* text,float scale) {
     TipStyle style(scale);ImGui::BeginTooltip();ImGui::TextUnformatted(text);ImGui::EndTooltip();

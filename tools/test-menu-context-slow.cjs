@@ -86,7 +86,7 @@ async function main(){
    assert.equal(h.result().menu_phase,incoming==='none'?'completed':'reading');
    assert.ok(h.control.cancelChecks<=3,'Fast checkpoints repeatedly hit the same files');
    if(incoming==='command'){
-    await h.poll();assert.equal(h.control.captures,1);
+     assert.equal(h.control.captures,1,'A yielded menu read dispatches without an extra poll');
     h.control.beforeCheck=null;h.control.now+=100;
     await h.poll();await settle();
     assert.equal(h.result().menu_phase,'completed','An open Caps menu must finish its first layer read after a command');
@@ -120,6 +120,7 @@ async function main(){
  h.files.set('probe-request.json',JSON.stringify({id:'f'.repeat(32),operation:'set_label',command:'selectBelow',token:'token',session:h.control.session,expires_at_ms:h.control.now+9000}));
  await h.poll();assert.equal(h.control.writes,undefined,'Do not race a host read');
  h.release();await settle();assert.equal(h.control.afterShape,undefined,'Skip remaining optional calls');
+  if(!process.argv.includes('--baseline'))assert.equal(h.control.writes,1,'Dispatch immediately after optional work yields');
  await h.poll();await settle();assert.equal(h.control.writes,1);assert.equal(h.result().menu_phase,'basic');
  // Acceptance expiry must not discard an already accepted large read.
  h=await host();h.control.block=true;h.request();h.poll();await settle();
@@ -131,7 +132,12 @@ async function main(){
  // Background selection reads also yield before consuming the next DOM block.
  h=await host();h.control.now+=200;h.control.readBlock=true;h.poll();await settle();
  h.files.set('probe-request.json',JSON.stringify({id:'8'.repeat(32),operation:'set_label',command:'selectAbove',token:'token',session:h.control.session,expires_at_ms:h.control.now+9000}));
- const earlierReads=h.control.reads;h.releaseRead();await settle();assert.equal(h.control.reads,earlierReads);
+  const earlierReads=h.control.reads;h.releaseRead();await settle();
+  if(process.argv.includes('--baseline'))assert.equal(h.control.reads,earlierReads);
+  else {
+   assert.equal(h.control.writes,1);
+   assert.equal(h.control.reads,earlierReads+1,'Only the command feedback reads selection');
+  }
  h.control.readBlock=false;await h.poll();await settle();assert.equal(h.control.writes,1);
  // Closed menu cancels only its read; wrong session/token cannot suppress it.
  for(const valid of [true,false]){

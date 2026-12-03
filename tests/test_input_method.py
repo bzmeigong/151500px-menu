@@ -19,7 +19,7 @@ def sample(state='non-input',opened=1):
 class ImePolicyTests(unittest.TestCase):
     def test_first_key_confirmation_requires_actual_protection_and_preserves_unknown(self):
         guard=SimpleNamespace(shortcut_context=lambda:{'state':'non-input','root':1,'focus':10,'epoch':4})
-        c=InputMethod(SimpleNamespace(input_focus=guard));c.tick=Mock(return_value=100)
+        c=InputMethod(SimpleNamespace(input_focus=guard,settings={'enabled':True}));c.tick=Mock(return_value=100)
         request={'verify_id':1,'root':1,'hwnd':10,'input_epoch':4,'expires_tick_ms':200,'need_ime':True}
         reply=Mock();c.policy.owned=sample();c.verify(request,reply)
         c.complete_verification({**sample(opened=0),'tsf_disabled':True},0);reply.assert_not_called();self.assertEqual(c.ready_context(),{})
@@ -211,6 +211,20 @@ class ImeWorkerTests(unittest.TestCase):
         self.outside=False;self.c.activity();self.wait(lambda:self.c.policy.confirmed_disables==3)
         self.desktop.stop.set();self.c.wake.set();self.c.thread.join(2)
         self.assertEqual(self.posts[-2:],[0,1]);self.assertIsNone(self.c.policy.pending)
+
+    def test_ime_switch_restores_policy_and_rearms_without_disabling_menu(self):
+        self.start(policy=True)
+        self.wait(lambda:self.c.report['focus_policy'])
+        self.desktop.settings['ime_hook']=False
+        self.c.activity()
+        self.wait(lambda:self.c.report['state']=='disabled')
+        self.assertEqual(self.policy_calls,[True,False])
+        self.assertTrue(self.desktop.settings['enabled'])
+        self.assertEqual(self.c.ready_context(),{})
+        self.desktop.settings['ime_hook']=True
+        self.c.activity()
+        self.wait(lambda:self.c.report['focus_policy'])
+        self.assertEqual(self.policy_calls,[True,False,True])
 
     def first_key(self):
         self.desktop.input_focus=SimpleNamespace(shortcut_context=lambda:{'state':'non-input','root':1,'focus':10,'epoch':4})

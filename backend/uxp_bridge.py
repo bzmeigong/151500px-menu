@@ -634,7 +634,9 @@ class UxpBridge(PhotoshopBridge):
             # session/document/active selection inside its modal before writes;
             # another capture IPC would only rediscover the same identity.
             frozen={**frozen_target,'layer_ids':list(frozen_target.get('layer_ids',[]))}
-            return await self._execute_task(action,before_dispatch,capture=lambda:(self._bind_batch_mask_target if action in ('shape.pastePaint','pasteStyle') and len(frozen['layer_ids'])>1 else self._bind_menu_target)(frozen))
+            binder=self._bind_batch_mask_target if action in ('shape.pastePaint','pasteStyle') and len(frozen['layer_ids'])>1 else self._bind_menu_target
+            return await self._execute_task(action,before_dispatch,capture=lambda:binder(frozen),
+                frozen_clipboard=action in ('copyStyle','pasteStyle','shape.copyPaint','shape.pastePaint'))
         if capture_current and action in DIRECT_CAPS:
             return await self._execute_task(action,before_dispatch,capture=self._prepare_direct_caps,result_target=self._direct_caps_result_target)
         return await super().execute(action,before_dispatch,enqueue=False)

@@ -11,7 +11,6 @@ static constexpr float menuProgressMaxWidth=140.f;
 static constexpr ULONGLONG menuProgressPulseMs=2800;
 static constexpr float menuCheckSize=figmaBasicIconSize;
 static constexpr float menuPanelWidth=204.f;
-static constexpr float menuVectorPaintMinWidth=96.f;
 static constexpr float menuMaskPreferredRailWidth=160.f;
 static constexpr float menuMaskMinRailWidth=48.f;
 static constexpr float menuMaskSliderHeight=18.f;
@@ -41,8 +40,10 @@ static constexpr float menuGradientEditorHeight=menuGradientBarHeight+menuCompac
 static constexpr float menuShapeWindowHeight=620.f;
 static constexpr float menuSearchRowHeight=menuControlHeight;
 static constexpr float menuLayerPreviewSize=128.f;
-static constexpr ImU32 menuTipBackground=IM_COL32(0,0,0,218);
-static constexpr ImU32 menuTipText=IM_COL32(245,245,245,255);
+static constexpr ImU32 menuTipBackground=IM_COL32(255,230,137,255);
+static constexpr ImU32 menuTipText=IM_COL32(48,37,14,255);
+static constexpr ImU32 menuTipProgressTrack=IM_COL32(190,148,61,255);
+static int menuTipPaddingPixels(int dpi) {return MulDiv(int(menuControlPadding),dpi,96);}
 
 static constexpr float menuHueBarWidth=14.f;
 static constexpr float menuHarmonyLaneWidth=24.f;

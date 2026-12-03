@@ -1142,7 +1142,7 @@ static void accept(const Json& event) {
         return;
     }
     if(type=="preview.pending") {
-        PreviewPendingHint::update(event,window,ImGui::GetStyle(),int(menuFontEms[menuFontIndex(MenuTextRole::Secondary)]));return;
+        PreviewPendingHint::update(event,window,ImGui::GetStyle());return;
     }
     if(type=="preview.progress") {
         if(event.value("epoch",LPARAM(-1))!=menuEpoch)return;
@@ -1713,12 +1713,15 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if (!gradientWindow && menuTools.windowResizeMessage(hwnd,msg,wp)) return true;
     if (!gradientWindow && msg==WM_SETCURSOR && LOWORD(lp)==HTCLIENT &&
         menuToolsVisible() && menuTools.applyCanvasCursor(hwnd))return TRUE;
-    if(!gradientWindow && menuTools.mode=="typeset" && ImGui::GetCurrentContext()){
-        if(msg==WM_SETFOCUS){
+    if(!gradientWindow && ImGui::GetCurrentContext() && (msg==WM_SETFOCUS || msg==WM_INPUTLANGCHANGE)){
+        if(msg==WM_SETFOCUS && menuTools.mode=="typeset" && GImGui->PlatformImeData.WantTextInput){
             if(const auto ime=ImmGetContext(hwnd))ImmReleaseContext(hwnd,ime);
             else ImmAssociateContextEx(hwnd,nullptr,IACE_DEFAULT);
-            windowNavigationIme(hwnd,!GImGui->PlatformImeData.WantTextInput);
-        }else if(msg==WM_KILLFOCUS || msg==WM_IME_ENDCOMPOSITION)menuTools.imeComposing=false;
+        }
+        windowNavigationIme(hwnd,!GImGui->PlatformImeData.WantTextInput);
+    }
+    if(!gradientWindow && menuTools.mode=="typeset" && ImGui::GetCurrentContext()){
+        if(msg==WM_KILLFOCUS || msg==WM_IME_ENDCOMPOSITION)menuTools.imeComposing=false;
         if(GetFocus()==hwnd && GImGui->PlatformImeData.WantTextInput){
             if(msg==WM_IME_STARTCOMPOSITION)menuTools.imeComposing=true;
             if(msg==WM_IME_CHAR && IsWindowUnicode(hwnd)){
@@ -1776,13 +1779,13 @@ static ImU32 photoshopPasteboardColor() {
     return IM_COL32(gray,gray,gray,255);
 }
 static void theme() {
-    // Photoshop's four brightness presets, lightest to darkest. Widget tones
-    // match the shipped UIColors.txt; label colors arrive through cached status.
-    const int i=photoshopThemeIndex();
+    // Menu controls use the next brighter palette, wrapping light to dark.
+    // Pasteboard and layer label colors still follow the actual host theme.
+    const int i=(photoshopThemeIndex()+3)%4;
     auto& style=ImGui::GetStyle();style=ImGuiStyle();
     if (i<2) ImGui::StyleColorsLight();else ImGui::StyleColorsDark();
     auto gray=[](int v){float f=v/255.f;return ImVec4(f,f,f,1);};
-    const int background[]={240,184,83,50},fill[]={252,209,69,41};
+    const int background[]={240,184,83,50},field[]={252,209,69,41};
     const int text[]={41,15,240,225},muted[]={84,56,214,173},disabled[]={190,150,112,90};
     const int border[]={204,148,102,71},divider[]={217,153,62,38};
     // Less saturated blue on light themes; subdued blue on dark themes.
@@ -1792,10 +1795,10 @@ static void theme() {
     const ImVec4 active[]={ImVec4(195/255.f,221/255.f,248/255.f,1),ImVec4(146/255.f,183/255.f,216/255.f,1),
         ImVec4(44/255.f,68/255.f,96/255.f,1),ImVec4(39/255.f,56/255.f,76/255.f,1)};
     auto& c=style.Colors;
-    c[ImGuiCol_WindowBg]=c[ImGuiCol_PopupBg]=gray(background[i]);
+    c[ImGuiCol_WindowBg]=c[ImGuiCol_PopupBg]=c[ImGuiCol_Button]=gray(background[i]);
     c[ImGuiCol_Text]=gray(text[i]);c[ImGuiCol_TextDisabled]=gray(disabled[i]);
     c[ImGuiCol_Border]=gray(border[i]);c[ImGuiCol_Separator]=gray(divider[i]);
-    c[ImGuiCol_FrameBg]=c[ImGuiCol_Button]=gray(fill[i]);
+    c[ImGuiCol_FrameBg]=gray(field[i]);
     c[ImGuiCol_FrameBgHovered]=c[ImGuiCol_ButtonHovered]=c[ImGuiCol_HeaderHovered]=hover[i];
     c[ImGuiCol_FrameBgActive]=c[ImGuiCol_ButtonActive]=c[ImGuiCol_HeaderActive]=active[i];
     c[ImGuiCol_Header]=c[ImGuiCol_TextSelectedBg]=hover[i];
@@ -2223,7 +2226,7 @@ static void drawActionTip(int action) {
     if(!preview.empty())tipVisual.reset(); // Static preview captures final geometry.
     tipVisual.update(actionTipText(action),target,tipFamily(action),GetTickCount64());
     const auto r=tipVisual.bounds;
-    MenuControls::panelFrame(draw,{r.x,r.y},{r.z,r.w},scale);
+    draw->AddRectFilled({r.x,r.y},{r.z,r.w},menuTipBackground,ImGui::GetStyle().FrameRounding);
     // Equal padding at rest; clip only the visual transition, never hit tests.
     const float padding=menuControlPadding*scale;
     draw->PushClipRect({r.x+padding,r.y+padding},{r.z-padding,r.w-padding},true);
@@ -2231,13 +2234,13 @@ static void drawActionTip(int action) {
         if(value.empty() || alpha<=0)return;
         const auto extent=font->CalcTextSizeA(font->LegacySize,FLT_MAX,0,value.c_str());
         draw->AddText(font,font->LegacySize,{roundf((r.x+r.z-extent.x)*.5f),roundf((r.y+r.w-extent.y)*.5f)},
-            ImGui::GetColorU32(ImGuiCol_Text,alpha),value.c_str());
+            ImGui::GetColorU32(menuTipText,alpha),value.c_str());
     };
     label(tipVisual.previous,1-tipVisual.blend);
     label(tipVisual.text,tipVisual.blend);
     draw->PopClipRect();
 }
-static void drawFooter(const std::vector<std::string>& messages,float y,bool avoidHomeGrid=false,bool settings=false) {
+static void drawFooter(const std::vector<std::string>& messages,float y,bool avoidHomeGrid=false,bool settings=false,bool executionHint=false) {
     auto* draw=ImGui::GetWindowDrawList();
     ImFont* font=menuFont(MenuTextRole::Secondary);
     const auto pos=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
@@ -2279,14 +2282,13 @@ static void drawFooter(const std::vector<std::string>& messages,float y,bool avo
     y=std::min(y,pos.y+size.y-height-8*scale);
     const ImVec2 a={roundf(x),roundf(y)},b={roundf(x+width),roundf(y+height)};
     footerBounds={a.x,a.y,b.x,b.y};
-    auto bg=ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);bg.w=.92f;
     menuShadow::draw(draw,a,b,ImGui::GetStyle().FrameRounding,scale);
-    draw->AddRectFilled(a,b,ImGui::ColorConvertFloat4ToU32(bg),ImGui::GetStyle().FrameRounding);
+    draw->AddRectFilled(a,b,executionHint?menuTipBackground:tint(ImGuiCol_WindowBg),ImGui::GetStyle().FrameRounding);
     auto border=ImGui::GetStyleColorVec4(ImGuiCol_Border);border.w=.65f;
-    draw->AddRect(a,b,ImGui::ColorConvertFloat4ToU32(border),ImGui::GetStyle().FrameRounding,0,scale);
+    if(!executionHint)draw->AddRect(a,b,ImGui::ColorConvertFloat4ToU32(border),ImGui::GetStyle().FrameRounding,0,scale);
     float textY=a.y+padding;
     for(const auto& line:lines) {
-        draw->AddText(font,font->LegacySize,{a.x+padding,roundf(textY)},tint(ImGuiCol_Text),line.c_str(),nullptr,maxWidth);
+        draw->AddText(font,font->LegacySize,{a.x+padding,roundf(textY)},executionHint?menuTipText:tint(ImGuiCol_Text),line.c_str(),nullptr,maxWidth);
         textY+=font->CalcTextSizeA(font->LegacySize,FLT_MAX,maxWidth,line.c_str()).y+gap;
     }
 
@@ -2682,7 +2684,7 @@ static void drawBusyFeedback() {
     }
     draw->AddCircle(pieCenter,12*scale,tint(ImGuiCol_Border),40,scale);
     draw->AddCircle(pieCenter,19*scale,tint(ImGuiCol_Border),40,scale);
-    drawFooter({panelKind==4?"":document,taskStatus()+(taskFailed && !taskError.empty()?"\n"+taskError:"")},pieCenter.y+32*scale);
+    drawFooter({panelKind==4?"":document,taskStatus()+(taskFailed && !taskError.empty()?"\n"+taskError:"")},pieCenter.y+32*scale,false,false,true);
 }
 static void drawMenu() {
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->Pos);
@@ -3175,10 +3177,19 @@ int main() {
             if (pieAnimation(0)!=0 || pieAnimation(30)!=.5f || pieAnimation(60)!=1 || pieAnimation(120)!=1 || pieAnimation(0,true)!=1)
                 throw std::runtime_error("Blender pie animation timing failed");
             const float savedScale=scale;const float padding=ImGui::GetStyle().WindowPadding.x;
-            for (const char* name:{"light","light-gray","dark-gray","dark"}) {
+            const struct { const char* name; int fill; } themeCases[]={
+                {"dark",83},{"dark-gray",184},{"light-gray",240},{"light",50},
+            };
+            for (const auto& preset:themeCases) {
+                const char* name=preset.name;
                 Json testSettings={{"enabled",true},{"shortcuts",Json::object()}};
                 accept({{"type","status"},{"data",{{"photoshop",{{"ui_theme",name}}},{"settings",testSettings}}}});
                 const auto& c=ImGui::GetStyle().Colors;
+                const auto expected=IM_COL32(preset.fill,preset.fill,preset.fill,255);
+                for(const ImGuiCol role:{ImGuiCol_WindowBg,ImGuiCol_PopupBg,ImGuiCol_Button}) {
+                    if(ImGui::ColorConvertFloat4ToU32(c[role])!=expected)
+                        throw std::runtime_error("Menu panel and button fills must match the next Photoshop swatch");
+                }
                 auto luminance=[](const ImVec4& color) {
                     auto linear=[](float channel){return channel<=.04045f?channel/12.92f:powf((channel+.055f)/1.055f,2.4f);};
                     return .2126f*linear(color.x)+.7152f*linear(color.y)+.0722f*linear(color.z);
@@ -3194,7 +3205,7 @@ int main() {
                    contrast(c[ImGuiCol_Text],c[ImGuiCol_HeaderHovered])<4.5f ||
                    contrast(c[ImGuiCol_PlotLines],c[ImGuiCol_Button])<4.5f)
                     throw std::runtime_error("Theme preset text contrast failed");
-                bool light=uiTheme=="light" || uiTheme=="light-gray";
+                const bool light=uiTheme=="dark-gray" || uiTheme=="light-gray";
                 if (uiTheme!=name || (c[ImGuiCol_Text].x<c[ImGuiCol_WindowBg].x)!=light ||
                     scale!=savedScale || ImGui::GetStyle().WindowPadding.x!=padding)
                     throw std::runtime_error("Theme update lost contrast or accumulated DPI scale");
@@ -3437,7 +3448,7 @@ int main() {
                 else if(!gradientGeometryCheck && gradientCanvas.visual && IsWindowVisible(gradientCanvas.visual))gradientCanvas.hide();
             }else {
                 drawMenu();updateCapsMenuKeys();
-                windowNavigationIme(window,menuToolsVisible() && menuTools.mode=="typeset" && !GImGui->PlatformImeData.WantTextInput);
+                windowNavigationIme(window,IsWindowVisible(window) && !GImGui->PlatformImeData.WantTextInput);
             }
             ImGui::Render();
             lastVisibleVertices=ImGui::GetDrawData()->TotalVtxCount;

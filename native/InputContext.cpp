@@ -722,7 +722,7 @@ static void observeMessage(const CWPSTRUCT& event) {
         if(focusPolicy && event.message==WM_ACTIVATEAPP && event.wParam && !ownMenu(GetForegroundWindow()))menuHandoff=false;
         if((disabledWindow || focusPolicy) && event.message==WM_KILLFOCUS && ownMenu(reinterpret_cast<HWND>(event.wParam)))menuHandoff=true;
         if(disabledWindow && menuHandoff && event.message==WM_KEYDOWN && !ownMenu(event.hwnd) &&
-           (event.wParam!='T' || !(GetKeyState(VK_CONTROL)&0x8000)) && event.wParam!=VK_RETURN && event.wParam!=VK_F2){verifyContext();menuHandoff=false;}
+           event.wParam!=VK_RETURN && event.wParam!=VK_F2){verifyContext();menuHandoff=false;}
         if(focusPolicy && event.hwnd!=control && !ownMenu(event.hwnd)) {
             canvasInputMessage(event);
             if(event.message==WM_SETFOCUS) {
@@ -767,7 +767,7 @@ static void observeMessage(const CWPSTRUCT& event) {
         if(!focusPolicy && !changing && disabledWindow && event.hwnd!=control && !ownMenu(event.hwnd) &&
             ((event.message==WM_KILLFOCUS && reinterpret_cast<HWND>(event.wParam)!=disabledWindow && !ownMenu(reinterpret_cast<HWND>(event.wParam)) && !ownMenu(GetForegroundWindow()) && !menuReturning()) || event.message==WM_INPUTLANGCHANGE || event.message==WM_LBUTTONDOWN || event.message==WM_LBUTTONDBLCLK || event.message==WM_RBUTTONDOWN ||
              (event.message==WM_ACTIVATEAPP && !event.wParam && !ownMenu(GetForegroundWindow()) && !ownMenuThread(DWORD(event.lParam))) ||
-             (event.message==WM_KEYDOWN && ((event.wParam=='T' && (GetKeyState(VK_CONTROL)&0x8000)) || event.wParam==VK_RETURN || event.wParam==VK_F2)))){
+             (event.message==WM_KEYDOWN && (event.wParam==VK_RETURN || event.wParam==VK_F2)))){
 #ifdef INPUT_CONTEXT_SELF_TEST
             if(testTrace)std::fprintf(stderr,"restore: message=%x hwnd=%p disabled=%p w=%p foreground=%p\n",event.message,event.hwnd,disabledWindow,reinterpret_cast<void*>(event.wParam),GetForegroundWindow());
 #endif

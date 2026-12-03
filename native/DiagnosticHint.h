@@ -13,11 +13,11 @@ class DiagnosticHint {
     }
     static void paint(HWND hwnd,HDC dc) {
         RECT r{};GetClientRect(hwnd,&r);
-        auto brush=CreateSolidBrush(RGB(25,25,25));FillRect(dc,&r,brush);DeleteObject(brush);
-        auto old=SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(245,245,245));
-        int pad=MulDiv(int(menuControlPadding),dpi,96),line=MulDiv(int(menuControlHeight),dpi,96);
+        SetDCBrushColor(dc,menuTipBackground&0xffffff);FillRect(dc,&r,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        auto old=SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,menuTipText&0xffffff);
+        int pad=menuTipPaddingPixels(dpi),line=MulDiv(int(menuControlHeight),dpi,96);
         RECT first={pad,pad,r.right-pad,pad+line};DrawTextW(dc,title.c_str(),-1,&first,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
-        SetTextColor(dc,RGB(210,210,210));RECT second={pad,pad+line,r.right-pad,r.bottom-pad};
+        RECT second={pad,pad+line,r.right-pad,r.bottom-pad};
         DrawTextW(dc,detail.c_str(),-1,&second,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
         SelectObject(dc,old);++paintCount;
     }
@@ -45,8 +45,8 @@ class DiagnosticHint {
         MONITORINFO info{sizeof(info)};GetMonitorInfoW(MonitorFromWindow(fg,MONITOR_DEFAULTTONEAREST),&info);
         auto getDpi=reinterpret_cast<UINT(WINAPI*)(HWND)>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"GetDpiForWindow"));
         int nextDpi=getDpi?int(getDpi(fg)):96;if(nextDpi<96)nextDpi=96;
-        int nextFont=int(menuFontEms[menuFontIndex(MenuTextRole::Secondary)]);
-        if(!font || nextDpi!=dpi || nextFont!=fontSize){dpi=nextDpi;fontSize=nextFont;if(font)DeleteObject(font);font=CreateFontW(-MulDiv(fontSize,dpi,96),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");}
+        int nextFont=menuTipFontPixels(nextDpi);
+        if(!font || nextDpi!=dpi || nextFont!=fontSize){dpi=nextDpi;fontSize=nextFont;if(font)DeleteObject(font);font=createMenuTipFont(fontSize);}
         const auto stage=state.value("stage",std::string());
         bool english=state.value("language",std::string())=="en";
         int seconds=now<deadline?int((deadline-now+999)/1000):0;
@@ -67,7 +67,7 @@ class DiagnosticHint {
             stage=="completed"?(english?L"Export the full JSON in the backend":L"回后台导出完整 JSON 报告"):(english?L"Keep Photoshop in front":L"请保持 Photoshop 前台");
         bool changed=nextTitle!=title || nextDetail!=detail || seconds!=lastSecond;
         title=nextTitle;detail=nextDetail;lastSecond=seconds;
-        int w=MulDiv(320,dpi,96),h=MulDiv(int(2*menuControlHeight+2*menuControlPadding),dpi,96),gap=MulDiv(12,dpi,96);
+        int w=MulDiv(320,dpi,96),h=2*(MulDiv(int(menuControlHeight),dpi,96)+menuTipPaddingPixels(dpi));
         w=std::min(w,int(info.rcWork.right-info.rcWork.left));
         int x=info.rcWork.left+(info.rcWork.right-info.rcWork.left-w)/2,y=info.rcWork.top+MulDiv(48,dpi,96);
         RECT current{};GetWindowRect(hint,&current);
@@ -88,7 +88,7 @@ public:
             WNDCLASSW wc{};wc.lpfnWndProc=procedure;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"PhotoshopMenuDiagnosticHint";RegisterClassW(&wc);
             hint=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOPMOST,wc.lpszClassName,L"151500px-menu diagnostic countdown",WS_POPUP|WS_DISABLED,0,0,320,60,nullptr,nullptr,wc.hInstance,nullptr);
             if(!hint)return;
-            SetLayeredWindowAttributes(hint,0,218,LWA_ALPHA);
+            SetLayeredWindowAttributes(hint,0,BYTE(menuTipBackground>>IM_COL32_A_SHIFT),LWA_ALPHA);
         }
         SetTimer(hint,1,200,nullptr);tick();
     }
@@ -105,7 +105,7 @@ public:
         if(!IsWindowVisible(hint) || !paintCount || GetForegroundWindow()!=before || IsWindowEnabled(hint) || WindowFromPoint(point)!=testTarget || SendMessageW(hint,WM_NCHITTEST,0,0)!=HTTRANSPARENT)
             throw std::runtime_error("Diagnostic hint validation: visible="+std::to_string(IsWindowVisible(hint))+" paints="+std::to_string(paintCount)+" sameFocus="+std::to_string(GetForegroundWindow()==before)+" enabled="+std::to_string(IsWindowEnabled(hint))+" through="+std::to_string(WindowFromPoint(point)==testTarget));
         auto dc=GetDC(hint);COLORREF bg=GetPixel(dc,10,10);ReleaseDC(hint,dc);
-        if(bg==CLR_INVALID)throw std::runtime_error("Diagnostic hint has no visible drawing surface");
+        if(bg!=(menuTipBackground&0xffffff))throw std::runtime_error("Diagnostic hint lost its shared yellow background");
         HWND test=testTarget;shutdown();DestroyWindow(test);
     }
 };

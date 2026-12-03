@@ -131,8 +131,11 @@ class InputMethod(InputLanguage):
 
     def saved(self):return {'schema':self.context_schema,'owned':self.policy.owned,'pending':self.policy.pending}
 
+    def enabled(self):
+        return self.desktop.settings['enabled'] and self.desktop.settings.get('ime_hook',True)
+
     def ready_context(self):
-        with self.lock:return dict(self.ready)
+        with self.lock:return dict(self.ready) if self.enabled() else {}
 
     def verify(self,request,reply):
         self.edit_end()
@@ -396,13 +399,13 @@ class InputMethod(InputLanguage):
         if self.policy_window and not win32gui.IsWindow(self.policy_window):
             self.focus_policy=False;self.policy_window=0;self.policy_identity=None
         if self.focus_policy and self.policy_window:
-            if not self.desktop.settings['enabled']:return self.stop_focus_policy()
+            if not self.enabled():return self.stop_focus_policy()
             if (identity and self.policy_identity and identity!=self.policy_identity) or (window and window!=self.policy_window):
                 # The previous PS session/control cannot own the new session.
                 if win32gui.IsWindow(self.policy_window):
                     if not self.stop_focus_policy():return sample
                 self.focus_policy=False;self.policy_window=0;self.policy_identity=None
-        eligible=(self.context_schema==2 and not old_context and self.desktop.settings['enabled'] and
+        eligible=(self.context_schema==2 and not old_context and self.enabled() and
                   window and identity and not self.policy.owned and not self.policy.pending)
         if not self.focus_policy and eligible:
             status=self.ime.set_policy(window,True)
@@ -462,13 +465,18 @@ class InputMethod(InputLanguage):
                 delay=.05
                 try:
                     serial,epoch,protected,_=self.snapshot();sample=self.sample()
-                    if not self.desktop.settings['enabled'] and self.focus_policy:self.stop_focus_policy()
+                    if not self.enabled() and self.focus_policy:self.sync_focus_policy(sample,old_context)
                     if not self.legacy_step(sample):
                         delay=.25
                         continue
+                    if not self.enabled() and not (self.focus_policy or self.policy.owned or self.policy.pending or self.verification):
+                        with self.lock:self.ready={}
+                        self.report.update(state='disabled',focus_policy=False,policy_windows=0,policy_residual=False)
+                        delay=2
+                        continue
                     # Attach and arm the synchronous focus policy before any UXP
                     # or tool read: PS startup must not delay shortcut protection.
-                    if (self.context_schema==2 and not old_context and self.desktop.settings['enabled'] and
+                    if (self.context_schema==2 and not old_context and self.enabled() and
                             sample.get('root') and not self.focus_policy and not self.policy.owned and not self.policy.pending):
                         try:
                             early=self.ime.read(sample)
@@ -500,7 +508,7 @@ class InputMethod(InputLanguage):
                     scope=tuple(sample.get('identity',[]))
                     mouse=bool(self.user.GetAsyncKeyState(1)&0x8000)
                     input_panel=self.desktop.visible and (getattr(self.desktop,'color_editor_active',False) or getattr(self.desktop,'menu_tools_active',False))
-                    evidence_blocked=mouse or sample.get('blocked') or input_panel or self.busy() or not self.desktop.settings['enabled'] or old_context
+                    evidence_blocked=mouse or sample.get('blocked') or input_panel or self.busy() or not self.enabled() or old_context
                     blocked=evidence_blocked or self.desktop.visible
                     if sample.get('root') and not evidence_blocked and 'uia_error_type' in self.report and time.monotonic()>=next_uia_check:
                         try:
@@ -550,10 +558,10 @@ class InputMethod(InputLanguage):
                     if (focus.get('state')=='input' and focus.get('root')==sample.get('root') and focus.get('focus')==sample.get('focus')):
                         sample['state']='input'
                     menu_held=bool(self.policy.owned and not self.policy.pending and sample.get('native_menu_held') and
-                                   self.desktop.settings['enabled'] and not self.busy() and not old_context and
+                                   self.enabled() and not self.busy() and not old_context and
                                    sample.get('ime_open')==0 and sample.get('state')!='input' and focus.get('state')!='input')
                     retained=bool(self.policy.owned and not self.policy.pending and sample.get('ime_open')==0 and
-                                  not mouse and not sample.get('blocked') and not self.busy() and self.desktop.settings['enabled'] and not old_context and
+                                  not mouse and not sample.get('blocked') and not self.busy() and self.enabled() and not old_context and
                                   sample.get('state')=='unknown' and focus.get('state')=='non-input' and
                                   focus.get('root')==sample.get('root') and focus.get('focus')==sample.get('focus'))
                     if menu_held or retained:sample['state']='non-input'
@@ -592,7 +600,7 @@ class InputMethod(InputLanguage):
                         if request['disable']:
                             held=any(self.user.GetAsyncKeyState(k)&0x8000 for k in range(1,256))
                             if verification:self.report['first_key_gate']={'verified':verified_key,'keys_held':held,'eligible':eligible}
-                            valid=bool(valid and eligible and self.snapshot()[0]==serial and not self.desktop.visible and not self.busy() and
+                            valid=bool(valid and eligible and self.enabled() and self.snapshot()[0]==serial and not self.desktop.visible and not self.busy() and
                                        fresh.get('context_revision')==sample.get('context_revision') and
                                        not fresh.get('blocked') and self.focus_state(fresh,tool)=='non-input' and
                                        (verified_key or not held))

@@ -22,7 +22,7 @@
 enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, Ready, Error, Configured, PanelClick, HoldBegin, HoldRelease, HoldCancel, HoldPin, CapsTrace, HookHealth, CapsState, ActivationTrace, SelectAbove, SelectBelow, MoveUp, MoveDown, CopyStyle, PasteStyle, EditStyle, TriggerTrace, ExtendAbove, ExtendBelow, ConvertSmartObject, HoldReveal, SearchLayers, LanguageProtect, LanguageActivity, LanguageEditEnd, SearchTrace, FrameLayers, FrameCommit, FrameRestore, CycleScreenMode, TextThumbnail, TextThumbnailTrace };
 static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace"};
 struct Binding { Action action=None; std::array<int,6> keys{}; int count=0; };
-struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,imeReady=false,typesetOpen=false; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr,imeRoot=nullptr,imeFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0,imeEpoch=0; std::array<Binding,16> bindings{}; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
+struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,imeReady=false,typesetOpen=false,imeHook=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr,imeRoot=nullptr,imeFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0,imeEpoch=0; std::array<Binding,16> bindings{}; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
 static TextThumbnailGesture::Clicks thumbnailClicks;
 static TextThumbnailObserver::Observer thumbnailObserver;
 // Opt-in remote clicks qualify only on a matching release in the same verified
@@ -122,7 +122,7 @@ struct KeyMachine {
             return false;
         }
         const bool menuKeys=cfg.capsMenuKeys && visible;
-        if(key=='F' && cfg.frameThread && (frameChord() || screenChord()) && !visible)return false;
+        if(key=='F' && cfg.imeHook && cfg.frameThread && (frameChord() || screenChord()) && !visible)return false;
         if(key=='F' && ((!visible && frameChord()) || (held[VK_CONTROL] && (!held[VK_SHIFT] || !visible) && !held[VK_MENU] && !held[VK_LWIN] && !held[VK_RWIN] && !held[VK_CAPITAL]))) {
             if(!cfg.searchAllowed || cfg.textInput || !cfg.evidenceFresh || (cfg.colorEditor && visible))return false;
             consumed[key]=true;searchConsumed=held[VK_CONTROL];action=searchConsumed?(held[VK_SHIFT]?CycleScreenMode:SearchLayers):FrameLayers;
@@ -164,6 +164,12 @@ struct KeyMachine {
                 if(pending!=-1)used=true;
                 return true;
             }
+        }
+        // An unmatched letter in an owned Caps chord must not reach either
+        // IME while the popup is taking focus. Editors retain their input.
+        if(held[VK_CAPITAL] && consumed[VK_CAPITAL] && key>='A' && key<='Z' && !modified() &&
+           (menuKeys || (!cfg.textInput && !cfg.editorInput && !cfg.colorEditor))){
+            consumed[key]=true;return true;
         }
         if (key==9 && !modified() && tabPrefix) { consumed[key]=true; return true; }
         // A configured CapsLock prefix is reserved in PS even if additional
@@ -645,7 +651,7 @@ static bool menuWindow(HWND hwnd) {
     return pid && pid==owner;
 }
 static bool textLanguageIntent(int key,const KeyMachine& state) {
-    return ((key==VK_F2 && !state.held[VK_CONTROL]) || (key=='T' && state.held[VK_CONTROL])) && !state.held[VK_MENU] &&
+    return key==VK_F2 && !state.held[VK_CONTROL] && !state.held[VK_MENU] &&
         !state.held[VK_CAPITAL] && !state.held[VK_LWIN] && !state.held[VK_RWIN];
 }
 static bool languageActivityKey(int key,const KeyMachine& state) {
@@ -906,7 +912,7 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         }
         if(input.vkCode=='F') {
             const HWND nativeControl=static_cast<HWND>(GetPropW(GetAncestor(foreground,GA_ROOTOWNER),L"PhotoshopMenu.InputContext.Window.v1"));
-            localConfig.frameThread=processScope && nativeControl && GetPropW(nativeControl,frameHostProp)==frameEndpoint && reinterpret_cast<ULONG_PTR>(GetPropW(nativeControl,L"PhotoshopMenu.InputContext.Owner.v1"))==frameParent;
+            localConfig.frameThread=localConfig.imeHook && processScope && nativeControl && GetPropW(nativeControl,frameHostProp)==frameEndpoint && reinterpret_cast<ULONG_PTR>(GetPropW(nativeControl,L"PhotoshopMenu.InputContext.Owner.v1"))==frameParent;
             localConfig.searchAllowed=searchInputAllowed(localConfig,foreground);
             localConfig.evidenceFresh=localConfig.searchAllowed;
         }
@@ -923,7 +929,7 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         }
         static int pendingEditEnd=0;
         if(!processScope)pendingEditEnd=0;
-        const bool inputEvent=input.vkCode=='F' || input.vkCode=='T' || input.vkCode==VK_RETURN || input.vkCode==VK_ESCAPE || input.vkCode==VK_TAB || input.vkCode==VK_F2;
+        const bool inputEvent=input.vkCode=='F' || input.vkCode==VK_RETURN || input.vkCode==VK_ESCAPE || input.vkCode==VK_TAB || input.vkCode==VK_F2;
         const bool psInput=inputEvent && photoshopInputFocus(foreground);
         if(inputEvent && !psInput)pendingEditEnd=0;
         if(psInput && !blocked && (!down || !repeat)) {
@@ -932,7 +938,7 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
             else if(down && languageActivityKey(input.vkCode,keys)){
                 advanceInput();emit(LanguageActivity);
             }
-            else if(down && ((input.vkCode=='F' && !keys.modified()) || input.vkCode=='T'))emit(LanguageActivity,foreground);
+            else if(down && input.vkCode=='F' && !keys.modified())emit(LanguageActivity,foreground);
         }
         bool traceConfigured=false;
         if(config.diagnostic && GetTickCount64()<diagnosticUntil && input.vkCode=='F')traceConfigured=true;
@@ -1174,6 +1180,7 @@ static Config parse(const std::string& line) {
         return match[1].str();
     };
     next.enabled=field("enabled","(true|false)")=="true";
+    if(std::regex_search(line,match,std::regex("\"ime_hook\"\\s*:\\s*(true|false)")))next.imeHook=match[1]=="true";
     if(std::regex_search(line,match,std::regex(R"cfg("text_thumbnail"\s*:\s*\[\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s*\])cfg")))
         next.thumbnail={reinterpret_cast<HWND>(std::stoull(match[1])),reinterpret_cast<HWND>(std::stoull(match[2])),
             std::stoull(match[3]),std::stoull(match[4])};
@@ -1448,8 +1455,33 @@ static int selfTest() {
     check(languageEditEndEvent(VK_RETURN,false,languageKeys,pendingEdit) && pendingEdit==0);
     check(!languageEditEndEvent(VK_RETURN,false,languageKeys,pendingEdit));
     for(int modifier:{VK_CONTROL,VK_MENU,VK_CAPITAL,VK_LWIN,VK_RWIN}) {
-        languageKeys.held[modifier]=true;check(textLanguageIntent('T',languageKeys)==(modifier==VK_CONTROL));languageKeys.held[modifier]=false;
+        languageKeys.held[modifier]=true;check(!textLanguageIntent('T',languageKeys));languageKeys.held[modifier]=false;
         languageKeys.held[modifier]=true;check(!languageActivityKey('A',languageKeys));languageKeys.held[modifier]=false;
+    }
+    {
+        Config custom;custom.bindings[0]={Toggle,{VK_CAPITAL},1};custom.bindings[1]={Select,{VK_CONTROL,'T'},2};
+        KeyMachine typing;typing.seed(VK_LCONTROL);
+        Action action=None;
+        check(typing.event('T',true,true,custom,false,action) && action==Select);
+        custom.imeHook=false;
+        check(typing.event('T',true,true,custom,false,action) && action==None);
+        check(typing.event('T',false,false,custom,false,action) && action==None);
+        check(typing.event('T',true,true,custom,false,action) && action==Select);
+    }
+    {
+        Config browsing;browsing.enabled=true;browsing.bindings[0]={Toggle,{VK_CAPITAL},1};
+        KeyMachine state;Action action=None;
+        check(state.event(VK_CAPITAL,true,true,browsing,false,action,100) && action==HoldBegin);
+        check(state.event('X',true,true,browsing,false,action,120) && action==None);
+        check(state.event('X',true,true,browsing,true,action,131) && action==None);
+        check(state.event('X',false,false,browsing,true,action,135));
+        check(state.event(VK_CAPITAL,false,true,browsing,true,action,145) && action==HoldPin);
+        check(!state.event('X',true,true,browsing,false,action));
+        check(!state.event('X',false,true,browsing,false,action));
+        browsing.textInput=true;
+        check(state.event(VK_CAPITAL,true,true,browsing,false,action));
+        check(!state.event('X',true,true,browsing,true,action));
+        check(!state.event('X',false,true,browsing,true,action));
     }
     ScreenSampleClicks samples;
     for(int n=0;n<1000;++n){

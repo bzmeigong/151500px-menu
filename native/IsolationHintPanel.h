@@ -18,14 +18,14 @@ class IsolationHintPanel {
         if(IsRectEmpty(&canvas)){ShowWindow(hint,SW_HIDE);return;}
         const float scale=ImGui_ImplWin32_GetDpiScaleForHwnd(owner);
         const int dpi=int(std::lround(scale*96)),pad=int(std::lround(MenuControls::PanelStyle::padding(scale)));
-        const int em=MulDiv(int(menuFontEms[menuFontIndex(MenuTextRole::Secondary)]),dpi,96);
+        const int em=menuTipFontPixels(dpi);
         if(!font || em!=fontPixels){
             if(font)DeleteObject(font);
-            fontPixels=em;font=CreateFontW(-em,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
+            fontPixels=em;font=createMenuTipFont(em);
         }
         HDC dc=GetDC(hint);auto old=SelectObject(dc,font);SIZE size{};
         GetTextExtentPoint32W(dc,label,lstrlenW(label),&size);SelectObject(dc,old);ReleaseDC(hint,dc);
-        int w=size.cx+4*pad,h=std::max(int(size.cy)+2*pad,MulDiv(int(menuControlHeight),dpi,96));
+        int w=size.cx+2*pad,h=std::max(int(size.cy)+2*pad,MulDiv(int(menuControlHeight),dpi,96));
         RECT rect{};GetWindowRect(hint,&rect);
         if(w!=rect.right-rect.left || h!=rect.bottom-rect.top){
             int r=MulDiv(int(figmaCornerRadius*2),dpi,96);SetWindowRgn(hint,CreateRoundRectRgn(0,0,w+1,h+1,r,r),FALSE);

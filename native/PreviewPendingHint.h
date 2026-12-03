@@ -10,7 +10,8 @@ class PreviewPendingHint {
     inline static bool testForegroundMissing=false;
     inline static int dpi=96,fontSize=0,paints=0;
     inline static POINT anchor{};
-    inline static COLORREF background,text,border,accent;
+    inline static constexpr COLORREF background=menuTipBackground&0xffffff,text=menuTipText&0xffffff,progressTrack=menuTipProgressTrack&0xffffff;
+    inline static COLORREF accent;
     inline static std::string lastTrace;
     static void trace(const char* reason){
         std::string key=std::to_string(epoch)+":"+reason;
@@ -43,22 +44,19 @@ class PreviewPendingHint {
     static void paint(HWND hwnd,HDC dc){
         RECT r{};GetClientRect(hwnd,&r);
         auto fill=CreateSolidBrush(background);FillRect(dc,&r,fill);DeleteObject(fill);
-        int pad=MulDiv(int(menuControlPadding),dpi,96),diameter=MulDiv(int(menuCheckSize),dpi,96);
+        int pad=menuTipPaddingPixels(dpi),diameter=MulDiv(int(menuCheckSize),dpi,96);
         const int cx=pad+diameter/2,cy=r.bottom/2,radius=diameter/2;
-        auto oldBrush=SelectObject(dc,GetStockObject(NULL_BRUSH));
-        auto outline=CreatePen(PS_SOLID,std::max(1,MulDiv(1,dpi,96)),border);auto oldPen=SelectObject(dc,outline);
-        int rounding=MulDiv(int(figmaCornerRadius*2),dpi,96);
-        RoundRect(dc,0,0,r.right,r.bottom,rounding,rounding);
         const bool feedback=state.value("phase","")=="feedback";
         if(!feedback){
+            auto oldBrush=SelectObject(dc,GetStockObject(NULL_BRUSH));
             const int stroke=int(std::lround(activity::stroke(float(radius),float(dpi)/96)));
-            auto track=CreatePen(PS_SOLID,stroke,border);SelectObject(dc,track);
+            auto track=CreatePen(PS_SOLID,stroke,progressTrack);auto oldPen=SelectObject(dc,track);
             Ellipse(dc,cx-radius,cy-radius,cx+radius,cy+radius);
             auto ink=CreatePen(PS_SOLID,stroke,accent);SelectObject(dc,ink);
             POINT points[activity::segments+1];for(int i=0;i<=activity::segments;++i){float a=activity::angle(now(),i);points[i]={cx+LONG(std::lround(cosf(a)*radius)),cy+LONG(std::lround(sinf(a)*radius))};}
-            Polyline(dc,points,activity::segments+1);SelectObject(dc,outline);DeleteObject(track);DeleteObject(ink);
+            Polyline(dc,points,activity::segments+1);SelectObject(dc,oldPen);SelectObject(dc,oldBrush);
+            DeleteObject(track);DeleteObject(ink);
         }
-        SelectObject(dc,oldPen);DeleteObject(outline);SelectObject(dc,oldBrush);
         auto oldFont=SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,text);
         RECT bounds={feedback?pad:pad*2+diameter,0,r.right-pad,r.bottom};auto s=label();
         DrawTextW(dc,s.c_str(),-1,&bounds,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
@@ -100,9 +98,11 @@ class PreviewPendingHint {
         if(dismissed)return;
         auto getDpi=reinterpret_cast<UINT(WINAPI*)(HWND)>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"GetDpiForWindow"));
         int next=getDpi?int(getDpi(owner)):96;if(next<96)next=96;
-        if(!font || next!=dpi){dpi=next;if(font)DeleteObject(font);font=CreateFontW(-MulDiv(fontSize,dpi,96),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");}
+        dpi=next;
+        const int pixels=menuTipFontPixels(dpi);
+        if(!font || pixels!=fontSize){fontSize=pixels;if(font)DeleteObject(font);font=createMenuTipFont(fontSize);}
         auto dc=GetDC(hint);auto old=SelectObject(dc,font);SIZE size{};auto s=label();GetTextExtentPoint32W(dc,s.c_str(),int(s.size()),&size);SelectObject(dc,old);ReleaseDC(hint,dc);
-        int pad=MulDiv(int(menuControlPadding),dpi,96),diameter=MulDiv(int(menuCheckSize),dpi,96);
+        int pad=menuTipPaddingPixels(dpi),diameter=MulDiv(int(menuCheckSize),dpi,96);
         int w=std::min(MulDiv(300,dpi,96),int(size.cx)+(feedback?2*pad:3*pad+diameter)),h=std::max(MulDiv(int(menuControlHeight),dpi,96),int(size.cy)+2*pad);
         MONITORINFO info{sizeof(info)};GetMonitorInfoW(MonitorFromPoint(anchor,MONITOR_DEFAULTTONEAREST),&info);
         w=std::min(w,int(info.rcWork.right-info.rcWork.left));h=std::min(h,int(info.rcWork.bottom-info.rcWork.top));
@@ -116,21 +116,20 @@ class PreviewPendingHint {
         InvalidateRect(hint,nullptr,FALSE);UpdateWindow(hint);
     }
 public:
-    static void update(const Json& v,HWND menuWindow,const ImGuiStyle& style,int logicalFont){
+    static void update(const Json& v,HWND menuWindow,const ImGuiStyle& style){
         auto next=v.value("serial",-1LL);if(next<=serial)return;serial=next;
         if(!v.value("active",false)){if(active)trace("producer-ended");active=false;hide();return;}
         auto nextEpoch=v.value("epoch",LPARAM(-1));auto phase=v.value("phase",std::string());
         if((phase!="commit" && phase!="cancel" && phase!="feedback") || !v.contains("anchor") || v["anchor"].size()!=2)return;
         if(nextEpoch!=epoch || phase=="feedback")dismissed=false;
         if(!active || state.value("stage",std::string())!=v.value("stage",std::string()) || state.value("done",0)!=v.value("done",0) || state.value("frame",0)!=v.value("frame",0))changed=now();
-        if(fontSize!=logicalFont && font){DeleteObject(font);font=nullptr;}
-        fontSize=logicalFont;epoch=nextEpoch;state=v;menu=menuWindow;owner=reinterpret_cast<HWND>(v.value("owner",uintptr_t(0)));
+        epoch=nextEpoch;state=v;menu=menuWindow;owner=reinterpret_cast<HWND>(v.value("owner",uintptr_t(0)));
         anchor={v["anchor"][0].get<LONG>(),v["anchor"][1].get<LONG>()};renewed=now();active=true;
-        background=color(style.Colors[ImGuiCol_WindowBg]);text=color(style.Colors[ImGuiCol_Text]);border=color(style.Colors[ImGuiCol_Border]);accent=color(style.Colors[ImGuiCol_CheckMark]);
+        accent=color(style.Colors[ImGuiCol_CheckMark]);
         if(!hint){
             WNDCLASSW wc{};wc.lpfnWndProc=procedure;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"PhotoshopMenuPreviewPendingHint";RegisterClassW(&wc);
             hint=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOPMOST,wc.lpszClassName,L"151500px-menu preview pending",WS_POPUP|WS_DISABLED,0,0,1,1,nullptr,nullptr,wc.hInstance,nullptr);
-            if(!hint)return;SetLayeredWindowAttributes(hint,0,230,LWA_ALPHA);
+            if(!hint)return;SetLayeredWindowAttributes(hint,0,BYTE(menuTipBackground>>IM_COL32_A_SHIFT),LWA_ALPHA);
         }
         SetTimer(hint,1,phase=="feedback"?150:50,nullptr);tick();
     }
@@ -142,7 +141,7 @@ public:
         testForeground=underneath;testNow=GetTickCount64()+1;
         Json v={{"serial",1},{"active",true},{"epoch",9},{"owner",reinterpret_cast<uintptr_t>(underneath)},{"anchor",{200,200}},
                 {"phase","commit"},{"stage","verify"},{"frame",1},{"done",2},{"total",8}};
-        update(v,nullptr,style,11);
+        update(v,nullptr,style);
         if(!IsWindowVisible(hint))throw std::runtime_error("Pending preview must be visible immediately after close");
         testForegroundMissing=true;tick();
         if(IsWindowVisible(hint) || dismissed || !active)throw std::runtime_error("Missing foreground ended or permanently dismissed the original preview hint");
@@ -158,38 +157,45 @@ public:
             GetClientRect(hint,&r);BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=r.right;info.bmiHeader.biHeight=-r.bottom;
             info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
             void* pixels=nullptr;HDC dc=CreateCompatibleDC(nullptr);HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0);auto old=SelectObject(dc,bitmap);
-            paint(hint,dc);std::vector<char> bytes(static_cast<char*>(pixels),static_cast<char*>(pixels)+r.right*r.bottom*4);
+            paint(hint,dc);
+            const auto sampled=GetPixel(dc,r.right/2,std::max(2,menuTipPaddingPixels(dpi)/2));
+            const auto edge=GetPixel(dc,0,r.bottom/2);
+            std::vector<char> bytes(static_cast<char*>(pixels),static_cast<char*>(pixels)+r.right*r.bottom*4);
             if(const char* output=std::getenv("PS_MENU_PENDING_PREVIEW_DIR")){
                 std::filesystem::create_directories(output);BITMAPFILEHEADER file{};file.bfType=0x4d42;file.bfOffBits=sizeof(file)+sizeof(info.bmiHeader);file.bfSize=file.bfOffBits+DWORD(bytes.size());
                 std::ofstream stream(std::filesystem::path(output)/(std::string(name)+"-"+suffix+".bmp"),std::ios::binary);
                 stream.write(reinterpret_cast<char*>(&file),sizeof(file));stream.write(reinterpret_cast<char*>(&info.bmiHeader),sizeof(info.bmiHeader));stream.write(bytes.data(),bytes.size());
             }
-            SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);return bytes;
+            SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
+            if(sampled!=background || edge!=background)throw std::runtime_error("Execution hint must use its shared fill without an outline");
+            return bytes;
         };
         auto first=render("verify-0");testNow+=100;tick();auto next=render("verify-100");
         if(first==next)throw std::runtime_error("Pending spinner did not animate with unchanged progress");
-        v["serial"]=2;v["phase"]="cancel";v["stage"]="restore-verify";update(v,nullptr,style,11);render("restore");
+        v["serial"]=2;v["phase"]="cancel";v["stage"]="restore-verify";update(v,nullptr,style);render("restore");
         // Showing a new full menu hides the companion; it cannot reopen that menu.
-        v["serial"]=3;update(v,nullptr,style,11);
+        v["serial"]=3;update(v,nullptr,style);
         HWND hiddenMenu=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,wc.lpszClassName,L"Hidden menu handoff test",WS_POPUP,0,0,1,1,nullptr,nullptr,wc.hInstance,nullptr);
         menu=hiddenMenu;
         if(!foregroundAllowed(hiddenMenu,1,2) || foregroundAllowed(underneath,1,2) || foregroundAllowed(hiddenMenu,0,2))
             throw std::runtime_error("Hidden menu handoff was mistaken for external focus");
         DestroyWindow(hiddenMenu);
         menu=underneath;tick();if(IsWindowVisible(hint))throw std::runtime_error("Pending hint overlapped reopened menu");menu=nullptr;
-        testForeground=GetDesktopWindow();tick();testForeground=underneath;v["serial"]=4;update(v,nullptr,style,11);
+        testForeground=GetDesktopWindow();tick();testForeground=underneath;v["serial"]=4;update(v,nullptr,style);
         if(IsWindowVisible(hint))throw std::runtime_error("Pending hint returned after external focus dismissal");
-        v["serial"]=5;v["epoch"]=10;update(v,nullptr,style,11);testNow+=200;tick();
+        v["serial"]=5;v["epoch"]=10;update(v,nullptr,style);testNow+=200;tick();
         if(!IsWindowVisible(hint))throw std::runtime_error("New preview could not show its own pending feedback");
-        testNow+=3001;v["serial"]=6;update(v,nullptr,style,11);render("waiting");
+        testNow+=3001;v["serial"]=6;update(v,nullptr,style);render("waiting");
         if(label().find(L"Photoshop")==std::wstring::npos)throw std::runtime_error("Slow pending phase lost wait label");
-        update(Json{{"serial",7},{"active",false}},nullptr,style,11);v["serial"]=6;update(v,nullptr,style,11);
+        update(Json{{"serial",7},{"active",false}},nullptr,style);v["serial"]=6;update(v,nullptr,style);
         if(IsWindowVisible(hint))throw std::runtime_error("Terminal or late progress reopened pending feedback");
-        v["serial"]=8;v["epoch"]=11;update(v,nullptr,style,11);testNow+=200;tick();testNow+=1801;tick();
+        v["serial"]=8;v["epoch"]=11;update(v,nullptr,style);testNow+=200;tick();testNow+=1801;tick();
         if(!IsWindowVisible(hint) || !active || label().find(L"状态连接中断")==std::wstring::npos)
             throw std::runtime_error("Missing progress masqueraded as a completed preview");
-        update(Json{{"serial",9},{"active",false}},nullptr,style,11);
+        update(Json{{"serial",9},{"active",false}},nullptr,style);
         if(IsWindowVisible(hint))throw std::runtime_error("Verified terminal did not clear stale waiting feedback");
+        v["serial"]=10;v["phase"]="feedback";v["message"]="Error: host is in a modal state";
+        update(v,nullptr,style);render("feedback");
         shutdown();DestroyWindow(underneath);
     }
 };

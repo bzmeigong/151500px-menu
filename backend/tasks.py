@@ -94,7 +94,7 @@ class TaskStore:
         finally:
             if self.writer:self.writer.shutdown(wait=False)
 
-    def create(self, action, label, state='capturing', **details):
+    def create(self, action, label, state='capturing', *, persist=True, **details):
         task_id = uuid.uuid4().hex
         self.records[task_id] = {
             'id':task_id, 'action':action, 'label':label, 'channel':getattr(self,'channel','com-jsx'),
@@ -105,7 +105,7 @@ class TaskStore:
         self.records[task_id]['timeline'] = [{'state':state, 'started_at':self.records[task_id]['created_at'],
                                                'start_elapsed_ms':0, 'duration_ms':0}]
         while len(self.records)>self.limit:self.records.popitem(last=False)
-        self._changed(task_id)
+        self._changed(task_id,persist=persist)
         return task_id
 
     def update(self, task_id, state, **details):
@@ -125,12 +125,12 @@ class TaskStore:
         record['elapsed_ms'] = elapsed
         self._changed(task_id)
 
-    def _changed(self, task_id):
+    def _changed(self, task_id, *, persist=True):
         record = self.records[task_id]
         record['updated_at'] = datetime.now(timezone.utc).isoformat()
         logging.info('Task state: id=%s action=%s state=%s elapsed_ms=%s',
                      task_id, record['action'], record['state'], record['elapsed_ms'])
-        self._persist()
+        if persist:self._persist()
         if self.on_change:
             try:self.on_change(self.get(task_id))
             except Exception:logging.exception('Task status notification failed')

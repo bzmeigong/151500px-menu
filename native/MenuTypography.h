@@ -18,6 +18,13 @@ static int menuFontIndex(MenuTextRole role) {
 static ImFont* menuFont(MenuTextRole role) {
     auto* font=menuFonts[menuFontIndex(role)];return font?font:ImGui::GetFont();
 }
+static int menuTipFontPixels(int dpi) {
+    return MulDiv(int(menuFontEms[menuFontIndex(MenuTextRole::Secondary)]),dpi,96);
+}
+static HFONT createMenuTipFont(int pixels) {
+    return CreateFontW(-pixels,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
+}
 struct MenuTextStyle {
     explicit MenuTextStyle(MenuTextRole role){ImGui::PushFont(menuFont(role));}
     ~MenuTextStyle(){ImGui::PopFont();}

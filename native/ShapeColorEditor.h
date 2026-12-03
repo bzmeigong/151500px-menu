@@ -561,9 +561,7 @@ static void drawShapeModeSwitch(const RECT& row) {
     const auto measure=[&](const char* label){return font->CalcTextSizeA(textSize,FLT_MAX,0,label).x;};
     float labelWidth=0;
     for(int i=0;i<count;++i)labelWidth=std::max(labelWidth,measure(shapePaintLabels[choices[i]]));
-    const auto maskText=shapeEditor.hasMask()?shapeMaskTextWidths(font):ImVec2{};
-    const float width=std::ceil(std::max(labelWidth+basicTextOffset()+inset,shapeEditor.hasMask()?
-        std::max(menuVectorPaintMinWidth*scale,maskText.x+maskText.y+3*menuCompactGap*scale):0.f));
+    const float width=std::ceil(labelWidth+basicTextOffset()+inset);
     const float height=menuControlHeight*scale;
     const float x=std::round((row.left+row.right-width)*.5f);
     const float y=std::round(pieCenter.y-height*count*.5f);

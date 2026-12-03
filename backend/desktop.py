@@ -338,6 +338,7 @@ class Desktop:
             "ime_ready":bool(ime_ready),"ime_root":ime_ready.get('root',0),"ime_focus":ime_ready.get('focus',0),"ime_epoch":ime_ready.get('epoch',0),
             "diagnostic_trace": bool(getattr(self,"diagnostic_trace",False)),
             "remote_compatibility": self.settings.get("remote_compatibility",False),
+            "ime_hook": self.settings.get("ime_hook",True),
             "right_click_open": False,
             "hwnd": self.hwnd or 0, "visible": self.visible,
             "preview_guard_owner":guard['owner'] if guarded else 0,
@@ -1220,10 +1221,12 @@ class Desktop:
 
     @window_transition
     def apply_settings(self, settings):
+        ime_changed=self.settings.get('ime_hook',True)!=settings.get('ime_hook',True)
         self.settings = settings
         if not settings["enabled"]:
             self.hide(restore=False)
         self._native_config()
+        if ime_changed and self.input_language:self.input_language.activity()
 
     @per_monitor_dpi
     def open(self, context=False, hold=False, origin=None, keyboard_anchor=False):

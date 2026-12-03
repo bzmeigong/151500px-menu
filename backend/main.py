@@ -343,7 +343,6 @@ class Application(web.Application):
 
     async def sync_uxp_auto(self, force=False):
         import time
-        from .plugins import version
         if not isinstance(self.bridge,UxpBridge):return
         if not force and time.monotonic()-self.uxp_auto.checked<15:return
         self.uxp_auto.checked=time.monotonic()
@@ -352,23 +351,16 @@ class Application(web.Application):
             self.uxp_auto.phase='disabled';return
         # Read-only discovery does not occupy the interactive operation lock.
         current=await asyncio.to_thread(self.uxp.status)
-        registration=current.get('registration',{})
-        if current['installed'] and current['enabled'] and not current['error'] and registration.get('state') in ('invalid','disabled'):
-            self.uxp_auto.phase='blocked';self.uxp_auto.message='加载登记需要检查，请在插件管理中修复';return
-        if current['installed'] and current['enabled'] and not current['error'] and (version(current['version'])<version(current['bundled_version']) or registration.get('auto_repair')):
-            if await asyncio.to_thread(self.uxp.running):
-                self.uxp_auto.phase='waiting';self.uxp_auto.message='UXP 待更新；保存并关闭 PS 后自动安装';return
-        else:
-            if current['error']:
-                self.uxp_auto.phase='blocked';self.uxp_auto.message='安装异常，请在插件管理中检查'
-            elif not current['installed'] or not current['enabled']:
-                self.uxp_auto.phase='inactive';self.uxp_auto.message='未安装或已禁用；保留当前选择'
-            else:
-                self.uxp_auto.phase='current';self.uxp_auto.message='已安装版本已跟随内置插件'
-            return
+        action=self.uxp_auto.plan(current)
+        if action is None:return
         pending=getattr(getattr(self.bridge,'transport',None),'pending',None)
         blocked=bool(self.bridge.busy or getattr(self.bridge,'_queue',[]) or self.photoshop_launcher.active or
-                     pending and (pending.value or pending.error) or self.desktop and self.desktop.visible)
+                     pending and (pending.value or pending.error) or self.desktop and self.desktop.visible or
+                     self.stability.active or self.stability.report.get('original_restore_pending') or
+                     self.stability.report.get('normal_quit',{}).get('phase') in ('submitted','unknown'))
+        if blocked or await asyncio.to_thread(self.uxp.running):
+            self.uxp_auto.wait(action,blocked)
+            return
         if self.operation_lock.locked() or self.updating or self.closing or self.filter_installing:return
         async with self.operation_lock:
             await asyncio.to_thread(self.uxp_auto.step,self.uxp,blocked)
@@ -510,9 +502,10 @@ class Application(web.Application):
             await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
             return self.filter_install.state
         if action=='uxp.auto':
-            result=self.uxp_auto.set_enabled(args.get('enabled'))
+            self.uxp_auto.set_enabled(args.get('enabled'))
+            if self.uxp_auto.enabled:await self.sync_uxp_auto(force=True)
             await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
-            return result
+            return self.uxp_auto.snapshot()
         if action=='application.update.status':return self.application_updates.snapshot()
         if action=='application.update.auto':return self.application_updates.set_auto(args.get('enabled'))
         if action in ('application.update.check','application.update.download'):
