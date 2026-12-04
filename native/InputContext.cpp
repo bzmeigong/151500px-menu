@@ -48,6 +48,7 @@ enum CanvasTrigger : DWORD {
     CanvasCorrectionEnter=4,CanvasEsc=5,CanvasCtrlEnter=6,CanvasNumpadEnter=7,
     CanvasCorrectionExit=8,CanvasTimeoutExit=9,CanvasFocusLeave=10
 };
+static ULONGLONG toolIntentWallMs=0;
 static bool canvasTextEditing=false,typeToolActive=false,typeToolKnown=false;
 static bool compositionActive=false,entryPending=false;
 static DWORD candidateLists=0;
@@ -351,7 +352,7 @@ static void canvasCorrect(bool enter,ULONGLONG stamp) {
     if(!focusPolicy)return;
     ++canvasCorrections;publishCanvas();
     if(enter) {
-        if(canvasTextEditing || stamp<canvasExitWallMs)return;
+        if(canvasTextEditing || stamp<canvasExitWallMs || stamp<toolIntentWallMs)return;
         const auto focus=GetFocus();
         if(!protectedFocus(focus))return;
         restoreFocus(PolicyCorrectionEnter);
@@ -526,10 +527,13 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
         if(operation==GradientNavigation::focusCanvasOperation)return restoreGradientKeyboardFocus(focus);
         if(operation==3){restore();restoreFocus(PolicyOff);clearCanvasState(CanvasNone);return state(focus);}
         if(operation==1)return state(focus,true);
-        if(operation==6) {
+        if(operation==6 || operation==13) {
             // Background push: current tool is a type tool (horizontal,
             // vertical or mask variant). Stored only; no window is touched.
-            typeToolActive=lParam!=0;typeToolKnown=true;frameTypeUntil=0;
+            const auto stamp=static_cast<ULONGLONG>(lParam)>>1;
+            if(operation==6 || stamp>toolIntentWallMs){
+                typeToolActive=(lParam&1)!=0;typeToolKnown=true;frameTypeUntil=0;
+            }
             return state(GetFocus());
         }
         if(operation==7) {
@@ -802,7 +806,7 @@ static bool attach(HWND rootWindow,DWORD ownerProcess,ULONG_PTR nonceValue) {
     root=rootWindow;ownerId=ownerProcess;owner=candidate;nonce=nonceValue;revision=1;tsf.notify=contextChanged;
     focusCount=0;focusPolicy=false;policyRestoreFailed=false;contextChangeQueued=false;policyReason=0;policyTick=0;
     canvasTextEditing=false;entryPending=false;compositionActive=false;candidateLists=0;traceFirstToolKey=false;
-    typeToolActive=false;typeToolKnown=false;frameTypeUntil=0;
+    typeToolActive=false;typeToolKnown=false;frameTypeUntil=toolIntentWallMs=0;
     canvasEntryTick=canvasExitTick=0;canvasEntryTrigger=canvasExitTrigger=CanvasNone;
     canvasEntryWallMs=canvasExitWallMs=0;canvasEpoch=1;canvasCorrections=0;
     policyTraceCount=0;for(auto& entry:policyTrace)entry=0;

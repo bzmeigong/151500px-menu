@@ -16,7 +16,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from .photoshop_bridge import ACTIONS, COMMANDS, PhotoshopBridge, load_scripts
 from .uxp_bridge import UxpBridge
 from .layer_labels import LabelPalette
-from .commands import command_contracts, validate_command
+from .commands import PAINT_CLIPBOARD, command_contracts, validate_command
 from .desktop import Desktop, Tray
 from .control_window import ControlWindow
 from .settings import Settings
@@ -258,7 +258,8 @@ class Application(web.Application):
         try:loop=asyncio.get_running_loop()
         except RuntimeError:return
         async def publish():
-            await self.broadcast({'type':'tasks', 'data':self.tasks.snapshot()})
+            if self.clients:
+                await self.broadcast({'type':'tasks', 'data':self.tasks.snapshot()})
             event = {'type':'operation', 'busy':self.bridge.busy,
                                   'task_id':task['id'], 'state':task['state'],
                                   'queue_ready':False,
@@ -410,14 +411,16 @@ class Application(web.Application):
                 if epoch is not None and (epoch!=self.desktop.menu_epoch or not self.desktop.visible):return
                 options=response['clipboard_options']
                 allowed=('shape.copyPaint','copyStyle') if copying else ('shape.pastePaint','pasteStyle')
-                commands=[command for command in allowed if command in options['commands']]
+                prefix='shape.copy' if copying else 'shape.paste'
+                allowed=(*allowed,*(key for key in PAINT_CLIPBOARD if key.startswith(prefix)))
+                commands=list(dict.fromkeys(command for command in options['commands'] if command in allowed))
                 if not commands:
                     if epoch is not None:await asyncio.to_thread(self.desktop.hide_if_epoch,epoch)
                     await asyncio.to_thread(self.desktop.clipboard_feedback,owner,
-                        '当前没有可复制的外观或样式' if copying else '请选择可粘贴的未锁定图层')
+                        '当前没有可复制的外观或样式' if copying else '当前图层不支持最近复制的内容，或图层已锁定')
                     return
                 target={**validate_target(options['target']),'session':options['target']['session']}
-                if len(commands)==2:
+                if len(commands)>1:
                     epoch=await asyncio.to_thread(self.desktop.clipboard_chooser,owner,epoch)
                     self._clipboard_choice={'owner':owner,'epoch':epoch,'target':target,'commands':commands}
                     self.desktop._send_menu_event({'type':'clipboard.chooser','epoch':epoch,'copying':copying,'commands':commands})
@@ -433,7 +436,7 @@ class Application(web.Application):
             messages={'shape.copyPaint':'已复制形状外观','copyStyle':'已复制图层样式',
                       'shape.pastePaint':'已粘贴形状外观','pasteStyle':'已粘贴图层样式'}
             await asyncio.to_thread(self.desktop.clipboard_feedback,owner,
-                result['message'] if result.get('cancelled') else messages[command])
+                result['message'] if result.get('cancelled') else '已'+PAINT_CLIPBOARD[command]['label'] if command in PAINT_CLIPBOARD else messages[command])
             logging.info('Clipboard %s result delivered in %.1fms',command,(time.perf_counter()-started)*1000)
         except Exception as error:
             if epoch is not None:await asyncio.to_thread(self.desktop.hide_if_epoch,epoch)
@@ -678,6 +681,8 @@ class Application(web.Application):
             if name in SHAPE_TOOLS and (not isinstance(self.bridge,UxpBridge) or 'menu_epoch' not in args):
                 raise ValueError('请通过 Photoshop 画布菜单选择形状工具')
             if name in ('layer.frame','shape.paint','shape.copyPaint','shape.pastePaint') and not isinstance(self.bridge,UxpBridge):raise ValueError('形状颜色需要UXP执行插件')
+            if name in PAINT_CLIPBOARD and (not clipboard_context or not isinstance(self.bridge,UxpBridge)):
+                raise ValueError('请从 Caps 剪贴板选择该操作')
             gradient_clipboard = None
             if name=='gradient.pasteLayers':
                 editor = getattr(self,'gradient_editor',None)

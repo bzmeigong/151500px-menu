@@ -109,11 +109,11 @@ class NativeImeContext:
                      canvas_entry_pending=bool(status>>36&1))
         return value
 
-    def set_canvas_tool(self,window,active):
+    def set_canvas_tool(self,window,active,observed_at_ms):
         import win32gui
         nonce=self.user.GetPropW(window,'PhotoshopMenu.InputContext.Nonce.v1')
         if not nonce:raise RuntimeError('PS输入保护身份已失效')
-        status=win32gui.SendMessageTimeout(window,self.message,(nonce<<8)|6,1 if active else 0,2,250)[1]
+        status=win32gui.SendMessageTimeout(window,self.message,(nonce<<8)|13,(int(observed_at_ms)<<1)|int(active),2,250)[1]
         if type(status) is not int or not status&1:raise RuntimeError('工具状态推送未确认')
         return status
 

@@ -30,18 +30,18 @@ class CanvasControlTests(unittest.TestCase):
 
     def test_type_tool_push_only_on_change_and_retries_after_failure(self):
         controller=self.make()
-        controller.push_type_tool({'classID':'typeCreateOrEditTool'})
-        controller.push_type_tool({'classID':'typeCreateOrEditTool'})
-        controller.ime.set_canvas_tool.assert_called_once_with(20,True)
+        controller.push_type_tool({'classID':'typeCreateOrEditTool','created_at_ms':11})
+        controller.push_type_tool({'classID':'typeCreateOrEditTool','created_at_ms':11})
+        controller.ime.set_canvas_tool.assert_called_once_with(20,True,11)
         controller.ime.set_canvas_tool.side_effect=RuntimeError('busy')
-        controller.push_type_tool({'classID':'moveTool'})
-        self.assertTrue(controller.canvas_tool)  # failed push is not recorded
+        controller.push_type_tool({'classID':'moveTool','created_at_ms':12})
+        self.assertTrue(controller.canvas_tool[0])  # failed push is not recorded
         controller.ime.set_canvas_tool.side_effect=None
-        controller.push_type_tool({'classID':'moveTool'})
-        self.assertEqual(controller.ime.set_canvas_tool.call_args_list[-1].args,(20,False))
-        self.assertFalse(controller.canvas_tool)
-        controller.push_type_tool({'classID':'typeMaskTool'})
-        self.assertTrue(controller.canvas_tool)
+        controller.push_type_tool({'classID':'moveTool','created_at_ms':12})
+        self.assertEqual(controller.ime.set_canvas_tool.call_args_list[-1].args,(20,False,12))
+        self.assertFalse(controller.canvas_tool[0])
+        controller.push_type_tool({'classID':'typeMaskTool','created_at_ms':13})
+        self.assertTrue(controller.canvas_tool[0])
 
     def test_modal_events_are_ordered_and_timestamped(self):
         controller=self.make()

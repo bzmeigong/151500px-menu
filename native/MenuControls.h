@@ -28,60 +28,29 @@ inline void panelFrame(ImDrawList* draw,ImVec2 a,ImVec2 b,float scale) {
     outline(draw,{a.x+inset,a.y+inset},{b.x-inset,b.y-inset},scale);
 }
 inline bool labeledSliderRail(const char* label,const char* id,float& value,float maximum,const char* format,
-                              ImGuiSliderFlags flags,float railHeight,float labelSpace,float numberSpace,
-                              bool mixed,ImRect& rail,ImRect& number) {
-    const ImGuiID field=ImGui::GetID(id);
+                              ImGuiSliderFlags flags,float railHeight,float labelSpace,ImRect& rail) {
     const auto origin=ImGui::GetCursorScreenPos();
-    const auto& style=ImGui::GetStyle();
-    const float gap=style.ItemInnerSpacing.x;
-    const float width=ImGui::CalcItemWidth();
-    const float height=ImGui::GetFrameHeight();
-    const ImVec2 numberAt={origin.x+width-numberSpace,origin.y};
-    const ImVec2 end={origin.x+width,origin.y+height};
-    const bool inputClick=ImGui::IsMouseHoveringRect(numberAt,end) &&
-        (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) ||
-         ImGui::GetIO().KeyCtrl && ImGui::IsMouseClicked(ImGuiMouseButton_Left));
+    const auto width=ImGui::CalcItemWidth(),height=ImGui::GetFrameHeight();
+    const auto field=ImGui::GetID(id);
     const bool editing=ImGui::TempInputIsActive(field) ||
-        (GImGui->NavActivateId==field && (GImGui->NavActivateFlags&ImGuiActivateFlags_PreferInput)) || inputClick;
+        (GImGui->NavActivateId==field && (GImGui->NavActivateFlags&ImGuiActivateFlags_PreferInput));
     auto* draw=ImGui::GetWindowDrawList();
-    const int first=draw->VtxBuffer.Size;
     ImGui::BeginGroup();
     ImGui::SetCursorScreenPos({origin.x+labelSpace,origin.y});
-    ImGui::SetNextItemWidth(width-labelSpace-gap-numberSpace);
-    ImGui::PushID(id);
-    if(editing)ImGui::BeginDisabled();
-    ImGui::PushStyleColor(ImGuiCol_Text,ImU32(0));
-    bool changed=ImGui::SliderFloat("##rail",&value,0.f,maximum,format,flags|ImGuiSliderFlags_NoInput);
-    ImGui::PopStyleColor();
-    if(editing)ImGui::EndDisabled();
-    ImGui::PopID();
+    ImGui::SetNextItemWidth(width-labelSpace);
+    const int first=draw->VtxBuffer.Size;
+    if(!editing)ImGui::PushStyleColor(ImGuiCol_Text,ImU32(0));
+    const bool changed=ImGui::SliderFloat(id,&value,0.f,maximum,format,flags);
+    if(!editing)ImGui::PopStyleColor();
     rail={ImGui::GetItemRectMin(),ImGui::GetItemRectMax()};
-    const float centre=origin.y+height*.5f;
-    const float factor=railHeight/std::max(1.f,height);
-    for(int i=first;i<draw->VtxBuffer.Size;++i)
-        draw->VtxBuffer[i].pos.y=centre+(draw->VtxBuffer[i].pos.y-centre)*factor;
-
-    ImGui::SetCursorScreenPos(numberAt);
-    ImGui::SetNextItemWidth(numberSpace);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{gap*.5f,style.FramePadding.y});
     if(!editing){
-        for(const auto color:{ImGuiCol_Text,ImGuiCol_FrameBg,ImGuiCol_FrameBgHovered,ImGuiCol_FrameBgActive})
-            ImGui::PushStyleColor(color,ImU32(0));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,0.f);
+        const float centre=origin.y+height*.5f,factor=railHeight/std::max(1.f,height);
+        for(int i=first;i<draw->VtxBuffer.Size;++i)
+            draw->VtxBuffer[i].pos.y=centre+(draw->VtxBuffer[i].pos.y-centre)*factor;
     }
-    changed|=ImGui::DragFloat(id,&value,.5f,0.f,maximum,format,flags);
-    number={ImGui::GetItemRectMin(),ImGui::GetItemRectMax()};
-    if(!editing){ImGui::PopStyleVar();ImGui::PopStyleColor(4);}
-    ImGui::PopStyleVar();
     ImGui::EndGroup();
-    const ImU32 ink=ImGui::GetColorU32(ImGuiCol_Text);
     const float textY=std::round(origin.y+(height-ImGui::GetFontSize())*.5f);
-    draw->AddText({origin.x,textY},ink,label);
-    if(!editing && !ImGui::TempInputIsActive(field)){
-        char text[48];
-        std::snprintf(text,sizeof(text),mixed && !changed?"混合":format,value);
-        draw->AddText({end.x-gap*.5f-ImGui::CalcTextSize(text).x,textY},ink,text);
-    }
+    draw->AddText({origin.x,textY},ImGui::GetColorU32(ImGuiCol_Text),label);
     return changed;
 }
 inline void segment(ImDrawList* draw,ImVec2 a,ImVec2 b,bool first,bool last,bool highlighted,float scale,bool vertical=false,ImGuiCol fill=ImGuiCol_ButtonHovered) {

@@ -1109,22 +1109,22 @@
       "index": 34,
       "operation": "shape.screenEyedropper",
       "name": "屏幕取色",
-      "adaptation": "Project-authored diagonal glass pipette with a tapered sampling tip, shoulder and dark rubber bulb on the nine-unit grid.",
+      "adaptation": "Outlined glass tube with a clear centre, rounded squeeze bulb and a pointed sampling nib.",
       "shapes": [
         {
           "kind": "path",
-          "data": "M 0.75 8.25 L 1.5 6.25 L 4.9 2.85 L 6.15 4.1 L 2.75 7.5 Z",
-          "tone": 0.67431195
+          "data": "M 0.6 8.45 L 1.15 6.65 L 4.95 2.85 L 6.25 4.15 L 2.45 7.95 Z",
+          "tone": 1
         },
         {
           "kind": "path",
-          "data": "M 0.75 8.25 L 1.5 6.25 L 4.9 2.85 L 6.15 4.1 L 2.75 7.5 Z",
+          "data": "M 0.6 8.45 L 1.15 6.65 L 4.95 2.85 L 6.25 4.15 L 2.45 7.95 Z",
           "tone": 0,
-          "stroke": 1
+          "stroke": 0.68
         },
         {
           "kind": "path",
-          "data": "M 3.8 2.7 L 4.5 2 L 5.1 2.6 L 6.8 0.8 L 7.5 0.55 L 8.1 0.9 L 8.45 1.5 L 8.2 2.2 L 6.4 3.9 L 7 4.5 L 6.3 5.2 Z",
+          "data": "M 3.95 2.6 L 4.55 2 L 5.1 2.55 L 6.75 0.9 C 7.75 0 9 1.35 8.15 2.25 L 6.45 3.95 L 7.05 4.55 L 6.45 5.15 Z",
           "tone": 0
         }
       ]

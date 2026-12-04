@@ -32,9 +32,15 @@ static void frameInputChanged(const CWPSTRUCT& event) {
         frameLayerClick=nullptr;
         if(focusPolicy && policyTsfForeground() && !canvasTextEditing &&
            (event.hwnd==root || canvasTarget(event.hwnd)) && event.wParam>='A' && event.wParam<='Z' &&
+           wcschr(L"ABCEGHIJKLMNOPRSTUVWYZ",wchar_t(event.wParam)) &&
            !(event.lParam&(1LL<<30)) && !(GetKeyState(VK_CONTROL)&0x8000) && !(GetKeyState(VK_MENU)&0x8000)){
-            frameTypeUntil=event.wParam=='T' &&
-                !(GetKeyState(VK_LWIN)&0x8000) && !(GetKeyState(VK_RWIN)&0x8000)?GetTickCount64()+500:0;
+            // Tool observations originate in UXP and can arrive after another
+            // physical shortcut. Only observations made after this intent may
+            // arm the next canvas click for text entry.
+            if((GetKeyState(VK_LWIN)|GetKeyState(VK_RWIN))&0x8000)return;
+            toolIntentWallMs=wallMilliseconds();
+            typeToolActive=false;
+            frameTypeUntil=event.wParam=='T'?GetTickCount64()+500:0;
         }
         ++frameInputEpoch;if(control)SetPropW(control,frameCurrentProp,reinterpret_cast<HANDLE>(frameInputEpoch));return;
     }

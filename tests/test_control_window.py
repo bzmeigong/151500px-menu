@@ -26,7 +26,7 @@ class ControlWindowTests(unittest.TestCase):
         with patch('pathlib.Path.is_file', return_value=True), \
              patch('backend.control_window.subprocess.Popen', return_value=Mock(poll=Mock(return_value=3))) as launch, \
              patch('backend.control_window.webbrowser.open') as browser:
-            with self.assertRaisesRegex(RuntimeError, 'WebView2 Runtime.*127.0.0.1:15151'):
+            with self.assertRaisesRegex(RuntimeError, '后台窗口未就绪.*127.0.0.1:15151'):
                 control.open()
             self.assertTrue(launch.call_args.args[0][0].endswith('ControlHost.exe'))
             browser.assert_not_called()

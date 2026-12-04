@@ -1,4 +1,4 @@
-"""Independent management window backed by the Windows WebView2 Runtime."""
+"""Independent native Windows management window."""
 import ctypes
 import os
 from pathlib import Path
@@ -55,7 +55,7 @@ class ControlWindow:
                     kernel.SetDllDirectoryW(None)
                 try:
                     self.process = subprocess.Popen(
-                        [str(host), self.url, str((self.runtime / "webview2-profile").resolve()), str(os.getpid())],
+                        [str(host), self.url, str(os.getpid())],
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         creationflags=subprocess.CREATE_NO_WINDOW,
                     )
@@ -69,8 +69,6 @@ class ControlWindow:
                     break
                 time.sleep(.1)
             if not self.hwnd:
-                if self.process.poll() == 3:
-                    raise RuntimeError(f"后台需要 Microsoft Edge WebView2 Runtime，可手动访问 {self.url}")
                 raise RuntimeError(f"后台窗口未就绪，可手动访问 {self.url}")
 
         win32gui.ShowWindow(self.hwnd, 9)

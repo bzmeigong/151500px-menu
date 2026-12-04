@@ -19,6 +19,7 @@ static constexpr float menuPanelGap=figmaGap;
 static constexpr float menuControlTextInset=figmaBasicLeftPadding;
 static constexpr float menuControlBorder=figmaBorder;
 static constexpr float menuFloatingInset=22.f;
+static constexpr float menuRadialRadius=100.f;
 static constexpr float menuQuickGroupOffset=65.f;
 static constexpr int menuQuickGroupMaxCount=4;
 static constexpr float menuGradientBarHeight=menuControlHeight;

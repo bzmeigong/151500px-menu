@@ -10,7 +10,7 @@ import time
 import threading
 from .photoshop_bridge import PhotoshopBridge
 from .photoshop_com_default import running_application
-from .commands import SHAPE_TOOLS
+from .commands import PAINT_CLIPBOARD, SHAPE_TOOLS
 from .photoshop_version import MIN_PHOTOSHOP_TEXT, require_version, version_tuple
 from .plugins import version
 from .layer_context import unavailable,validate,fresh
@@ -202,6 +202,8 @@ class UxpTransport:
                     raise RuntimeError('请更新并重新加载 UXP 0.3.18，以支持转换智能对象；未提交操作')
                 if payload.get('command')=='convertSmartObjectsIndividually' and version(heartbeat.get('probe_version'))<(0,3,65):
                     raise RuntimeError('逐层转换需要更新并重启PS加载UXP0.3.65；未提交操作')
+                if payload.get('command') in PAINT_CLIPBOARD and version(heartbeat.get('probe_version'))<(0,3,154):
+                    raise RuntimeError('请更新并重新加载 Photoshop 执行插件')
                 if payload.get('command') in ('shape.copyPaint','shape.pastePaint') and version(heartbeat.get('probe_version'))<(0,3,41):
                     raise RuntimeError('复制／粘贴形状外观需要更新并加载UXP0.3.41；未提交操作')
                 if payload.get('command')=='gradient.pasteLayers' and version(heartbeat.get('probe_version'))<(0,3,144):
@@ -517,15 +519,20 @@ class UxpBridge(PhotoshopBridge):
             if stat.st_size>32768:raise ValueError('Layer metadata exceeds limit')
             key=(folder,heartbeat['session'],stat.st_mtime_ns,stat.st_size)
             cached=getattr(self,'_layer_file_cache',None)
-            if cached and cached[0]==key:raw=cached[1]
+            if cached and cached[0]==key:
+                raw,checked=cached[1:]
             else:
                 raw=json.loads(source.read_text('utf-8-sig'))
+                checked=None
+            if checked is None:
+                checked=validate(raw,heartbeat['session'])
                 after=source.stat()
-                # Never cache an in-place rewrite as a stable file version.
+                # A cached result belongs only to this stable file and session.
+                # Future-dated metadata must be eligible for a fresh check later.
                 if (after.st_mtime_ns,after.st_size)==(stat.st_mtime_ns,stat.st_size):
-                    self._layer_file_cache=(key,raw)
-            # Recheck real age on every use; cache hits never renew timestamps.
-            self.layer_context=validate(copy.deepcopy(raw),heartbeat['session'])
+                    self._layer_file_cache=(key,raw,checked if checked.get('session')==heartbeat['session'] else None)
+            # Callers can edit their own copy. An unchanged file never renews its age.
+            self.layer_context=copy.deepcopy(checked) if fresh(checked) else unavailable()
         except (OSError,ValueError,RuntimeError,KeyError,TypeError):
             # A reader may meet UXP's short overwrite window. Retain only a
             # recent snapshot from this exact plugin session, never an old host.
@@ -634,9 +641,9 @@ class UxpBridge(PhotoshopBridge):
             # session/document/active selection inside its modal before writes;
             # another capture IPC would only rediscover the same identity.
             frozen={**frozen_target,'layer_ids':list(frozen_target.get('layer_ids',[]))}
-            binder=self._bind_batch_mask_target if action in ('shape.pastePaint','pasteStyle') and len(frozen['layer_ids'])>1 else self._bind_menu_target
+            binder=self._bind_batch_mask_target if (action in ('shape.pastePaint','pasteStyle') or action in PAINT_CLIPBOARD and action.startswith('shape.paste')) and len(frozen['layer_ids'])>1 else self._bind_menu_target
             return await self._execute_task(action,before_dispatch,capture=lambda:binder(frozen),
-                frozen_clipboard=action in ('copyStyle','pasteStyle','shape.copyPaint','shape.pastePaint'))
+                frozen_clipboard=action in PAINT_CLIPBOARD or action in ('copyStyle','pasteStyle','shape.copyPaint','shape.pastePaint'))
         if capture_current and action in DIRECT_CAPS:
             return await self._execute_task(action,before_dispatch,capture=self._prepare_direct_caps,result_target=self._direct_caps_result_target)
         return await super().execute(action,before_dispatch,enqueue=False)

@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 DEFAULT_GRADIENT_TINT = '#58c778'
-DEFAULTS = {"enabled": True, "menu_width": 360, "menu_height": 300, "render_mode":"auto", "remote_compatibility": False,
+DEFAULTS = {"enabled": True, "menu_width": 360, "menu_height": 300, "render_mode":"cpu", "remote_compatibility": False,
             "gradient_layer_tint": DEFAULT_GRADIENT_TINT, "gradient_direct_overlay": True,
             "right_click_open": False, "ime_hook": True,
             "right_click_hide": False, "open_control_on_start": False, "update_url": "",
@@ -45,7 +45,7 @@ def chord(value):
 def validate(data):
     if isinstance(data,dict):
         data={k:v for k,v in data.items() if k!='t_key_hook'}
-        data={"render_mode":"auto","remote_compatibility":False,"ime_hook":DEFAULTS['ime_hook'],"gradient_layer_tint":DEFAULT_GRADIENT_TINT,
+        data={"render_mode":"cpu","remote_compatibility":False,"ime_hook":DEFAULTS['ime_hook'],"gradient_layer_tint":DEFAULT_GRADIENT_TINT,
               "gradient_direct_overlay":DEFAULTS['gradient_direct_overlay'],**data}
     if not isinstance(data, dict) or set(data) != set(DEFAULTS):
         raise ValueError("设置字段不完整或包含未知字段")

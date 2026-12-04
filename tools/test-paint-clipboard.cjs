@@ -3,6 +3,7 @@ const source=fs.readFileSync('uxp/offline-probe/labels.js','utf8');
 const code=source.slice(source.indexOf('function implicitShapeStroke('),source.indexOf('async function readLayerEffects('));
 const copy=v=>JSON.parse(JSON.stringify(v));
 function fixture(n=3){
+ let nativeEffects=null;
  let ids=[1],active=1,store=new Map(),histories=0,rollbacks=0,writes=0,pathReads=0,treeReads=0,backup,failAt=0,cancel=false,failedRollback=false;
  let selectCalls=0,combinedReads=0,drift=0;
  for(let id=1;id<=n;id++)store.set(id,{layerID:id,layerKind:4,hasVectorMask:true,parentLayerID:-1,
@@ -23,6 +24,11 @@ function fixture(n=3){
    if(c._obj==='get' && c._target[0]._property==='pathContents'){pathReads++;return {pathContents:{shape:id,nodes:[1,2,3]}};}
    if(c._obj==='get')return copy(store.get(id));
    if(c._obj==='select'){selectCalls++;active=id;if(c.selectionModifier)ids.push(id);else ids=[id];return {};}
+   if(c._obj==='copyEffects'){nativeEffects=copy(store.get(active).layerEffects);return {};}
+   if(c._obj==='pasteEffects'){
+    if(++writes===failAt)return {_obj:'error',message:'native style paste failed'};
+    store.get(active).layerEffects=copy(nativeEffects);return {};
+   }
    if(c._obj==='set'){
     writes++;if(failAt===writes)return {_obj:'error',message:'injected failure'};
     const row=store.get(active),fill=c.to._obj==='shapeStyle'?c.to.fillContents:c.to;
@@ -57,6 +63,24 @@ async function main(){
   if(n===1){assert.equal(f.state().selectCalls,0);assert.equal(f.state().combinedReads,2);}
   for(let id=1;id<=n;id++){const row=f.row(id),old=original.data.find(([key])=>key===id)[1];assert.deepEqual(row.adjustment,wanted.adjustment);assert.deepEqual(row.AGMStrokeStyleInfo,wanted.AGMStrokeStyleInfo);for(const key of ['name','layerEffects','vectorMaskFeather','vectorMaskDensity','userMaskFeather'])assert.deepEqual(row[key],old[key]);}
  }
+ for(const part of ['Fill','Stroke','StrokeColor','FillStyle']){
+  const f=fixture(),source=copy(f.row(1)),dest=copy(f.row(2));
+  await f.run('shape.copy'+part);f.select([2]);await f.run('shape.paste'+part);
+  const actual=f.row(2);
+  assert.deepEqual(actual.adjustment,['Fill','FillStyle'].includes(part)?source.adjustment:dest.adjustment);
+  assert.deepEqual(actual.layerEffects,part==='FillStyle'?source.layerEffects:dest.layerEffects);
+  const stroke=part==='Stroke'?source.AGMStrokeStyleInfo:copy(dest.AGMStrokeStyleInfo);
+  if(part==='StrokeColor')stroke.strokeStyleContent.color=source.AGMStrokeStyleInfo.strokeStyleContent.color;
+  assert.deepEqual(actual.AGMStrokeStyleInfo,stroke);
+  assert.equal(f.state().histories,1);
+ }
+ const plain=fixture();plain.row(1).hasVectorMask=plain.row(2).hasVectorMask=false;
+ delete plain.row(1).AGMStrokeStyleInfo;delete plain.row(2).AGMStrokeStyleInfo;
+ await plain.run('shape.copyFill');plain.select([2]);await plain.run('shape.pasteFill');
+ assert.deepEqual(plain.row(1).adjustment,plain.row(2).adjustment);
+ const combined=fixture();await combined.run('shape.copyFillStyle');combined.select([2]);combined.fail(2);
+ const beforeCombined=combined.state();await assert.rejects(combined.run('shape.pasteFillStyle'));
+ assert.deepEqual(combined.state().data,beforeCombined.data);
  const changed=fixture();await changed.run('shape.copyPaint');changed.select([2]);
  const beforeDrift=changed.state();changed.driftTo(3);
  await assert.rejects(changed.run('shape.pastePaint'),/目标已改变/);

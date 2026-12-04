@@ -61,7 +61,7 @@ static void showPopupWindow(ImGuiViewport* viewport) {
 static DWORD backendParent=0;
 static ID3D11Device* device;
 static ID3D11DeviceContext* context;
-static std::string renderMode="auto",activeRenderMode="",renderAdapter,benchmarkRenderMode="auto";
+static std::string renderMode="cpu",activeRenderMode="",renderAdapter,benchmarkRenderMode="cpu";
 static bool rendererDirty=false;
 static bool benchmarkRenderCompletion=false,benchmarkMenuOnly=false;
 static Json graphicsInfo(){return Json{{"requested",renderMode},{"active",activeRenderMode},{"adapter",renderAdapter}};}
@@ -72,7 +72,7 @@ static IDCompositionDevice* composition;
 static IDCompositionTarget* compositionTarget;
 static IDCompositionVisual* compositionVisual;
 static IDCompositionEffectGroup* compositionEffect;
-static float compositionOpacity=-1;
+static float compositionOpacity=-1,pieFrameOpacity=0;
 static ID3D11RenderTargetView* target;
 static bool running=true,opened=false,contextMode=false,focusSearch=false;
 static bool allowed=false,capable=false,rightHide=false;
@@ -787,13 +787,14 @@ static void resizeTargets(UINT width,UINT height){
     createTarget();
 }
 static void setOpacity(float opacity) {
+    if(opacity==0.f)pieFrameOpacity=0.f;
     if (compositionVisual && opacity!=compositionOpacity) {
         compositionEffect->SetOpacity(opacity);composition->Commit();compositionOpacity=opacity;
     }
 }
 static bool createDevice(HWND hwnd) {
     D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_0},level;
-    HRESULT result=renderMode=="cpu"?E_FAIL:D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    HRESULT result=renderMode!="gpu"?E_FAIL:D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         levels,2,D3D11_SDK_VERSION,&device,&level,&context);
     const bool hardware=SUCCEEDED(result);
     if (FAILED(result)) result=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -835,12 +836,13 @@ static bool createDevice(HWND hwnd) {
     if (SUCCEEDED(result)) result=composition->CreateTargetForHwnd(hwnd,TRUE,&compositionTarget);
     if (SUCCEEDED(result)) result=composition->CreateVisual(&compositionVisual);
     if (SUCCEEDED(result)) result=composition->CreateEffectGroup(&compositionEffect);
+    if (SUCCEEDED(result)) result=compositionEffect->SetOpacity(0.f);
     if (SUCCEEDED(result)) result=compositionVisual->SetEffect(compositionEffect);
     if (SUCCEEDED(result)) result=compositionVisual->SetContent(swapChain);
     if (SUCCEEDED(result)) result=compositionTarget->SetRoot(compositionVisual);
     if (SUCCEEDED(result)) result=composition->Commit();
     if (factory) factory->Release();if (adapter) adapter->Release();if (dxgi) dxgi->Release();
-    compositionOpacity=-1;
+    compositionOpacity=0.f;pieFrameOpacity=0.f;
     frameGranted=false;
     if(FAILED(result) || !createTarget())return false;
     if(!menuShadow::create(device))std::cerr<<"Shadow atlas unavailable; drawing menu without shadows\n";
@@ -1204,7 +1206,7 @@ static void accept(const Json& event) {
         document=ps.contains("document") && ps["document"].is_string()?ps["document"].get<std::string>():ps.value("message","Photoshop 未连接");
         const auto& settings=data.at("settings");rightHide=settings.value("right_click_hide",false);
         globalSettings.receive(settings);
-        const std::string nextMode=settings.value("render_mode",std::string("auto"));
+        const std::string nextMode=settings.value("render_mode",std::string("cpu"));
         if((nextMode=="auto" || nextMode=="gpu" || nextMode=="cpu") && nextMode!=renderMode){renderMode=nextMode;rendererDirty=true;}
         for (int i=0;i<4;++i) shortcuts[i]=shortcut(settings.at("shortcuts").value(actions[i],""));
     } else if (type=="operation") {
@@ -1460,6 +1462,17 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         }
         if(gradientAwaitingPointer && msg==WM_SETCURSOR && LOWORD(lp)==HTCLIENT){
             SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;
+        }
+        if(msg==GradientNavigation::applyOverlay){
+            const HWND front=GetForegroundWindow();
+            if(front==reinterpret_cast<HWND>(lp) && gradientOwner.hwnd==reinterpret_cast<HWND>(wp) &&
+               (front==hwnd || gradientOwner.foreground(front)) && IsWindowVisible(hwnd) &&
+               gradientPanel.overlay && !gradientViewDirty && !gradientPanel.viewWaiting && !gradientLoadingEpoch &&
+               !gradientDockMoving && gradientCanvas.active<0 && gradientPanel.gesture==GradientPanel::none &&
+               !GetCapture() && !GradientNavigation::sampling(hwnd) && !GradientNavigation::held() &&
+               ImGui::GetCurrentContext() && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
+               !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId))gradientPanel.finish(true);
+            return 0;
         }
         if(msg==GradientNavigation::cancelSample || (GradientNavigation::sampling(hwnd) &&
             ((msg==WM_KEYDOWN && wp==VK_ESCAPE) || msg==WM_RBUTTONDOWN))){stopGradientSample();return 0;}
@@ -2057,11 +2070,21 @@ static void drawRecentPresets() {
 // Read-only footer: never registers a widget or expands a gesture hit region.
 static ImVec4 footerBounds{};
 // Secondary icons keep the confirmed compact right column beside the ring.
-static float quickGroupY(bool lower) {return 45.f+(lower?figmaDisplayWidgetHeight+quickGroupGap:0.f);}
+static float quickGroupY(bool lower) {return menuRadialRadius-(14+labelRowCount()*21)*.5f+(lower?figmaDisplayWidgetHeight+quickGroupGap:0.f);}
 static const char* actionTipText(int action) {
     if(action>=shapeToolFirst && action<shapeToolFirst+int(shapeToolLabels.size()))return shapeToolLabels[action-shapeToolFirst];
     if(action==205)return shapeEditor.channel?"无描边":"无填充";
     if(action==222){const auto method=shapeEditor.current().value("method",std::string("classic"));return method=="perceptual"?"感知渐变；点击切换线性":method=="linear"?"线性渐变；点击切换经典":"经典渐变；点击切换感知";}
+    if((action==213 || action==214) && shapeEditor.ready()){
+        const bool feather=action==213;
+        const char* key=feather?"feather":"density";
+        const auto& mask=shapeEditor.draft.at("mask");
+        if(!mask.contains(key) && shapeEditor.batchMask && shapeEditor.maskMixed.value(key,false))return "混合";
+        const float value=mask.contains(key)?mask.at(key).get<float>():shapeEditor.maskValues.value(key,0.f);
+        static char number[48];
+        std::snprintf(number,sizeof(number),feather?"%.2f px":"%.1f%%",value);
+        return number;
+    }
     if(action>=200 && action<200+shapeTipCount)return action==207 && shapeEditor.copiedAt && GetTickCount64()-shapeEditor.copiedAt<900?"已复制Hex颜色":shapeTipNames[action-200];
     if(action>=recentActionBase && action<recentActionBase+int(recentTips.size()) && panelKind==4)return recentTips[action-recentActionBase].c_str();
     if(action>=40 && action<40+int(capsRows.size()))return capsLabels[action-40];
@@ -2131,7 +2154,7 @@ static ImVec4 actionTipBounds(int action) {
         const ImVec4 above={x,group.top-gap-height,x+width,group.top-gap};
         auto valid=[&](ImVec4 tip){
             if(tip.x<pos.x+8*scale || tip.y<pos.y+8*scale || tip.z>pos.x+size.x-8*scale || tip.w>pos.y+size.y-8*scale)return false;
-            if(tipOverlaps(tip,shapeEditor.bounds,2*scale) || tipOverlaps(tip,shapeEditor.maskBounds,2*scale) || tipOverlaps(tip,shapeModeBounds,2*scale))return false;
+            if(tipOverlaps(tip,shapeEditor.bounds,2*scale) || tipOverlaps(tip,shapeEditor.maskBounds,2*scale) || tipOverlaps(tip,shapeModeBounds,2*scale) || tipOverlaps(tip,shapeEditor.channelBounds,2*scale))return false;
             if(tipOverlaps(tip,centre,2*scale))return false;
             for(const auto& row:holdRows)if(tipOverlaps(tip,row,2*scale))return false;
             for(const auto& row:quickRows)if(tipOverlaps(tip,row,2*scale))return false;
@@ -2156,7 +2179,7 @@ static ImVec4 actionTipBounds(int action) {
         // instead of silently suppressing the tip when all four anchors fail.
         std::vector<float> rows={float(group.top),float(anchor.top),pos.y+8*scale,pos.y+size.y-height-8*scale};
         auto obstacle=[&](RECT r){if(r.right>r.left && r.bottom>r.top){rows.push_back(r.top-gap-height);rows.push_back(r.bottom+gap);}};
-        obstacle(centre);obstacle(shapeEditor.bounds);obstacle(shapeEditor.maskBounds);obstacle(shapeModeBounds);
+        obstacle(centre);obstacle(shapeEditor.bounds);obstacle(shapeEditor.maskBounds);obstacle(shapeModeBounds);obstacle(shapeEditor.channelBounds);
         obstacle({LONG(footerBounds.x),LONG(footerBounds.y),LONG(footerBounds.z),LONG(footerBounds.w)});
         for(const auto& r:holdRows)obstacle(r);
         for(const auto& r:quickRows)obstacle(r);
@@ -2192,7 +2215,7 @@ static ImVec4 actionTipBounds(int action) {
         for(auto r:shapeToolRows)if(tipOverlaps(tip,r,2*scale))return false;
         if(tipOverlaps(tip,toolRow,2*scale))return false;
         for(auto r:recentRows)if(tipOverlaps(tip,r,2*scale))return false;
-        if(tipOverlaps(tip,shapeModeBounds,2*scale))return false;
+        if(tipOverlaps(tip,shapeModeBounds,2*scale) || tipOverlaps(tip,shapeEditor.channelBounds,2*scale))return false;
         if(tipOverlaps(tip,shapeEditor.maskBounds,2*scale))return false;
         if(tipOverlaps(tip,gradientPasteBounds,2*scale))return false;
         if(panelKind==4 && tipOverlaps(tip,recentPanelBounds,2*scale))return false;
@@ -2361,8 +2384,20 @@ static void drawShapeTools(POINT cursor) {
     MenuControls::outline(draw,a,b,scale);
     ImGui::SetCursorScreenPos(saved);
 }
-static void drawCapsBar() {
+static void layoutSortSegments() {
     capsRows={};
+    if(!capsReady || !layerAware)return;
+    if(panelKind==2 && rowVisible(3)){
+        float x=float(holdRows[3].right);
+        for(int i:{5,6}){
+            const float width=menuFont(MenuTextRole::Control)->CalcTextSizeA(basicLabelSize(),FLT_MAX,0,capsKeys[i]).x+basicTextOffset()+figmaBasicRightPadding*scale;
+            capsRows[i]={LONG(std::lround(x)),holdRows[2].top,LONG(std::lround(x+width)),holdRows[2].bottom};x+=width;
+        }
+        const LONG shift=LONG(std::lround((holdRows[2].left+capsRows[6].right)*.5f-pieCenter.x));
+        for(auto* row:{&holdRows[2],&holdRows[3],&capsRows[5],&capsRows[6]}){row->left-=shift;row->right-=shift;}
+    }
+}
+static void drawCapsBar() {
     if(!capsReady || panelKind==4 || !layerAware)return;
     const ImVec2 savedCursor=ImGui::GetCursorScreenPos();
     auto* d=ImGui::GetWindowDrawList();
@@ -2398,22 +2433,13 @@ static void drawCapsBar() {
         }
         MenuControls::outline(d,{left,y},{left+total,y+height},scale);
     };
-    drawGroup(0,capsBottomCount()-1,0,pieCenter.y+(107+(rowVisible(1)?(labelRowCount()-2)*21.f:0))*scale);
+    drawGroup(0,capsBottomCount()-1,0,rowVisible(1)?holdRows[1].bottom+menuControlPadding*scale:pieCenter.y+107*scale);
     if(individualSmartReady && panelKind!=3 && layerCount && layerKind){
         const float right=holdRows[1].left-quickGroupGap*scale;
         const auto& mask=shapeEditor.maskBounds;
         const bool belowMask=!IsRectEmpty(&mask) && std::abs(mask.right-right)<=1;
         const float top=belowMask?mask.bottom+quickGroupGap*scale:float(holdRows[1].top);
         drawGroup(9,layerCount>1?10:9,right,top,true);
-    }
-    if(panelKind==2 && rowVisible(3)){
-        float x=float(holdRows[3].right);
-        for(int i:{5,6}){
-            const float width=menuFont(MenuTextRole::Control)->CalcTextSizeA(basicLabelSize(),FLT_MAX,0,capsKeys[i]).x+basicTextOffset()+figmaBasicRightPadding*scale;
-            capsRows[i]={LONG(std::lround(x)),holdRows[2].top,LONG(std::lround(x+width)),holdRows[2].bottom};x+=width;
-        }
-        const LONG shift=LONG(std::lround((holdRows[2].left+capsRows[6].right)*.5f-pieCenter.x));
-        for(auto* row:{&holdRows[2],&holdRows[3],&capsRows[5],&capsRows[6]}){row->left-=shift;row->right-=shift;}
     }
     if(panelKind==2 && documentSortReady)drawGroup(7,8,0,holdRows[2].top-h-menuControlPadding*scale);
     ImGui::SetCursorScreenPos(savedCursor);
@@ -2448,7 +2474,7 @@ static void drawPie() {
     if(pieAnchorX>=0)pieCenter.x=pos.x+pieAnchorX;
     if(clipboardChoice.waiting || clipboardChoice.active){
         holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};pieReady=false;pieAnimating=false;
-        setOpacity(clipboardChoice.active && IsWindowVisible(window) && !holdFinished?1.f:0.f);
+        pieFrameOpacity=clipboardChoice.active && IsWindowVisible(window) && !holdFinished?1.f:0.f;
         if(clipboardChoice.active)clipboardChoice.draw(pieCenter,scale,canExecute() && taskRecovery.empty() && !holdFinished);
         return;
     }
@@ -2460,7 +2486,7 @@ static void drawPie() {
     // restore opacity after that transition while the backend closes HWND.
     // SetWindowPos(SWP_SHOWWINDOW), our production entry, need not deliver
     // WM_SHOWWINDOW. Query the HWND instead of relying on that message's cache.
-    setOpacity(IsWindowVisible(window) && !holdFinished?fac:0.f);
+    pieFrameOpacity=IsWindowVisible(window) && !holdFinished?fac:0.f;
     if(menuToolsVisible()) {
         holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};pieReady=false;
         const bool localEditing=allowed || (capable && showingTextProof());
@@ -2479,8 +2505,6 @@ static void drawPie() {
     if(toolEnabled(0) && !shapeExclusiveEditor() && !shapeEyedropActive && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
         ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyAlt && !ImGui::GetIO().KeyShift && !ImGui::GetIO().KeySuper &&
         !(GetAsyncKeyState(VK_CAPITAL)&0x8000) && ImGui::IsKeyPressed(ImGuiKey_F,false))menuTools.open("search");
-    // Blender 5.2 defaults: 20-unit widgets, pie rows 1.5 widgets high,
-    // 100-unit radius to the inner edge, roundness .4 of a widget.
     const float rowHeight=figmaWidgetHeight*scale,padding=figmaPadding*scale,rounding=ImGui::GetStyle().FrameRounding;
     const ImGuiKey numberKeys[]={ImGuiKey_4,ImGuiKey_None,ImGuiKey_8,ImGuiKey_2};
     const ImGuiKey keypadKeys[]={ImGuiKey_Keypad4,ImGuiKey_None,ImGuiKey_Keypad8,ImGuiKey_Keypad2};
@@ -2499,24 +2523,21 @@ static void drawPie() {
         if (!rowVisible(i)) continue;
         float width=i==1?(14+labelColumns()*21)*scale:basicLabelExtent(i).x+basicTextOffset()+figmaBasicRightPadding*scale;
         float height=i==1?(14+labelRowCount()*21)*scale:rowHeight;
-        // Palette below the centre; both sort buttons form one row above it.
-        // A closer palette leaves space for the read-only footer underneath.
-        float radius=(i==1?45.f:65.f)*scale;
-        if (i==0) radius=std::min(radius,std::max(20*scale,pieCenter.x-pos.x-width-8*scale));
-        offsets[i]=i==0?ImVec2(-radius-width*.5f,0):i==1?ImVec2(0,radius+height*.5f):
-            ImVec2((i==2?-1.f:1.f)*width*.5f,-radius-height*.5f);
+        // Each primary group uses its centre on the same circle. Peripheral
+        // controls attach to that group after these anchors have been laid out.
+        const float radius=menuRadialRadius*scale;
+        offsets[i]=i==0?ImVec2(-radius,0):i==1?ImVec2(0,radius):
+            ImVec2((i==2?-1.f:1.f)*width*.5f,-radius);
+        if(i==0 && panelKind!=4){
+            const float side=shapePanelRight?-1.f:1.f;
+            offsets[0]={side*radius,0};
+            const float anchorX=pieCenter.x-side*radius;
+            shapeAnchor={LONG(std::lround(anchorX-width*.5f)),LONG(std::lround(pieCenter.y-height*.5f)),
+                LONG(std::lround(anchorX+width*.5f)),LONG(std::lround(pieCenter.y+height*.5f))};
+        }
         ImVec2 a={pieCenter.x+offsets[i].x-width*.5f,pieCenter.y+offsets[i].y-height*.5f};
         holdRows[i]={LONG(std::lround(a.x)),LONG(std::lround(a.y)),LONG(std::lround(a.x+width)),LONG(std::lround(a.y+height))};
-        if(i==0){
-            shapeAnchor=holdRows[0];
-            if(panelKind!=4){
-                const float left=std::clamp(pos.x+size.x-width-menuShadow::extent*scale,
-                    pieCenter.x+25*scale,pieCenter.x+menuQuickGroupOffset*scale);
-                const float bottom=pieCenter.y+(quickGroupY(false)-2*quickGroupGap-figmaDisplayWidgetHeight)*scale;
-                offsets[0]={left-pieCenter.x+width*.5f,bottom-pieCenter.y-height*.5f};
-                holdRows[0]={LONG(std::lround(left)),LONG(std::lround(bottom-height)),LONG(std::lround(left+width)),LONG(std::lround(bottom))};
-            }
-        }
+        if(i==0 && panelKind==4)shapeAnchor=holdRows[0];
         // Both sort segments share one pixel seam even with fractional glyph widths.
         if(i==2)holdRows[i].right=LONG(std::lround(pieCenter.x));
         if(i==3)holdRows[i].left=LONG(std::lround(pieCenter.x));
@@ -2527,6 +2548,7 @@ static void drawPie() {
             LONG(r.left+(7+(i%labelColumns()+1)*21)*scale),LONG(r.top+(7+(i/labelColumns()+1)*21)*scale)};
     }
     pieReady=!holdFinished;
+    layoutSortSegments();
     drawShapeEditor(shapeAnchor);
     const bool editing=shapeExclusiveEditor() || shapeReturning ||
         ((shapePanelVisible() || shapeDefaultMaskVisible()) && (shapeEditor.dirty || maskPreviewStarted));
@@ -2646,9 +2668,12 @@ static void drawPie() {
     if(shapeEyedropActive)messages.push_back("屏幕取色：点击颜色；右键取消取色");
     if(shapeEditor.ready() && shapeEditor.copyFailed)messages.push_back("剪贴板暂时不可用，未复制颜色");
     messages.push_back(taskStatus()+(taskFailed && !taskError.empty()?"\n"+taskError:""));
-    const float footerY=pieCenter.y+((!editing && capsReady && panelKind!=4?143.f:116.f)+(!editing && rowVisible(1)?(labelRowCount()-2)*21.f:0))*scale;
-    const auto& lastSmart=layerCount>1?capsRows[9]:capsRows[10];
-    const float clearFooter=IsRectEmpty(&lastSmart)?footerY:std::max(footerY,lastSmart.bottom+quickGroupGap*scale);
+    float clearFooter=pieCenter.y+116.f*scale;
+    if(!editing){
+        for(const RECT* group:{&holdRows[1],&capsRows[0],&capsRows[9],&capsRows[10]}){
+            if(!IsRectEmpty(group))clearFooter=std::max(clearFooter,group->bottom+quickGroupGap*scale);
+        }
+    }
     drawFooter(messages,clearFooter,panelKind==4,
         !editing && !inputFocused && panelKind!=3 && !taskBusy && !busyFeedback && !maskPreviewStarted && !gradientLaunching);
     const int tipAction=shapeEditor.ready() && shapeTipCandidate>=200?shapeTipCandidate:actionTipText(selected)?selected:-1;
@@ -2668,7 +2693,7 @@ static void drawBusyFeedback() {
     if(pieAnchorX>=0)pieCenter.x=pos.x+pieAnchorX;
     if (!feedbackStarted) feedbackStarted=GetTickCount64();
     float fade=selfTest?1.f:pieAnimation(float(GetTickCount64()-feedbackStarted));
-    setOpacity(IsWindowVisible(window) && !holdFinished?fade:0.f);
+    pieFrameOpacity=IsWindowVisible(window) && !holdFinished?fade:0.f;
     drawMenuRingBackground(draw,pieCenter,scale);
     if (taskBusy) {
         activity::draw(draw,pieCenter,15.5f*scale,scale,tint(ImGuiCol_Border),tint(ImGuiCol_CheckMark),
@@ -3475,7 +3500,12 @@ int main() {
                    holdRows[2].top!=holdRows[3].top || holdRows[2].right!=holdRows[3].left || holdRows[3].bottom>=pieCenter.y-19*scale ||
                    std::abs((holdRows[2].left+(panelKind==2 && capsReady && layerAware?capsRows[6].right:holdRows[3].right))*.5f-pieCenter.x)>scale)
                     throw std::runtime_error("Palette below ring; two distinct sort buttons aligned above");
-                for (const auto& entry:std::array<std::pair<POINT,int>,11>{{{point(-110,0),-1},{point(45,0),-1},{selectCenter,0},{point(-50,-80),2},{point(50,-80),3},{point(0,-80),-1},{point(0,80),10},{point(0,0),-1},{point(20,10),-1},{point(150,150),-1},{{-100,-100},-1}}})
+                const float ideal=menuRadialRadius*scale;
+                if(std::abs(std::hypot(selectCenter.x-pieCenter.x,selectCenter.y-pieCenter.y)-ideal)>2.f ||
+                    std::abs((holdRows[1].top+holdRows[1].bottom)*.5f-pieCenter.y-ideal)>1.f ||
+                    std::abs((holdRows[2].top+holdRows[2].bottom)*.5f-pieCenter.y+ideal)>1.f)
+                    throw std::runtime_error("Caps primary groups do not share a radius");
+                for (const auto& entry:std::array<std::pair<POINT,int>,11>{{{point(-110,0),-1},{point(30,0),-1},{selectCenter,0},{point(-50,-menuRadialRadius),2},{point(50,-menuRadialRadius),3},{point(0,-menuRadialRadius),-1},{point(0,menuRadialRadius+7),10},{point(0,0),-1},{point(20,10),-1},{point(150,150),-1},{{-100,-100},-1}}})
                     if (holdActionAt(entry.first)!=entry.second) throw std::runtime_error("Pie direction/dead-zone hit test failed");
                 for (int i=0;i<4;++i) {
                     if (i==1) continue; // The palette commits only an explicit swatch.
@@ -3489,10 +3519,10 @@ int main() {
                     throw std::runtime_error("Blender 12-unit centre threshold failed");
                 panelKind=1;
                 if (std::string(panelTitle())!="画布操作" || !rowVisible(0) || !rowVisible(1) || rowVisible(2) || rowVisible(3) ||
-                    holdActionAt(point(-50,-80))!=-1 || holdActionAt(point(50,-80))!=-1 || holdActionAt(point(0,80))!=10)
+                    holdActionAt(point(-50,-menuRadialRadius))!=-1 || holdActionAt(point(50,-menuRadialRadius))!=-1 || holdActionAt(point(0,menuRadialRadius+7))!=10)
                     throw std::runtime_error("Canvas pie leaked hidden layer-sort actions");
                 panelKind=2;
-                if (std::string(panelTitle())!="图层操作" || holdActionAt(point(-50,-80))!=2 || holdActionAt(point(50,-80))!=3 || holdActionAt(point(0,80))!=10)
+                if (std::string(panelTitle())!="图层操作" || holdActionAt(point(-50,-menuRadialRadius))!=2 || holdActionAt(point(50,-menuRadialRadius))!=3 || holdActionAt(point(0,menuRadialRadius+7))!=10)
                     throw std::runtime_error("Layer pie lost sorting actions");
                 panelKind=3;
                 if (rowVisible(0) || rowVisible(1) || holdActionAt(selectCenter)!=-1)
@@ -3516,7 +3546,7 @@ int main() {
                 homepageCapable=true;allowed=previousAllowed;capable=previousCapable;document=previousDocument;
                 if (!rowVisible(0) || rowVisible(1) || rowVisible(2) || rowVisible(3) ||
                     std::string(rowAction(0))!="document.new" || !matches(0,"new document") ||
-                    holdActionAt(point(0,-80))!=-1 || holdActionAt(point(-110,0))!=-1)
+                    holdActionAt(point(0,-menuRadialRadius))!=-1 || holdActionAt(point(-110,0))!=-1)
                     throw std::runtime_error("Home menu leaked layer actions");
                 auto homeActionCount=testedActions.size();
                 finishHold(selectCenter);
@@ -3648,11 +3678,11 @@ int main() {
                     const bool oldCaps=capsReady,oldAware=layerAware;capsReady=layerAware=true;
                     labelCount=8;redrawPresets();const auto legacy=holdRows[1],bar=capsRows[0];
                     labelCount=12;redrawPresets();
-                    if(holdRows[1].left!=legacy.left || holdRows[1].right!=legacy.right || holdRows[1].top!=legacy.top ||
+                    if(holdRows[1].left!=legacy.left || holdRows[1].right!=legacy.right || std::abs(holdRows[1].top+holdRows[1].bottom-legacy.top-legacy.bottom)>1 ||
                        labelRows[8].left!=labelRows[0].left || labelRows[8].top!=labelRows[4].bottom || labelRows[11].right!=labelRows[3].right ||
                        capsRows[0].top<=bar.top || capsRows[0].top<holdRows[1].bottom+menuControlPadding*scale-1 || footerBounds.y<=capsRows[0].bottom ||
                        holdRows[1].right+menuControlPadding*scale>quickRows[0].left)
-                        throw std::runtime_error("Three-row palette overlaps controls or moves its existing anchor");
+                        throw std::runtime_error("Three-row palette overlaps controls or moves its existing anchor: "+Json{{"bounds",{holdRows[1].top,holdRows[1].bottom,legacy.top,legacy.bottom}},{"bar",{capsRows[0].top,bar.top,capsRows[0].bottom}},{"footer",footerBounds.y},{"side",{holdRows[1].right,quickRows[0].left}},{"scale",scale}}.dump());
                     capsReady=oldCaps;layerAware=oldAware;
                 }
                 labelCount=12;redrawPresets();pinned=true;
@@ -3689,7 +3719,7 @@ int main() {
                     pinned=false;
                 }
                 holdOrigin=point(0,0);holdMoved=false;
-                POINT rowPoint=point(50,-80);
+                POINT rowPoint=point(50,-menuRadialRadius);
                 pinned=true;auto beforePin=testedActions.size();finishHold(rowPoint);
                 if (testedActions.size()!=beforePin || holdFinished)
                     throw std::runtime_error("Pinned menu must ignore key release");
@@ -5101,7 +5131,7 @@ int main() {
                     if(holdActionAt(shadow)!=-1)throw std::runtime_error("Menu shadow acquired an action hit");}
                 // Canvas and Layers keep the confirmed near-centre column.
                 panelKind=1;numberFrame(ImGuiKey_None,false);
-                if(std::abs(quickRows[0].top-(pieCenter.y+45*scale))>scale)throw std::runtime_error("Canvas creation group must align with label colors");
+                if(std::abs(quickRows[0].top-holdRows[1].top)>scale)throw std::runtime_error("Canvas creation group must align with label colors");
                 for(int i=0;i<7;++i) {
                     auto tip=quickTipBounds(i);
                     if(tip.z<=tip.x)throw std::runtime_error("Canvas icon tooltip missing");
@@ -5114,7 +5144,7 @@ int main() {
                     for(auto r:quickRows)if(tipOverlaps(tip,r))throw std::runtime_error("Canvas tooltip covers an icon");
                 }
                 panelKind=2;numberFrame(ImGuiKey_None,false);
-                if(std::abs(quickRows[0].top-(pieCenter.y+45*scale))>scale)throw std::runtime_error("Layers creation group must align with label colors");
+                if(std::abs(quickRows[0].top-holdRows[1].top)>scale)throw std::runtime_error("Layers creation group must align with label colors");
                 for(int action:{0,2,3}) {
                     const auto tip=actionTipBounds(action);
                     if(tip.w>holdRows[action].top)throw std::runtime_error("Basic tooltip must prefer above its button");
@@ -5201,7 +5231,7 @@ int main() {
                 SetWindowPos(window,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);
                 numberFrame(ImGuiKey_4,true);numberFrame(ImGuiKey_4,false);
                 if (!busyFeedback || pieReady || pendingHit!=-1 || renderedHit!=-1 || canExecute() ||
-                    compositionOpacity!=1.f || !IsWindowVisible(window) || ImGui::GetDrawData()->TotalVtxCount<=0)
+                    pieFrameOpacity!=1.f || compositionOpacity!=0.f || !IsWindowVisible(window) || ImGui::GetDrawData()->TotalVtxCount<=0)
                     throw std::runtime_error("Busy feedback did not render alone through production show path");
                 for (const auto& r:holdRows) if (r.right || r.bottom)
                     throw std::runtime_error("Busy feedback retained action hit regions");
@@ -5282,7 +5312,7 @@ int main() {
                         throw std::runtime_error("Verified busy wake failed");
                     numberFrame(ImGuiKey_None,false);
                     if(!IsWindowVisible(window) || !canExecute() || ImGui::GetDrawData()->TotalVtxCount<=0 || applyResume(wake) ||
-                        (SendMessageW(window,WM_APP+27,menuEpoch,0)&0xf800)!=0xf800)
+                        pieFrameOpacity<=.05f || (SendMessageW(window,WM_APP+27,menuEpoch,0)&0xd800)!=0xd800)
                         throw std::runtime_error("Busy wake lost visible content or accepted duplicate");
                     ShowWindow(window,SW_HIDE);if(applyResume(wake))throw std::runtime_error("Hidden busy menu reopened");
                     setHoldMode(true);if(busyMenuWake)throw std::runtime_error("Idle reopen inherited busy wake intent");
@@ -5323,6 +5353,29 @@ int main() {
                 if(!clipboardChoice.active || busyFeedback || busyMenuWake || !canExecute() || pieAnimating ||
                     ImGui::GetDrawData()->TotalVtxCount<=0)throw std::runtime_error("Completed feedback covered the clipboard chooser");
                 setHoldMode(true);
+                {
+                    ClipboardChoicePanel chooser;
+                    chooser.open(Json{{"copying",true},{"commands",{"shape.copyFill","copyStyle","shape.copyStroke",
+                        "shape.copyStrokeColor","shape.copyPaint","shape.copyFillStyle"}}});
+                    for(float dpi:{1.f,2.f}){
+                        const ImVec2 center{760,450};
+                        const auto ring=chooser.layout(center,dpi,{0,0},{1920,1040},menuFont(MenuTextRole::Control),24*dpi);
+                        if(ring.count!=6 || ring.items[0].right>=center.x || ring.items[1].left<=center.x ||
+                           ring.items[2].bottom>=center.y || ring.items[4].top<=center.y ||
+                           ring.hit({760,450},dpi)!=-1)throw std::runtime_error("Clipboard radial groups overlap the center");
+                        for(int i=0;i<ring.count;++i){
+                            const RECT r=ring.items[i];
+                            if(std::abs(std::hypot((r.left+r.right)*.5f-ring.center.x,
+                                (r.top+r.bottom)*.5f-ring.center.y)-menuRadialRadius*dpi)>1.f)
+                                throw std::runtime_error("Clipboard segment centres have unequal radii");
+                            if(ring.hit({(r.left+r.right)/2,(r.top+r.bottom)/2},dpi)!=i)
+                                throw std::runtime_error("Clipboard hover did not match the visible item");
+                            if((i==3 || i==5) && (r.left!=ring.items[i-1].right ||
+                               ring.hit({r.left,(r.top+r.bottom)/2},dpi)!=-1))
+                                throw std::runtime_error("Clipboard divider activated a command");
+                        }
+                    }
+                }
                 const auto shapeCount=testedActions.size();
                 for(int r=0;r<=255;r+=51)for(int g=0;g<=255;g+=51)for(int b=0;b<=255;b+=51){
                     perceptual::Color source={double(r),double(g),double(b)},back=perceptual::fromLab(perceptual::lab(source));
@@ -5395,13 +5448,34 @@ int main() {
                 const auto rightDockLayout=2|16|64|(15<<8)|(6<<12)|(1<<17)|(127ull<<32)|((uint64_t(std::lround(200*scale))+1)<<40)|(1ull<<56);
                 procedure(window,WM_APP+17,rightDockLayout,menuEpoch);io.AddMousePosEvent(-1000,-1000);numberFrame(ImGuiKey_None,false);
                 const auto leftEdge=ImGui::GetMainViewport()->Pos.x;
-                if(std::abs(pieCenter.x-leftEdge-200*scale)>1.f || holdRows[0].left<=pieCenter.x || holdRows[2].left<leftEdge ||
+                if(std::abs(pieCenter.x-leftEdge-200*scale)>1.f || holdRows[0].right>=pieCenter.x || holdRows[2].left<leftEdge ||
                    std::abs((holdRows[2].left+capsRows[6].right)*.5f-pieCenter.x)>1.f || capsRows[10].left<leftEdge ||
                    capsRows[10].right>=holdRows[1].left || quickRows[0].left<=holdRows[1].right)
                     throw std::runtime_error("Left-edge Caps changed the original control layout");
                 shapePanelOpen=true;numberFrame(ImGuiKey_None,false);
-                if(shapeEditor.bounds.left<=shapeModeBounds.right)
+                if(shapeEditor.bounds.left<=shapeModeBounds.right || shapeEditor.bounds.top!=shapeModeBounds.top)
                     throw std::runtime_error("Left-dock Caps menu lost the right-hand editor or pointer anchor");
+                {
+                    const bool wasAuto=shapeAutoExpanded;
+                    shapeAutoExpanded=true;
+                    for(bool right:{false,true}){
+                        shapePanelRight=right;
+                        RECT channel{},paint{};
+                        for(int selection:{0,1,0}){
+                            shapeEditor.channel=selection;
+                            numberFrame(ImGuiKey_None,false);
+                            RECT overlap{},sort={holdRows[2].left,holdRows[2].top,capsRows[6].right,holdRows[2].bottom};
+                            InflateRect(&sort,LONG(std::floor(menuPanelGap*scale))-1,LONG(std::floor(menuPanelGap*scale))-1);
+                            if(IsRectEmpty(&shapeEditor.channelBounds) || IntersectRect(&overlap,&sort,&shapeEditor.channelBounds) ||
+                               IntersectRect(&overlap,&sort,&shapeModeBounds) ||
+                               (!IsRectEmpty(&channel) && (!EqualRect(&channel,&shapeEditor.channelBounds) ||
+                                !IsRectEmpty(&paint) && paint.top!=shapeEditor.bounds.top)))
+                                throw std::runtime_error("Paint channel moved or overlapped sort after changing channel");
+                            channel=shapeEditor.channelBounds;paint=shapeEditor.bounds;
+                        }
+                    }
+                    shapeAutoExpanded=wasAuto;
+                }
                 const int rightAnchor=int(std::floor(ImGui::GetMainViewport()->Size.x-pieRightInset*scale));
                 const auto rightEdgeLayout=(rightDockLayout&((1ull<<40)-1))|((uint64_t(rightAnchor)+1)<<40);
                 procedure(window,WM_APP+17,rightEdgeLayout,menuEpoch);numberFrame(ImGuiKey_None,false);
@@ -5437,7 +5511,7 @@ int main() {
                 const POINT retiredMaskButton={(shapeModeBounds.left+shapeModeBounds.right)/2,
                     LONG(shapeModeBounds.top-(menuControlHeight*.5f+menuCompactGap)*scale)};
                 pointer(retiredMaskButton.x,retiredMaskButton.y);
-                if(shapeHoverEntry!=-1 || shapePanelOpen || shapeEditor.hit(retiredMaskButton) ||
+                if(shapeHoverEntry!=-1 || shapePanelOpen || !PtInRect(&shapeEditor.channelBounds,retiredMaskButton) ||
                    testedActions.size()!=switchActions || testedMaskEvents.size()!=switchEvents)
                     throw std::runtime_error("Retired mask entry still reacts to pointer movement");
                 capsReady=priorCaps;individualSmartReady=priorSmart;gradientClipboardAvailable=priorGradientClipboard;numberFrame(ImGuiKey_None,false);
@@ -5543,12 +5617,14 @@ int main() {
                     throw std::runtime_error("Clean icon collapse did not restore ordinary menu without writes");
                 for(int n=0;n<6;++n)numberFrame(ImGuiKey_None,false);
                 if(shapePanelOpen)throw std::runtime_error("Collapsed icon immediately reopened on hover");
-                pieAnchorX=LONG(pieCenter.x-ImGui::GetMainViewport()->Pos.x-80*scale);
+                // Left-edge positioning uses the same 230-unit anchor as desktop.pie_layout.
+                pieAnchorX=LONG(230*scale);
                 shapePanelRight=true;pointer(-1000,-1000);
                 const auto edgeSelection=holdRows[0];const auto edgeEntry=shapeModeRows[0];
                 pointer((edgeEntry.left+edgeEntry.right)*.5f,(edgeEntry.top+edgeEntry.bottom)*.5f);
-                if(!shapePanelOpen || shapeEditor.bounds.left<=pieCenter.x || !EqualRect(&edgeEntry,&shapeExpansion.bounds))
-                    throw std::runtime_error("Edge layout did not anchor to its actual entry");
+                if(!shapePanelOpen || shapeEditor.bounds.left<shapeModeBounds.right ||
+                    std::abs(shapeEditor.bounds.top-shapeModeBounds.top)>1 || !EqualRect(&edgeEntry,&shapeExpansion.bounds))
+                    throw std::runtime_error("Edge layout did not anchor to its actual entry: open="+std::to_string(shapePanelOpen)+" panel="+std::to_string(shapeEditor.bounds.left)+" center="+std::to_string(pieCenter.x)+" entry="+std::to_string(edgeEntry.left)+" expanded="+std::to_string(shapeExpansion.bounds.left)+" viewport right="+std::to_string(ImGui::GetMainViewport()->Pos.x+ImGui::GetMainViewport()->Size.x));
                 pointer(-1000,-1000);
                 pieAnchorX+=LONG(12*scale);numberFrame(ImGuiKey_None,false);
                 const auto shifted=shapeModeRows[0];
@@ -5641,6 +5717,14 @@ int main() {
                 if(shapeEyedropActive || !shapePanelOpen || shapeReturning || shapeEditor.current()["rgb"]!=Json::array({GetRValue(pixel),GetGValue(pixel),GetBValue(pixel)}) || shapeEditor.original!=sampleOriginal)
                     throw std::runtime_error("Screen sample lost color, original, or expanded panel");
                 for(size_t n=beforeSample;n<testedMaskEvents.size();++n)if(testedMaskEvents[n]["action"]!="mask.preview.update")throw std::runtime_error("Sample implicitly committed");
+                if(!beginShapeEyedrop())throw std::runtime_error("Cannot resume sampling");
+                shapeCanvasSample=true;
+                for(auto color:{RGB(1,2,3),RGB(20,30,40)}){
+                    shapeEyedropDown=true;
+                    if(!applyShapeSample(color) || !shapeEyedropActive || shapeEyedropDown)
+                        throw std::runtime_error("Solid canvas sample interrupted capture between clicks");
+                }
+                stopShapeEyedrop();
                 const auto sampledDraft=shapeEditor.draft;beginShapeEyedrop();shapeEyedropMessage(WM_RBUTTONDOWN,0,0);
                 if(shapeEyedropActive || shapeEditor.draft!=sampledDraft)throw std::runtime_error("Eyedrop cancellation changed paint");
                 beginShapeEyedrop();if(shapeEyedropMessage(WM_KEYDOWN,VK_ESCAPE,0) || shapeEyedropActive || shapeEditor.draft!=sampledDraft)throw std::runtime_error("Eyedropper swallowed menu Esc rollback");
@@ -5871,10 +5955,8 @@ int main() {
                    featherRect.left!=densityRect.left || featherRect.left<=shapeEditor.maskBounds.left+menuCompactGap*scale ||
                    std::abs(featherRect.bottom-featherRect.top-maskHitHeight)>1 ||
                    std::abs(densityRect.bottom-densityRect.top-maskHitHeight)>1 ||
-                   shapeEditor.maskNumberBounds[0].left<=featherRect.right || shapeEditor.maskNumberBounds[1].left<=densityRect.right ||
-                   shapeEditor.maskNumberBounds[0].right!=shapeEditor.maskNumberBounds[1].right ||
-                   shapeEditor.maskNumberBounds[0].top!=featherRect.top || shapeEditor.maskNumberBounds[1].top!=densityRect.top ||
-                   shapeTipRows[13].right!=shapeEditor.maskNumberBounds[0].right || shapeTipRows[14].right!=shapeEditor.maskNumberBounds[1].right ||
+                   featherRect.right!=densityRect.right || shapeEditor.maskBounds.right-featherRect.right>menuControlPadding*scale+2 ||
+                   shapeTipRows[13].right!=featherRect.right || shapeTipRows[14].right!=densityRect.right ||
                    !IsRectEmpty(&shapeEditor.bounds) ||
                    featherRect.top<shapeEditor.maskBounds.top || shapeEditor.maskBounds.bottom>shapeWindow.bottom)
                     throw std::runtime_error("Vector mask sliders are clipped or have no hit bounds");
@@ -6546,7 +6628,9 @@ int main() {
                         {"square_bounds",{perceptualPicker.squareBounds.left,perceptualPicker.squareBounds.top,perceptualPicker.squareBounds.right,perceptualPicker.squareBounds.bottom}}}.dump();}
                 if (!previewLive) break;
             }
-            if (SUCCEEDED(swapChain->Present(1,0))){
+            if (swapChain->Present(1,0)==S_OK){
+                if(!gradientWindow && (holdMode || busyFeedback))
+                    setOpacity(IsWindowVisible(window) && !holdFinished?pieFrameOpacity:0.f);
                 renderedHit=holdFinished?-1:pendingHit;
                 if(gradientWindow && (gradientPanel.overlay && gradientDockRegion==2 || gradientLoadingEpoch && gradientDockRegion==1)){
                     gradientFramePresented=true;

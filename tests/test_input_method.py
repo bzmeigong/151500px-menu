@@ -278,6 +278,17 @@ class ImeWorkerTests(unittest.TestCase):
         self.assertEqual(self.policy_calls,[True,False])
         self.assertEqual(self.posts,[])
 
+    def test_empty_detailed_event_is_read_once_per_poll(self):
+        self.start(policy=True,unknown=True)
+        self.wait(lambda:self.c.focus_policy)
+        detail=Mock(return_value=None)
+        legacy=Mock(return_value=None)
+        self.desktop.input_tool_event_detail=detail
+        self.desktop.input_tool_event=legacy
+        self.c.wake.set()
+        self.wait(lambda:detail.call_count>=2)
+        legacy.assert_not_called()
+
     def test_canvas_tool_state_is_pushed_to_the_native_context(self):
         self.start(policy=True,unknown=True)
         self.wait(lambda:self.c.focus_policy)
@@ -285,12 +296,12 @@ class ImeWorkerTests(unittest.TestCase):
                                               'sequence':1,'created_at_ms':time.time()*1000}
         self.c.wake.set()
         self.wait(lambda:self.native_mock.set_canvas_tool.called)
-        self.assertEqual(self.native_mock.set_canvas_tool.call_args.args,(self.c.policy_window,True))
+        self.assertEqual(self.native_mock.set_canvas_tool.call_args.args[:2],(self.c.policy_window,True))
         self.desktop.input_tool_state=lambda:{'classID':'moveTool','isModal':False,
                                               'sequence':2,'created_at_ms':time.time()*1000}
         self.c.wake.set()
         self.wait(lambda:self.native_mock.set_canvas_tool.call_count>=2)
-        self.assertEqual(self.native_mock.set_canvas_tool.call_args.args,(self.c.policy_window,False))
+        self.assertEqual(self.native_mock.set_canvas_tool.call_args.args[:2],(self.c.policy_window,False))
 
     def test_focus_policy_is_restored_and_confirmed_on_shutdown(self):
         self.start(policy=True)

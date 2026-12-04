@@ -206,7 +206,7 @@ class MenuFocusTests(unittest.TestCase):
         self.assertEqual(bounds[0]+anchor,-1620)
 
     def test_left_monitor_seam_preserves_original_layout_and_pointer_anchor(self):
-        ps=(3827,-29,7693,2061)
+        ps=(0,-29,7693,2061)
         work=(3840,-16,7680,2048)
         left_work=(0,0,3840,2064)
         for x in (3839,3877,3889,3947,3981,4129):
@@ -215,6 +215,20 @@ class MenuFocusTests(unittest.TestCase):
                 self.assertEqual(anchor,1300 if color_editor else 620)
                 self.assertEqual(bounds[0]+anchor,x)
                 self.assertFalse(right_panel)
+
+    def test_adjacent_desktop_never_expands_the_photoshop_window(self):
+        work=(3840,-16,7680,2048)
+        for left in (3827,3840,4050):
+            ps=(left,24,7200,1800)
+            for scale in (1,1.5,2):
+                for y in (30,900,1790):
+                    bounds,anchor,flipped=pie_layout(ps,work,(left+40,y),scale,color_editor=True,left_work=(0,0,3840,2064))
+                    x,top,width,height=bounds
+                    self.assertTrue(flipped)
+                    self.assertGreaterEqual(x,left)
+                    self.assertLessEqual(x+width,ps[2])
+                    self.assertGreaterEqual(top,ps[1])
+                    self.assertLessEqual(top+height,ps[3])
 
     def test_left_monitor_gap_and_taskbar_keep_menu_in_photoshop_work_area(self):
         ps=(3827,-29,7693,2061)

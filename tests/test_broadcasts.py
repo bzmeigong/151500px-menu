@@ -17,6 +17,24 @@ class Client:
 
 
 class DeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_task_history_is_built_for_subscribers_and_busy_state_always_arrives(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+        from backend.main import Application
+        app=SimpleNamespace(clients=set(),tasks=SimpleNamespace(snapshot=Mock(return_value={'items':[]})),
+                            bridge=SimpleNamespace(busy=True),broadcast=AsyncMock())
+        task={'id':'demo','state':'running','action':'shape.copyFill'}
+        Application.task_changed(app,task)
+        await asyncio.sleep(0)
+        app.tasks.snapshot.assert_not_called()
+        self.assertEqual(app.broadcast.await_args.args[0]['type'],'operation')
+        app.clients.add(object())
+        app.broadcast.reset_mock()
+        Application.task_changed(app,task)
+        await asyncio.sleep(0)
+        app.tasks.snapshot.assert_called_once_with()
+        self.assertEqual([call.args[0]['type'] for call in app.broadcast.await_args_list],['tasks','operation'])
+
     async def test_unread_browser_never_blocks_other_clients_or_operation_progress(self):
         slow=Client(True);fast=Client();clients={slow,fast};delivery=StatusDelivery(clients)
         for n in range(12):

@@ -287,6 +287,8 @@ struct GradientPanel {
         auto x=[&](float pos){return left+(pos-start)*trackWidth/span;};
         auto location=[&](float px){return std::clamp(int(std::lround(start+(px-left)*span/trackWidth)),0,end);};
         auto laneAt=[&](float y){return y>=rows[0] && y<rows[0]+height?0:y>=rows[1] && y<rows[1]+height?1:-1;};
+        const bool dropOutside=ImGui::IsMousePosValid(&mouse) &&
+            (mouse.y<at.y-menuGradientHandleSize*scale || mouse.y>bottom.y+menuGradientHandleSize*scale);
         if(hovered && gesture==none && io.MouseWheel!=0){
             if(io.KeyShift)start=std::clamp(start-io.MouseWheel*span*.1f,0.f,end-span);
             else zoom(std::pow(1.2f,io.MouseWheel),(mouse.x-left)/trackWidth);
@@ -317,6 +319,7 @@ struct GradientPanel {
                     const int delta=shift(original,location(mouse.x)-location(press.x));
                     if(delta!=appliedDelta){appliedDelta=delta;moveBy(original,delta);}
                 }
+                if(dragged && gesture==move && dropOutside && canRemove())MenuControls::tip("松开删除所选节点",scale);
                 if(dragged && gesture==box){
                     selection=boxBase;const int a=location(press.x),b=location(mouse.x);
                     for(int lane=0;lane<2;++lane)if(std::max(press.y,mouse.y)>=rows[lane] && std::min(press.y,mouse.y)<=rows[lane]+height)
@@ -327,7 +330,8 @@ struct GradientPanel {
                     (dragged || std::hypot(mouse.x-press.x,mouse.y-press.y)>=io.MouseDragThreshold) &&
                     (selection[0] || selection[1])){
                     const int delta=shift(original,location(mouse.x)-location(press.x));
-                    if(delta!=appliedDelta)moveBy(original,delta);
+                    if(dropOutside && canRemove())remove();
+                    else if(delta!=appliedDelta)moveBy(original,delta);
                 }else if(gesture==box && !dragged && hovered){
                     if(pressLane>=0 && laneAt(mouse.y)==pressLane && !io.KeyCtrl && !io.KeyShift)add(pressLane,cursor);
                     else selection=boxBase;
@@ -663,7 +667,13 @@ struct GradientPanel {
             ImGui::SetCursorScreenPos({closeX-menuDenseGap*scale-ImGui::CalcTextSize("应用").x-2*menuDenseGap*scale,header.y});
             if(ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsAnyItemActive())finish(false);
             ImGui::BeginDisabled(!canEdit);
-            if(MenuControls::button("应用",scale,true))finish(true);
+            const auto& keys=ImGui::GetIO();
+            const bool enter=overlay && canEdit && GetForegroundWindow()==window && !viewWaiting &&
+                gesture==none && !ImGui::IsAnyItemActive() && !keys.WantTextInput && !keys.KeyMods &&
+                !GradientNavigation::sampling(window) && !GradientNavigation::held() && !GetCapture() &&
+                !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId) &&
+                (ImGui::IsKeyPressed(ImGuiKey_Enter,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,false));
+            if(MenuControls::button("应用",scale,true) || enter)finish(true);
             const float applyLeft=ImGui::GetItemRectMin().x;
             const float copyLeft=clipboardButtons(scale,applyLeft,header.y);
             ImGui::EndDisabled();

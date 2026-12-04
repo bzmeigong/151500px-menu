@@ -2,7 +2,7 @@ import copy,unittest
 from backend.settings import DEFAULTS,validate
 
 class RenderModeTests(unittest.TestCase):
-    def test_legacy_settings_migrate_to_auto_without_changing_other_values(self):
+    def test_legacy_settings_migrate_to_cpu_without_changing_other_values(self):
         value=copy.deepcopy(DEFAULTS);del value['render_mode']
         self.assertEqual(validate(value),DEFAULTS)
 

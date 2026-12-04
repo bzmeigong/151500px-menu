@@ -469,6 +469,13 @@ int main(int argc,char** argv) {
         const auto canvasPump=[&](){MSG queued{};while(PeekMessageW(&queued,nullptr,0,0,PM_REMOVE)){TranslateMessage(&queued);DispatchMessageW(&queued);}};
         const auto canvasPush=[&](UINT operation,LPARAM value){return SendMessageW(control,controlMessage,(12345<<8)|operation,value);};
         const auto canvasStatus=[&](){return SendMessageW(control,controlMessage,(12345<<8)|1,reinterpret_cast<LPARAM>(policyCanvas));};
+        canvasPush(6,1);
+        const auto previousTool=wallMilliseconds();
+        SendMessageW(policyCanvas,WM_KEYDOWN,'V',0);
+        canvasPush(13,(previousTool<<1)|1);
+        SendMessageW(policyCanvas,WM_LBUTTONDOWN,0,0);
+        check(!typeToolActive && !canvasTextEditing && associated(policyCanvas)==nullptr,
+              "A late confirmed T observation reclaimed a V canvas click");
         canvasPush(6,0);
         SendMessageW(policyCanvas,WM_KEYDOWN,'T',0);
         check(frameTypePending() && typeToolKnown,"T did not arm a temporary canvas entry hint");

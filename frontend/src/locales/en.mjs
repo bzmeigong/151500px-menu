@@ -592,7 +592,7 @@ export default {
 "自动选择（推荐）":"Automatic (recommended)",
 "GPU（优先硬件）":"GPU (prefer hardware)",
 "CPU（软件兼容）":"CPU (software compatibility)",
-"自动优先使用GPU，硬件不可用时回退CPU。保存后在菜单收起时切换，不重启PS。":"Auto prefers GPU and falls back to CPU when unavailable. Changes apply after closing the menu without restarting Photoshop.",
+"默认和自动模式使用 CPU。选择 GPU 后优先使用硬件，菜单收起时切换。":"Default and Auto use CPU rendering. Select GPU to prefer hardware when the menu closes.",
 "当前渲染：":"Active renderer: ",
 "菜单诊断":"Menu diagnostics",
 "采集前请记住当前菜单快捷键。点击后5秒内切回PS，把鼠标放在图层列表，按该快捷键并停留约10秒。":"Note your menu shortcut. Within 5 seconds, switch to Photoshop, hover Layers, press that shortcut and stay there for about 10 seconds.",

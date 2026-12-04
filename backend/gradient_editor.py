@@ -234,7 +234,7 @@ class GradientEditor:
             process = await asyncio.create_subprocess_exec(
                 *command, '--gradient-window', '--gradient-anchor', str(desktop.hwnd),
                 '--gradient-owner', str(self.owner if owner is None else owner),
-                '--render-mode', desktop.settings.get('render_mode','auto'),
+                '--render-mode', desktop.settings.get('render_mode','cpu'),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log, creationflags=0x08000000)
         try:
             line = await asyncio.wait_for(process.stdout.readline(), 10)
@@ -285,7 +285,7 @@ class GradientEditor:
     def window_key(desktop, owner):
         import win32process
         return (owner, win32process.GetWindowThreadProcessId(owner)[1], desktop.hwnd,
-                desktop.settings.get('render_mode', 'auto'))
+                desktop.settings.get('render_mode', 'cpu'))
 
     def prewarm(self, desktop, owner=None):
         if not desktop.settings.get('gradient_direct_overlay') or not desktop.hwnd:

@@ -1,107 +1,372 @@
 using System;
-using System.Diagnostics;
+using System.Collections;
+using System.Collections.Generic;
+using Microsoft.Win32.SafeHandles;
 using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using Microsoft.Web.WebView2.Core;
-using Microsoft.Web.WebView2.WinForms;
+using Map = System.Collections.Generic.Dictionary<string, object>;
 
-sealed class ControlHost : Form
+sealed partial class ControlHost : Form
 {
-    const string Title = "151500px-menu — 后台管理";
-    readonly WebView2 view = new WebView2 { Dock = DockStyle.Fill };
-    readonly Uri address;
-    readonly string profile;
-    int result = 0;
-
-    [DllImport("user32.dll")]
-    static extern bool SetProcessDpiAwarenessContext(IntPtr context);
-
-    [DllImport("user32.dll")]
-    static extern uint GetDpiForSystem();
-
+    const string WindowTitle = "151500px-menu — 后台管理";
+    readonly ControlClient client;
+    readonly SafeWaitHandle parent;
+    [DllImport("kernel32.dll",SetLastError=true)] static extern SafeWaitHandle OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(SafeWaitHandle handle,uint milliseconds);
+    readonly Timer timer = new Timer { Interval = 2500 };
+    readonly Panel pages = new Panel { Dock = DockStyle.Fill };
+    readonly Label notice = new Label { Dock = DockStyle.Bottom, Height = 30, Padding = new Padding(8,5,8,0), AutoEllipsis = true };
+    readonly Dictionary<string,TextBox> reports = new Dictionary<string,TextBox>();
+    readonly Dictionary<string,Control> settingsFields = new Dictionary<string,Control>();
+    readonly Dictionary<string,string> translations;
+    readonly HashSet<string> edited = new HashSet<string>();
+    readonly Dictionary<Control,Func<bool>> conditions = new Dictionary<Control,Func<bool>>();
+    FlowLayoutPanel actions;
+    TextBox photoshopPath;
+    ComboBox diagnosticScope, testProfile, taskList, comVersions;
+    Map state = new Map();
+    bool busy, reading, loading, english;
+    string taskKey = "", packageToken, packageKind;
+    [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
     [STAThread]
     static int Main(string[] args)
     {
-        Uri address;
-        int parentId;
-        if (args.Length != 3 || !Uri.TryCreate(args[0], UriKind.Absolute, out address)
-            || address.Scheme != "http" || address.Host != "127.0.0.1"
-            || !int.TryParse(args[2], out parentId))
-            return 2;
-        try
-        {
-            if (string.IsNullOrEmpty(CoreWebView2Environment.GetAvailableBrowserVersionString()))
-                return 3;
-        }
-        catch (WebView2RuntimeNotFoundException)
-        {
-            return 3;
-        }
-
+        Uri address; int pid;
+        if (args.Length != 2 || !Uri.TryCreate(args[0],UriKind.Absolute,out address) ||
+            address.Scheme != "http" || address.Host != "127.0.0.1" || !int.TryParse(args[1],out pid)) return 2;
         SetProcessDpiAwarenessContext(new IntPtr(-4));
-        Application.EnableVisualStyles();
-        using (var form = new ControlHost(address, args[1]))
-        using (var parent = Process.GetProcessById(parentId))
-        using (var timer = new Timer { Interval = 500 })
-        {
-            // Stop the host when its originating service exits, even during startup.
-            timer.Tick += (sender, e) => {
-                if (parent.HasExited)
-                    form.Close();
-            };
-            timer.Start();
-            Application.Run(form);
-            return form.result;
+        Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+        using (var owner=OpenProcess(0x00100000,false,pid)) {
+            if(owner.IsInvalid)return 2;
+            using(var form=new ControlHost(address,pid,owner)) Application.Run(form);
+        }
+        return 0;
+    }
+    ControlHost(Uri address,int pid,SafeWaitHandle owner)
+    {
+        client = new ControlClient(address,pid); parent = owner;
+        using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("management.en.json"))
+        using (var reader = new StreamReader(resource,Encoding.UTF8))
+            translations = client.Json.Deserialize<Dictionary<string,string>>(reader.ReadToEnd());
+        Text = WindowTitle; Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        Font = SystemFonts.MessageBoxFont; AutoScaleMode = AutoScaleMode.Dpi;
+        MinimumSize = new Size(560,320); ClientSize = new Size(760,340);
+        Load+=(s,e)=>{using(var g=CreateGraphics()){float factor=g.DpiX/96f;ClientSize=new Size((int)(760*factor),(int)(340*factor));MinimumSize=new Size((int)(550*factor),(int)(300*factor));} CenterToScreen();};
+        StartPosition = FormStartPosition.CenterScreen; Controls.Add(pages); Controls.Add(notice); InitializeNavigation();
+        Shown += async (s,e) => { await RefreshState(); timer.Start(); };
+        timer.Tick += async (s,e) => {
+            if (WaitForSingleObject(parent,0)!=258) { Close(); return; }
+            if (WindowState != FormWindowState.Minimized) await RefreshState();
+        };
+        notice.TextChanged += (s,e) => notice.Visible = notice.Text.Length>0;
+        notice.Visible=false;
+    }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !IsDisposed) { timer.Dispose(); client.Dispose(); if(headingFont!=null)headingFont.Dispose(); }
+        base.Dispose(disposing);
+    }
+    string T(string key) { string value; return english && translations.TryGetValue(key,out value) ? value : key; }
+    object Value(params string[] path) { return ControlClient.Get(state,path); }
+    string S(params string[] path) { return Convert.ToString(Value(path)); }
+    bool Flag(params string[] path) { return Equals(Value(path),true); }
+    bool Uxp { get { return S("photoshop","execution_backend") == "uxp-local-files"; } }
+    bool Idle { get { return !Flag("photoshop","busy") && !Flag("photoshop_start","active"); } }
+    async Task RefreshState()
+    {
+        if (reading || busy || IsDisposed || Disposing) return;
+        reading = true;
+        try {
+            var next = await client.Status();
+            if (IsDisposed || Disposing || busy) return;
+            bool lang = Convert.ToString(ControlClient.Get(next,"language")).StartsWith("en");
+            bool rebuild = sections.Count == 0 || english != lang;
+            state = next;
+            if (rebuild && edited.Count == 0) { english = lang; Build(); }
+            PaintState();
+        } catch (Exception ex) { if (!IsDisposed) notice.Text = ex.Message; }
+        finally { reading = false; }
+    }
+    async Task Act(Func<Task> work)
+    {
+        if (busy || IsDisposed) return;
+        busy = true; UpdateButtons(); notice.Text = T("正在处理…");
+        try { await work(); if (!IsDisposed && notice.Text == T("正在处理…")) notice.Text = T("操作完成"); }
+        catch (Exception error) { if (!IsDisposed) notice.Text = error is OperationCanceledException ? T("响应超时，操作结果未知；请检查 Photoshop，避免重复执行") : error.Message; }
+        finally { busy = false; }
+        if (!IsDisposed) { UpdateButtons(); await RefreshState(); }
+    }
+    Panel Page(string key,string text)
+    {
+        var page = new Panel { Name = key, AccessibleName=T(text), Dock=DockStyle.Fill, Visible=false, Padding=new Padding(8) };
+        pages.Controls.Add(page); sections.Add(key,page);
+        actions = new FlowLayoutPanel { Dock=DockStyle.Top, AutoSize=true, Padding=new Padding(0,0,0,4) };
+        var report = new TextBox { Dock=DockStyle.Fill, Multiline=true, ReadOnly=true, ScrollBars=ScrollBars.Vertical, BorderStyle=BorderStyle.FixedSingle };
+        reports[key]=report; page.Controls.Add(report); page.Controls.Add(actions);
+        return page;
+    }
+    void Button(string text,Func<Task> click,Func<bool> when = null)
+    {
+        var button = new Button { Text=T(text), AutoSize=true, UseVisualStyleBackColor=true };
+        if (when != null) conditions[button]=when;
+        else conditions[button]=()=>true;
+        button.Click += async (s,e)=>await Act(click);
+        actions.Controls.Add(button);
+    }
+    void Command(string text,string action,Func<bool> when=null,Func<object> args=null)
+    {
+        Button(text,async ()=>{
+            var value=await client.Call(action,args==null?null:args());
+            if (!IsDisposed && value.ContainsKey("message")) notice.Text=Convert.ToString(value["message"]);
+        },when);
+    }
+    void Toggle(string text,string action,params string[] path)
+    {
+        Button(text,async ()=>{ await client.Call(action,new {enabled=!Flag(path)}); });
+    }
+    ComboBox Select(string caption,params string[] items)
+    {
+        actions.Controls.Add(new Label { AutoSize=true, Text=T(caption), Margin=new Padding(4,9,0,0) });
+        var box=new ComboBox { DropDownStyle=ComboBoxStyle.DropDownList,Width=130 };
+        box.Items.AddRange(items.Select(T).ToArray()); if (items.Length>0) box.SelectedIndex=0;
+        actions.Controls.Add(box); return box;
+    }
+    void UpdateButtons() { foreach (var row in conditions) row.Key.Enabled=!busy && row.Value(); }
+    void Build()
+    {
+        loading=true;
+        string selected=currentPage;
+        try {
+            foreach(var page in sections.Values)page.Dispose();
+            sections.Clear();
+            conditions.Clear(); reports.Clear(); settingsFields.Clear(); taskKey="";
+            BuildOverview();
+            SettingsPage();
+            Page("plugins","组件安装");
+            photoshopPath=new TextBox { Width=230,AccessibleName=T("Photoshop.exe 完整路径") };
+            actions.Controls.Add(new Label {AutoSize=true,Text="Photoshop.exe",Margin=new Padding(4,8,2,0)});actions.Controls.Add(photoshopPath);
+            Command("安装内置插件","uxp.install",()=>Idle && Uxp,()=>new {photoshop_exe=photoshopPath.Text});
+            Button("启用 / 禁用",async()=>{await client.Call(Flag("uxp","enabled")?"uxp.disable":"uxp.enable");},()=>Idle && Uxp && Flag("uxp","installed"));
+            Command("修复并启用加载登记","uxp.repair-registration",()=>Idle && Uxp && Flag("uxp","registration","needs_repair"));
+            Command("应用插件名称语言","uxp.apply-language",()=>Idle && Uxp && Flag("uxp","language_pending"));
+            Button("回退上次安装",async()=>{await client.Call(Uxp?"uxp.rollback":"plugin.rollback");},()=>Idle);
+            Button("卸载",async()=>{await client.Call(Uxp?"uxp.uninstall":"plugin.uninstall");},()=>Idle);
+            Toggle("切换 UXP 自动更新","uxp.auto","uxp_auto_update","enabled");
+            Toggle("切换滤镜自动安装","filter.auto","filter_install","enabled");
+            Command("授权安装滤镜","filter.authorize",()=>Idle);
+            Command("卸载输入法服务（管理员）","input.service.remove",()=>Idle && Flag("input_service","registered"));
+            Page("packages","离线安装包");
+            Button("导入离线包",ImportPackage); Button("安装已核验的包",InstallPackage,()=>Idle && packageToken!=null);
+            Button("导出安装包",async()=>{string path=SavePath("ZIP|*.zip","PhotoshopMenu.zip");if(path!=null)await client.ExportPackage(Uxp?"uxp":"plugins",path);});
+            Command("检查脚本更新","plugin.check",()=>!Uxp && S("settings","update_url")!="");
+            Button("下载并预览",async()=>RememberPackage("plugins",await client.Call("plugin.download")),()=>!Uxp);
+            Page("com","Photoshop COM 默认版本");
+            comVersions=Select("Photoshop"); comVersions.DisplayMember="Key";comVersions.ValueMember="Value";comVersions.Width=260;
+            Button("刷新",RefreshCom);
+            Command("设为默认","photoshop.com.switch",()=>Idle && comVersions.SelectedItem!=null,()=>new {id=((KeyValuePair<string,string>)comVersions.SelectedItem).Value});
+            Command("恢复原设置","photoshop.com.restore",()=>Idle);
+            Page("updates","应用更新");
+            Command("检查应用更新","application.update.check");
+            Command("下载更新","application.update.download",()=>Flag("application_update","available"));
+            Command("安装更新","application.update.install",()=>Idle && Value("application_update","staged") is Map);
+            Toggle("切换每日检查","application.update.auto","application_update","auto_check");
+            Page("diagnostics","诊断");
+            diagnosticScope=Select("检测范围","综合检测（推荐）","菜单与快捷键","UXP安装与加载","运行与图层读取");
+            Command("开始只读诊断","diagnostics.start",()=>!Flag("stability","active"),()=>new {scope=new[]{"all","menu","uxp","runtime"}[diagnosticScope.SelectedIndex]});
+            Export("导出统一报告","diagnostics.export"); Export("导出自检报告","version.health.export");
+            Command("标为已读","version.health.acknowledge");
+            Page("stability","自动稳定性测试");
+            testProfile=Select("测试强度","标准：3轮，24次新增图层","持续：10轮，80次新增图层");
+            Command("开始测试","stability.start",()=>Idle && !Flag("stability","active"),()=>new {profile=testProfile.SelectedIndex==0?"standard":"extended"});
+            Command("停止后续测试","stability.stop",()=>Flag("stability","active"));
+            Command("清理测试文档","stability.cleanup",()=>Flag("stability","cleanup_available"));
+            Export("导出测试报告","stability.export");
+            Page("tasks","最近任务"); taskList=Select("任务"); taskList.Width=320;
+            taskList.SelectedIndexChanged+=(sender,e)=>{if(!loading)PaintTask();};
+            Command("取消任务","tasks.cancel",()=>TaskId()!=null,()=>new {id=TaskId()});
+            Command("核对 UXP 任务结果","tasks.reconcile",()=>Uxp);
+            Export("导出任务诊断","tasks.list");
+            Page("logs","日志");Button("刷新日志",async()=>SetReport("logs",Convert.ToString(ControlClient.Get(await client.Call("logs.read"),"text"))));
+            BuildNavigation(); ShowSection(selected);
+        } finally {loading=false;}
+    }
+    TableLayoutPanel SettingsTable(string key,string caption)
+    {
+        var page=Page(key,caption);
+        reports[key].Visible=false;
+        var table=new TableLayoutPanel { Dock=DockStyle.Top, AutoSize=true, ColumnCount=2 };
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+        var scroll=new Panel {Dock=DockStyle.Fill,AutoScroll=true};scroll.Controls.Add(table);page.Controls.Add(scroll);scroll.BringToFront();
+        Button("保存",SaveSettings,()=>edited.Count>0);
+        Button("取消",()=>{edited.Clear();PaintState();return Task.FromResult(0);},()=>edited.Count>0);
+        return table;
+    }
+    void SettingsPage()
+    {
+        var keysTable=SettingsTable("settings","快捷键");
+        var table=SettingsTable("behavior","菜单行为");
+        Action<string,string,Control> field=(id,label,control)=>{
+            int row=table.RowCount++; table.Controls.Add(new Label {AutoSize=true,Text=T(label),Anchor=AnchorStyles.Left},0,row);
+            control.Dock=DockStyle.Fill;table.Controls.Add(control,1,row);settingsFields[id]=control;
+            EventHandler change=(s,e)=>{if(!loading){edited.Add(id);UpdateButtons();}};
+            if(control is CheckBox)((CheckBox)control).CheckedChanged+=change;
+            else if(control is ComboBox)((ComboBox)control).SelectedIndexChanged+=change;
+            else control.TextChanged+=change;
+        };
+        field("enabled","启用菜单与快捷键",new CheckBox());field("ime_hook","启用输入法钩子",new CheckBox());
+        field("right_click_hide","在菜单内右键收起",new CheckBox());field("remote_compatibility","远程操作兼容",new CheckBox());
+        field("open_control_on_start","启动时打开后台管理",new CheckBox());
+        table=SettingsTable("advanced","高级设置");
+        var renderer=new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList};renderer.Items.AddRange(new[]{"cpu","auto","gpu"});field("render_mode","菜单渲染",renderer);
+        field("gradient_layer_tint","渐变图层高亮颜色",new TextBox());field("update_url","更新清单 HTTPS 地址",new TextBox());
+        field("menu_width","菜单宽度",new NumericUpDown {Minimum=300,Maximum=1200});
+        field("menu_height","菜单高度",new NumericUpDown {Minimum=240,Maximum=1000});
+        table=keysTable;
+        string[] keys={"toggle","hide","select","color","moveToTop","moveToBottom","selectAbove","selectBelow","extendAbove","extendBelow","copyStyle","pasteStyle","editStyle","convertSmartObject"};
+        string[] labels={"按住唤出 / 松开执行","收起菜单","选择组内图层","橙色图层标签","移到顶部","移到底部","单选上一个图层","单选下一个图层","向上扩展多选","向下扩展多选","复制图层样式","粘贴图层样式","打开图层样式","转换为智能对象"};
+        for(int i=0;i<keys.Length;i++)field("shortcuts."+keys[i],labels[i],new TextBox());
+    }
+    void LoadFields()
+    {
+        loading=true;
+        try { foreach(var field in settingsFields) {
+            if(edited.Contains(field.Key))continue;
+            var path=new[]{"settings"}.Concat(field.Key.Split('.')).ToArray(); object value=Value(path); var control=field.Value;
+            if(control is CheckBox)((CheckBox)control).Checked=Equals(value,true);
+            else if(control is NumericUpDown)((NumericUpDown)control).Value=Convert.ToDecimal(value);
+            else if(control is ComboBox)((ComboBox)control).SelectedItem=Convert.ToString(value);
+            else if(control.Text!=Convert.ToString(value))control.Text=Convert.ToString(value);
+        }} finally {loading=false;}
+    }
+    async Task SaveSettings()
+    {
+        var current=await client.Status();
+        var settings=(Map)ControlClient.Get(current,"settings");
+        foreach(string id in edited) {
+            var control=settingsFields[id];string[] path=id.Split('.');
+            Map map=path.Length==1?settings:(Map)settings[path[0]];
+            object value=control.Text;
+            if(control is CheckBox)value=((CheckBox)control).Checked;
+            if(control is NumericUpDown)value=(int)((NumericUpDown)control).Value;
+            map[path.Last()]=value;
+        }
+        await client.Call("settings.save",new {settings});edited.Clear();
+    }
+    string SavePath(string filter,string suggested)
+    {
+        using(var dialog=new SaveFileDialog {Filter=filter,FileName=suggested})
+            return dialog.ShowDialog(this)==DialogResult.OK?dialog.FileName:null;
+    }
+    void Export(string text,string action)
+    {
+        Button(text,async()=>{var value=await client.Call(action);string path=SavePath("JSON|*.json",action+".json");
+            if(path!=null)File.WriteAllText(path,client.Json.Serialize(value),new UTF8Encoding(false));});
+    }
+    async Task RefreshCom()
+    {
+        var info=await client.Call("photoshop.com.status");comVersions.Items.Clear();
+        foreach(Map v in Rows(info,"versions")){
+            string id=Convert.ToString(ControlClient.Get(v,"id"));if(id!="")comVersions.Items.Add(new KeyValuePair<string,string>(
+                Convert.ToString(ControlClient.Get(v,"name"))+" "+Convert.ToString(ControlClient.Get(v,"version")),id));
+        }
+        if(comVersions.Items.Count>0)comVersions.SelectedIndex=0;
+        SetReport("com",Details(info));
+    }
+    async Task ImportPackage()
+    {
+        using(var dialog=new OpenFileDialog {Filter="ZIP|*.zip"}) {
+            if(dialog.ShowDialog(this)!=DialogResult.OK)return;
+            packageToken=null;string kind=Uxp?"uxp":"plugins";
+            RememberPackage(kind,await client.Preview(kind,dialog.FileName));
         }
     }
-
-    ControlHost(Uri address, string profile)
+    void RememberPackage(string kind,Map info)
     {
-        this.address = address;
-        this.profile = profile;
-        StartPosition = FormStartPosition.CenterScreen;
-        var dpi = GetDpiForSystem();
-        Size = new Size((int)(760 * dpi / 96), (int)(340 * dpi / 96));
-        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        Controls.Add(view);
-        Shown += async (sender, e) => await Initialize();
+        packageToken=Convert.ToString(ControlClient.Get(info,"token"));packageKind=kind;
+        notice.Text=T("待安装") + "  " + Convert.ToString(ControlClient.Get(info,"manifest","id"))+"  "+Convert.ToString(ControlClient.Get(info,"manifest","version"));
+        if(String.IsNullOrEmpty(packageToken))throw new IOException(T("未取得包预览"));
     }
-
-    async Task Initialize()
+    async Task InstallPackage()
     {
-        try
-        {
-            var options = new CoreWebView2EnvironmentOptions { AreBrowserExtensionsEnabled = false };
-            var environment = await CoreWebView2Environment.CreateAsync(null, profile, options);
-            if (IsDisposed)
-                return;
-            await view.EnsureCoreWebView2Async(environment);
-            var browser = view.CoreWebView2;
-            browser.Settings.IsWebMessageEnabled = false;
-            browser.NavigationStarting += (sender, e) => {
-                Uri target;
-                e.Cancel = !Uri.TryCreate(e.Uri, UriKind.Absolute, out target)
-                    || target.GetLeftPart(UriPartial.Authority) != address.GetLeftPart(UriPartial.Authority);
-            };
-            browser.NewWindowRequested += (sender, e) => {
-                e.Handled = true;
-                Uri target;
-                if (e.IsUserInitiated && Uri.TryCreate(e.Uri, UriKind.Absolute, out target)
-                    && target.Scheme == "https")
-                {
-                    try { Process.Start(target.AbsoluteUri); }
-                    catch (System.ComponentModel.Win32Exception) { }
+        var token=packageToken;packageToken=null;
+        await client.Call(packageKind=="uxp"?"uxp.install":"plugin.install",new {token,photoshop_exe=photoshopPath.Text});
+    }
+    static IEnumerable<Map> Rows(Map map,string key)
+    {
+        var list=ControlClient.Get(map,key) as IEnumerable;
+        return list==null?Enumerable.Empty<Map>():list.Cast<object>().OfType<Map>();
+    }
+    static string Details(object value)
+    {
+        var output=new StringBuilder();
+        Action<object,int> append=null;
+        append=(item,level)=>{
+            if(level>12 || output.Length>96000)return;
+            var map=item as Map;var list=item as IList;
+            if(map!=null)foreach(var pair in map){
+                output.Append(' ',level*2).Append(pair.Key).Append("   ");
+                if(pair.Value is Map || pair.Value is IList)output.AppendLine();
+                append(pair.Value,level+1);
+            }
+            else if(list!=null)foreach(var member in list)append(member,level+1);
+            else output.AppendLine(Convert.ToString(item));
+        };
+        append(value,0);return output.ToString();
+    }
+    void SetReport(string key,string text)
+    {
+        if(IsDisposed)return;
+        var report=reports[key];if(report.Text!=text)report.Text=text;
+    }
+    Dictionary<string,object> Section(params string[] keys)
+    {
+        return keys.Where(state.ContainsKey).ToDictionary(key=>key,key=>state[key]);
+    }
+    string TaskId() { return taskList.SelectedItem==null?null:((KeyValuePair<string,string>)taskList.SelectedItem).Value; }
+    void PaintTask()
+    {
+        var tasks=Value("tasks") as Map;
+        if(tasks==null)return;
+        var items=Rows(tasks,"items").ToList();
+        var key=string.Join("|",items.Select(row=>Convert.ToString(ControlClient.Get(row,"id"))+Convert.ToString(ControlClient.Get(row,"state"))));
+        if(key!=taskKey){
+            string previous=TaskId();loading=true;
+            try {
+                taskList.Items.Clear();taskList.DisplayMember="Key";taskList.ValueMember="Value";
+                foreach(var row in items){
+                    string id=Convert.ToString(ControlClient.Get(row,"id"));
+                    taskList.Items.Add(new KeyValuePair<string,string>(Convert.ToString(ControlClient.Get(row,"label"))+"   "+Convert.ToString(ControlClient.Get(row,"state_label")),id));
+                    if(id==previous)taskList.SelectedIndex=taskList.Items.Count-1;
                 }
-            };
-            browser.Navigate(address.AbsoluteUri);
-            Text = Title;
+                if(taskList.SelectedIndex<0 && items.Count>0)taskList.SelectedIndex=0;
+                taskKey=key;
+            } finally {loading=false;}
         }
-        catch (Exception)
-        {
-            result = 4;
-            Close();
+        SetReport("tasks",Details(items.FirstOrDefault(row=>Equals(ControlClient.Get(row,"id"),TaskId()))));
+    }
+    void PaintState()
+    {
+        if(loading || !sections.ContainsKey(currentPage))return;
+        ApplyPalette();
+        string page=currentPage;
+        switch(page){
+        case "overview":
+            RefreshOverview();break;
+        case "settings":case "behavior":case "advanced":LoadFields();break;
+        case "plugins":SetReport(page,T("UXP 执行插件")+"     v"+S("uxp","version")+"     "+T(Flag("uxp","enabled")?"已启用":"已暂停")+Environment.NewLine+S("uxp","plugin_dir")+Environment.NewLine+Environment.NewLine+T("诊断滤镜")+"     "+S("filter_install","message"));break;
+        case "packages":SetReport(page,T("内置版本")+"   "+S("uxp","bundled_version")+Environment.NewLine+T("已安装版本")+"   "+S("uxp","version"));break;
+        case "updates":SetReport(page,T("当前版本")+"    v"+S("version")+Environment.NewLine+T("可用版本")+"    "+S("application_update","available_version")+Environment.NewLine+S("application_update","message")+Environment.NewLine+S("application_update","error"));break;
+        case "diagnostics":SetReport(page,Details(Section("diagnostics","input_diagnostics","version_health")));break;
+        case "stability":SetReport(page,T("使用临时文档测试菜单和图层操作。测试期间请勿操作 Photoshop。")+Environment.NewLine+Details(Value("stability")));break;
+        case "tasks":PaintTask();break;
         }
+        UpdateButtons();
     }
 }

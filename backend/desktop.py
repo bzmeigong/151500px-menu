@@ -155,7 +155,6 @@ def pie_layout(ps_rect, work_rect, cursor, scale, home=False, color_editor=False
     if (not home and left_work and ps_rect[0] <= work_rect[0] == left_work[2]
             and cursor[0]-anchor < work_rect[0] and left_work[1] <= bounds[1]
             and bounds[1]+bounds[3] <= left_work[3]):
-        ps_rect = (left_work[0], *ps_rect[1:])
         work_rect = (left_work[0], *work_rect[1:])
         bounds = panel_bounds(ps_rect, work_rect, (cursor[0]-anchor, cursor[1]-height//2), width, height)
     editor_right = False
@@ -1316,6 +1315,7 @@ class Desktop:
         cursor = _inspection["cursor"] if _inspection else tuple(origin) if hold and origin is not None else win32api.GetCursorPos()
         root = workspace_root(self.gui, hwnd)
         rect = self.gui.GetWindowRect(root)
+        host_rect = rect
         hovered = self.gui.WindowFromPoint(cursor)
         over_workspace = workspace_root(self.gui, hovered) == root
         if over_workspace:
@@ -1324,6 +1324,14 @@ class Desktop:
                     max(rect[2], floating[2]), max(rect[3], floating[3]))
         if not (rect[0] <= cursor[0] < rect[2] and rect[1] <= cursor[1] < rect[3]):
             if not keyboard_anchor:raise RuntimeError("鼠标需要位于 Photoshop 窗口内")
+        # Floating docks may authorize the trigger, but their enclosing rectangle
+        # can include another application. Place the popup in the main PS client.
+        try:
+            client = self.gui.GetClientRect(root)
+            host_rect = (*self.gui.ClientToScreen(root, client[:2]), *self.gui.ClientToScreen(root, client[2:]))
+        except (AttributeError, OSError):
+            pass
+        rect = host_rect
         self.target = root
         self.caption_window = hwnd
         if not clipboard_only:self._refresh_document_name()
@@ -1338,6 +1346,10 @@ class Desktop:
                    else win32api.MonitorFromPoint(cursor,c.MONITOR_DEFAULTTONEAREST))
         scale = (monitor_dpi(monitor) or u.GetDpiForWindow(hwnd) or 96) / 96
         work = win32api.GetMonitorInfo(monitor)["Work"]
+        if min(rect[2], work[2]) <= max(rect[0], work[0]) or min(rect[3], work[3]) <= max(rect[1], work[1]):
+            monitor = win32api.MonitorFromWindow(root, c.MONITOR_DEFAULTTONEAREST)
+            work = win32api.GetMonitorInfo(monitor)["Work"]
+            scale = (monitor_dpi(monitor) or u.GetDpiForWindow(root) or 96) / 96
         panel = _inspection['panel'] if _inspection else (
             self.panel_context.snapshot(hwnd) if self.panel_context and not clipboard_only else {'kind': 'generic'})
         self.menu_layer_context=None
@@ -1375,7 +1387,7 @@ class Desktop:
                            if panel.get('kind') == 'canvas' else self.pie_right_inset)
             bounds, anchor, editor_right = pie_layout(rect, work, cursor, scale, home=home, color_editor=color_editor,
                                                      right_inset=right_inset)
-            if not home and rect[0] <= bounds[0] == work[0] and cursor[0]-work[0] < (650 if color_editor else 310)*scale:
+            if not home and rect[0] < bounds[0] == work[0] and cursor[0]-work[0] < (650 if color_editor else 310)*scale:
                 left = adjacent_left_work(work, bounds, round(scale*96))
                 if left:
                     bounds, anchor, editor_right = pie_layout(rect, work, cursor, scale, color_editor=color_editor, left_work=left,

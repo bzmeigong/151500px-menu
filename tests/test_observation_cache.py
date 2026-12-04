@@ -3,6 +3,7 @@ import json,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 from backend.uxp_bridge import UxpTransport,UxpBridge
+from backend.layer_context import validate
 
 class ObservationCacheTests(unittest.TestCase):
     def setUp(self):
@@ -39,9 +40,10 @@ class ObservationCacheTests(unittest.TestCase):
             if path==source:layer_reads.append(path)
             return read(path,*args,**kwargs)
         try:
-            with patch.object(Path,'read_text',counted):
+            with patch.object(Path,'read_text',counted), patch('backend.uxp_bridge.validate',wraps=validate) as checked:
                 for _ in range(50):self.assertEqual(bridge.read_layer_context()['mask'],15)
                 self.assertEqual(len(layer_reads),1)
+                checked.assert_called_once()
                 bridge.layer_context['layer_ids'].clear()
                 self.assertEqual(bridge.read_layer_context()['layer_ids'],[2])
                 with patch('backend.layer_context.time.time',return_value=time.time()+3):

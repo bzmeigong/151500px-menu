@@ -284,10 +284,13 @@ class InputMethod(InputLanguage):
             snapshot={key:tool.get(key) for key in ('sequence','created_at_ms','classID','isModal')}
             self.canvas_tool_history=(*self.canvas_tool_history[-19:],snapshot)
         active=type_tool(classID)
-        if active==self.canvas_tool:return
+        stamp=tool.get('created_at_ms')
+        if not stamp:return
+        observation=(active,tool.get('sequence'),stamp)
+        if observation==self.canvas_tool:return
         try:
-            self.ime.set_canvas_tool(self.policy_window,active)
-            self.canvas_tool=active
+            self.ime.set_canvas_tool(self.policy_window,active,stamp)
+            self.canvas_tool=observation
             self.report.pop('canvas_push_error',None)
         except Exception as error:self.report['canvas_push_error']=type(error).__name__
 
@@ -494,7 +497,7 @@ class InputMethod(InputLanguage):
                     detail=detail_reader() if sample.get('root') and detail_reader else None
                     event_reader=getattr(self.desktop,'input_tool_event',None)
                     event=(detail['session'],detail['sequence'],detail['state']) if detail else (
-                        event_reader() if sample.get('root') and event_reader else None)
+                        event_reader() if not detail_reader and sample.get('root') and event_reader else None)
                     if event and detail is None:
                         detail={'session':event[0],'sequence':event[1],'state':event[2],
                                 'created_at_ms':time.time()*1000}
@@ -528,10 +531,13 @@ class InputMethod(InputLanguage):
                     reconcile=getattr(self.desktop,'input_language_reconcile',None)
                     if needs_tool and context==examined and tool is None and not evidence_blocked and reconcile and reconcile():examined=None
                     if needs_tool and context!=examined and not evidence_blocked:
-                        examined=context;tool=self.read_tool(sample);next_tool_check=time.monotonic()+1;sample=self.sample()
+                        examined=context
+                        observation_start=time.time()*1000
+                        tool=self.read_tool(sample)
+                        next_tool_check=time.monotonic()+1;sample=self.sample()
                     same=(tuple(sample.get('identity',[])),sample.get('focus'),self.snapshot()[0],sample.get('layout'))==context
                     evidence=tool if same and examined==context else None
-                    if not tool_state and isinstance(tool,dict):self.push_type_tool(tool)
+                    if not tool_state and isinstance(evidence,dict):self.push_type_tool({**evidence,'created_at_ms':observation_start})
                     if sample.get('root'):
                         protected=protected and not (isinstance(evidence,dict) and evidence.get('isModal') is False)
                         sample['state']='input' if protected else self.focus_state(sample,evidence)

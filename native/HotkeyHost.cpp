@@ -834,6 +834,14 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
             if(!down)gradientBlocked[key]=false;
             return 1;
         }
+        if(down && !keys.consumed[logical] && GradientNavigation::applyKey(logical,keys.modified()) &&
+           config.gradient && gradientNavigationLocked(config) &&
+           (gradientWorkspace(foreground,config) || (foreground==config.gradient && logical==VK_CAPITAL))){
+            if(!repeated)PostMessageW(config.gradient,GradientNavigation::applyOverlay,
+                reinterpret_cast<WPARAM>(config.gradientOwner),reinterpret_cast<LPARAM>(foreground));
+            gradientBlocked[key]=true;
+            return 1;
+        }
         bool gradientFrame=false;
         if(config.gradient && gradientWorkspace(foreground,config)){
             const bool editing=gradientNavigationLocked(config);
@@ -902,7 +910,10 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         // passed through and no command runs. Explicit Caps chords are not
         // gated by staleness (holding Caps is not typing).
         localConfig.evidenceFresh=false;
-        if(commandScope) {
+        const bool visible=IsWindowVisible(config.overlay);
+        // Only menu-letter aliases use this focus snapshot. Physical Caps
+        // chords have their own guards; F validates its own exact focus below.
+        if(commandScope && visible && down && !repeated && !localConfig.capsMenuKeys && !keys.held[VK_CAPITAL] && logical!='F') {
             GUITHREADINFO evidenceFocus{};evidenceFocus.cbSize=sizeof(evidenceFocus);
             const auto thread=GetWindowThreadProcessId(foreground,nullptr);
             localConfig.evidenceFresh=thread!=0 && localConfig.searchEpoch==inputEpoch &&
@@ -918,7 +929,7 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         }
         bool unusedPrefix=keys.pending!=-1 && !keys.used;
         bool blocked=routeKey(keys,input.vkCode,message==WM_KEYDOWN || message==WM_SYSKEYDOWN,
-                     commandScope,processScope,localConfig,IsWindowVisible(config.overlay),action,GetTickCount64());
+                     commandScope,processScope,localConfig,visible,action,GetTickCount64());
         if(gradientFrame && down && !blocked && !localConfig.frameThread){
             keys.physical['F']=keys.held['F']=false;
             gradientBlocked[key]=true;

@@ -37,7 +37,10 @@ SHAPE_TOOLS = {
     'tool.polygon': {'label': '多边形工具'},
     'tool.line': {'label': '直线工具'},
 }
-COMMANDS = {**CAPS_ACTIONS,**ACTIONS, **LABEL_ACTIONS, **QUICK_ACTIONS, **SHAPE_TOOLS,'shape.paint':{'label':'调整形状填充与描边'},
+PAINT_PARTS = {'Fill':'填充','Stroke':'描边','StrokeColor':'描边颜色','FillStyle':'填充和图层样式'}
+PAINT_CLIPBOARD = {'shape.'+verb+part:{'label':label+title}
+                   for verb,label in (('copy','复制'),('paste','粘贴')) for part,title in PAINT_PARTS.items()}
+COMMANDS = {**PAINT_CLIPBOARD,**CAPS_ACTIONS,**ACTIONS, **LABEL_ACTIONS, **QUICK_ACTIONS, **SHAPE_TOOLS,'shape.paint':{'label':'调整形状填充与描边'},
     'layer.focus':{'label':'定位图层'},
     'view.screenMode':{'label':'切换屏幕模式'},
     'layer.frame':{'label':'聚焦所选图层'},
@@ -91,7 +94,7 @@ REGISTRY = MappingProxyType({
     'text.split':Command('text.split','拆分文字图层','text-style-position-and-order-read-back',channel='uxp-local-files'),
     'text.object':Command('text.object','写回矢量文字对象','vector-pdf-source-metadata-and-selection-read-back',channel='uxp-local-files'),
     **{name:Command(name,COMMANDS[name]['label'],'native-paint-path-mask-order-read-back',channel='uxp-local-files')
-       for name in ('shape.copyPaint','shape.pastePaint','gradient.pasteLayers')},
+       for name in (*PAINT_CLIPBOARD,'shape.copyPaint','shape.pastePaint','gradient.pasteLayers')},
 })
 
 

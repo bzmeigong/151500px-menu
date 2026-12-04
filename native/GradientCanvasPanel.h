@@ -129,25 +129,28 @@ struct GradientCanvasPanel {
         Bitmap bitmap(32,32,PixelFormat32bppARGB);
         {
             Graphics g(&bitmap);g.SetSmoothingMode(SmoothingModeAntiAlias);
-            g.TranslateTransform(2,2);g.ScaleTransform(3,3);
+            g.TranslateTransform(1,1);g.ScaleTransform(3.4f,3.4f);
             GraphicsPath body,cap;
             const auto path=[](GraphicsPath& path,const auto& commands){
                 PointF last{};
                 for(const auto& cmd:commands){
                     if(cmd.op=='M')path.StartFigure();
                     if(cmd.op=='L')path.AddLine(last,PointF(cmd.x,cmd.y));
+                    if(cmd.op=='C'){
+                        path.AddBezier(last,PointF(cmd.x,cmd.y),PointF(cmd.x2,cmd.y2),PointF(cmd.x3,cmd.y3));
+                        last=PointF(cmd.x3,cmd.y3);
+                    }else last=PointF(cmd.x,cmd.y);
                     if(cmd.op=='Z')path.CloseFigure();
-                    last=PointF(cmd.x,cmd.y);
                 }
             };
             path(body,styledPath34_0);path(cap,styledPath34_2);
-            Pen light(Color::White,1.55f),dark(Color::Black,0.7f);SolidBrush fill(Color::White),rubber(Color::Black);
+            Pen light(Color::White,1.15f),dark(Color::Black,0.55f);SolidBrush fill(Color::White),rubber(Color::Black);
             g.DrawPath(&light,&body);g.DrawPath(&light,&cap);g.FillPath(&fill,&body);
             g.DrawPath(&dark,&body);g.FillPath(&rubber,&cap);g.DrawPath(&dark,&cap);
         }
         HICON icon=nullptr;ICONINFO info{};HCURSOR cursor=nullptr;
         if(bitmap.GetHICON(&icon)==Ok && GetIconInfo(icon,&info)){
-            info.fIcon=FALSE;info.xHotspot=4;info.yHotspot=27;
+            info.fIcon=FALSE;info.xHotspot=3;info.yHotspot=30;
             cursor=CreateIconIndirect(&info);DeleteObject(info.hbmMask);DeleteObject(info.hbmColor);
         }
         if(icon)DestroyIcon(icon);
@@ -264,6 +267,7 @@ struct GradientCanvasPanel {
                     const Point at{double(point.x),double(point.y)};
                     if(self->active>=0)self->drag(at);
                     if(msg==WM_LBUTTONUP){
+                        if(self->dropRemovesStop(at))self->panel->remove();
                         self->finishClick(at);
                         if(self->active>=0)self->panel->flush(true);
                         self->click=noClick;
@@ -398,7 +402,7 @@ struct GradientCanvasPanel {
             return;
         }
         const auto handle=handles[index];
-        pressed=view.fromScreen(p);startPaint=panel->paint();startAxis=axis;
+        pressedScreen=p;pressed=view.fromScreen(p);startPaint=panel->paint();startAxis=axis;
         active=index;appliedDelta=0;
         if(handle.kind==color){
             panel->select(handle.lane,handle.index,(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0,
@@ -432,6 +436,22 @@ struct GradientCanvasPanel {
         }
         if(!IsWindowVisible(hit))ShowWindow(hit,SW_SHOWNOACTIVATE);
         return IsWindowVisible(hit);
+    }
+    bool dropRemovesStop(Point point) const {
+        const POINT screen{LONG(point.x),LONG(point.y)};
+        if(active<0 || active>=int(handles.size()) || handles[active].kind!=color ||
+           !foreground() || !view.current() || !panel->editable() || channel!=panel->channel ||
+           !panel->canRemove() || GetCapture()!=hit || !PtInRect(&view.clip,screen))return false;
+        const auto travel=point-pressedScreen;
+        const double threshold=3*menuGradientHandleSize*view.dpi;
+        if(axis.angular){
+            const auto origin=view.fromScreen(pressedScreen)-startAxis.center;
+            const auto now=view.fromScreen(point)-startAxis.center;
+            const auto unit=now*(1/std::max(.001,now.length()));
+            return (view.toScreen(startAxis.center+unit*origin.length())-point).length()>threshold;
+        }
+        const auto axisVector=view.toScreen(startAxis.at(1))-view.toScreen(startAxis.at(0));
+        return std::abs(travel.x*axisVector.y-travel.y*axisVector.x)>threshold*std::max(.001,axisVector.length());
     }
     void drag(Point p){
         if(!foreground() || !view.current() || !panel->editable() || channel!=panel->channel){hide();return;}

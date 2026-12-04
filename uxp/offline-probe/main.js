@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.153';
+const probeVersion = '0.3.156';
 const session = String(Date.now()) + '-' + Math.random().toString(16).slice(2);
 // Independent read-only mailbox; never enters modal execution or blocks commands.
 const inputTool=(()=>{
@@ -727,8 +727,13 @@ setInterval(() => {
 }, 16);
 // Tool selection has no action notification; a low-rate read catches it before
 // the next canvas click. Only a changed classID/isModal is written.
-setInterval(() => {
-  if(heartbeatFolder)publishInputToolState().catch(error=>console.log('Input tool state unavailable',String(error)));
+let periodicToolRead=false;
+setInterval(async () => {
+  if(!heartbeatFolder || periodicToolRead)return;
+  periodicToolRead=true;
+  try {await publishInputToolState();}
+  catch(error){console.log('Input tool state unavailable',String(error));}
+  finally {periodicToolRead=false;}
 }, 250);
 setInterval(executionPulse,1000);
 // A pending asynchronous Photoshop call leaves JS responsive. Renew only the

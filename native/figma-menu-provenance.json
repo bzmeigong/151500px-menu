@@ -379,8 +379,8 @@
       "operation": "shape.screenEyedropper",
       "authorship": "Figma-style extension, not an original component",
       "asset": "native/figma-inspired-assets/shape-screenEyedropper.svg",
-      "sha256": "6bef5fd5a9d8674f1ae318d43c286b33ce601af7a104d84126be1038767b480e",
-      "adaptation": "Project-authored diagonal glass pipette with a tapered sampling tip, shoulder and dark rubber bulb on the nine-unit grid."
+      "sha256": "c0b35ffd5c3a44e7a023b8779da7d1fd5a6eae52ffc85070ad65cb980edbace1",
+      "adaptation": "Outlined glass tube with a clear centre, rounded squeeze bulb and a pointed sampling nib."
     },
     {
       "operation": "layers.pixel",
@@ -903,7 +903,7 @@
   ],
   "extension_source": {
     "file": "native/figma-inspired-icons.json",
-    "sha256": "e2a96a49a3b2339f540442ab6bc117f7f4408f2e54ceb29ee906a68dbae16358",
+    "sha256": "34ee3aa5221652aa2417aad653dd62b3583966006f9d0617bbc01f362245cb3b",
     "reference_nodes": [
       "809:619",
       "346:6",
