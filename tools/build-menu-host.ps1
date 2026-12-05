@@ -14,6 +14,7 @@ $menuGlyphChars = Get-Content -LiteralPath "$menuRoot/native/MenuHost.cpp" -Raw 
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/ShapeColorEditor.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/ClipboardChoicePanel.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/GradientPanel.h" -Raw -Encoding utf8
+$menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/PaintHistoryPanel.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/GlobalSettingsPanel.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/GradientCanvasPanel.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/PerceptualPicker.h" -Raw -Encoding utf8

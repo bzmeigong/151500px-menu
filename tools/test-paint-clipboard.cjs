@@ -18,9 +18,10 @@ function fixture(n=3){
    suspendHistory:async()=>{histories++;backup={store:copy([...store]),ids:ids.slice(),active};return 1;},
    resumeHistory:async(h,commit)=>{if(!commit){rollbacks++;if(failedRollback)throw Error('rollback unavailable');store=new Map(copy(backup.store));ids=backup.ids;active=backup.active;}}
   }})},action:{batchPlay:async commands=>{
-   if(commands.length===2 && commands.every(c=>c._obj==='get') && commands[1]._target[0]._property==='pathContents')combinedReads++;
+   if(commands.length===2 && commands[0]._obj==='multiGet' && commands[1]._obj==='get' && commands[1]._target[0]._property==='pathContents')combinedReads++;
    return commands.map(c=>{
-   const id=c._target?.find(v=>v._ref==='layer')?._id;
+   const id=(c._target?._ref??c._target)?.find(v=>v._ref==='layer')?._id;
+   if(c._obj==='multiGet')return Object.fromEntries(c.extendedReference[0].filter(k=>k in store.get(id)).map(k=>[k,copy(store.get(id)[k])]));
    if(c._obj==='get' && c._target[0]._property==='pathContents'){pathReads++;return {pathContents:{shape:id,nodes:[1,2,3]}};}
    if(c._obj==='get')return copy(store.get(id));
    if(c._obj==='select'){selectCalls++;active=id;if(c.selectionModifier)ids.push(id);else ids=[id];return {};}

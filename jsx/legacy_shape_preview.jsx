@@ -204,7 +204,7 @@
         function color(v) { return v instanceof Array && v.length === 3 && range(v[0],0,255) && range(v[1],0,255) && range(v[2],0,255); }
         function integer(v,lo,hi){return range(v,lo,hi) && Math.floor(v)===v;}
         function stops(values,opacity){
-            if(!(values instanceof Array) || values.length<2 || values.length>32)throw Error('Invalid gradient stops');
+            if(!(values instanceof Array) || values.length<1 || values.length>32)throw Error('Invalid gradient stops');
             for(var i=0;i<values.length;i++){
                 var stop=values[i];
                 if(!stop || !integer(stop.location,0,4096))throw Error('Invalid stop position');

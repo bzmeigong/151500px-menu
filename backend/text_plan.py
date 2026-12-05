@@ -221,6 +221,10 @@ def compute(source,params):
             value=text[start:end-1] if text[end-1:end]=='\n' else text[start:end]
             if re.search(r'[^\s\ufeff]',value):groups.append(value);spans.append((start,start+len(value)))
             start=end
+        # Keep separators in the original draft when a group is edited in the native panel.
+        byte_offsets=[0]
+        for char in text:byte_offsets.append(byte_offsets[-1]+len(char.encode('utf-8')))
+        group_ranges=[[byte_offsets[start],byte_offsets[stop]] for start,stop in spans]
         if not 2<=len(groups)<=64:raise ValueError('拆分需要2至64组非空文字')
         if params['layout']=='lines':
             offsets=[0]
@@ -243,7 +247,7 @@ def compute(source,params):
             'kind':'split' if operation=='split' else 'replace','characters':len(text),
             'preview':preview if preview is not None else text,'matches':matches}
     if draft_origins is not None:result['draft_origins']=draft_origins
-    if breaks is not None:result.update(breaks=breaks,layout=params['layout'])
+    if breaks is not None:result.update(breaks=breaks,layout=params['layout'],group_ranges=group_ranges)
     return result
 
 

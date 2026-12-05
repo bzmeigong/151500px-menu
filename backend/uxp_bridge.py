@@ -247,7 +247,9 @@ class UxpTransport:
                 response_path=folder/('text-read-'+identity+'-response.json' if text_read else 'probe-response.json')
                 text_request=folder/('text-read-'+identity+'-request.json') if text_read else None
                 if text_read:request['text_read_receipt']=True
-                if payload.get('command') in ('text.proof','text.replace') and version(heartbeat.get('probe_version'))>=(0,3,121) and len(json.dumps(request).encode())>4000:
+                external_text=(payload.get('command') in ('text.proof','text.replace') and version(heartbeat.get('probe_version'))>=(0,3,121) or
+                               payload.get('command')=='text.split' and version(heartbeat.get('probe_version'))>=(0,3,157))
+                if external_text and len(json.dumps(request).encode())>4000:
                     request['external_text']=True
                 if text_object or request.get('external_text'):
                     from .settings import atomic_json
@@ -725,7 +727,11 @@ class UxpBridge(PhotoshopBridge):
         from . import text_object
         params=dict(params);existing=params.pop('object_source',None);render=params.pop('object_render',None)
         appearance=None
-        if {'revision','cells'}<=set(params)<={'revision','cells','position','layout','style'} and isinstance(params['revision'],str):
+        if {'revision','cells'}<=set(params)<={'revision','cells','position','layout','style','text_edit'} and isinstance(params['revision'],str):
+            if 'text_edit' in params:
+                if existing or proof_scale is not None:raise ValueError('合并应用需要普通文字层')
+                params['text_edit']=replace_parameters(params['text_edit'],allow_xmp=True)
+                if params['text_edit']['revision']!=params['revision']:raise ValueError('文字目标不匹配')
             text_object.table_cells(params['cells'])
             if 'position' in params:text_object.table_position(params['position'])
             if 'layout' in params:text_object.table_layout(params['layout'])
@@ -753,6 +759,9 @@ class UxpBridge(PhotoshopBridge):
                 from .text_object_native import invoke
                 try:
                     prepared=ready['prepared'];model=prepared['source']
+                    if 'text_edit' in params and (prepared.get('kind')!='new-table' or
+                            prepared.get('text_update',{}).get('text',{}).get('textKey')!=params['text_edit'].get('value')):
+                        raise ValueError('执行插件未确认文字和表格的合并写入，请更新插件')
                     if model['schema']==3:
                         layout=params.get('layout',{})
                         if ('position' in params and prepared.get('table_position')!=params['position'] or
@@ -765,7 +774,8 @@ class UxpBridge(PhotoshopBridge):
                         if appearance:model={**model,'style':appearance};prepared['source']=model
                     encoded=text_object.source(model)
                     xml=text_object.write('' if ready['prepared']['kind']=='new-table' else ready['prepared']['before_xmp'],model)
-                    edit={key:params[key] for key in ('origins','typography','typography_runs','list_layout') if key in params}
+                    text_params=params.get('text_edit',params)
+                    edit={key:text_params[key] for key in ('origins','typography','typography_runs','list_layout') if key in text_params}
                     if existing and existing['schema']==1:
                         edit['original_text']=existing['layer']['text']['textKey']
                         edit['previous_fallbacks']=text_object.font_fallbacks(ready['prepared']['before_xmp'],edit['original_text'])

@@ -113,10 +113,22 @@ exports.init = function (generator) {
                 const originX=bounds.left,originY=bounds.top;
                 if (!Number.isInteger(originX)||!Number.isInteger(originY)||bounds.right-originX!==pix.width||bounds.bottom-originY!==pix.height||
                     originX<0||originY<0||bounds.right>outW||bounds.bottom>outH)throw Error("画布位置与像素范围不一致 "+JSON.stringify([bounds,pix.width,pix.height,outW,outH]));
-                for(let i=0;i<pix.width*pix.height;i++){
-                    const p=pix.getPixel(i);
-                    const index=((originY+Math.floor(i/pix.width))*outW+originX+i%pix.width)*4;
-                    rgba[index]=p.r;rgba[index+1]=p.g;rgba[index+2]=p.b;rgba[index+3]=p.a===undefined?255:p.a;
+                // Use Adobe's packed 8-bit ARGB accessor only for its exact layout.
+                const packed=Buffer.isBuffer(pix.pixels) && pix.channelCount===4 && pix.bytesPerPixel===4 &&
+                    pix.rowBytes===pix.width*4 && pix.pixels.length===pix.width*pix.height*4 &&
+                    typeof pix.getPixel4==="function" && pix.getPixel===pix.getPixel4;
+                for(let y=0;y<pix.height;y++){
+                    let dest=((originY+y)*outW+originX)*4;
+                    for(let x=0,index=y*pix.width;x<pix.width;x++,index++,dest+=4){
+                        if(packed){
+                            const src=index*4;
+                            rgba[dest]=pix.pixels[src+1];rgba[dest+1]=pix.pixels[src+2];
+                            rgba[dest+2]=pix.pixels[src+3];rgba[dest+3]=pix.pixels[src];
+                        }else{
+                            const pixel=pix.getPixel(index);
+                            rgba[dest]=pixel.r;rgba[dest+1]=pixel.g;rgba[dest+2]=pixel.b;rgba[dest+3]=pixel.a===undefined?255:pixel.a;
+                        }
+                    }
                 }
             }
             publish(id+".rgba",rgba);

@@ -575,6 +575,19 @@
     function replace(factor){
         factor=factor||1;
         target();
+        if(prepared.text_update){
+            if(proof||prepared.kind!=='new-table'||doc.activeLayer.kind!==LayerKind.TEXT||
+               encode(rawText())!==encode(prepared.before_text)||metadata()!==prepared.before_xmp)
+                throw Error('合并应用的原文字层已改变');
+            changed=true;
+            var update=prepared.text_update;
+            applyText(update.text);
+            var actual=rawText();
+            checkText(actual,update.text,prepared.before_text,request.edit);
+            if(!near(layout(actual),layout(update.text)))throw Error('合并应用的文字排版读回不一致');
+            if(update.xmp!==prepared.before_xmp)setMetadata(update.xmp);
+            if(metadata()!==update.xmp)throw Error('合并应用的文字源读回不一致');
+        }
         updatedOriginal=canUpdateOriginal();
         var placement='new-layer',originalId=request.target.active_layer_id;
         var beforeFrame=prepared.kind==='smart-object'?prepared.transform:null,expected;
@@ -643,6 +656,7 @@
         else if(!updatedOriginal){created.name=anchor.name;created.visible=anchor.visible;anchor.remove();}
         if(doc.activeLayer.id!==created.id)throw Error('Text object selection readback mismatch');
         result={verified:true,count:1,layer_id:created.id,source_sha256:prepared.source_sha256,engine:'native-pdf-vector',placement:placement};
+        if(prepared.text_update)result.text_layer_id=originalId;
         if(pixelSnapped)result.placement_pixel_snap=true;
         if(pdfBounds)result.pdf_bounds=pdfBounds;
     }

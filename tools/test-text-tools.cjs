@@ -88,6 +88,24 @@ async function request(find,replacement){const read=await tools.read();return {t
 (async()=>{
  ps.constants={DocumentMode:{RGB:'rgb'},BitsPerChannelType:{EIGHT:8}};
  Object.assign(ps.app.activeDocument,{width:600,height:400,mode:'rgb',bitsPerChannel:8,colorProfileName:'sRGB IEC61966-2.1'});
+ // A host without Generator can read the original composite, with independent history and target checks.
+ {
+  const doc=ps.app.activeDocument,prior={width:doc.width,height:doc.height,id:doc.id};
+  Object.assign(doc,{width:8,height:4,id:1});
+  let disposed=0,saved,drift=false;
+  ps.imaging={getPixels:async options=>{
+   assert.equal(options.documentID,target.document_id);assert.equal(options.historyStateID,sceneHistory);
+   return {level:1,sourceBounds:{left:1,top:0,right:3,bottom:2},imageData:{width:2,height:1,
+    components:3,componentSize:8,getData:async()=>{if(drift)++sceneHistory;return Uint8Array.from([12,34,56,78,90,12]);},dispose(){++disposed;}}};
+  }};
+  const read=await tools.read(true),req={id:'e'.repeat(32),target:read.target,text_canvas:{revision:read.revision,history:sceneHistory}};
+  assert.equal(read.canvas_reference_available,true);
+  const frame=await tools.canvas(req,async bytes=>{saved=Array.from(bytes);});
+  assert.equal(frame.width,8);assert.equal(saved.length,8*4*4);
+  assert.deepEqual(saved.slice(0,12),[0,0,0,0,0,0,0,0,12,34,56,255]);
+  drift=true;assert.equal((await tools.canvas(req,()=>assert.fail('stale pixels published'))).stale,true);
+  assert.equal(disposed,2);--sceneHistory;delete ps.imaging;Object.assign(doc,prior);
+ }
  const metadata='<x:xmpmeta xmlns:source="https://15100px.menu/ns/text-object/1.0/" />';
  const smart={...target,kind:'smart',locked:false};
  row={layerID:11,layerKind:5,name:'embedded PDF',XMPMetadataAsUTF8:metadata,
@@ -115,6 +133,14 @@ async function request(find,replacement){const read=await tools.read();return {t
  await assert.rejects(tools.prepareObject(preparedRequest,{revision:preparedRequest.text.revision,cells:[['a'],[]]}),/单元格/);
  const styled={...preparedRequest,text:{revision:preparedRequest.text.revision,value:original.textKey.textKey,
    origins:Array.from({length:original.textKey.textKey.length+1},(_,i)=>i),count:0,typography:{tracking:-15,size:18,leading:24,spaceAfter:6}}};
+ const together=await tools.prepareObject(styled,{revision:styled.text.revision,cells,text_edit:styled.text});
+ assert.equal(together.kind,'new-table');
+ assert.deepEqual(clone(together.source.table),cells);
+ assert.deepEqual(clone(together.before_text),original.textKey);
+ assert.ok(together.text_update.text.textStyleRange.every(r=>r.textStyle.tracking===-15));
+ const combinedEdit=await tools.prepareObject(preparedRequest,{revision:preparedRequest.text.revision,cells,text_edit:preparedRequest.text});
+ assert.equal(combinedEdit.text_update.text.textKey,original.textKey.textKey.split('猫').join('XY'));
+ await assert.rejects(tools.prepareObject(styled,{revision:styled.text.revision,cells,text_edit:{...styled.text,revision:'old'}}),/合并目标/);
  const styledSource=(await tools.prepareObject(styled,styled.text)).source.layer.text;
  assert.ok(styledSource.textStyleRange.every(r=>r.textStyle.tracking===-15&&r.textStyle.size._value===18&&r.textStyle.autoLeading===false));
  assert.deepEqual(Array.from(styledSource.textStyleRange,r=>r.textStyle.fontPostScriptName),['Alpha','Beta','Gamma']);

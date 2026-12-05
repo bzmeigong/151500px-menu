@@ -65,7 +65,15 @@ struct ShapeColorEditor {
     std::array<ImGuiID,4> rgbInputIDs{};
     std::array<RECT,4> rgbBounds{};
     float gradientDragOffset=0;
+    void rememberChanges(){
+        if(PaintHistory::path.empty() || !available || !dirty || batchMask)return;
+        for(const char* key:{"fill","stroke"}){
+            const auto& value=draft.at(key);
+            if(value!=original.at(key) && value.at("kind")!="pattern" && !PaintHistory::save(value,false))notice="颜色历史保存失败";
+        }
+    }
     void prepare(const Json& data) {
+        rememberChanges();
         if(ImGui::GetCurrentContext()) {
             const auto active=ImGui::GetActiveID();
             // A fresh target must not inherit an old numeric edit buffer.
@@ -122,6 +130,7 @@ struct ShapeColorEditor {
         dirty=draft!=original;
     }
     void mode(int next) {
+        rememberChanges();
         gradients[channel]=GradientPanel{};
         auto& p=current();const std::string old=p.at("kind");modes[channel][old]=p;
         const bool enabled=p.value("enabled",true);const double width=p.value("width",1.);
@@ -637,9 +646,9 @@ static void drawShapeModeSwitch(const RECT& row) {
     const float y=std::round(pieCenter.y+(channelHeight-height*rows)*.5f);
     if(shapeEditor.vector && shapeAutoExpanded && !IsRectEmpty(&holdRows[2])){
         const float gap=menuPanelGap*scale;
-        const float channelWidth=2*figmaDisplayIconWidth*scale;
+        const float channelWidth=4*figmaDisplayIconWidth*scale;
         const float outerWidth=std::max(channelWidth,width);
-        const float overhang=(outerWidth-width)*.5f;
+        const float overhang=outerWidth-width;
         const float channelTop=y-(menuCompactGap+figmaDisplayWidgetHeight)*scale;
         const LONG sortRight=capsRows[6].right?capsRows[6].right:holdRows[3].right;
         if(channelTop<holdRows[2].bottom+gap && y+height*rows>holdRows[2].top-gap){
@@ -808,6 +817,9 @@ static void drawSimpleGradient(float width,float cell){
     drawSimpleGradientPreview(g,width);
     g.timeline(scale);
     shapeEditor.gradientDragging=g.gesture!=GradientPanel::none;
+    if(!shapeEditor.gradientDragging && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+       !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput && !ImGui::GetIO().KeyMods &&
+       !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId) && ImGui::IsKeyPressed(ImGuiKey_Delete,false))g.remove();
     const int target=g.colorTarget();
     if(target>=0)shapeEditor.stop=target;
     const auto method=g.paint().at("method");
@@ -844,6 +856,10 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
     if(shapeAutoExpanded && shapePanelRight){
         const float quickRight=pieCenter.x+(menuQuickGroupOffset+menuQuickGroupMaxCount*figmaDisplayIconWidth)*scale;
         rightStart=std::max(rightStart,quickRight+menuPanelGap*scale);
+    }
+    if(!IsRectEmpty(&shapeEditor.channelBounds)){
+        panelEntry.left=std::min(panelEntry.left,shapeEditor.channelBounds.left);
+        rightStart=std::max(rightStart,shapeEditor.channelBounds.right+menuPanelGap*scale);
     }
     const float paintSpace=shapePanelRight?windowPos.x+windowSize.x-rightStart-16*scale:
         panelEntry.left-windowPos.x-(menuPanelGap+16)*scale;
@@ -1068,16 +1084,14 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
         if(shapeSegment("quick-color",{"黑色","白色"},quickColor,2*cell,false,{19,20},8)){
             shapeEditor.setRgb(quickColor?Json::array({255,255,255}):Json::array({0,0,0}));}
     }
-    if(quickColors){
-        ImGui::SetCursorScreenPos({actionsAt.x+2*cell+gap,actionsAt.y});
-        if(shapeIconButton("##screen-eyedrop",34,shapeEyedropTip,cell,true,false,figmaDisplayWidgetHeight) && !beginShapeEyedrop())notice="无法开始屏幕取色，请保持菜单在前台";
+    if(quickColors)ImGui::SetCursorScreenPos({actionsAt.x+2*cell+gap,actionsAt.y});
+    if(!shapeEditor.vector && quickColors){
+        if(shapeIconButton("##screen-eyedrop",34,shapeEyedropTip,cell,true,false,figmaDisplayWidgetHeight))beginShapeEyedrop();
+        ImGui::SameLine();
     }
-    if(shapeEditor.vector)ImGui::SetCursorScreenPos({actionsAt.x+(paintKind=="pattern"?0:wrapActions?inner-cell:3*cell+2*gap),actionsAt.y});
-    if(shapeEditor.vector && shapeIconButton("##swap-paint",18,10,cell,true,false,figmaDisplayWidgetHeight)){
-        const double widthValue=shapeEditor.draft["stroke"].value("width",1.);
-        Json fill=shapeEditor.draft["fill"],stroke=shapeEditor.draft["stroke"];stroke.erase("width");
-        fill["width"]=widthValue;shapeEditor.draft["fill"]=stroke;shapeEditor.draft["stroke"]=fill;
-        shapeEditor.modes={};shapeEditor.gradients={};for(int i=0;i<2;++i){const auto& v=shapeEditor.draft[i?"stroke":"fill"];shapeEditor.modes[i]=Json::object();shapeEditor.modes[i][v.at("kind").get<std::string>()]=v;}
+    if(paintKind!="pattern" && PaintHistory::button(p,scale)){
+        shapeEditor.methodExplicit[shapeEditor.channel]=true;
+        shapeEditor.gradients[shapeEditor.channel]=GradientPanel{};
         shapeEditor.stop=0;shapeEditor.changed();
     }
     ImGui::SetCursorScreenPos({actionsAt.x,actionsAt.y+iconRow*(wrapActions?2:1)});
@@ -1127,15 +1141,28 @@ static void drawShapeEditor(const RECT& anchor) {
     drawShapeModeSwitch(anchor);
     if(shapeEditor.ready() && shapeEditor.vector && !shapeEditor.batchMask && !IsRectEmpty(&shapeModeBounds)){
         const auto saved=ImGui::GetCursorScreenPos();
-        const float width=2*figmaDisplayIconWidth*scale, height=figmaDisplayWidgetHeight*scale;
-        const float left=std::round((shapeModeBounds.left+shapeModeBounds.right-width)*.5f);
+        const float width=4*figmaDisplayIconWidth*scale, height=figmaDisplayWidgetHeight*scale;
+        const float left=shapePanelRight?shapeModeBounds.right-width:float(shapeModeBounds.left);
         const float top=std::round(shapeModeBounds.top-menuCompactGap*scale-height);
         ImGui::SetCursorScreenPos({left,top});
         ImGui::BeginDisabled(pieAnimating || shapeEyedropActive || gradientLaunching);
-        if(shapeSegment("shape-channel",{"填充","描边"},shapeEditor.channel,width,false,{11,12},0)){
-            shapeEditor.stop=0;shapeEditor.gradientDragging=false;
-            shapeHoverMode=shapePaintIndex(shapeEditor.current().at("kind"));
-            shapePanelOpen=true;shapeExpansion={};
+        int action=shapeEditor.channel;
+        const bool sample=shapeEditor.current().at("kind")!="pattern" && !shapeEditor.nativePaint() &&
+            !shapeEditor.gradients[shapeEditor.channel].editingOpacity();
+        if(shapeSegment("shape-channel",{"填充","描边","吸管","交换"},action,width,false,{11,12,34,18},-1,
+                        {true,true,sample,true},{0,1,shapeEyedropTip,10})){
+            if(action<2){
+                shapeEditor.channel=action;shapeEditor.stop=0;shapeEditor.gradientDragging=false;
+                shapeHoverMode=shapePaintIndex(shapeEditor.current().at("kind"));shapePanelOpen=true;shapeExpansion={};
+            }else if(action==2){
+                if(!beginShapeEyedrop())notice="无法开始屏幕取色，请保持菜单在前台";
+            }else{
+                const double widthValue=shapeEditor.draft["stroke"].value("width",1.);
+                Json fill=shapeEditor.draft["fill"],stroke=shapeEditor.draft["stroke"];stroke.erase("width");
+                fill["width"]=widthValue;shapeEditor.draft["fill"]=stroke;shapeEditor.draft["stroke"]=fill;
+                shapeEditor.modes={};shapeEditor.gradients={};for(int i=0;i<2;++i){const auto& v=shapeEditor.draft[i?"stroke":"fill"];shapeEditor.modes[i]=Json::object();shapeEditor.modes[i][v.at("kind").get<std::string>()]=v;}
+                shapeEditor.stop=0;shapeEditor.changed();
+            }
         }
         ImGui::EndDisabled();
         shapeEditor.channelBounds={LONG(left),LONG(top),LONG(left+width),LONG(top+height)};

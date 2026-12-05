@@ -218,6 +218,29 @@ class UxpDiscoveryTests(unittest.TestCase):
             response=self.transport.call('set_label',command='text.replace',target={'session':'s','document_id':1,'active_layer_id':2,'layer_ids':[2]},text=params)
         self.assertTrue(response['result']['verified']);self.assertEqual(published.call_count,1)
 
+    def test_long_split_stages_the_full_plan_with_its_request_identity(self):
+        folder=self.heartbeat(26)
+        self.transport.config.write_text(json.dumps({'token':'a'*64}),'utf-8')
+        heartbeat=folder/'probe-last.json'
+        heartbeat.write_text(json.dumps({'session':'s','probe_version':'0.3.157','photoshop_version':'26.0.0','plugin_time_ms':time.time()*1000}),'utf-8')
+        self.transport.pending.storage=self.transport.storage
+        self.transport.task_id='b'*32
+        target={'session':'s','document_id':1,'active_layer_id':2,'layer_ids':[2]}
+        params={'revision':'s:1','value':'猫'*1024+'\\r猫','origins':list(range(1027)),'breaks':[1025,1026],'layout':'original','count':2}
+        def publish(source,destination):
+            request=json.loads(source.read_bytes())
+            self.assertLessEqual(source.stat().st_size,4096)
+            self.assertTrue(request['external_text'])
+            self.assertEqual(request['text'],{'revision':params['revision']})
+            data=json.loads((folder/('text-object-input-'+request['id']+'.json')).read_text('utf-8'))
+            self.assertEqual(data,{**{k:request[k] for k in ('id','session','operation','token')},'params':params})
+            response={k:request[k] for k in ('id','session','operation')}
+            response.update(schema=1,phase='completed',result={'verified':True})
+            (folder/('result-'+request['id']+'.json')).write_text(json.dumps(response),'utf-8')
+            source.replace(destination)
+        with patch('backend.uxp_bridge.publish_request',side_effect=publish):
+            self.assertTrue(self.transport.call('set_label',command='text.split',target=target,text=params)['result']['verified'])
+
     def test_only_matching_terminal_read_failure_proves_request_exit(self):
         from backend.uxp_bridge import UxpRequestFailed, publish_request
         folder=self.heartbeat(24);self.transport.config.write_text('{"token":"test"}','utf-8')

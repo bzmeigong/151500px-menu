@@ -34,4 +34,5 @@ def runtime_dir():
 def overlay_command(url, token, runtime):
     root = resource_root()
     return [str(root / 'native/MenuHost.exe'), '--parent', str(os.getpid()),
+            '--paint-history', str(Path(runtime)/'paint-history.json'),
             '--icon', str(root / 'frontend/public/icon.ico')]

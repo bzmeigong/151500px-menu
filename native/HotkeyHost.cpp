@@ -834,10 +834,10 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
             if(!down)gradientBlocked[key]=false;
             return 1;
         }
-        if(down && !keys.consumed[logical] && GradientNavigation::applyKey(logical,keys.modified()) &&
+        if(down && !keys.consumed[logical] && (GradientNavigation::applyKey(logical,keys.modified()) || (logical==VK_DELETE && !keys.modified())) &&
            config.gradient && gradientNavigationLocked(config) &&
            (gradientWorkspace(foreground,config) || (foreground==config.gradient && logical==VK_CAPITAL))){
-            if(!repeated)PostMessageW(config.gradient,GradientNavigation::applyOverlay,
+            if(!repeated)PostMessageW(config.gradient,logical==VK_DELETE?GradientNavigation::deleteStops:GradientNavigation::applyOverlay,
                 reinterpret_cast<WPARAM>(config.gradientOwner),reinterpret_cast<LPARAM>(foreground));
             gradientBlocked[key]=true;
             return 1;

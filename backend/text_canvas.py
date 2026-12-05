@@ -144,7 +144,7 @@ async def read(runtime, hwnd, target, *, background=False, trace=None, legacy_br
                     logging.info('Typeset generator request=%s stage=empty-background-verified',identity)
                     return transparent
             history=data.get('history') if data.get('doc')==target['document_id'] and data.get('layer')==target['active_layer_id'] else None
-            raise CanvasUnavailable(data['error'],state='limited' if data.get('error_code')=='limited' else 'failed',history=history)
+            raise CanvasUnavailable(data['error'],state='limited' if data.get('error_code')=='limited' or type(history) is int else 'failed',history=history)
         w,h=data.get('width'),data.get('height')
         limit=2048 if background else 640
         if (data.get('doc')!=target['document_id'] or data.get('layer')!=target['active_layer_id']
@@ -152,9 +152,14 @@ async def read(runtime, hwnd, target, *, background=False, trace=None, legacy_br
                 or type(w) is not int or type(h) is not int or not 1<=w<=limit or not 1<=h<=limit
                 or pixels.stat().st_size!=w*h*4 or type(data.get('history')) is not int):
             raise RuntimeError('画布会话、目标或尺寸已改变')
-        image=pixels.read_bytes()
-        if len(image)!=w*h*4:raise RuntimeError('画布像素数据不完整')
-        memory=_mapping(identity,image)
+        size=w*h*4
+        memory=mmap.mmap(-1,size,tagname='Local\\151500px-menu-canvas-'+identity)
+        try:
+            with pixels.open('rb',buffering=0) as stream:
+                if stream.readinto(memory)!=size or stream.read(1):raise RuntimeError('画布像素数据不完整')
+        except BaseException:
+            memory.close()
+            raise
         box=data.get('box') if background else None
         frame=data.get('text_frame') if background else None
         return memory,{'mapping':identity,'width':w,'height':h,'history':data['history'],'background':background,
@@ -162,6 +167,39 @@ async def read(runtime, hwnd, target, *, background=False, trace=None, legacy_br
                        'box':box if valid_box(box) else None,'text_frame':frame if valid_text_frame(frame) else None}
     finally:
         for path in (pixels,request,result):path.unlink(missing_ok=True)
+
+
+def read_reference(bridge,saved):
+    """Read a composite from the same UXP revision without hiding or editing any layer."""
+    import re
+    target=saved['target']
+    history=saved.get('canvas_history')
+    if type(history) is not int:raise CanvasUnavailable('请重新读取文字后查看原画布',state='limited')
+    response=bridge.transport.call('inspect',target=target,text_canvas={'revision':saved['revision'],'history':history})
+    identity=response['id']
+    frame=response.get('result',{})
+    if response.get('session')!=target['session'] or frame.get('stale'):raise CanvasTargetChanged()
+    if frame.get('unavailable'):raise CanvasUnavailable('当前宿主仅支持文字编辑和拆分',state='limited')
+    if (not re.fullmatch('[0-9a-f]{32}',identity) or frame.get('frame_id')!=identity or
+            frame.get('document_id')!=target['document_id'] or frame.get('layer_id')!=target['active_layer_id'] or
+            type(frame.get('history')) is not int or frame['history']!=history):raise CanvasTargetChanged()
+    w,h=frame.get('width'),frame.get('height')
+    sw,sh=frame.get('source_width'),frame.get('source_height')
+    if any(type(n) is not int or n<1 for n in (w,h,sw,sh)):raise CanvasUnavailable('原画布尺寸无效')
+    folder=Path(bridge.transport.folder)
+    if frame.get('encoding')=='png' and (w,h)==(sw,sh):
+        memory,info=staged_frame(folder,response,target)
+    elif frame.get('encoding')=='rgba' and max(w,h)<=1024:
+        path=folder/('text-canvas-'+identity+'.rgba')
+        try:
+            if path.stat().st_size!=w*h*4:raise CanvasUnavailable('原画布像素不完整')
+            pixels=path.read_bytes()
+            if len(pixels)!=w*h*4:raise CanvasUnavailable('原画布像素不完整')
+            memory=_mapping(identity,pixels)
+        finally:path.unlink(missing_ok=True)
+        info={'mapping':identity,'width':w,'height':h,'history':history}
+    else:raise CanvasUnavailable('原画布图像格式无效')
+    return memory,{**info,'source_width':sw,'source_height':sh,'reference':True}
 
 
 def valid_box(box):

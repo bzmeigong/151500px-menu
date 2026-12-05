@@ -104,10 +104,11 @@ module.exports = function createLabels(ps, session, options={}) {
   // pixels, effects or names. Section ends are structural records, not layers.
   async function creationTree(doc) {
     const target=[{_ref:'document',_id:doc.id}];
-    const [n]=await ps.action.batchPlay([{_obj:'get',_target:[{_ref:'property',_property:'numberOfLayers'},...target],_options:{dialogOptions:'dontDisplay'}}],{});
+    const [n,bg]=await ps.action.batchPlay(['numberOfLayers','hasBackgroundLayer'].map(key=>({_obj:'get',
+      _target:[{_ref:'property',_property:key},...target],_options:{dialogOptions:'dontDisplay'}})),{});
     const count=n && n.numberOfLayers;
     if(!Number.isInteger(count)||count<1||count>4096)throw Error('Native tree range unavailable');
-    const background=!!doc.layers[doc.layers.length-1].isBackgroundLayer,first=background?0:1,total=count+(background?1:0);
+    const background=typeof bg?.hasBackgroundLayer==='boolean'?bg.hasBackgroundLayer:!!doc.layers[doc.layers.length-1].isBackgroundLayer,first=background?0:1,total=count+(background?1:0);
     const [result]=await ps.action.batchPlay([{_obj:'multiGet',_target:{_ref:target},
       extendedReference:[['layerID','parentLayerID','layerSection','itemIndex'],{_obj:'layer',index:first,count:total}],
       options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'dontDisplay'}}],{});
@@ -900,7 +901,7 @@ module.exports = function createLabels(ps, session, options={}) {
     return {samples,equivalent:Object.values(samples).every(sample=>signature(sample.value)===signature(samples.dom.value)),
       constant_contract:{layer_kinds:Object.fromEntries(Object.entries(ps.constants.LayerKind))}};
   }
-  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,readText:textTools.read,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
+  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
     if(!nativeSelection)return shapePaint.observe(...args);
     // Only explicit optional editor reads enter a short read-only modal scope.
     // Idle selection polling uses batchPlay and never occupies modal execution.
@@ -1056,7 +1057,9 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
   const invariantKeys=['layerKind','hasVectorMask','hasUserMask','userMaskFeather','userMaskDensity','vectorMaskFeather','vectorMaskDensity',
     'layerEffects','fillOpacity','opacity','mode','group','visible','name','layerLocking'];
   const target=(id,doc)=>[{_ref:'layer',_id:id},{_ref:'document',_id:doc}];
-  const describe=(id,doc)=>({_obj:'get',_target:target(id,doc),_options:{dialogOptions:'dontDisplay'}});
+  const memberFields=['layerID','parentLayerID','layerSection','adjustment','AGMStrokeStyleInfo','background',...invariantKeys];
+  const describe=(id,doc)=>({_obj:'multiGet',_target:{_ref:target(id,doc)},extendedReference:[memberFields],
+    options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'dontDisplay'}});
   const vectorPath=(id,doc)=>({_obj:'get',_target:[{_ref:'property',_property:'pathContents'},
     {_ref:'path',_enum:'path',_value:'vectorMask'},...target(id,doc)],_options:{dialogOptions:'dontDisplay'}});
   async function batch(commands) {
@@ -1296,7 +1299,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     if(raw?._obj==='solidColorLayer') {const c=channels(raw.color);return c?{kind:'solid',...c}:null;}
     if(raw?._obj==='gradientLayer') {
       const colors=raw.gradient?.colors;
-      if(!Array.isArray(colors) || colors.length<2 || colors.length>32)return null;
+      if(!Array.isArray(colors) || colors.length<1 || colors.length>32)return null;
       const stops=colors.map(v=>({...(channels(v.color) || {}),location:Math.round(v.location)}));
       const method=raw.gradientsInterpolationMethod?._value ?? 'classic';
       return stops.every(v=>v.rgb || v.native) && ['classic','linear','perceptual'].includes(method)?{kind:'gradient',stops,method}:null;
@@ -1402,7 +1405,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       return Array.isArray(v.rgb) && v.rgb.length===3 && v.rgb.every(x=>typeof x==='number' && Number.isFinite(x) && x>=0 && x<=255);
     };
     if(value.kind==='solid' && !color(value))throw Error('Invalid paint color');
-    if(value.kind==='gradient' && (!Array.isArray(value.stops) || value.stops.length<2 || value.stops.length>32 ||
+    if(value.kind==='gradient' && (!Array.isArray(value.stops) || value.stops.length<1 || value.stops.length>32 ||
       value.stops.some((s,i)=>!color(s) || !Number.isInteger(s.location) || s.location<0 || s.location>4096 || i && s.location<value.stops[i-1].location)))throw Error('Invalid gradient stops');
     if(value.kind==='pattern' && (typeof value.name!=='string' || !value.name || value.name.length>128))throw Error('Invalid pattern name');
     if(value.kind==='gradient' && value.method!==undefined && !['classic','linear','perceptual'].includes(value.method))throw Error('Invalid gradient interpolation');
@@ -1411,7 +1414,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       if(value.stops.some(s=>s.midpoint!==undefined && !midpoint(s.midpoint) || s.source!==undefined && !['userStop','foregroundColor','backgroundColor'].includes(s.source) ||
         s.origin!==undefined && (!Number.isInteger(s.origin) || s.origin<0 || s.origin>=32)))throw Error('Invalid gradient stop details');
       const opacity=value.opacity_stops;
-      if(opacity!==undefined && (!Array.isArray(opacity) || opacity.length<2 || opacity.length>32 || opacity.some((s,i)=>!s || !Number.isInteger(s.location) ||
+      if(opacity!==undefined && (!Array.isArray(opacity) || opacity.length<1 || opacity.length>32 || opacity.some((s,i)=>!s || !Number.isInteger(s.location) ||
         s.location<0 || s.location>4096 || i && s.location<opacity[i-1].location || typeof s.opacity!=='number' || !Number.isFinite(s.opacity) || s.opacity<0 || s.opacity>100 ||
         s.midpoint!==undefined && !midpoint(s.midpoint))))throw Error('Invalid gradient opacity stops');
       const o=value.options;
@@ -2616,12 +2619,15 @@ function createTextTools(ps,session,capture,readTree,options={}) {
   const sameTarget=(a,b)=>a?.session===b?.session&&a.document_id===b.document_id&&a.active_layer_id===b.active_layer_id&&a.layer_ids.join(',')===b.layer_ids.join(',');
   async function batch(commands) {
     const rows=await ps.action.batchPlay(commands,{});
-    if(!Array.isArray(rows)||rows.length!==commands.length)throw Error('文本读取或写入结果不完整');
+    const sequence=commands.map(c=>c._obj).join('/');
+    if(!Array.isArray(rows))throw Error('Photoshop 未返回文字操作结果（'+sequence+'）');
     const failed=rows.findIndex(row=>!row||row._obj==='error');
     if(failed>=0){
-      const failure=rows[failed];
-      throw Error((commands[failed]._obj==='set'?'文本写入失败：':'文本读取失败：')+(failure?.message||'Photoshop rejected command')+' ('+failure?.result+')');
+      const failure=rows[failed],op=commands[failed]?._obj;
+      throw Error((op==='set'?'文本写入失败：':'文本读取失败：')+(failure?.message||'Photoshop rejected command')+
+        ' ('+op+' '+(failure?.result??'')+'，'+(failed+1)+'/'+commands.length+')');
     }
+    if(rows.length!==commands.length)throw Error('文本读取或写入结果不完整（'+sequence+'，'+rows.length+'/'+commands.length+'）');
     return rows;
   }
   const ref=target=>[{_ref:'layer',_id:target.active_layer_id},{_ref:'document',_id:target.document_id}];
@@ -3173,7 +3179,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     snapshot={target,row,revision,time:Date.now()};
     const doc=ps.app.activeDocument,supportsProof=canProof(doc);
     if(trace)Object.assign(trace,{source_width:doc.width,source_height:doc.height,characters:row.textKey?.textKey?.length??0});
-    const capabilities={advanced_typography:true,typography_runs_supported:true,opentype_supported:true,kerning_supported:row.layerKind===5||canKern(row.textKey),
+    const capabilities={canvas_reference_available:typeof ps.imaging?.getPixels==='function'||supportsProof,advanced_typography:true,typography_runs_supported:true,opentype_supported:true,kerning_supported:row.layerKind===5||canKern(row.textKey),
       east_asian_paragraph_supported:supportsEastAsianParagraph,
       ...(doc.mode===ps.constants.DocumentMode.RGB && doc.bitsPerChannel===ps.constants.BitsPerChannelType.EIGHT
         ?{table_document:[doc.width,doc.height,doc.resolution]}:{}),
@@ -3213,7 +3219,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       proofBefore=await proofStamp(doc,request.proof_isolated===true);
     }else await finishEditing(request,saved);
     const row=await descriptor(request.target,true);if(!same(row,saved.row))throw Error('文字或对象已改变，请重新读取');
-    const existing=row.layerKind===5,raw=existing?params.object_source?.layer?.text:row.textKey;
+    const existing=row.layerKind===5;
     if(params.cells){
       const cells=params.cells;
       if(!Array.isArray(cells)||!cells.length||cells.length>12||!Array.isArray(cells[0])||!cells[0].length||cells[0].length>8||
@@ -3233,10 +3239,21 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       if(layout?.height!==undefined)canvas.height=layout.height;
       if(!updating&&(canvas.width>doc.width||canvas.height>doc.height))throw Error('表格宽高超过 Photoshop 画布');
       const align=layout?.align||(updating?params.object_source.align:undefined)||'left';
-      return {kind:updating?'smart-object':'new-table',row,proofBefore,before_xmp:row.XMPMetadataAsUTF8,
+      let textUpdate;
+      if(params.text_edit){
+        if(existing||request.object_proof||params.text_edit.revision!==params.revision)throw Error('文字和表格的合并目标已改变');
+        const text=await prepareTextObject(request,params.text_edit,row,proofBefore,doc);
+        if(text.kind!=='text'||!same(text.row,row))throw Error('文字目标在表格准备期间已改变');
+        textUpdate=text.source.layer;
+      }
+      return {kind:updating?'smart-object':'new-table',row,proofBefore,...(textUpdate?{text_update:textUpdate}:{}),before_xmp:row.XMPMetadataAsUTF8,
         ...(existing?{before_render:params.object_render,transform:row.smartObjectMore?.transform}:{before_text:row.textKey}),
         ...(position?{table_position:position}:{}),source:{schema:3,canvas,table:cells,...(align==='left'?{}:{align})}};
     }
+    return prepareTextObject(request,params,row,proofBefore,doc);
+  }
+  async function prepareTextObject(request,params,row,proofBefore,doc){
+    const existing=row.layerKind===5,raw=existing?params.object_source?.layer?.text:row.textKey;
     if(!raw||existing&&(!params.object_source||!/^[0-9a-f]{64}$/.test(params.object_render)))throw Error('文字对象源或显示校验缺失');
     if(existing&&plannedStyles(params).length&&params.object_source.schema!==1)throw Error('此历史文字对象暂不支持排版修改');
     const wanted=plan(raw,params,existing?params.object_source.canvas.resolution:undefined,
@@ -3286,6 +3303,16 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     if(target.document_id!==request.target.document_id||target.layer_ids.length!==1||target.active_layer_id!==native.result?.layer_id){const e=Error('文字对象目标结果待核对');e.resultUnknown=true;throw e;}
     const row=await descriptor(target,true);
     if(row.layerKind!==5||row.XMPMetadataAsUTF8!==expected.xmp){const e=Error('文字对象源读回不一致');e.resultUnknown=true;throw e;}
+    if(prepared.text_update){
+      try{
+        const original=request.target;
+        const [text,meta]=await batch(descriptorCommands(original));
+        if(native.result.text_layer_id!==original.active_layer_id||target.active_layer_id===original.active_layer_id||
+           text.layerKind!==3||text.layerID!==original.active_layer_id||text.textKey?.textKey!==prepared.text_update.text.textKey||
+           (meta.XMPMetadataAsUTF8||'')!==prepared.text_update.xmp||!sameTarget(await capture(),target))
+          throw Error('文字和表格图层读回不一致');
+      }catch(error){error.resultUnknown=true;throw error;}
+    }
     snapshot=null;return native.result;
   }
   async function replace(request) {
@@ -3441,12 +3468,14 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         }
         for(const group of groups) {
           if(context.isCancelled)throw Error('文本操作已取消');
+          phase='复制分组 '+(created.length+1);
           await batch([{_obj:'duplicate',_target:ref(request.target),_options:{dialogOptions:'silent'}}]);
           const target=await capture();
           if(target.document_id!==doc.id||target.layer_ids.length!==1||tree.order.includes(target.active_layer_id)||created.includes(target.active_layer_id))throw Error('新文字图层身份未确认');
           created.push(target.active_layer_id);
           // Keep text layout active without painting the measurement copy.
-          await batch([opacityTo(target.active_layer_id,0),{_obj:'show',_target:[{_ref:'layer',_id:target.active_layer_id}],_options:{dialogOptions:'silent'}}]);
+          if(!flags.visible)await batch([{_obj:'show',_target:[{_ref:'layer',_id:target.active_layer_id}],_options:{dialogOptions:'silent'}}]);
+          await batch([opacityTo(target.active_layer_id,0)]);
           const [fullRow]=await batch([property(target)]);
           if(fullRow.layerID!==target.active_layer_id||fullRow.parentLayerID!==parent||fullRow.textKey?.textKey!==raw.textKey||!stylesMatch(fullRow.textKey,raw,resolution))throw Error('新文字副本读取不一致');
           phase='完整文字';const sourceBox=ink(fullRow.textKey);
@@ -3498,9 +3527,10 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         }
         await batch([{_obj:'select',_target:[{_ref:'layer',_id:original}],makeVisible:false,_options:{dialogOptions:'silent'}}]);
         if(!same(await descriptor(request.target),preparedOriginal))throw Error('原文字已改变，已取消拆分');
-        await batch([{_obj:'hide',_target:[{_ref:'layer',_id:original}],_options:{dialogOptions:'silent'}},
+        phase='替换原文字层';
+        // Photoshop can reject opacity changes on hidden layers. Leave the source untouched for undo.
+        await batch([...created.map(id=>opacityTo(id,opacity)),
           ...(!flags.visible?created.map(id=>({_obj:'hide',_target:[{_ref:'layer',_id:id}],_options:{dialogOptions:'silent'}})):[]),
-          ...created.map(id=>opacityTo(id,opacity)),
           {_obj:'delete',_target:ref(request.target),_options:{dialogOptions:'silent'}},
           {_obj:'select',_target:[{_ref:'layer',_id:created[0]}],makeVisible:false,_options:{dialogOptions:'silent'}}]);
         const after=await readTree(doc),wanted=tree.order.slice();wanted.splice(index,1,...created);
@@ -3516,12 +3546,63 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           const [restored]=await batch([visibility(request.target)]);
           if(restored.visible!==flags.visible||!same(restored.opacity,flags.opacity)||!same(await descriptor(request.target),before)||(await readTree(doc)).order.join(',')!==tree.order.join(','))throw Error('Text split restore mismatch');
         } catch(_) {uncertain=true;}
-        throw error;
+        throw Error(phase+'：'+String(error.message||error));
       }
     },{commandName:'拆分文字图层',timeOut:0});}
     catch(error){if(uncertain){const unknown=Error('文字拆分恢复结果待核对');unknown.resultUnknown=true;throw unknown;}throw error;}
   }
-  return {read,replace,split,prepareObject,finishObject,menuSource,fonts:availableFonts};
+  // A reference contains the original text. It must never be painted as a background under the draft.
+  async function canvas(request,writePixels){
+    const saved=snapshot, expected=request.text_canvas;
+    if(!saved || expected.revision!==saved.revision || !Number.isSafeInteger(expected.history) ||
+       !sameTarget(saved.target,request.target))return {stale:true};
+    const current=async()=>sameTarget(await capture(),saved.target) && await historyID()===expected.history;
+    if(!await current())return {stale:true};
+    const doc=ps.app.activeDocument,w=doc.width,h=doc.height;
+    if(![w,h].every(n=>Number.isSafeInteger(n)&&n>0))throw Error('画布尺寸无效');
+    const frame={frame_id:request.id,document_id:doc.id,layer_id:saved.target.active_layer_id,
+      source_width:w,source_height:h,history:expected.history};
+    if(typeof ps.imaging?.getPixels!=='function'){
+      if(!canProof(doc))return {unavailable:true};
+      return ps.core.executeAsModal(async()=>{
+        if(!await current())return {stale:true};
+        const before=await proofStamp(doc);
+        await options.saveProof(request,doc);
+        if(!await current() || !same(before,await proofStamp(doc)))return {stale:true};
+        return {...frame,width:w,height:h,encoding:'png',restored:true};
+      },{commandName:'读取原画布',timeOut:0});
+    }
+    const scale=Math.min(1,1024/Math.max(w,h));
+    const width=Math.max(1,Math.round(w*scale)),height=Math.max(1,Math.round(h*scale));
+    const image=await ps.imaging.getPixels({documentID:doc.id,historyStateID:expected.history,
+      sourceBounds:{left:0,top:0,right:w,bottom:h},targetSize:{width,height},
+      componentSize:8,colorSpace:'RGB',colorProfile:'sRGB IEC61966-2.1',applyAlpha:false});
+    try{
+      const data=image.imageData,b=image.sourceBounds,level=image.level??0;
+      if(!Number.isInteger(level)||level<0||level>30||!data||data.componentSize!==8||
+         ![3,4].includes(data.components)||![data.width,data.height].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=1024))
+        throw Error('原画布像素格式无效');
+      const rgba=new Uint8Array(width*height*4);
+      if(data.width && data.height){
+        const raw=await data.getData({chunky:true}),step=2**level;
+        if(raw.length!==data.width*data.height*data.components || !b || ![b.left,b.top,b.right,b.bottom].every(Number.isFinite) ||
+           b.left<0||b.top<0||b.right<=b.left||b.bottom<=b.top||b.right>Math.ceil(w/step)||b.bottom>Math.ceil(h/step))
+          throw Error('原画布像素边界无效');
+        const left=Math.min(width-1,Math.round(b.left*step*width/w)),top=Math.min(height-1,Math.round(b.top*step*height/h));
+        const right=Math.max(left+1,Math.min(width,Math.round(b.right*step*width/w)));
+        const bottom=Math.max(top+1,Math.min(height,Math.round(b.bottom*step*height/h)));
+        for(let y=top;y<bottom;++y)for(let x=left;x<right;++x){
+          const i=(Math.floor((y-top)*data.height/(bottom-top))*data.width+Math.floor((x-left)*data.width/(right-left)))*data.components;
+          const j=(y*width+x)*4;
+          rgba[j]=raw[i];rgba[j+1]=raw[i+1];rgba[j+2]=raw[i+2];rgba[j+3]=data.components===4?raw[i+3]:255;
+        }
+      }
+      if(!await current())return {stale:true};
+      await writePixels(rgba);
+      return {...frame,width,height,encoding:'rgba'};
+    }finally{image.imageData?.dispose();}
+  }
+  return {read,canvas,replace,split,prepareObject,finishObject,menuSource,fonts:availableFonts};
 }
 
 function createLayerView(ps,session,capture) {

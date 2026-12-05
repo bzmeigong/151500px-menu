@@ -19,7 +19,7 @@
 
 内置 UXP 随主程序更新。磁盘插件落后时，先保存并正常关闭 Photoshop，在「插件管理 → 插件与版本」安装内置版，或让已启用的自动更新跟随，再启动 Photoshop 核对实际加载版本。自动更新选项在「安装详情与维护」内。已加载匹配插件且原生输入组件无需重载时，可单独更新主程序。 [当前正式版与内置插件](https://github.com/mianxiu/151500px-menu/wiki/Versions)
 
-网络只用于在线检查和下载。离线更新可正常退出后台，再用统一 ZIP 中的新 EXE 替换原入口。桌面后台需要 Windows WebView2 Runtime，缺少时可手动打开本机后台地址。 [安装说明](https://github.com/mianxiu/151500px-menu/wiki/Installation)
+网络只用于在线检查和下载。离线更新可正常退出后台，再用统一 ZIP 中的新 EXE 替换原入口。双击托盘图标打开 Windows 原生管理窗口，浏览器也可访问本机后台。 [安装说明](https://github.com/mianxiu/151500px-menu/wiki/Installation)
 
 ## 从旧名称迁移
 

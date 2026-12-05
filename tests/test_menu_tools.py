@@ -63,6 +63,17 @@ class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(read.await_args.args[2],target)
         self.assertIs(read.await_args.kwargs['background'],True)
 
+    async def test_missing_generator_uses_reference_and_preserves_revision(self):
+        self.app.runtime='test';self.app.desktop.target=1;self.app.bridge=Mock()
+        saved={'target':{},'revision':'r','canvas_history':34,'canvas_reference_available':True}
+        self.tools.text.snapshot=saved
+        with patch('backend.menu_tools.text_canvas.read',new=AsyncMock(side_effect=CanvasUnavailable('offline',state='limited'))), \
+             patch('backend.menu_tools.text_canvas.read_reference',return_value=(Mock(),{'history':34,'reference':True})) as reference:
+            result=await self.tools.request(self.request('text.canvas',args={'revision':'r','background':True}))
+            self.assertEqual(result,{'history':34,'reference':True,'revision':'r'})
+            reference.assert_called_once_with(self.app.bridge,saved)
+        self.assertIs(self.tools.text.snapshot,saved)
+
     async def test_canvas_history_uses_existing_revision_and_rejects_an_edit(self):
         self.app.runtime='test';self.app.desktop.target=1
         self.tools.text.snapshot={'target':{},'text':'before','revision':'first','canvas_history':34}

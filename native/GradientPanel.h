@@ -10,7 +10,7 @@ struct GradientPanel {
     static constexpr float fieldWidth=76,minSpan=64;
     Json draft;
     Json clipboard;
-    Json offeredPaint;
+    Json offeredPaint,openedDraft;
     bool clipboardPending=false;
     Json* embeddedPaint=nullptr;
     std::string phase,message;
@@ -83,6 +83,7 @@ struct GradientPanel {
         offeredPaint=nullptr;refreshBar=true;
         clipboard=state.value("clipboard",Json());
         channel=state.value("channel",std::string())=="stroke" || draft.at("fill").at("kind")!="gradient"?1:0;
+        openedDraft=draft;
         receive(state);
     }
     void pasteGradient(){
@@ -119,7 +120,13 @@ struct GradientPanel {
         ImGui::BeginDisabled(clipboardPending || !compatible);
         if(MenuControls::button(pasteLabel,scale,true))pasteGradient();
         ImGui::EndDisabled();
-        return copyLeft;
+        const float historyLeft=copyLeft-menuDenseGap*scale-ImGui::CalcTextSize("历史").x-padding;
+        ImGui::SetCursorScreenPos({historyLeft,y});
+        if(PaintHistory::button(paint(),scale)){
+            selection={};primaryColor=anchorLane=anchorIndex=-1;gesture=none;picker.key.clear();
+            dirty=released=refreshBar=true;
+        }
+        return historyLeft;
     }
     void receive(const Json& state){
         phase=state.at("phase").get<std::string>();message=state.value("message","");
@@ -134,6 +141,10 @@ struct GradientPanel {
         if(!ready())return;
         if(!apply)dismissRequested=true;
         if(terminal || (apply && !editable()))return;
+        if(!PaintHistory::path.empty())for(const char* key:{"fill","stroke"}){
+            if(!draft.contains(key) || !draft.at(key).is_object() || draft.at(key).value("kind","")!="gradient")continue;
+            if(draft.at(key)!=openedDraft.value(key,Json()) && !PaintHistory::save(draft.at(key),false))notice="渐变历史保存失败";
+        }
         terminal=true;gesture=none;
         phase=apply?"applying":"closing";
         emit(apply?"gradient.apply":"gradient.cancel");
@@ -203,7 +214,7 @@ struct GradientPanel {
         for(int lane=0;lane<2;++lane){
             int remaining=0;
             for(int i=0;i<int(track(lane).size());++i)remaining+=!selected(lane,i);
-            if(remaining<2)return false;
+            if(remaining<1)return false;
         }
         return true;
     }
@@ -288,7 +299,8 @@ struct GradientPanel {
         auto location=[&](float px){return std::clamp(int(std::lround(start+(px-left)*span/trackWidth)),0,end);};
         auto laneAt=[&](float y){return y>=rows[0] && y<rows[0]+height?0:y>=rows[1] && y<rows[1]+height?1:-1;};
         const bool dropOutside=ImGui::IsMousePosValid(&mouse) &&
-            (mouse.y<at.y-menuGradientHandleSize*scale || mouse.y>bottom.y+menuGradientHandleSize*scale);
+            pressLane>=0 && pressLane<2 &&
+            std::abs(mouse.y-laneCenter[pressLane])>height*.5f+menuGradientHandleSize*scale;
         if(hovered && gesture==none && io.MouseWheel!=0){
             if(io.KeyShift)start=std::clamp(start-io.MouseWheel*span*.1f,0.f,end-span);
             else zoom(std::pow(1.2f,io.MouseWheel),(mouse.x-left)/trackWidth);
@@ -720,7 +732,7 @@ struct GradientPanel {
             }
             if(canEdit && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::IsAnyItemActive()){
                 const auto& io=ImGui::GetIO();
-                if(ImGui::IsKeyPressed(ImGuiKey_Delete))remove();
+                if(!io.WantTextInput && !io.KeyMods && !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId) && ImGui::IsKeyPressed(ImGuiKey_Delete,false))remove();
                 if(io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_A))for(int lane=0;lane<2;++lane){selection[lane]=0;for(int i=0;i<int(track(lane).size());++i)selection[lane]|=bit(i);}
                 for(int sign:{-1,1})if((selection[0] || selection[1]) && ImGui::IsKeyPressed(sign<0?ImGuiKey_LeftArrow:ImGuiKey_RightArrow)){
                     const Json base=paint();const int delta=shift(base,sign*(io.KeyShift?41:4));if(delta)moveBy(base,delta);

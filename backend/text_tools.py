@@ -482,13 +482,19 @@ class TextTools:
         return await self.apply({'revision':args['revision'],'plan_id':result['plan_id']},menu_guard)
 
     async def table(self,args,menu_guard=None):
-        if not isinstance(args,dict) or not {'revision','cells'}<=set(args)<={'revision','cells','position','layout','style'}:raise ValueError('表格参数无效')
+        if not isinstance(args,dict) or not {'revision','cells'}<=set(args)<={'revision','cells','position','layout','style','plan_id'}:raise ValueError('表格参数无效')
         params={'revision':args['revision'],'cells':text_object.table_cells(args['cells'])}
         if 'position' in args:
             if self.snapshot and 'table' in self.snapshot:raise ValueError('已有表格的位置由 Photoshop 图层控制')
             params['position']=text_object.table_position(args['position'])
         if 'layout' in args:params['layout']=text_object.table_layout(args['layout'])
         if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]))
+        if 'plan_id' in args:
+            if (not self.plan or self.plan[2]!='text.replace' or self.plan[0]==self.transient_plan or
+                    (self.plan[0],self.plan[1]['revision'])!=(args['plan_id'],args['revision'])):
+                raise ValueError('文字预览已改变，请等待最新预览')
+            if not self.snapshot or self.snapshot.get('vector_object'):raise ValueError('文字和表格一起应用需要普通可编辑文字层')
+            params.update(self.plan[1]);self.plan=None
         key=self.table_proof_key(params)
         return await self._apply(params,'text.object',menu_guard,proof_history=self.proved[1] if self.proved and self.proved[0]==key else None)
 
@@ -552,7 +558,7 @@ class TextTools:
         params=parameters({key:value for key,value in args.items() if key!='list_options'} if carried else args)
         if not saved or params['revision']!=saved['revision']:raise ValueError('文字读取已过期，请重新读取')
         # Style-only drafts have identity origins and never need the diff worker.
-        if params['operation']=='edit' and normalize(params['draft'])==normalize(saved['text']):
+        if (params['operation']=='edit' or params['operation']=='split' and params['mode'] in ('lines','literal')) and normalize(params['draft'])==normalize(saved['text']):
             result=compute(saved['text'],params)
         else:result=await asyncio.to_thread(evaluate,saved['text'],params)
         if self.snapshot is not saved:raise ValueError('文字读取已改变，请重新预览')
@@ -579,6 +585,7 @@ class TextTools:
         identity=secrets.token_hex(16);self.plan=(identity,payload,'text.split' if split else 'text.replace')
         self.transient_plan=identity if transient else None
         response={key:result[key] for key in ('preview','value','count','changed','kind','characters','matches')}|{'plan_id':identity}
+        if split:response['group_ranges']=result['group_ranges']
         if draft_origins is not None:response['draft_origins']=draft_origins
         return response
 
@@ -659,6 +666,11 @@ class TextTools:
                 formatting,xml=text_list.formatting(params['value'],params['origins'],current,xml,enabled)
                 params={**params,'list_layout':formatting}
             params={**{key:value for key,value in params.items() if key!='list_options'},'list_xmp':xml}
+        if 'cells' in params and 'origins' in params:
+            table_keys={'revision','cells','position','layout','style'}
+            edit={key:value for key,value in params.items() if key not in table_keys or key=='revision'}
+            params={key:value for key,value in params.items() if key in table_keys}
+            params['text_edit']=edit
         app=self.app
         async with app.operation_lock:
             await app.broadcast({'type':'operation','busy':True,'action':'text.object' if object_operation and not proof else command})

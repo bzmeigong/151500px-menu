@@ -166,6 +166,8 @@ struct GradientCanvasPanel {
         return eyedropper?eyedropper:LoadCursorW(nullptr,IDC_CROSS);
     }
     int active=-1,channel=-1,appliedDelta=0;
+    Handle pressedHandle{};
+    double dragAngle=0,previousAngle=0;
     enum Click { noClick, addStop, addOpacity, sampleColor } click=noClick;
     bool vector=false;
     double radialAngle=0;
@@ -403,7 +405,8 @@ struct GradientCanvasPanel {
         }
         const auto handle=handles[index];
         pressedScreen=p;pressed=view.fromScreen(p);startPaint=panel->paint();startAxis=axis;
-        active=index;appliedDelta=0;
+        active=index;appliedDelta=0;pressedHandle=handle;
+        dragAngle=0;previousAngle=std::atan2(startAxis.center.y-pressed.y,pressed.x-startAxis.center.x);
         if(handle.kind==color){
             panel->select(handle.lane,handle.index,(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0,
                 (GetAsyncKeyState(VK_SHIFT)&0x8000)!=0);
@@ -439,24 +442,33 @@ struct GradientCanvasPanel {
     }
     bool dropRemovesStop(Point point) const {
         const POINT screen{LONG(point.x),LONG(point.y)};
-        if(active<0 || active>=int(handles.size()) || handles[active].kind!=color ||
+        if(active<0 || pressedHandle.kind!=color ||
            !foreground() || !view.current() || !panel->editable() || channel!=panel->channel ||
            !panel->canRemove() || GetCapture()!=hit || !PtInRect(&view.clip,screen))return false;
+        return beyondStopRail(point);
+    }
+    bool beyondStopRail(Point point) const {
         const auto travel=point-pressedScreen;
-        const double threshold=3*menuGradientHandleSize*view.dpi;
+        const double threshold=2*menuGradientHandleSize*view.dpi;
         if(axis.angular){
             const auto origin=view.fromScreen(pressedScreen)-startAxis.center;
             const auto now=view.fromScreen(point)-startAxis.center;
             const auto unit=now*(1/std::max(.001,now.length()));
             return (view.toScreen(startAxis.center+unit*origin.length())-point).length()>threshold;
         }
-        const auto axisVector=view.toScreen(startAxis.at(1))-view.toScreen(startAxis.at(0));
-        return std::abs(travel.x*axisVector.y-travel.y*axisVector.x)>threshold*std::max(.001,axisVector.length());
+        // Measure from the grabbed lane, including past its endpoints. Both lanes can be offset from the ramp.
+        const double raw=GradientPanel::track(startPaint,pressedHandle.lane).at(pressedHandle.index).at("location").get<double>()/GradientPanel::end;
+        const Point a=view.toScreen(startAxis.at(0)),b=view.toScreen(startAxis.at(1)),axisVector=b-a;
+        const double length2=axisVector.dot(axisVector);
+        if(length2<.001)return false;
+        const double t=std::clamp((startAxis.reverse?1-raw:raw)+travel.dot(axisVector)/length2,0.,1.);
+        const Point nearest=pressedScreen+axisVector*(t-(startAxis.reverse?1-raw:raw));
+        return (point-nearest).length()>threshold;
     }
     void drag(Point p){
         if(!foreground() || !view.current() || !panel->editable() || channel!=panel->channel){hide();return;}
-        if(active<0 || active>=int(handles.size()))return;
-        const auto h=handles[active];const Point now=view.fromScreen(p),delta=now-pressed;
+        if(active<0)return;
+        const auto h=pressedHandle;const Point now=view.fromScreen(p),delta=now-pressed;
         auto& paint=panel->paint();
         bool changed=false;
         const auto set=[&](Json& target,double value){
@@ -476,7 +488,11 @@ struct GradientCanvasPanel {
                     if(next!=radialAngle){radialAngle=next;lastPaint=nullptr;}
                 }
                 set(o["scale"],std::clamp(at.length()*100/a.span,1.,1000.));
-            }else set(o["scale"],std::clamp((a.length+delta.dot(a.unit))*100/a.span,1.,1000.));
+            }else{
+                const auto grabbed=view.fromScreen(h.p)-a.center;
+                const auto outward=grabbed*(1/std::max(.001,grabbed.length()));
+                set(o["scale"],std::clamp((a.length+delta.dot(outward))*100/a.span,1.,1000.));
+            }
         }else if(h.kind==direction){
             const Point before=pressed-a.center,after=now-a.center;
             if(after.length()>.001 && before.length()>.001){
@@ -488,8 +504,11 @@ struct GradientCanvasPanel {
         }else if(a.length>0){
             const Point before=pressed-a.center,after=now-a.center;
             if(a.angular && after.length()<.001)return;
-            const double shift=a.angular?sign*std::remainder(std::atan2(-after.y,after.x)-
-                std::atan2(-before.y,before.x),2*Axis::pi)*GradientPanel::end/(2*Axis::pi):
+            if(a.angular){
+                const double nowAngle=std::atan2(-after.y,after.x);
+                dragAngle+=std::remainder(nowAngle-previousAngle,2*Axis::pi);previousAngle=nowAngle;
+            }
+            const double shift=a.angular?sign*dragAngle*GradientPanel::end/(2*Axis::pi):
                 sign*delta.dot(a.unit)*GradientPanel::end/(a.length*(a.linear?2:1));
             if(h.kind==color){
                 if(panel->selected(h.lane,h.index)){
@@ -545,8 +564,14 @@ struct GradientCanvasPanel {
         const auto add=[&](Point p,Kind kind,int index,ImU32 fill,double size,int lane=1){handles.push_back({p,kind,index,fill,size,lane});};
         add(c,center,0,accent,radius+view.dpi);
         if(!axis.angular)add(to,range,0,surface,radius);
+        if(axis.linear || axis.reflected)add(c-(to-c),range,1,surface,radius);
+        if(axis.diamond)for(int corner=1;corner<4;++corner)
+            add(view.toScreen(axis.arc(double(corner)/4,axis.length)),range,corner,surface,radius);
         const double directionRadius=menuGradientDirectionRadius*view.dpi;
-        if(!axis.radial)add(c+unit*(3*gap)+normal*(halfWidth+directionRadius+3*gap),direction,0,accent,directionRadius);
+        if(!axis.radial){
+            const auto turn=axis.angular?c+(end-c)*.65:c+unit*(3*gap)+normal*(halfWidth+directionRadius+3*gap);
+            add(turn,direction,0,accent,directionRadius);
+        }
         for(int lane:{0,1}){
             const auto& stops=panel->track(lane);
             for(int i=0;i<int(stops.size());++i){

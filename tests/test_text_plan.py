@@ -97,6 +97,7 @@ class TextPlanTests(unittest.TestCase):
         p=self.plan('猫,😀,尾','split',mode='literal',groups='',separator=',',layout='lines')
         self.assertEqual(p['value'],'猫,\r😀,\r尾');self.assertEqual(p['breaks'],[3,7,8]);self.assertEqual(p['count'],3)
         self.assertEqual(p['origins'],[0,1,2,2,3,4,5,5,5])
+        self.assertEqual(p['group_ranges'],[[0,4],[4,9],[9,12]])
         p=self.plan('猫,狗;尾','split',mode='regex',groups='',separator='[,;]',layout='lines')
         self.assertEqual(p['value'],'猫,\r狗;\r尾')
 

@@ -56,6 +56,13 @@ async function request(id) {
         expected.set([23, 42, 19, 207], 4 * (4 + 2));
         assert.deepEqual(fs.readFileSync(path.join(folder, `${croppedId}.rgba`)), expected);
 
+        const getPixel4 = () => { throw Error('packed pixels should be read directly'); };
+        composite = {...composite, channelCount: 4, bytesPerPixel: 4, rowBytes: 4, pixels: Buffer.from([207, 23, 42, 19]),
+            getPixel4, getPixel: getPixel4};
+        const packedId = 'e'.repeat(32);
+        assert.equal((await request(packedId)).error, undefined);
+        assert.deepEqual(fs.readFileSync(path.join(folder, packedId + '.rgba')), expected);
+
         composite = {width: 1, height: 1, bitsPerChannel: 0};
         assert.match((await request('d'.repeat(32))).error, /画布边界属性无效/);
         console.log('Transparent composites, cropped pixel placement, and invalid pixmap rejection passed.');

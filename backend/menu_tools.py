@@ -144,7 +144,7 @@ class MenuTools:
                     raise RuntimeError('文字目标已改变，请重新打开菜单')
                 if getattr(self.app,'runtime',None):
                     canvas=text_canvas.connection(self.app.runtime,self.app.desktop.target)
-                    result['canvas_available']=bool(canvas)
+                    result['canvas_available']=bool(canvas or result.get('canvas_reference_available'))
                     result['canvas_edit_available']=bool(canvas and canvas['version']>=2 and 'table' not in result)
             elif action=='text.fonts':
                 saved=self.text.snapshot
@@ -161,13 +161,19 @@ class MenuTools:
                 if (not saved or params.get('revision')!=saved['revision'] or set(params)-{'revision','background'}
                         or type(background) is not bool):
                     raise ValueError('请重新读取当前排版目标')
-                try:
-                    memory,result=await text_canvas.read(self.app.runtime,self.app.desktop.target,saved['target'],background=background,
-                                                         trace=(epoch,value['request']),legacy_bridge=self.app.bridge)
-                except text_canvas.CanvasUnavailable as error:
-                    if type(saved.get('canvas_history')) is int and type(error.history) is int and error.history!=saved['canvas_history']:
-                        raise text_canvas.CanvasTargetChanged() from error
-                    raise
+                reference=saved.get('canvas_reference_available') is True
+                if background or not reference:
+                    try:
+                        memory,result=await text_canvas.read(self.app.runtime,self.app.desktop.target,saved['target'],background=background,
+                                                             trace=(epoch,value['request']),legacy_bridge=self.app.bridge)
+                    except text_canvas.CanvasUnavailable as error:
+                        if type(saved.get('canvas_history')) is int and type(error.history) is int and error.history!=saved['canvas_history']:
+                            raise text_canvas.CanvasTargetChanged() from error
+                        if error.state!='limited' or not reference:raise
+                        await guard()
+                        memory,result=await asyncio.to_thread(text_canvas.read_reference,self.app.bridge,saved)
+                else:
+                    memory,result=await asyncio.to_thread(text_canvas.read_reference,self.app.bridge,saved)
                 try:
                     stage='target'
                     await guard()

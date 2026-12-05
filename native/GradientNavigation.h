@@ -7,6 +7,7 @@ inline constexpr wchar_t canvasInputProperty[]=L"PhotoshopMenu.GradientNavigatio
 inline constexpr wchar_t sampleProperty[]=L"PhotoshopMenu.GradientNavigation.Sample.v1";
 inline constexpr UINT cancelSample=WM_APP+34;
 inline constexpr UINT applyOverlay=WM_APP+48;
+inline constexpr UINT deleteStops=WM_APP+49;
 inline bool applyKey(int key,bool modified){return !modified && (key==VK_RETURN || key==VK_CAPITAL);}
 inline constexpr WPARAM focusCanvasOperation=11;
 

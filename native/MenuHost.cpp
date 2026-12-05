@@ -352,6 +352,7 @@ static bool shapeToolHit(int index,POINT point) {
         (index+1==int(shapeToolRows.size()) || point.x<rect.right-scale);
 }
 #include "PerceptualPicker.h"
+#include "PaintHistoryPanel.h"
 #include "GradientPanel.h"
 #include "GradientCanvasPanel.h"
 #include "GradientLayerTint.h"
@@ -1463,7 +1464,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         if(gradientAwaitingPointer && msg==WM_SETCURSOR && LOWORD(lp)==HTCLIENT){
             SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;
         }
-        if(msg==GradientNavigation::applyOverlay){
+        if(msg==GradientNavigation::applyOverlay || msg==GradientNavigation::deleteStops){
             const HWND front=GetForegroundWindow();
             if(front==reinterpret_cast<HWND>(lp) && gradientOwner.hwnd==reinterpret_cast<HWND>(wp) &&
                (front==hwnd || gradientOwner.foreground(front)) && IsWindowVisible(hwnd) &&
@@ -1471,7 +1472,10 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                !gradientDockMoving && gradientCanvas.active<0 && gradientPanel.gesture==GradientPanel::none &&
                !GetCapture() && !GradientNavigation::sampling(hwnd) && !GradientNavigation::held() &&
                ImGui::GetCurrentContext() && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
-               !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId))gradientPanel.finish(true);
+               !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId)){
+                if(msg==GradientNavigation::applyOverlay)gradientPanel.finish(true);
+                else if(gradientPanel.editable()){gradientPanel.remove();gradientPanel.flush(true);}
+            }
             return 0;
         }
         if(msg==GradientNavigation::cancelSample || (GradientNavigation::sampling(hwnd) &&
@@ -1710,6 +1714,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         } else if (opened) {
             resetMenu();pieStarted=0;setOpacity(holdMode?0.f:1.f);
         } else {
+            shapeEditor.rememberChanges();
             stopShapeEyedrop();
             busyMenuWake=false;
             // Keep the composition surface attached while the HWND hides.
@@ -2946,6 +2951,7 @@ int main() {
     for (int i=1;i<argc;++i) {
         std::wstring arg=argv[i];
         if (arg==L"--gradient-window") gradientWindow=true;
+        else if(i+1<argc && arg==L"--paint-history")PaintHistory::path=argv[++i];
         else if (i+1<argc && arg==L"--gradient-anchor") gradientAnchor=reinterpret_cast<HWND>(std::stoull(argv[++i]));
         else if (i+1<argc && arg==L"--gradient-owner") gradientOwner.hwnd=reinterpret_cast<HWND>(std::stoull(argv[++i]));
         else if (arg==L"--preview-lifecycle") previewLifecycle=true;
@@ -4100,6 +4106,26 @@ int main() {
                         paint["options"]["style"]="radial";
                         if(!axis.read(view,paint,false,0) || axis.length!=300)
                             throw std::runtime_error("Gradient radius does not follow the longest side");
+                        {
+                            const auto previous=PaintHistory::path;
+                            const auto file=std::filesystem::temp_directory_path()/
+                                (L"151500px-paint-test-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L".json");
+                            PaintHistory::path=file;
+                            auto solid=Json{{"kind","solid"},{"enabled",true},{"rgb",Json::array({12,34,56})}};
+                            if(!PaintHistory::save(solid,false) || !PaintHistory::save(solid,false) || !PaintHistory::save(solid,true))
+                                throw std::runtime_error("Solid paint history could not persist");
+                            for(const char* style:{"linear","radial","angle","reflected","diamond"}){
+                                auto stored=paint;stored["options"]["style"]=style;
+                                if(!PaintHistory::save(stored,true))throw std::runtime_error("Gradient history could not persist");
+                            }
+                            Json loaded;
+                            if(!PaintHistory::load(loaded) || loaded["solid-recent"].size()!=1 || loaded["gradient-saved"].size()!=5 ||
+                               !PaintHistory::compatible(loaded["gradient-saved"][0],paint) || !PaintHistory::save(solid,true,true) ||
+                               !PaintHistory::load(loaded) || !loaded["solid-saved"].empty())
+                                throw std::runtime_error("Paint history reopen, deduplication or removal failed");
+                            PaintHistory::path=previous;PaintHistory::items=nullptr;
+                            std::filesystem::remove(file);std::filesystem::remove(file.wstring()+L".lock");
+                        }
                         Canvas overlay;overlay.handles={{{30,30},Canvas::center,0,0,6},{{90,30},Canvas::color,1,0,5}};
                         if(overlay.at({30,30})!=0 || overlay.at({90,30})!=1 || overlay.at({60,30})!=-1 || overlay.at({35,35})!=-1)
                             throw std::runtime_error("Gradient overlay intercepted an empty canvas point");
@@ -4126,6 +4152,18 @@ int main() {
                                         std::abs((color.x-base.x)*(alpha.y-base.y)-(color.y-base.y)*(alpha.x-base.x)):
                                         std::abs((color-alpha).dot(tangent));
                                     if(error>.0001)throw std::runtime_error("Rotated gradient color and opacity stops lost their shared position");
+                                    for(int lane:{0,1}){
+                                        overlay.startAxis=overlay.axis;overlay.startPaint=paint;
+                                        overlay.startPaint[lane?"stops":"opacity_stops"][0]["location"]=int(location);
+                                        overlay.pressedHandle={lane?color:alpha,Canvas::color,0,0,5,lane};
+                                        overlay.pressedScreen=overlay.pressedHandle.p;
+                                        const auto origin=view.toScreen(overlay.axis.center);
+                                        const auto normal=overlay.axis.angular?overlay.pressedScreen-origin:Canvas::Point{-tangent.y,tangent.x};
+                                        const auto outward=normal*(menuGradientHandleSize*view.dpi/std::max(.001,normal.length()));
+                                        if(overlay.beyondStopRail(overlay.pressedScreen+outward*.5) ||
+                                           !overlay.beyondStopRail(overlay.pressedScreen+outward*3.5))
+                                            throw std::runtime_error("Gradient lane drag/delete threshold disagrees with handle geometry");
+                                    }
                                 }
                             }
                         }
@@ -4427,7 +4465,7 @@ int main() {
                         editor.advancedTypography=editor.paragraphIndentsSupported=editor.paragraphAlignmentSupported=true;
                         editor.kerningSupported=editor.openTypeSupported=true;
                         editor.textBox={.25f,.25f,.70f,.65f};editor.sourceBoxSize=editor.draftBoxSize={144,128};
-                        std::strcpy(editor.draft,"Text frame contents");
+                        editor.setDraft("Text frame contents");editor.textDirty=false;
                         const std::array<unsigned char,16> tex={255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255};
                         if(!editor.loadPixels(2,2,tex.data()))throw std::runtime_error("Text frame fixture texture failed");
                         io.DeltaTime=1.f/60.f;ImGui::NewFrame();
@@ -4559,15 +4597,59 @@ int main() {
                             throw std::runtime_error("Region zoom did not preserve the draft on reverse drag");
                         activateIcon(toolbar,"##canvas-zoom",2,"适合窗口");
                         editor.tableCanvas={480,320,72};editor.cells={{"first","second"},{"third","fourth"}};
-                        activateIcon(options,"##typeset-tabs",4,"表格");
-                        if(editor.textTab!=6)throw std::runtime_error("Typeset table icon did not open the table tool");
+                        editor.captureTable();boxFrame();boxFrame();
+                        if(options->ScrollMax.y<=options->Size.y || editor.textTab!=0)
+                            throw std::runtime_error("The permanent inspector groups must scroll independently of the canvas");
                         if(editor.tablePlaced || editor.canWriteTable(true))
                             throw std::runtime_error("Unplaced table was eligible for writing");
                         const auto drop=MenuToolsPanel::tableDropPosition({390,173},{50,45},{260,256},.5f);
                         if(drop.x!=1 || drop.y!=1)throw std::runtime_error("Table drop escaped the document");
-                        ImGui::ActivateItemByID(options->GetID("放置表格"));boxFrame();boxFrame();
+                        ImGui::ActivateItemByID(options->GetID("新建表格"));boxFrame();boxFrame();
                         if(!editor.tablePlaced || editor.tableCell!=0 || (editor.tableSize().x!=220 || editor.tableSize().y!=64))
                             throw std::runtime_error("Table placement did not expose the first cell");
+                        ImGui::ClearActiveID();editor.selectTableCell(0,false);
+                        if(editor.pending && editor.pendingAction!="text.preview")
+                            throw std::runtime_error("Unexpected request before combined preview fixture: "+editor.pendingAction);
+                        editor.pending=false;editor.textDirty=false;boxFrame();
+                        // Inserting the native control must keep the original input alive on its canvas.
+                        editor.selectTableCell(0,true);boxFrame();boxFrame();
+                        const ImVec2 textPoint={frame->Pos.x+frame->Size.x*.33f,frame->Pos.y+3*scale};
+                        io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);io.AddMousePosEvent(textPoint.x,textPoint.y);boxFrame();
+                        io.AddMouseButtonEvent(0,true);boxFrame();io.AddMouseButtonEvent(0,false);boxFrame();
+                        io.AddInputCharactersUTF8("X");boxFrame();boxFrame();
+                        if(!editor.tablePlaced || std::string(editor.draft).find('X')==std::string::npos || editor.cells[0][0]!="first")
+                            throw std::runtime_error("Click from a table cell to the text frame: "+Json{{"draft",editor.draft},{"cells",editor.cells},{"cell",editor.tableCell},{"textActive",editor.canvasTextActive},{"cursor",editor.canvasCursor},{"framePos",{frame->Pos.x,frame->Pos.y}},{"frameSize",{frame->Size.x,frame->Size.y}},{"hover",GImGui->HoveredWindow?GImGui->HoveredWindow->Name:""}}.dump());
+                        editor.restoreDraft(false);ImGui::ClearActiveID();
+                        if(!editor.tablePlaced || std::string(editor.draft)!="Text frame contents")
+                            throw std::runtime_error("Undoing frame input: "+Json{{"placed",editor.tablePlaced},{"draft",editor.draft}}.dump());
+                        editor.pending=false;editor.textDirty=false;editor.tidyMode=4;
+                        editor.applyToTextFrame(2);
+                        const auto tidyRequest=editor.request;
+                        const Json tidyReply={{"type","menu.tools.result"},{"epoch",menuEpoch},{"request",tidyRequest},{"action","text.preview"},{"ok",true},
+                            {"result",{{"plan_id","inline-tidy"},{"preview","TEXT FRAME CONTENTS"},{"value","TEXT FRAME CONTENTS"},{"kind","replace"},{"count",1}}}};
+                        editor.receive(tidyReply);
+                        if(editor.textTab!=0 || editor.directTextTool!=-1 || std::string(editor.draft)!="TEXT FRAME CONTENTS" ||
+                            !editor.tablePlaced || editor.cells[0][0]!="first")
+                            throw std::runtime_error("Inline text operation: "+Json{{"draft",editor.draft},{"pending",editor.pending},{"tool",editor.directTextTool},{"error",editor.error}}.dump());
+                        editor.restoreDraft(false);
+                        editor.applyToTextFrame(2);auto staleReply=tidyReply;staleReply["request"]=editor.request;
+                        editor.changedText();editor.receive(staleReply);
+                        if(editor.directTextTool!=-1 || std::string(editor.draft)!="Text frame contents" || !editor.tablePlaced)
+                            throw std::runtime_error("A stale text result changed the draft");
+                        editor.pending=false;editor.textDirty=false;editor.restoreDraftFocus=false;ImGui::ClearActiveID();boxFrame();
+                        auto textPlan=editor.planId,textKind=editor.resultKind,textResult=editor.resultValue;
+                        editor.planId="text-and-table";editor.resultKind="replace";editor.resultValue="Edited contents";
+                        ImGui::ActivateItemByID(body->GetID("应用文字和表格"));boxFrame();
+                        if(!editor.pending || editor.pendingAction!="text.table" ||
+                           testedMenuToolRequest.at("args").at("plan_id")!="text-and-table" ||
+                           testedMenuToolRequest.at("args").at("cells")!=Json(editor.cells) ||
+                           !testedMenuToolRequest.at("args").contains("position"))
+                            throw std::runtime_error("Combined submit failed: "+Json{{"pending",editor.pending},{"action",editor.pendingAction},{"plan",editor.planId},{"table",editor.canWriteTable(true)},{"tab",editor.textTab},{"request",testedMenuToolRequest}}.dump());
+                        editor.pending=false;editor.planId=textPlan;editor.resultKind=textKind;editor.resultValue=textResult;
+                        editor.restoreDraft(false);
+                        if(editor.tablePlaced || std::string(editor.draft)!="Text frame contents")throw std::runtime_error("Undo placement lost the text draft");
+                        editor.restoreDraft(true);
+                        if(!editor.tablePlaced || editor.cells[1][0]!="third")throw std::runtime_error("Redo placement lost table contents");
                         ImGui::ClearActiveID();editor.selectTableCell(0,false);boxFrame();
                         ImGui::ActivateItemByID(options->GetID("在下方添加行"));boxFrame();
                         if(editor.cells.size()!=3 || !editor.cells[1][0].empty() || editor.cells[2][0]!="third")
@@ -4593,7 +4675,7 @@ int main() {
                         if(editor.tablePlaced)throw std::runtime_error("Table drag committed before mouse release");
                         io.AddMouseButtonEvent(0,false);tableDragFixture=false;boxFrame();boxFrame();
                         if(!editor.tablePlaced || editor.tableCell!=0 || editor.tablePosition.x<=.5f)
-                            throw std::runtime_error("Table drag did not place at the canvas drop position");
+                            throw std::runtime_error("Table drag did not place at the canvas drop position: "+Json{{"placed",editor.tablePlaced},{"cell",editor.tableCell},{"position",editor.tablePosition.x},{"pending",editor.pendingAction}}.dump());
                         boxFrame();
                         io.AddInputCharactersUTF8("Tag");boxFrame();
                         if(editor.cells[0][0].find("Tag")==std::string::npos || editor.cells[0][1]!="second")
@@ -4603,7 +4685,7 @@ int main() {
                         if(editor.tableCell!=1)
                             throw std::runtime_error("Tab did not advance to the next cell");
                         ImGui::ClearActiveID();editor.selectTableCell(1,false);
-                        editor.tableObject=true;
+                        editor.tableObject=true;editor.textTab=6;
                         editor.tableFrame={.25f,.125f,.75f,.625f};
                         const auto projectedPage=editor.tableBackgroundBounds({100,80},{340,240},.5f);
                         if(projectedPage.Min.x!=-20 || projectedPage.Min.y!=40 || projectedPage.Max.x!=460 || projectedPage.Max.y!=360)
@@ -4644,7 +4726,7 @@ int main() {
                             throw std::runtime_error("Table background choice moved or changed the draft");
                         activateIcon(toolbar,"##canvas-background",0,"文档背景");
                         ImGui::ClearActiveID();
-                        editor.tableObject=false;
+                        editor.tableObject=false;editor.textTab=0;
                         editor.tableFrame={};
                         std::strcpy(editor.tableWidth,"300");std::strcpy(editor.tableHeight,"90");
                         editor.tableWeights[1]=1024;
@@ -4655,10 +4737,12 @@ int main() {
                            style.at("alignments")!=Json({"inherit","right"}) || style.at("mode")!="tags" || style.at("radius")!=18)
                             throw std::runtime_error("Table columns or tag appearance did not round-trip");
                         ImGui::ClearActiveID();editor.selectTableCell(0,false);boxFrame();
-                        activateIcon(options,"##typeset-tabs",0,"查找替换");
-                        if(editor.textTab!=1)throw std::runtime_error("Labeled typeset tool did not open find and replace");
-                        activateIcon(options,"##typeset-tabs",0,"查找替换");
-                        if(editor.textTab!=0)throw std::runtime_error("Clicking the active tool did not return to direct editing");
+                        ImGui::ActivateItemByID(options->GetID("预览分组"));boxFrame();
+                        if(editor.textTab!=3 || !editor.tablePlaced)throw std::runtime_error("Starting split lost the table");
+                        ImGui::ActivateItemByID(options->GetID("结束拆分"));boxFrame();
+                        if(editor.textTab!=0)throw std::runtime_error("Ending split did not return to the text frame");
+                        if(!editor.tablePlaced || editor.cells[0][1]!="second")throw std::runtime_error("Changing text tools discarded the table");
+                        editor.tablePlaced=false;boxFrame();boxFrame();
                         editor.textDirty=false;boxFrame();
                         const ImVec2 corner={frame->Pos.x+frame->Size.x,frame->Pos.y+frame->Size.y};
                         io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);io.AddMousePosEvent(corner.x,corner.y);boxFrame();
@@ -4669,10 +4753,13 @@ int main() {
                         if(editor.resizeHandle || editor.draftBoxSize[0]<=144 || editor.draftBoxSize[1]<=128 ||
                            editor.textParams().at("box_size")!=Json(editor.draftBoxSize) || std::string(editor.draft)!="Text frame contents")
                             throw std::runtime_error("Text box drag lost dimensions or edited the contents");
-                        editor.textDirty=false;editor.planId="box-plan";editor.resultKind="replace";
+                        // This fixture supplies the text preview normally returned by the backend.
+                        if(editor.pending && editor.pendingAction!="text.preview")
+                            throw std::runtime_error("Unexpected request before text commit fixture: "+editor.pendingAction);
+                        editor.saveViewSettings();editor.pending=false;editor.textDirty=false;editor.planId="box-plan";editor.resultKind="replace";
                         const auto count=testedActions.size();
                         ImGui::ActivateItemByID(body->GetID("写回当前文字"));boxFrame();
-                        if(editor.pending || testedActions.size()!=count)throw std::runtime_error("Typeset retained the ordinary text write action");
+                        if(editor.pending || testedActions.size()!=count)throw std::runtime_error("Typeset retained the ordinary text write action: "+editor.pendingAction+" "+std::to_string(testedActions.size()-count));
                         ImGui::ActivateItemByID(body->GetID("生成矢量智能对象"));boxFrame();
                         if(!editor.pending || editor.pendingAction!="text.vector" || testedActions.size()!=count+1)
                             throw std::runtime_error("Typeset vector creation action failed");
@@ -4682,7 +4769,7 @@ int main() {
                             throw std::runtime_error("Typeset vector update action failed: pending="+std::to_string(editor.pending)+
                                 " action="+editor.pendingAction+" records="+std::to_string(testedActions.size()-count)+" plan="+editor.planId);
                         editor.pending=false;
-                        editor.proofAvailable=true;
+                        editor.proofAvailable=true;editor.showCanvasSource=false;
                         for(int tab:{1,2,4}){
                             editor.textTab=tab;editor.textDirty=false;editor.planId="current-result";editor.resultKind="replace";
                             editor.resultValue=editor.resultPreview="Processed result";boxFrame();boxFrame();
@@ -5770,13 +5857,15 @@ int main() {
                 std::cout<<"Hover editor path passed: original entry and menu layout restored, stationary pointer safe, draft and active preview preserved, explicit confirmation once\n";
                 if(!shapeEditor.ready() || shapeEditor.bounds.right<=shapeEditor.bounds.left || ImGui::GetDrawData()->TotalVtxCount<=0)
                     throw std::runtime_error("Shape editor did not render through production window path");
-                if(shapeTipRows[8].top!=shapeTipRows[10].top ||
-                   shapeTipRows[9].right>=shapeTipRows[10].left ||
-                   shapeTipRows[10].right-shapeTipRows[10].left>figmaDisplayIconWidth*scale+1)
-                    throw std::runtime_error("Shape action toolbar lost compact non-overlapping groups: "+Json({
-                        {shapeTipRows[8].left,shapeTipRows[8].top,shapeTipRows[8].right},
-                        {shapeTipRows[9].left,shapeTipRows[9].top,shapeTipRows[9].right},
-                        {shapeTipRows[10].left,shapeTipRows[10].top,shapeTipRows[10].right}}).dump()+" scale="+std::to_string(scale));
+                if(shapeTipRows[8].top!=shapeTipRows[9].top || shapeTipRows[8].right!=shapeTipRows[9].left)
+                    throw std::runtime_error("Black and white swatches no longer share their own row");
+                const int channels[]={0,1,shapeEyedropTip,10};
+                for(int i=0;i<4;++i){
+                    const RECT r=shapeTipRows[channels[i]];
+                    if(IsRectEmpty(&r) || r.top!=shapeTipRows[0].top || r.right-r.left>figmaDisplayIconWidth*scale+1 ||
+                       (i && std::abs(r.left-shapeTipRows[channels[i-1]].right)>1))
+                        throw std::runtime_error("Fill, stroke, eyedropper and swap lost their shared toolbar");
+                }
                 for(int i=15;i<=21;++i)if(shapeTipRows[i].right || shapeTipRows[i].bottom)
                     throw std::runtime_error("Removed harmony mode retained a hidden hit target");
                 if(PerceptualPickerState::markerRadius(0)<1.9f*PerceptualPickerState::markerRadius(1))

@@ -273,6 +273,25 @@ class TextToolsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await tools.proof({'revision':'r','plan_id':plan['plan_id']},AsyncMock())
 
+    async def test_apply_text_and_table_checks_one_plan_and_dispatches_once(self):
+        bridge=SimpleNamespace(execute_text_object=AsyncMock(return_value={'verified':True}),
+                               busy=False,layer_context={})
+        app=SimpleNamespace(operation_lock=asyncio.Lock(),desktop=SimpleNamespace(focus_search_result=Mock()),
+                            bridge=bridge,broadcast=AsyncMock())
+        tools=TextTools(app);tools.available=Mock()
+        tools.snapshot={'revision':'r','text':'A','target':{'document_id':13}}
+        edit={'revision':'r','value':'B','origins':[0,0],'count':1}
+        tools.plan=('new',dict(edit),'text.replace')
+        args={'revision':'r','plan_id':'old','cells':[['A1']],'position':[0.4,0.7]}
+        with self.assertRaisesRegex(ValueError,'预览已改变'):
+            await tools.table(args)
+        bridge.execute_text_object.assert_not_awaited()
+        await tools.table({**args,'plan_id':'new'})
+        bridge.execute_text_object.assert_awaited_once_with({'document_id':13},{
+            'revision':'r','cells':[['A1']],'position':[0.4,0.7],'text_edit':edit})
+        with self.assertRaisesRegex(ValueError,'预览已改变'):
+            await tools.table({**args,'plan_id':'new'})
+
     async def test_table_proof_binds_cells_before_zoom_and_commit(self):
         memory=Mock()
         bridge=SimpleNamespace(execute_text_object=AsyncMock(side_effect=[

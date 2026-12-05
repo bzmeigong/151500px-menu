@@ -13,7 +13,10 @@ const ps={app:{activeDocument:{id:1,width:400,height:400,resolution:72}},core:{g
  const ref=c._target?._ref||c._target,id=ref?.[0]?._id||active,row=layers.find(l=>l.layerID===id);
  if(c._obj==='multiGet'){if(!row)return {_obj:'error'};const result=Object.fromEntries(c.extendedReference[0].filter(key=>row[key]!==undefined).map(key=>[key,clone(row[key])]));if(result.textKey&&hiddenBoundsUnavailable&&!row.visible)delete result.textKey.boundingBox;if(result.textKey?.boundingBox&&pointBounds)for(const item of Object.values(result.textKey.boundingBox))if(item&&typeof item==='object'&&item._unit==='pixelsUnit'){item._unit='pointsUnit';item._value*=72/ps.app.activeDocument.resolution;}if(compactStyles&&result.textKey)for(const range of result.textKey.textStyleRange.slice(1)){delete range.textStyle.fill;delete range.textStyle.lineWidth;}return result;}
  if(c._obj==='duplicate'){const next=clone(row);next.layerID=++serial;layers.splice(layers.indexOf(row),0,next);active=next.layerID;return {};}
- if(c._obj==='set'&&c.to?._obj==='layer'){if(opacityWriteFail)return {_obj:'error'};assert.equal(c.to.opacity._unit,'percentUnit');row.opacity=Math.round(c.to.opacity._value*255/100);return {};}
+ if(c._obj==='set'&&c.to?._obj==='layer'){
+  if(opacityWriteFail||!row.visible)return {_obj:'error',message:'Set is unavailable on a hidden layer'};
+  assert.equal(c.to.opacity._unit,'percentUnit');row.opacity=Math.round(c.to.opacity._value*255/100);return {};
+ }
  if(c._obj==='set'){if(failSet)return {_obj:'error'};assert.equal(c._target[0]._value,'targetEnum');row.textKey={...row.textKey,antiAlias:{_value:'antiAliasSharp'},...clone(c.to)};
   if(!c.to.paragraphStyleRange)row.textKey.paragraphStyleRange=[{...clone(row.textKey.paragraphStyleRange[0]),from:0,to:row.textKey.textKey.length+1}];
   if(materializeParagraphs && c.to.paragraphStyleRange)for(const range of row.textKey.paragraphStyleRange)range.paragraphStyle={align:'left',hyphenate:false,...range.paragraphStyle};

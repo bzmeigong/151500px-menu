@@ -138,7 +138,7 @@ inline bool gridCellInput(const char* id,char* value,size_t capacity,ImVec2 size
     ImGui::PushStyleColor(ImGuiCol_FrameBgActive,ImU32(0));
     ImGui::PushStyleColor(ImGuiCol_Text,ink);
     ImGui::SetNextItemWidth(size.x);
-    const bool enter=ImGui::InputText(id,value,capacity,ImGuiInputTextFlags_EnterReturnsTrue);
+    const bool enter=ImGui::InputText(id,value,capacity,ImGuiInputTextFlags_EnterReturnsTrue|ImGuiInputTextFlags_NoUndoRedo);
     ImGui::PopStyleColor(4);ImGui::PopStyleVar(3);ImGui::PopFont();
     return enter;
 }
@@ -205,15 +205,30 @@ inline int listChoice(const char* id,const char* current,const std::vector<std::
 inline bool colorSwatch(const char* label,float (&rgb)[3],bool nativeTooltip=true) {
     return ImGui::ColorEdit3(label,rgb,ImGuiColorEditFlags_NoInputs|(nativeTooltip?0:ImGuiColorEditFlags_NoTooltip));
 }
+inline void sectionHeading(const char* label,float scale,bool spaceBefore=true){
+    if(spaceBefore)ImGui::Spacing();
+    {
+        MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextUnformatted(label);
+    }
+    ImGui::SameLine();
+    const auto at=ImGui::GetCursorScreenPos();
+    const float remaining=ImGui::GetContentRegionAvail().x;
+    if(remaining>0){
+        const float y=(ImGui::GetItemRectMin().y+ImGui::GetItemRectMax().y)*.5f;
+        ImGui::GetWindowDrawList()->AddLine({at.x,y},{at.x+remaining,y},
+            ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
+    }
+    ImGui::NewLine();
+}
 inline bool section(const char* label,bool expanded=true){return ImGui::CollapsingHeader(label,expanded?ImGuiTreeNodeFlags_DefaultOpen:0);}
 inline bool multiline(const char* id,char* value,size_t capacity,ImVec2 size,ImGuiInputTextCallback callback,void* user,bool wrap,bool draftUndo=false) {
     const bool changed=ImGui::InputTextMultiline(id,value,capacity,size,ImGuiInputTextFlags_AllowTabInput|(wrap?ImGuiInputTextFlags_WordWrap:0)|
         (draftUndo?ImGuiInputTextFlags_NoUndoRedo:0)|(callback?ImGuiInputTextFlags_CallbackAlways|ImGuiInputTextFlags_CallbackCharFilter:0),callback,user);
     requireText(value);return changed;
 }
-inline bool multiline(const char* id,char* value,size_t capacity,float height,ImGuiInputTextCallback callback=nullptr,void* user=nullptr) {
+inline bool multiline(const char* id,char* value,size_t capacity,float height,ImGuiInputTextCallback callback=nullptr,void* user=nullptr,bool draftUndo=false) {
     MenuTextStyle text(MenuTextRole::Body);
-    return multiline(id,value,capacity,{-1,height},callback,user,true);
+    return multiline(id,value,capacity,{-1,height},callback,user,true,draftUndo);
 }
 inline bool canvasText(const char* id,char* value,size_t capacity,ImVec2 size,float em,ImU32 color,bool wrap,
                        bool showText,ImGuiInputTextCallback callback,void* user,bool draftUndo=false) {
