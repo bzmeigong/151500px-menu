@@ -3638,10 +3638,11 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     if(canvas.mode!=='RGB'||canvas.depth!==8)throw Error('矢量文字对象目前仅支持RGB8源');
     const legacy=existing&&params.object_source.schema===2;
     const originalXmp=existing?params.object_source.layer.xmp:row.XMPMetadataAsUTF8;
-    if(!legacy&&Object.prototype.hasOwnProperty.call(params,'list_xmp')&&params.list_xmp!==originalXmp&&!params.list_layout)
+    if(legacy && request.object_proof)throw Error('旧版文字对象在确认更新时迁移，请先结束预览');
+    if(Object.prototype.hasOwnProperty.call(params,'list_xmp')&&params.list_xmp!==originalXmp&&!params.list_layout)
       throw Error('矢量列表缺少排版数据');
     if(params.list_layout){
-      if(legacy||typeof params.list_xmp!=='string'||Math.abs(doc.resolution-canvas.resolution)>.001)throw Error('当前对象无法测量列表字宽');
+      if(typeof params.list_xmp!=='string'||Math.abs(doc.resolution-canvas.resolution)>.001)throw Error('当前对象无法测量列表字宽');
       await ps.core.executeAsModal(async context=>{
         if(context.isCancelled||Date.now()>request.expires_at_ms||!same(await descriptor(request.target,true),row))throw Error('列表目标已改变');
         const stamp=await proofStamp(doc,true);
@@ -3657,7 +3658,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       },{commandName:'测量矢量列表'});
     }
     return {kind:existing?'smart-object':'text',row,proofBefore,before_xmp:row.XMPMetadataAsUTF8,...(!existing?{before_text:row.textKey}:{transform:row.smartObjectMore?.transform,before_render:params.object_render}),
-      source:{...(legacy?{schema:2,renderer:'list-v1'}:{schema:1}),canvas,layer:{name:row.name,text:{...raw,...wanted},xmp:Object.prototype.hasOwnProperty.call(params,'list_xmp')?params.list_xmp:originalXmp}}};
+      source:{schema:1,canvas,layer:{name:row.name,text:{...raw,...wanted},xmp:Object.prototype.hasOwnProperty.call(params,'list_xmp')?params.list_xmp:originalXmp}}};
   }
   async function finishObject(request,prepared,native,expected){
     if(native.phase!=='completed'){

@@ -225,6 +225,34 @@ class TextObjectTests(unittest.TestCase):
 
 
 class TextObjectFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_schema_two_list_reuses_measurement_only_on_explicit_update(self):
+        from backend.text_tools import TextTools
+        from backend.text_plan import compute
+        legacy=copy.deepcopy(SOURCE)
+        legacy.update(schema=2,renderer='list-v1')
+        raw=legacy['layer']['text']
+        raw['textKey']='1.\tItem'
+        raw['textStyleRange'][0]['to']=len(raw['textKey'])+1
+        raw['paragraphStyleRange'][0]['to']=len(raw['textKey'])+1
+        legacy['layer']['xmp']=text_list.write(FOREIGN,OPTIONS)
+        xml=text_object.write('',legacy).replace('</rdf:Description>','<pxText:render xmlns:pxText="'+text_object.NAMESPACE+'">'+'a'*64+'</pxText:render></rdf:Description>')
+        target={'session':'s','document_id':1,'active_layer_id':2,'layer_ids':[2]}
+        bridge=SimpleNamespace(transport=SimpleNamespace(call=Mock(return_value={'session':'s','text':{'target':target,'revision':'r','name':'Old list','object_xmp':xml}})),
+                               execute_text_object=AsyncMock(return_value={'message':'done'}),busy=False,layer_context={})
+        app=SimpleNamespace(operation_lock=asyncio.Lock(),desktop=SimpleNamespace(focus_search_result=Mock()),broadcast=AsyncMock(),bridge=bridge)
+        tools=TextTools(app);tools.available=Mock()
+        public=await tools.read({})
+        self.assertTrue(public['vector_object'])
+        bridge.execute_text_object.assert_not_called()
+        with patch('backend.text_tools.evaluate',side_effect=compute):
+            await tools.write({'revision':'r','draft':'1.\tNew body'})
+        params=bridge.execute_text_object.call_args.args[1]
+        self.assertEqual(params['object_source'],legacy)
+        self.assertEqual(params['object_render'],'a'*64)
+        self.assertEqual(params['list_layout']['paragraphs'][0]['prefix'],3)
+        self.assertEqual(text_list.read(params['list_xmp']),OPTIONS)
+        self.assertEqual(text_object.read(xml),legacy)
+
     async def test_saved_table_placement_is_relative_to_the_document(self):
         from backend.text_tools import TextTools
         target={'session':'s','document_id':1,'active_layer_id':2,'layer_ids':[2]}

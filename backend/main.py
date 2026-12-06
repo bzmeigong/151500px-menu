@@ -902,15 +902,12 @@ class Application(web.Application):
             return {"message": "服务正在退出"}
         if action == "input.service.status":
             return input_service.status()
-        if action in ("input.service.install", "input.service.remove"):
+        if action == "input.service.remove":
             # One elevation prompt per change; never run while a Photoshop
             # operation owns the lock.
             if self.operation_lock.locked() or self.bridge.busy:
                 raise RuntimeError("请等待当前操作结束后再更改输入法服务")
-            operation = action.rsplit(".", 1)[1]
-            if operation == "install":
-                input_service.set_owner(os.getpid())
-            result = await asyncio.to_thread(input_service.request, operation, self.runtime)
+            result = await asyncio.to_thread(input_service.request, "remove", self.runtime)
             await self.broadcast({"type": "status", "data": await self.dispatch("status", {})})
             return result
         raise ValueError("未知动作")
@@ -1101,10 +1098,6 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 app.desktop.input_tool_observation=tool_observer.snapshot
                 app.desktop.menu_context_requester=app.bridge.request_menu_context
                 app.desktop.menu_context_canceller=app.bridge.cancel_menu_context
-            # Publish this service process for the TSF transport; harmless when
-            # the machine service is not registered.
-            try:input_service.set_owner(os.getpid())
-            except Exception:logging.exception("Input service owner publication failed")
             await asyncio.to_thread(app.desktop.start)
             await asyncio.to_thread(app.tray.start)
             if app.tray.error:
@@ -1153,7 +1146,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
 def input_service_helper(argv):
     """Elevated helper: only writes the machine registration and a receipt."""
     parser = argparse.ArgumentParser(description="151500px-menu 输入法服务安装助手")
-    parser.add_argument("--input-service", choices=("install", "remove"), required=True)
+    parser.add_argument("--input-service", choices=("remove",), required=True)
     parser.add_argument("--receipt", required=True)
     args = parser.parse_args(argv)
     value = input_service.apply_privileged(args.input_service, args.receipt)

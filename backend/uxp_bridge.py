@@ -836,6 +836,14 @@ class UxpBridge(PhotoshopBridge):
                     if 'text_edit' in params and (prepared.get('kind')!='new-table' or
                             prepared.get('text_update',{}).get('text',{}).get('textKey')!=params['text_edit'].get('value')):
                         raise ValueError('执行插件未确认文字和表格的合并写入，请更新插件')
+                    if existing and existing['schema']==2:
+                        if (proof_scale is not None or prepared.get('kind')!='smart-object' or model.get('schema')!=1
+                                or model.get('canvas')!=existing['canvas'] or prepared.get('before_render')!=render
+                                or text_object.read(prepared['before_xmp'])!=existing
+                                or text_object.render_hash(prepared['before_xmp'])!=render):
+                            raise ValueError('旧版文字对象或插件身份不匹配，请更新插件并重新读取')
+                        if model['layer']['xmp']!=params.get('list_xmp',existing['layer']['xmp']):
+                            raise ValueError('旧版列表信息已改变，请重新读取')
                     if model['schema']==3:
                         layout=params.get('layout',{})
                         if ('position' in params and prepared.get('table_position')!=params['position'] or
@@ -851,7 +859,7 @@ class UxpBridge(PhotoshopBridge):
                     xml=text_object.write('' if ready['prepared']['kind'] in ('new-table','new-text') else ready['prepared']['before_xmp'],model)
                     text_params=params.get('text_edit',params)
                     edit={key:text_params[key] for key in ('origins','typography','typography_runs','list_layout') if key in text_params}
-                    if existing and existing['schema']==1:
+                    if existing and existing['schema'] in (1,2):
                         edit['original_text']=existing['layer']['text']['textKey']
                         edit['previous_fallbacks']=text_object.font_fallbacks(ready['prepared']['before_xmp'],edit['original_text'])
                         ready['prepared']['before_pdf_bounds']=text_object.render_bounds(ready['prepared']['before_xmp'],existing['canvas'])
@@ -859,7 +867,8 @@ class UxpBridge(PhotoshopBridge):
                     from . import point_text_pdf
                     point_plan = (point_text_pdf.layout(model) if model['schema']==1 and in_place_fixture is None
                                   and not edit.get('previous_fallbacks') else None)
-                    if point_plan or model['schema']==3 or model.get('renderer')=='list-v1':
+                    if model['schema']==2:raise ValueError('请更新 Photoshop UXP 插件后再迁移旧版文字对象')
+                    if point_plan or model['schema']==3:
                         started=int(time.time()*1000)
                         if started>request['expires_at_ms']:raise ValueError('智能文字对象在开始排版前已过期；未提交修改')
                         pdf=folder/('text-object-'+request['id']+'.pdf')
@@ -867,7 +876,7 @@ class UxpBridge(PhotoshopBridge):
                             from .table_pdf import render as render_table
                             render_table(model,pdf,progress)
                             prepared['external_table']=True
-                        elif point_plan:
+                        else:
                             previous=prepared.get('before_pdf_bounds')
                             if existing and not previous:
                                 previous=[0,0,round(model['canvas']['width']),round(model['canvas']['height'])]
@@ -876,9 +885,6 @@ class UxpBridge(PhotoshopBridge):
                                 prepared['external_text_bounds']=bounds
                             else:
                                 pdf=None
-                        else:
-                            from .text_object_render import render as render_list_pdf
-                            pdf=render_list_pdf(model,folder,request['id'])
                         if pdf:
                             prepared.update(render_started_ms=started,render_finished_ms=int(time.time()*1000))
                 except FileExistsError:

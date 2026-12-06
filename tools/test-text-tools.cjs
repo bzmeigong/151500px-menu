@@ -274,7 +274,9 @@ async function request(find,replacement){const read=await tools.read();return {t
  assert.equal((await tools.prepareObject({target,expires_at_ms:Date.now()+5000},objectParams)).source.schema,1);
  objectParams.object_source.schema=2;objectParams.object_source.renderer='list-v1';
  const legacySource=(await tools.prepareObject({target,expires_at_ms:Date.now()+5000},objectParams)).source;
- assert.equal(legacySource.schema,2);assert.equal(legacySource.renderer,'list-v1');assert.equal(writes,0);
+ assert.equal(legacySource.schema,1);assert.equal(legacySource.renderer,undefined);
+ assert.equal(objectParams.object_source.schema,2);assert.equal(objectParams.object_source.renderer,'list-v1');
+ assert.deepEqual(clone(legacySource.layer.text),clone(nativeSource.source.layer.text));assert.equal(writes,0);
  row=clone(original);
  let req=await request('猫','XY');assert.equal(writes,0);
  const result=await tools.replace(req);assert.equal(result.count,2);assert.equal(row.textKey.textKey,'AXY😀\rBCXY');assert.equal(history,1);assert.equal(commits,1);

@@ -681,12 +681,18 @@ class TextTools:
         if snapshot.get('vector_object'):
             if command=='text.split' and not snapshot.get('object_split_supported'):raise ValueError('当前对象的文字排版尚不能核对拆分位置')
             params={**params,'object_source':snapshot['object_source'],'object_render':snapshot['object_render']}
+        model=snapshot.get('object_source')
+        if model and model['schema']==2 and 'list_options' not in params and not proof:
+            # list-v1 computed hanging indents in its PDF, outside the descriptor.
+            # Measure the saved list on the explicit update that migrates it.
+            options=text_list.read(model['layer']['xmp'])
+            if options is not None:params={**params,'list_options':options}
         if 'list_options' in params:
             if 'list_xmp' not in snapshot:raise ValueError('列表保存需要正常重启PS加载UXP0.3.81')
             enabled=params['list_options'] is not None
             xml=text_list.write(snapshot['list_xmp'],params['list_options'])
             model=snapshot.get('object_source')
-            if not model or model['schema']==1:
+            if not model or model['schema'] in (1,2):
                 current=snapshot.get('list_paragraphs')
                 if current is None and model:
                     rows=model['layer']['text']['paragraphStyleRange']

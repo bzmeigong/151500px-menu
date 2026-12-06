@@ -11,12 +11,10 @@ class NativeContextTransportTests(unittest.TestCase):
         for queued in (0,222):
             value=NativeImeContext.__new__(NativeImeContext);value.controls={};value.hooks={}
             value.library=SimpleNamespace(_handle=7,InputContextHook=1,InputContextQueueHook=2)
-            windows={'reads':0}
             def published(hwnd,name):
                 if name.endswith('Owner.v1'):return os.getpid()
                 if name.endswith('Window.v1'):
-                    windows['reads']+=1
-                    return 0 if windows['reads']==1 else 123
+                    return 123
                 return 0
             value.user=SimpleNamespace(SetWindowsHookExW=Mock(side_effect=[111,queued]),UnhookWindowsHookEx=Mock(),
                 GetPropW=Mock(side_effect=published))
