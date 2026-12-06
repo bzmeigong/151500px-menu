@@ -525,6 +525,15 @@ class TextTools:
         if position is not None:params={**params,'position':position}
         return await self._apply(params,'text.object',menu_guard,proof_history=history)
 
+    async def find(self,args):
+        self.available()
+        snapshot=self.snapshot
+        args=parameters({**args,'operation':'find'})
+        if not snapshot or args['revision']!=snapshot['revision']:raise ValueError('文字读取已过期，请重新读取')
+        result=await asyncio.to_thread(evaluate,snapshot['text'],args)
+        if self.snapshot is not snapshot:raise ValueError('文字读取已改变，请重新查找')
+        return result
+
     async def preview(self,args):
         self.available();saved=self.snapshot;self.plan=None
         transient=False
@@ -567,6 +576,7 @@ class TextTools:
         carried=isinstance(args,dict) and 'list_options' in args
         if carried and args.get('operation') in ('list','split'):raise ValueError('列表草稿参数无效')
         params=parameters({key:value for key,value in args.items() if key!='list_options'} if carried else args)
+        if params['operation']=='find':raise ValueError('请通过查找入口读取匹配位置')
         if not saved or params['revision']!=saved['revision']:raise ValueError('文字读取已过期，请重新读取')
         # Style-only drafts have identity origins and never need the diff worker.
         if (params['operation']=='edit' or params['operation']=='split' and params['mode'] in ('lines','literal')) and normalize(params['draft'])==normalize(saved['text']):

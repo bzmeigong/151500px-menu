@@ -21,14 +21,14 @@ def parameters(value):
     common={'revision','draft','operation'}
     extras={'edit':set(),'trim':set(),'remove-empty':set(),'space':set(),'upper':set(),'lower':set(),
             'bullet':set(),'numbered':set(),'unlist':set(),'list':{'kind','marker','custom_marker','numbering','start'},
-            'join':{'separator'},'replace':{'find','replacement','regex','ignore_case'},
+            'join':{'separator'},'find':{'find','regex','ignore_case'},'replace':{'find','replacement','regex','ignore_case'},
             'split':{'mode','groups','separator','layout'}}
     if not isinstance(value,dict) or not isinstance(value.get('operation'),str) or value['operation'] not in extras or set(value)!=common|extras[value['operation']]:raise ValueError('无效的文字处理参数')
     if not isinstance(value['revision'],str) or not 1<=len(value['revision'])<=128:raise ValueError('文字读取已过期')
     if not isinstance(value['draft'],str) or units(value['draft'])>20000 or '\0' in value['draft']:raise ValueError('文字上限为20000字符，不能包含空字符')
     for key,limit in (('find',200),('replacement',500),('separator',200),('groups',1000)):
         if key in value and (not isinstance(value[key],str) or units(value[key])>limit or '\0' in value[key]):raise ValueError('查找、替换或分组内容超出上限')
-    if value['operation']=='replace':
+    if value['operation'] in ('find','replace'):
         if not value['find'] or type(value['regex']) is not bool or type(value['ignore_case']) is not bool:raise ValueError('查找内容不能为空')
     if value['operation']=='split' and (value['mode'] not in ('lines','literal','regex') or value['layout'] not in ('original','lines')):raise ValueError('无效的拆分方式')
     if value['operation']=='list':
@@ -43,6 +43,11 @@ def parameters(value):
 
 
 def normalize(text):return text.replace('\r\n','\n').replace('\r','\n')
+
+
+def matching_pattern(params):
+    find=normalize(params['find'])
+    return re.compile(find if params['regex'] else re.escape(find),re.IGNORECASE if params['ignore_case'] else 0)
 
 
 def mapping(source,text):
@@ -143,6 +148,19 @@ def list_edits(text,params):
 def compute(source,params):
     params=parameters(params)
     if not isinstance(source,str) or units(source)>20000 or '\0' in source:raise ValueError('原文无效或超过处理上限')
+    if params['operation']=='find':
+        draft=params['draft'];text=normalize(draft)
+        offsets=[0];previous_cr=False
+        for char in draft:
+            if char=='\n' and previous_cr:
+                offsets[-1]+=1;previous_cr=False;continue
+            offsets.append(offsets[-1]+len(char.encode('utf-8')))
+            previous_cr=char=='\r'
+        count=0;matches=[]
+        for match in matching_pattern(params).finditer(text):
+            count+=1
+            matches.append([offsets[match.start()],offsets[match.end()]])
+        return {'count':count,'matches':matches}
     text=normalize(params['draft']);origins=mapping(source,text);operation=params['operation'];count=0;breaks=None;preview=None;matches=[]
     draft_origins=None
     def edit(edits):
@@ -169,8 +187,8 @@ def compute(source,params):
         edits=[(match.start(),match.end(),replacement(match)) for match in pattern.finditer(text)]
         count=len(edits);edit(edits)
     if operation=='replace':
-        find=normalize(params['find']);replacement=normalize(params['replacement'])
-        pattern=re.compile(find if params['regex'] else re.escape(find),re.IGNORECASE if params['ignore_case'] else 0)
+        replacement=normalize(params['replacement'])
+        pattern=matching_pattern(params)
         offsets=[0]
         for char in text:offsets.append(offsets[-1]+len(char.encode('utf-8')))
         edits=[]

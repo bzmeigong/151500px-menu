@@ -86,6 +86,13 @@ struct PropertyRowSpacing {
     explicit PropertyRowSpacing(float scale){ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{menuPanelGap*scale,menuCompactGap*scale});}
     ~PropertyRowSpacing(){ImGui::PopStyleVar();}
 };
+struct ToolbarStyle {
+    explicit ToolbarStyle(float height){
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{ImGui::GetStyle().FramePadding.x,
+            std::max(0.f,(height-ImGui::GetFontSize())*.5f)});
+    }
+    ~ToolbarStyle(){ImGui::PopStyleVar();}
+};
 template<class Left,class Right>
 void propertyPair(const char* id,float scale,bool compact,const Left& left,const Right& right){
     const float gap=menuCompactGap*scale;
@@ -107,8 +114,8 @@ inline void buttonCursor() {
     if(GetCursorPos(&at) && WindowFromPoint(at)==ImGui::GetWindowViewport()->PlatformHandleRaw)
         SetCursor(LoadCursorW(nullptr,IDC_HAND));
 }
-inline bool button(const char* label,float scale,bool compact=false) {
-    const bool clicked=ImGui::Button(label,{0,(compact?menuShortcutHeight:menuControlHeight)*scale});
+inline bool button(const char* label,float scale,bool compact=false,float height=0.f) {
+    const bool clicked=ImGui::Button(label,{0,height>0?height:(compact?menuShortcutHeight:menuControlHeight)*scale});
     buttonCursor();return clicked;
 }
 inline bool primaryButton(const char* label,float width=0.f,bool enabled=true,const char* disabledTip=nullptr) {
@@ -181,7 +188,8 @@ inline void propertyInput(const char* id,const char* hint,char* value,size_t cap
     }
 }
 inline int listChoice(const char* id,const char* current,const std::vector<std::pair<std::string,std::string>>& rows,ImGuiTextFilter* filter=nullptr,bool* open=nullptr,int* hovered=nullptr,
-                      const std::function<void(int,ImVec2,ImVec2)>& sample={},float scale=0) {
+                      const std::function<void(int,ImVec2,ImVec2)>& sample={},float scale=0,
+                      const char* emptyText="正在读取字体…",const char* filterHint="搜索字体",const char* selectedKey=nullptr) {
     ImGui::SetNextItemWidth(-1);
     if(!ImGui::BeginCombo(id,current,ImGuiComboFlags_HeightLarge)){
         if(scale>0 && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) &&
@@ -190,33 +198,42 @@ inline int listChoice(const char* id,const char* current,const std::vector<std::
         return -1;
     }
     if(open)*open=true;
-    if(rows.empty())ImGui::TextUnformatted("正在读取字体…");
+    const bool appearing=ImGui::IsWindowAppearing();
+    if(rows.empty())ImGui::TextUnformatted(emptyText);
     else if(filter){
-        input("##filter","搜索字体",filter->InputBuf,sizeof(filter->InputBuf));
+        if(appearing)ImGui::SetKeyboardFocusHere();
+        input("##filter",filterHint,filter->InputBuf,sizeof(filter->InputBuf));
         if(ImGui::IsItemEdited())filter->Build();
     }
     std::vector<int> visible;
-    for(int i=0;i<int(rows.size());++i)
-        if(!filter || filter->PassFilter(rows[i].first.c_str()) || filter->PassFilter(rows[i].second.c_str()))visible.push_back(i);
+    int selected=-1;
+    for(int i=0;i<int(rows.size());++i){
+        if(filter && !filter->PassFilter(rows[i].first.c_str()) && !filter->PassFilter(rows[i].second.c_str()))continue;
+        if(selected<0 && (selectedKey?rows[i].second==selectedKey:rows[i].first==current))selected=int(visible.size());
+        visible.push_back(i);
+    }
+    const float lineHeight=ImGui::GetTextLineHeight(),rowInset=menuDenseGap*scale,rowHeight=lineHeight+2*rowInset;
     int chosen=-1;
     ImGuiListClipper clipper;
-    clipper.Begin(int(visible.size()));
+    clipper.Begin(int(visible.size()),rowHeight+ImGui::GetStyle().ItemSpacing.y);
+    if(appearing && selected>=0)clipper.IncludeItemByIndex(selected);
     while(clipper.Step())for(int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i){
         const int index=visible[i];
         const auto& name=rows[index].first;
         requireText(name);
         ImGui::PushID(index);
         const auto at=ImGui::GetCursorScreenPos();
-        if(ImGui::Selectable(sample?"##sample-row":name.c_str(),std::string_view(current)==name,0,{0,ImGui::GetTextLineHeight()}))chosen=index;
+        if(ImGui::Selectable("##sample-row",i==selected,0,{0,rowHeight}))chosen=index;
+        if(appearing && i==selected)ImGui::SetScrollHereY(.5f);
         if(hovered && ImGui::IsItemHovered())*hovered=index;
+        const auto itemEnd=ImGui::GetItemRectMax();
+        const float split=sample?std::round(at.x+(itemEnd.x-at.x)*.57f):itemEnd.x;
+        auto* list=ImGui::GetWindowDrawList();
+        list->PushClipRect(at,{split-ImGui::GetStyle().ItemSpacing.x,itemEnd.y},true);
+        list->AddText({at.x,at.y+rowInset},ImGui::GetColorU32(ImGuiCol_Text),name.c_str());
+        list->PopClipRect();
         if(sample){
-            const auto itemEnd=ImGui::GetItemRectMax();
-            const float split=std::round(at.x+(itemEnd.x-at.x)*.57f);
-            auto* list=ImGui::GetWindowDrawList();
-            list->PushClipRect(at,{split-ImGui::GetStyle().ItemSpacing.x,itemEnd.y},true);
-            list->AddText(at,ImGui::GetColorU32(ImGuiCol_Text),name.c_str());
-            list->PopClipRect();
-            sample(index,{split,at.y},{itemEnd.x-ImGui::GetStyle().FramePadding.x,at.y+ImGui::GetTextLineHeight()});
+            sample(index,{split,at.y+rowInset},{itemEnd.x-ImGui::GetStyle().FramePadding.x,at.y+rowInset+lineHeight});
         }
         ImGui::PopID();
     }
@@ -269,15 +286,20 @@ inline bool canvasText(const char* id,char* value,size_t capacity,ImVec2 size,fl
     ImGui::PopStyleColor(4);ImGui::PopStyleVar(3);ImGui::PopFont();
     return changed;
 }
-inline bool windowDragBar(const char* label,float height,float width) {
+inline bool windowDragBar(const char* label,float height,float width,float scale,bool& doubleClick) {
     const auto pos=ImGui::GetCursorScreenPos();
     const ImVec2 max={pos.x+width,pos.y+height};
     ImGui::InvisibleButton("##drag-window",{max.x-pos.x,height});
     auto* draw=ImGui::GetWindowDrawList();
-    if(ImGui::IsItemHovered() || ImGui::IsItemActive())ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+    if(ImGui::IsItemHovered() || ImGui::IsItemActive()){
+        draw->AddRectFilled(pos,max,ImGui::GetColorU32(ImGui::IsItemActive()?ImGuiCol_ButtonActive:ImGuiCol_ButtonHovered),ImGui::GetStyle().FrameRounding);
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+    }
+    draw->AddLine({pos.x,max.y},max,ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
+    doubleClick=ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
     const auto labelSize=ImGui::CalcTextSize(label);
     draw->AddText({pos.x+(max.x-pos.x-labelSize.x)*.5f,pos.y+(height-labelSize.y)*.5f},ImGui::GetColorU32(ImGuiCol_Text),label);
-    return ImGui::IsItemActivated();
+    return ImGui::IsItemActivated() && !doubleClick;
 }
 using TextRange=std::pair<int,int>;
 struct PreviewLine {const char* begin;const char* end;float x;};
@@ -352,15 +374,40 @@ inline void tip(const char* text,float scale,const ImRect* bounds) {
     }
     ImGui::BeginTooltip();ImGui::TextUnformatted(text);ImGui::EndTooltip();
 }
-inline void fieldIcon(const char* label,int icon,float scale,float gap=-1) {
+struct FieldScrub {float value,low,high,step,quantum;bool firstChange=false;};
+inline bool fieldIcon(const char* label,int icon,float scale,float gap=-1,FieldScrub* scrub=nullptr) {
     const auto a=ImGui::GetCursorScreenPos();
     const float h=ImGui::GetFrameHeight(),glyph=controlIconSize(h,h,scale);
-    ImGui::Dummy({glyph,h});
+    bool changed=false;
+    if(scrub && std::isfinite(scrub->value)){
+        ImGui::InvisibleButton(label,{glyph,h});
+        if(ImGui::IsItemHovered() || ImGui::IsItemActive())ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        auto* state=ImGui::GetStateStorage();const auto id=ImGui::GetItemID();
+        const auto first=ImHashStr("##first-change",0,id);
+        if(ImGui::IsItemActivated()){state->SetFloat(id,scrub->value);state->SetBool(first,true);}
+        if(ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left,0)){
+            const auto& io=ImGui::GetIO();
+            const float value=std::clamp(state->GetFloat(id,scrub->value)+io.MouseDelta.x*scrub->step*(io.KeyShift?.1f:1.f)/scale,scrub->low,scrub->high);
+            state->SetFloat(id,value);
+            const float next=std::clamp(std::round(value/scrub->quantum)*scrub->quantum,scrub->low,scrub->high);
+            if(io.MouseDelta.x && std::abs(next-scrub->value)>=scrub->quantum*.5f){
+                scrub->value=next;scrub->firstChange=state->GetBool(first);state->SetBool(first,false);changed=true;
+            }
+        }
+    }else ImGui::Dummy({glyph,h});
     const bool disabled=(ImGui::GetItemFlags()&ImGuiItemFlags_Disabled)!=0;
     drawControlIcon(ImGui::GetWindowDrawList(),icon,{a.x,a.y+(h-glyph)*.5f},glyph,
         ImGui::GetColorU32(disabled?ImGuiCol_TextDisabled:ImGuiCol_Text),ImGui::GetColorU32(ImGuiCol_Button));
     if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))tip(label,scale);
     ImGui::SameLine(0,gap);
+    return changed;
+}
+inline bool stepNumber(FieldScrub& field,bool composing){
+    if(composing || !ImGui::IsItemActive() || !std::isfinite(field.value))return false;
+    const int direction=int(ImGui::IsKeyPressed(ImGuiKey_UpArrow))-int(ImGui::IsKeyPressed(ImGuiKey_DownArrow));
+    if(!direction)return false;
+    field.value=std::clamp(field.value+direction*std::max(field.quantum,field.step*(ImGui::GetIO().KeyShift?.1f:1.f)),field.low,field.high);
+    field.firstChange=true;return true;
 }
 inline void detailLine(const char* value,float scale,float reserve=0,bool warning=false) {
     MenuTextStyle text(MenuTextRole::Secondary);
@@ -376,6 +423,18 @@ inline void detailLine(const char* value,float scale,float reserve=0,bool warnin
         TipStyle style(scale);ImGui::BeginTooltip();ImGui::PushTextWrapPos(2*menuPanelWidth*scale);
         ImGui::TextUnformatted(value);ImGui::PopTextWrapPos();ImGui::EndTooltip();
     }
+}
+inline void countLabel(const char* text,float width,float scale){
+    MenuTextStyle style(MenuTextRole::Secondary);
+    const auto at=ImGui::GetCursorScreenPos();
+    const float height=menuControlHeight*scale;
+    const ImVec2 end={at.x+width,at.y+height};
+    auto* draw=ImGui::GetWindowDrawList();
+    surface(draw,at,end,scale,false);outline(draw,at,end,scale);
+    const auto size=ImGui::CalcTextSize(text);
+    draw->PushClipRect(at,end,true);
+    draw->AddText({at.x+std::max(0.f,(width-size.x)*.5f),at.y+(height-size.y)*.5f},ImGui::GetColorU32(ImGuiCol_PlotLines),text);
+    draw->PopClipRect();ImGui::Dummy({width,height});
 }
 inline bool check(const char* label,bool& value) {
     const bool clicked=ImGui::Checkbox(label,&value);buttonCursor();return clicked;

@@ -7,6 +7,7 @@
 #include "CanvasNavigationCursor.h"
 #include "TextStyleDraft.h"
 #include <optional>
+#include <limits>
 #include <set>
 #include <numeric>
 #include <unordered_map>
@@ -16,6 +17,12 @@ struct MenuToolsPanel {
     std::string mode,error,source,sourceDisplay,revision,layerName;
     char name[801]{},grouping[4001]{};
     char draft[80001]{},find[801]{},replacement[2001]{},separator[801]{},joiner[801]=" ";
+    bool focusFind=false,findInputActive=false,findDirty=false,findJump=false;
+    int findDraft=-1,findFlags=-1,findCount=-1,findIndex=-1;
+    unsigned findEpoch=0,requestedFindEpoch=0;
+    double findChanged=0;
+    std::string findTracked,findError;
+    std::vector<MenuControls::TextRange> findRanges;
     char listCustom[9]{},listStart[9]="1";
     inline static constexpr const char* listKinds[]={"bullet","numbered","remove"},*listMarkers[]={"auto","disc","circle","square","dash","check","custom"},*listStyles[]={"decimal","right-paren","parens","lower-alpha","upper-alpha","lower-roman","upper-roman","hierarchical","mixed"};
     Json draftList=nullptr;bool draftListChanged=false;
@@ -36,7 +43,7 @@ struct MenuToolsPanel {
     int fontSampleFrame=-1,fontSampleDrawn=0,fontSampleWidth=0,fontSampleHeight=0;
     float fontSampleEm=0;
     uint64_t fontSampleScope=0;
-    ImGuiTextFilter fontFilter;
+    ImGuiTextFilter fontFilter,faceFilter,presetFilter;
     bool fontsAvailable=false,fontsRequested=false;
     std::string fontCandidate,fontPreview;
     double fontHoverSince=0;
@@ -461,7 +468,8 @@ struct MenuToolsPanel {
         const char* kind=stylePresetKind?"paragraph":"character";
         std::vector<std::pair<std::string,std::string>> rows;
         for(const auto& [name,entry]:styleLibrary.items())if(entry.value("kind",std::string())==kind)rows.emplace_back(name,name);
-        const int selected=MenuControls::listChoice("##saved-styles","应用已保存样式",rows);
+        const int selected=MenuControls::listChoice("##saved-styles","应用已保存样式",rows,&presetFilter,nullptr,nullptr,{},scale,
+            "暂无已保存样式","搜索样式");
         if(selected>=0){
             checkpointDraft();
             for(const auto& [key,value]:styleLibrary.at(rows[selected].second).at("values").items()){
@@ -1112,7 +1120,7 @@ struct MenuToolsPanel {
         const auto now=ImGui::GetTime();
         if(mode=="search")return (searchDirty && !pending && !previewPending && ready) ||
             (previewHovered>=0 && now-previewAt<.25);
-        return viewDirty || fontCandidate!=fontPreview ||
+        return viewDirty || fontCandidate!=fontPreview || (findDirty && !pending && ready) ||
             (textDirty && !pending && ready && now-textChanged<.12);
     }
     int kind=0,request=0;
@@ -1265,7 +1273,8 @@ struct MenuToolsPanel {
     void submit(const char* action,Json args) {
         if(!ready || pending)return;
         pending=true;writeProgress.clear();pendingAction=action;if(pendingAction=="text.preview"){previewGeneration=draftGeneration;planId.clear();textMatches.clear();}
-        error.clear();sendMenuTool("menu.tools.request",Json{{"request",++request},{"action",action},{"args",args}});
+        if(pendingAction!="text.find")error.clear();
+        sendMenuTool("menu.tools.request",Json{{"request",++request},{"action",action},{"args",args}});
     }
     void regroup(){split=menuSplitPreview(source,grouping[0]?std::string(grouping):menuDefaultGroups(source));}
     void loadFonts(const Json& rows){
@@ -1330,6 +1339,23 @@ struct MenuToolsPanel {
             writeProgress=event.value("message",std::string());requireText(writeProgress);return;
         }
         pending=false;
+        if(pendingAction=="text.find"){
+            if(requestedFindEpoch!=findEpoch || findDraft!=draftGeneration || findTracked!=find)return;
+            if(!event.value("ok",false)){findError=event.value("error",std::string("查找失败"));requireText(findError);return;}
+            const auto& result=event.at("result");
+            const int count=result.at("count").get<int>(),length=int(std::strlen(draft));
+            const auto& ranges=result.at("matches");
+            if(count<0 || !ranges.is_array() || ranges.size()!=size_t(count))return;
+            std::vector<MenuControls::TextRange> checked;
+            for(const auto& row:ranges){
+                if(!row.is_array() || row.size()!=2 || !row[0].is_number_integer() || !row[1].is_number_integer())return;
+                const int first=row[0].get<int>(),last=row[1].get<int>();
+                if(first<0 || last<first || last>length || (static_cast<unsigned char>(draft[first])&0xc0)==0x80 ||
+                   (static_cast<unsigned char>(draft[last])&0xc0)==0x80)return;
+                checked.emplace_back(first,last);
+            }
+            findRanges=std::move(checked);findCount=count;return;
+        }
         if((pendingAction=="text.preview" || pendingAction=="text.proof") && previewGeneration!=draftGeneration)return;
         if(event.value("action",std::string())=="layers.search" && searchDirty)return;
         if(!event.value("ok",false)){
@@ -1704,7 +1730,7 @@ struct MenuToolsPanel {
                 travel.y>0?std::clamp((pointer.y-origin.y)/fit/travel.y,0.f,1.f):0.f};
     }
     bool tableReadPending()const{
-        return pendingAction=="text.canvas" || pendingAction=="text.fonts" || pendingAction=="text.preview" || pendingAction=="text.proof";
+        return pendingAction=="text.canvas" || pendingAction=="text.fonts" || pendingAction=="text.preview" || pendingAction=="text.proof" || pendingAction=="text.find";
     }
     void drawTableInsertion(float scale){
         ImGui::BeginDisabled(tableCanvas[0]<=0 || tableCanvas[1]<=0 || (pending && !tableReadPending()));
@@ -2376,16 +2402,23 @@ struct MenuToolsPanel {
             if(value.is_number_integer())std::snprintf(kerningField,sizeof(kerningField),"%d",value.get<int>());
             else kerningField[0]='\0';
         }
-        const auto stage=[&](Json change){
+        const auto stage=[&](Json change,bool remember=true){
             if(kerningEdits.size()>=256 && edit==kerningEdits.end()){
                 error="字偶草稿已达 256 对，请先写回";
                 return;
             }
-            checkpointDraft();
+            if(remember)checkpointDraft();
             kerningAnchor=draft;kerningEdits[at]=std::move(change);changedText();
         };
         ImGui::PushID(at);
-        MenuControls::fieldIcon("手动字偶微调 (1/1000 em)",62,scale,menuCompactGap*scale);
+        MenuControls::FieldScrub numeric{kerningField[0]?propertyValue(kerningField,"0"):
+            value.is_number()?value.get<float>():0.f,-1000,1000,1,1};
+        const auto stageNumber=[&]{
+            const int amount=int(std::lround(numeric.value));
+            std::snprintf(kerningField,sizeof(kerningField),"%d",amount);
+            kerningFieldInvalid=false;stage(amount,numeric.firstChange);
+        };
+        if(MenuControls::fieldIcon("手动字偶微调 (1/1000 em)",62,scale,menuCompactGap*scale,flat?&numeric:nullptr))stageNumber();
         if(flat)MenuControls::propertyInput("##manual-kerning","自动",kerningField,sizeof(kerningField),"‰",scale);
         else MenuControls::input("##manual-kerning","自动",kerningField,sizeof(kerningField));
         if(ImGui::IsItemEdited()){
@@ -2397,13 +2430,24 @@ struct MenuToolsPanel {
                 kerningFieldInvalid=false;
                 if(!value.is_null())stage(nullptr);
             }
+        }else if(flat && MenuControls::stepNumber(numeric,composingText())){
+            stageNumber();
+            if(auto* input=ImGui::GetInputTextState(ImGui::GetItemID()))input->ReloadUserBufAndKeepSelection();
         }
         if(kerningFieldInvalid){MenuTextStyle hint(MenuTextRole::Secondary);ImGui::TextWrapped("请输入 −1000 到 1000 的整数");}
-        if(flat)MenuControls::detailLine(pair.c_str(),scale);
+        if(flat){
+            MenuControls::detailLine(pair.c_str(),scale,value.is_null()?0:ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.x);
+            if(!value.is_null())ImGui::SameLine();
+        }
         if(!value.is_null() && MenuControls::iconButton("恢复自动字偶",88,scale)){
             kerningField[0]='\0';kerningFieldInvalid=false;stage(nullptr);
         }
         ImGui::PopID();
+    }
+    static float propertyValue(const char* entry,const char* inherited){
+        const char* text=*entry?entry:inherited;
+        char* end=nullptr;const float value=std::strtof(text,&end);
+        return end!=text && !*end && std::isfinite(value)?value:std::numeric_limits<float>::quiet_NaN();
     }
     enum class TypographyRegion { all, paragraph, character };
     void drawTypography(float scale,TypographyRegion region=TypographyRegion::all) {
@@ -2445,25 +2489,44 @@ struct MenuToolsPanel {
             ImGui::PushID(styleKeys[index]);
             const int glyphs[]={57,59,60,61,63,64,65,66,67,68,69,70};
             const char* units[]={"","pt","pt","‰","pt","%","%","pt","pt","pt","pt","pt"};
-            icon(styleLabels[index],glyphs[index]);
             const auto hint=original(styleKeys[index]);
             requireText(hint);
-            if(index==leadingField && extendedTypography){
+            const float low[]={0,.01f,.01f,-1000,-1296,1,1,0,0,0,0,-1296};
+            const float high[]={0,1296,1296,1000,1296,1000,1000,1296,1296,1296,1296,1296};
+            const float step[]={0,.25f,.25f,1.f,.25f,.5f,.5f,.25f,.25f,.25f,.25f,.25f};
+            MenuControls::FieldScrub numeric{propertyValue(styleValues[index],hint.c_str()),low[index],high[index],step[index],index==3?1.f:.01f};
+            const bool leading=index==leadingField && extendedTypography;
+            const auto stageNumber=[&]{
+                std::snprintf(styleValues[index],sizeof(styleValues[index]),"%.7g",numeric.value);
+                stageStyle(styleKeys[index],numeric.value,numeric.firstChange);
+            };
+            if(flat && index && (!leading || leadingMode==1)){
+                if(MenuControls::fieldIcon(styleLabels[index],glyphs[index],scale,menuCompactGap*scale,&numeric))stageNumber();
+            }else icon(styleLabels[index],glyphs[index]);
+            if(leading){
                 const char* modes[]={"沿用原行距","固定行距","自动行距"};
                 const char* compactModes[]={"沿用","固定","自动"};
                 size_t selected=leadingMode;
-                ImGui::SetNextItemWidth(-1);
+                ImGui::SetNextItemWidth(flat?std::floor((ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x)*.48f):-1);
                 if(flat?MenuControls::choice("##leading-mode",compactModes,selected):MenuControls::choice("##leading-mode",modes,selected)){
                     leadingMode=int(selected);styleValues[index][0]='\0';
                     stageStyle(styleKeys[index],leadingMode==2?Json("auto"):Json(nullptr));
                 }
                 if(flat && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip(modes[selected],scale);
-                if(leadingMode==1)icon("固定行距 (pt)",60);
+                if(flat)ImGui::SameLine();
+                else if(leadingMode==1)icon("固定行距 (pt)",60);
             }
-            if(index!=leadingField || !extendedTypography || leadingMode==1){
+            if(!leading || flat || leadingMode==1){
+                const bool fixed=(!leading || leadingMode==1);
+                if(!fixed)ImGui::BeginDisabled();
                 if(flat && index)MenuControls::propertyInput("##style",hint.c_str(),styleValues[index],sizeof(styleValues[index]),units[index],scale);
                 else MenuControls::input("##style",hint.c_str(),styleValues[index],sizeof(styleValues[index]));
-                if(ImGui::IsItemEdited())stageStyle(styleKeys[index],styleValues[index][0]?Json(styleValues[index]):Json(nullptr));
+                if(!fixed)ImGui::EndDisabled();
+                if(fixed && ImGui::IsItemEdited())stageStyle(styleKeys[index],styleValues[index][0]?Json(styleValues[index]):Json(nullptr));
+                else if(fixed && flat && index && MenuControls::stepNumber(numeric,composingText())){
+                    stageNumber();
+                    if(auto* input=ImGui::GetInputTextState(ImGui::GetItemID()))input->ReloadUserBufAndKeepSelection();
+                }
             }
             ImGui::PopID();
         };
@@ -2585,8 +2648,8 @@ struct MenuToolsPanel {
                     std::vector<std::pair<std::string,std::string>> faces;
                     for(const auto& row:fonts)if(row.family==face->family)faces.emplace_back(row.style.empty()?row.id:row.style,row.id);
                     int faceHover=-1;
-                    const int picked=MenuControls::listChoice("##font-face",shown.c_str(),faces,nullptr,nullptr,&faceHover,
-                        [&](int row,ImVec2 at,ImVec2 end){drawSample(faces[row].second,at,end);},scale);
+                    const int picked=MenuControls::listChoice("##font-face",shown.c_str(),faces,&faceFilter,nullptr,&faceHover,
+                        [&](int row,ImVec2 at,ImVec2 end){drawSample(faces[row].second,at,end);},scale,"没有可用字重","搜索字重",id.c_str());
                     if(picked>=0){
                         setFont(faces[picked].second);
                     }else if(faceHover>=0 && faces[faceHover].second!=id)hoveredFont=faces[faceHover].second;
@@ -2598,7 +2661,8 @@ struct MenuToolsPanel {
                 unavailableFace("沿用原值");
             }else field(0);
             if(inBar)ImGui::TableNextColumn();
-            pair("##size-leading",[&]{field(1);},[&]{field(2);});
+            if(flat && !inBar && extendedTypography){field(1);field(2);}
+            else pair("##size-leading",[&]{field(1);},[&]{field(2);});
             pair("##kerning-tracking",[&]{
                 if(advancedTypography){
                     const char* kern[]={"沿用","度量","视觉"};
@@ -2611,9 +2675,11 @@ struct MenuToolsPanel {
                     textColorChanged=true;
                     stageStyle("color",Json::array({int(std::lround(textRgbDraft[0]*255)),int(std::lround(textRgbDraft[1]*255)),int(std::lround(textRgbDraft[2]*255))}));
                 }
-                const auto current=original("color");
-                if(!textColorChanged){ImGui::SameLine();MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextUnformatted(current.c_str());}
-                else{
+                Json shown=Json::array({int(std::lround(textRgbDraft[0]*255)),int(std::lround(textRgbDraft[1]*255)),int(std::lround(textRgbDraft[2]*255))});
+                const auto current=textColorChanged?displayStyle("color",shown):original("color");
+                ImGui::SameLine();
+                MenuControls::detailLine(current.c_str(),scale,textColorChanged?ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.x:0);
+                if(textColorChanged){
                     ImGui::SameLine();
                     if(MenuControls::iconButton("沿用原文字颜色",88,scale)){
                         std::copy_n(textRgbOriginal,3,textRgbDraft);textColorChanged=false;stageStyle("color",nullptr);
@@ -2823,12 +2889,21 @@ struct MenuToolsPanel {
             split?!vectorObject && !hasStyles() && !planId.empty() && resultKind=="split":
             fontCandidate.empty() && fontPreview.empty() && canWriteText() && !planId.empty() && resultKind=="replace" &&
                 (kerningEdits.empty() || textTab==0));
-        if(splitWithTable)ImGui::TextWrapped("要同时应用正文和表格，请点「结束拆分」。要生成拆分图层，请撤下表格。");
+        const char* reason=!available?"当前 Photoshop 目标不可用":pending?"正在处理上一项请求":
+            splitWithTable?"请先结束拆分或撤下表格":!fontCandidate.empty() || !fontPreview.empty()?"请先确认或移开字体试用":
+            !table && !draft[0]?"正文不能为空":table && !tablePlaced?"请先将表格放入画布":
+            table && !canWriteTable(available)?"请检查表格尺寸并输入有效内容":
+            split && hasStyles()?"请先写回排版修改，再拆分图层":planId.empty()?"等待预览结果计算完成":
+            "请检查当前草稿和预览结果";
         if(alignRight){
             const auto w=ImGui::CalcTextSize(label).x+2*ImGui::GetStyle().FramePadding.x;
             ImGui::SetCursorPosX(ImGui::GetCursorPosX()+std::max(0.f,ImGui::GetContentRegionAvail().x-w));
         }
-        if(MenuControls::primaryButton(label,0,eligible)){
+        const auto& io=ImGui::GetIO();
+        const bool keyboard=mode=="typeset" && eligible && !composingText() && !io.KeyAlt && !io.KeySuper &&
+            io.KeyCtrl && !io.KeyShift && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) &&
+            (ImGui::IsKeyPressed(ImGuiKey_Enter,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,false));
+        if(MenuControls::primaryButton(label,0,eligible,reason) || keyboard){
             if(table){
                 Json layout={{"align",tableAlignKeys[tableAlign]}};
                 if(const int width=tableDimension(tableWidth);width>0)layout["width"]=width;
@@ -2849,16 +2924,46 @@ struct MenuToolsPanel {
         const float gap=ImGui::GetStyle().ItemSpacing.x;
         const float width=ImGui::GetContentRegionAvail().x;
         const float field=wide?std::max(1.f,(width-gap)*.5f):-1.f;
+        const float findWidth=wide?field:width;
+        const float countWidth=std::min(findWidth*.47f,ImGui::CalcTextSize("20000 处匹配").x+2*gap);
         bool edited=false;
-        MenuControls::input("##find","查找内容",find,sizeof(find),MenuControls::Emphasis::Neutral,field);
+        if(focusFind){ImGui::SetKeyboardFocusHere();focusFind=false;}
+        const bool jump=MenuControls::input("##find","查找内容",find,sizeof(find),MenuControls::Emphasis::Neutral,
+            std::max(1.f,findWidth-countWidth-gap));
+        findInputActive=ImGui::IsItemActive();
         edited|=ImGui::IsItemEdited();
+        ImGui::SameLine();
+        const auto count=findCount<0?std::string(find[0]?"查找中…":"匹配数"):std::to_string(findCount)+" 处匹配";
+        MenuControls::countLabel(findError.empty()?count.c_str():"查找失败",countWidth,scale);
+        if(!findError.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip(findError.c_str(),scale);
         if(wide)ImGui::SameLine();
         const bool enter=MenuControls::input("##replacement","替换为（可留空）",replacement,sizeof(replacement),MenuControls::Emphasis::Neutral,field);
+        findInputActive|=ImGui::IsItemActive();
         edited|=ImGui::IsItemEdited();
         const char* labels[]={"正则","区分大小写"};
         MenuControls::textSegments("##find-options",labels,scale,[&](size_t i){return i?caseMode==0:replaceMode==1;},
             [&](size_t i){if(i)caseMode=1-caseMode;else replaceMode=1-replaceMode;edited=true;},true);
         if(edited && directTextTool>=0){directTextTool=-1;textTab=0;changedText();}
+        const int flags=replaceMode|caseMode<<1;
+        if(findTracked!=find || findDraft!=draftGeneration || findFlags!=flags){
+            findTracked=find;findDraft=draftGeneration;findFlags=flags;++findEpoch;
+            findRanges.clear();findError.clear();findCount=findIndex=-1;
+            findDirty=bool(find[0]);findJump=false;findChanged=ImGui::GetTime();
+        }
+        if(jump && find[0] && !composingText())findJump=true;
+        if(findDirty && !pending && !composingText() && !(GImGui->CurrentItemFlags&ImGuiItemFlags_Disabled) &&
+           (findJump || ImGui::GetTime()-findChanged>=.18)){
+            findDirty=false;requestedFindEpoch=findEpoch;
+            submit("text.find",Json{{"revision",revision},{"draft",draft},{"find",find},{"regex",replaceMode==1},{"ignore_case",caseMode==1}});
+        }
+        if(findJump && findCount>=0){
+            findJump=false;
+            if(!findRanges.empty()){
+                findIndex=(findIndex+1)%int(findRanges.size());
+                selectionStart=findRanges[findIndex].first;selectionEnd=cursorPos=findRanges[findIndex].second;
+                showCanvasSource=true;restoreDraftFocus=true;
+            }
+        }
         if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("正则表达式支持捕获组",scale);
         ImGui::SameLine();
         if(enter && find[0] && !pending && !composingText() && kerningEdits.empty())applyToTextFrame(1);
@@ -2894,16 +2999,19 @@ struct MenuToolsPanel {
                 }
             }else{indentCommand=delta;restoreDraftFocus=true;}
         }
-        {MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("缩进作用于选中行或当前行，最多6级；Tab增加、Shift+Tab减少。预览自动更新编号，空行保留；每级写入4个空格，写回PS后不自动续号。");}
+        MenuControls::detailLine("Tab / Shift+Tab 调级，最多 6 级",scale);
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("调整选中行或当前行。每级写入 4 个空格，保留空行，写回 Photoshop 后不自动续号。",scale);
         if(unified)textFrameAction(4,"应用列表到文字框",scale);
     }
     void drawText(float scale,bool available,bool pinnedAction=false) {
-        if(!layerName.empty()){
-            MenuTextStyle text(MenuTextRole::Secondary);
-            ImGui::TextWrapped("%s",layerName.c_str());
+        if(!revision.empty()){
+            MenuControls::detailLine(layerName.c_str(),scale,ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.x);
+            ImGui::SameLine();
         }
-        ImGui::BeginDisabled(pending);
-        if(MenuControls::button(revision.empty()?"重新读取文字":"重新读取文字（覆盖草稿）",scale)){
+        ImGui::BeginDisabled(pending || !available);
+        const bool reload=revision.empty()?MenuControls::button("重新读取文字",scale):
+            MenuControls::iconButton("重新读取 Photoshop 文字（将覆盖当前草稿）",88,scale);
+        if(reload){
             source.clear();revision.clear();canvasState=CanvasState::idle;canvasMessage.clear();
             clearPreview();clearProof();changedText();submit("text.read",Json::object());
         }
@@ -2964,20 +3072,21 @@ struct MenuToolsPanel {
             const char* tidy[]={"去首尾空白","删空行","合并空格","合并行","大写","小写"};
             if(MenuControls::segments("##tidy",tidy,tidyMode,scale))updateTool();
             if(tidyMode==3){MenuControls::input("##joiner","合并行的连接符（可留空）",joiner,sizeof(joiner));if(ImGui::IsItemEdited())updateTool();}
-            if(unified)textFrameAction(2,"整理文字框",scale);
+            if(unified){ImGui::Spacing();textFrameAction(2,"整理文本框",scale);}
         }
         if(section(3,"拆分")) {
             const char* modes[]={"按行分组","分隔符","正则分隔"};if(MenuControls::segments("##split-mode",modes,splitMode,scale)){
                 splitLayout=splitMode==0 && std::string_view(draft).find_first_of("\r\n")!=std::string_view::npos?0:1;
                 updateTool();
             }
-            if(splitMode==0){MenuControls::input("##groups","留空自动按行分组；自定义如 1-2,3",grouping,sizeof(grouping));if(ImGui::IsItemEdited())updateTool();}
-            else {MenuControls::input("##separator",splitMode==1?"分隔符，例如逗号或空格":"正则分隔符，例如 [,，]",separator,sizeof(separator));if(ImGui::IsItemEdited())updateTool();}
+            if(splitMode==0){MenuControls::input("##groups","如 1-2,3",grouping,sizeof(grouping));if(ImGui::IsItemEdited())updateTool();}
+            else {MenuControls::input("##separator",splitMode==1?"输入分隔符":"如 [,，]",separator,sizeof(separator));if(ImGui::IsItemEdited())updateTool();}
             const char* layouts[]={"保留位置","逐行排列"};if(MenuControls::segments("##split-layout",layouts,splitLayout,scale))updateTool();
             if(unified && MenuControls::button(textTab==3?"结束拆分":"预览分组",scale)){
                 directTextTool=-1;textTab=textTab==3?0:3;showCanvasSource=true;editingCanvasResult=false;changedText();
             }
-            {MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("留空按实际换行拆分，最多64组。保留位置需要原有换行边界。");}
+            MenuControls::detailLine("留空按行拆分，最多 64 组",scale);
+            if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("分组示例：1-2,3。保留位置需要原有换行边界。",scale);
         }
         if(!unified && textTab==4)drawListStyle(scale,false);
         if(textTab==5)drawTypography(scale);
@@ -3041,13 +3150,16 @@ struct MenuToolsPanel {
         ImGui::BeginChild("##caps-tools",{width,height},ImGuiChildFlags_Borders|ImGuiChildFlags_AlwaysUseWindowPadding,
             typeset?ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse:0);
         ImGui::PopStyleColor();
+        bool fitKey=false;
         if(typeset){
             const char* resize=maximized?"还原":"最大化";
             const float dragWidth=std::max(1.f,ImGui::GetContentRegionAvail().x-2*(h+gap)-.5f);
             const float titleHeight=figmaDisplayWidgetHeight*scale;
-            if(MenuControls::windowDragBar(standaloneTable?"表格":newText?"新建文字":"画布排版",titleHeight,dragWidth) && !maximized){
+            bool doubleClick=false;
+            if(MenuControls::windowDragBar(standaloneTable?"表格":newText?"新建文字":"画布排版",titleHeight,dragWidth,scale,doubleClick) && !maximized){
                 dragging=true;GetCursorPos(&dragPointer);
             }
+            if(doubleClick)toggleMaximized();
             ImGui::SameLine();
             if(MenuControls::iconButton(resize,maximized?49:48,scale,false,titleHeight))toggleMaximized();
             ImGui::SameLine();
@@ -3055,6 +3167,42 @@ struct MenuToolsPanel {
                 saveViewSettings();send("hide");ImGui::EndChild();reset();return;
             }
             const auto& io=ImGui::GetIO();
+            const bool keyboard=available && hostForeground && !composingText() && !io.KeyAlt && !io.KeySuper &&
+                !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) && !resizeHandle;
+            if(keyboard && io.KeyCtrl && !io.KeyShift){
+                if(!standaloneTable && !revision.empty() && ImGui::IsKeyPressed(ImGuiKey_F,false))focusFind=true;
+                fitKey=ImGui::IsKeyPressed(ImGuiKey_0,false) || ImGui::IsKeyPressed(ImGuiKey_Keypad0,false);
+                const bool zoomIn=ImGui::IsKeyPressed(ImGuiKey_Equal,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd,false);
+                const bool zoomOut=ImGui::IsKeyPressed(ImGuiKey_Minus,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract,false);
+                if(fitKey || zoomIn || zoomOut){
+                    if(fitKey){canvasZoom=1;canvasPan={};}
+                    else canvasZoom=std::clamp(canvasZoom*(zoomIn?1.2f:1.f/1.2f),.25f,8.f);
+                    changedView();
+                }
+            }
+            if(keyboard && !io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Escape,false)){
+                if(canvasTextActive || fallbackDraftActive || sideTextActive || groupFieldActive || findInputActive || tableEditing){
+                    ImGui::ClearActiveID();restoreDraftFocus=focusFind=tableEditing=false;
+                }else if(pickTextOrigin || canvasZoomMode || canvasZoomDragging){
+                    pickTextOrigin=canvasZoomMode=canvasZoomDragging=false;
+                    ImGui::ClearActiveID();
+                }else if(ImGui::IsAnyItemActive()){
+                    ImGui::ClearActiveID();
+                }else if(textTab==3){
+                    directTextTool=-1;textTab=0;showCanvasSource=true;editingCanvasResult=false;changedText();
+                }else if(!pending){
+                    if(draft!=sourceDisplay || hasStyles() || draftListChanged || tablePlaced)ImGui::OpenPopup("关闭排版草稿");
+                    else{saveViewSettings();send("hide");ImGui::EndChild();reset();return;}
+                }
+            }
+            if(ImGui::BeginPopupModal("关闭排版草稿",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+                ImGui::TextUnformatted("关闭后将丢弃未写回的草稿。");
+                const bool close=MenuControls::primaryButton("关闭草稿",0,!pending);
+                ImGui::SameLine();
+                if(close || MenuControls::button("继续编辑",scale))ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+                if(close){saveViewSettings();send("hide");ImGui::EndChild();reset();return;}
+            }
             if(available && hostForeground && !composingText() && (canvasTextActive || sideTextActive || tableEditing || fallbackDraftActive || (textTab==3 && groupFieldActive) || !ImGui::IsAnyItemActive()) &&
                io.KeyCtrl && !io.KeyAlt && !io.KeySuper){
                 if(ImGui::IsKeyPressed(ImGuiKey_Z,false))restoreDraft(io.KeyShift);
@@ -3063,7 +3211,7 @@ struct MenuToolsPanel {
         }
         if(opening || !ready){ImGui::TextWrapped("%s",error.empty()?"正在准备输入保护…":error.c_str());if(!typeset && MenuControls::button("关闭",scale))send("hide");ImGui::EndChild();return;}
         if(pending && !writeProgress.empty())ImGui::TextWrapped("%s",writeProgress.c_str());
-        const bool editableRead=typeset && (pendingAction=="text.canvas" || pendingAction=="text.fonts");
+        const bool editableRead=typeset && (pendingAction=="text.canvas" || pendingAction=="text.fonts" || pendingAction=="text.find");
         ImGui::BeginDisabled((pending && mode!="search" && !editableRead && pendingAction!="text.preview" && pendingAction!="text.proof") || !available);
         if(standaloneTable){
             if(!error.empty())ImGui::TextWrapped("%s",error.c_str());
@@ -3136,13 +3284,23 @@ struct MenuToolsPanel {
             }
         } else {
             const bool canIsolate=typeset && (editingOnCanvas() || textTab==6 || tablePlaced);
-            bool focusText=false,fitView=false;
+            bool focusText=false,fitView=fitKey;
             if(typeset){
                 const float iconWidth=figmaDisplayIconWidth*scale;
+                const float toolbarHeight=figmaDisplayWidgetHeight*scale;
+                MenuControls::ToolbarStyle toolbarStyle(toolbarHeight);
                 const auto toolbarStart=ImGui::GetCursorScreenPos();
                 const float toolbarEnd=toolbarStart.x+ImGui::GetContentRegionAvail().x;
-                const auto joinToolbar=[&](float width){
-                    if(ImGui::GetItemRectMax().x+gap+width<=toolbarEnd)ImGui::SameLine();
+                const auto joinToolbar=[&](float width,bool divider=true){
+                    const auto previous=ImGui::GetItemRectMax();
+                    if(previous.x+gap+width>toolbarEnd)return;
+                    ImGui::SameLine(0,gap);
+                    if(divider){
+                        const auto at=ImGui::GetCursorScreenPos();
+                        const float x=at.x-gap*.5f;
+                        ImGui::GetWindowDrawList()->AddLine({x,at.y+menuCompactGap*scale},{x,at.y+toolbarHeight-menuCompactGap*scale},
+                            ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
+                    }
                 };
                 const auto toolbarWidth=[&](const auto& labels){
                     float width=0;
@@ -3176,7 +3334,7 @@ struct MenuToolsPanel {
                     const int backgroundGlyphs[]={78,79,13};
                     if(MenuControls::iconSegments("##canvas-background",backgrounds,backgroundGlyphs,backgroundMode,scale,true))changedView();
                     if(backgroundMode==2){
-                        joinToolbar(ImGui::GetFrameHeight());
+                        joinToolbar(ImGui::GetFrameHeight(),false);
                         if(MenuControls::colorSwatch("##canvas-bg-color",backgroundRgb,false))changedView();
                         if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("背景颜色",scale);
                     }
@@ -3202,18 +3360,18 @@ struct MenuToolsPanel {
                     ImGui::EndDisabled();
                 }else canvasAngle=0;
                 const char* historyActions[]={"撤销","重做"};
-                joinToolbar(iconWidth+(scopedStyles?toolbarWidth(historyActions)+2*gap:0.f));
+                joinToolbar(iconWidth+(!revision.empty()?toolbarWidth(historyActions)+2*ImGui::GetStyle().ItemSpacing.x:0.f));
                 ImGui::BeginGroup();
-                if(MenuControls::iconButton("恢复排版视图默认设置",88,scale)){
+                if(MenuControls::iconButton("恢复排版视图默认设置",88,scale,false,toolbarHeight)){
                     loadViewSettings(Json::object());saveViewSettings(true);
                 }
                 if(!revision.empty()){
                     ImGui::SameLine();
                     ImGui::BeginDisabled(undoDrafts.empty());
-                    if(MenuControls::button("撤销",scale))restoreDraft(false);
+                    if(MenuControls::button("撤销",scale,false,toolbarHeight))restoreDraft(false);
                     ImGui::EndDisabled();ImGui::SameLine();
                     ImGui::BeginDisabled(redoDrafts.empty());
-                    if(MenuControls::button("重做",scale))restoreDraft(true);
+                    if(MenuControls::button("重做",scale,false,toolbarHeight))restoreDraft(true);
                     ImGui::EndDisabled();
                 }
                 ImGui::EndGroup();
@@ -3265,7 +3423,7 @@ struct MenuToolsPanel {
                 // child to reveal an off-screen text caret, leaving a bare strip.
                 const bool showFind=!tableObject && !revision.empty();
                 const bool wideFind=centerWidth>=340*scale;
-                const float findHeight=showFind?(wideFind?2.f:3.f)*(h+ImGui::GetStyle().ItemSpacing.y)+2*ImGui::GetStyle().WindowPadding.y:0.f;
+                const float findHeight=showFind?(wideFind?2.f:3.f)*(h+ImGui::GetStyle().ItemSpacing.y):0.f;
                 ImGui::BeginGroup();
                 const bool showCharacterBar=!tableObject && sourceStyles.is_object() && !revision.empty();
                 const float characterHeight=showCharacterBar?std::min(bodyHeight*.35f,6*(h+gap)):0;
@@ -3287,7 +3445,8 @@ struct MenuToolsPanel {
                 if(thumbnail && !fallbackDraftActive && textTab!=6 && (!processedCanvas || shapedResult)){
                     MenuTextStyle status(MenuTextRole::Secondary);
                     ImGui::AlignTextToFramePadding();
-                    ImGui::Text("%s · %.0f%%",canvasReference?"原画布":processedCanvas?"处理结果":"本地草稿",canvasZoom*100);
+                    if(std::abs(canvasAngle)>.05f)ImGui::Text("%s · %.0f%% · %.1f°",canvasReference?"原画布":processedCanvas?"处理结果":"本地草稿",canvasZoom*100,canvasAngle);
+                    else ImGui::Text("%s · %.0f%%",canvasReference?"原画布":processedCanvas?"处理结果":"本地草稿",canvasZoom*100);
                     ImGui::SameLine();ImGui::Dummy({0,menuControlHeight*scale});
                 }
                 if(canvasState==CanvasState::limited || canvasState==CanvasState::failed){
@@ -3540,7 +3699,10 @@ struct MenuToolsPanel {
                         const auto pos=view.apply(handles[i]);
                         constexpr int gripMasks[]={1,2,3,4,6};
                         const float radius=grip*((resizeHandle?resizeHandle:gripHover)==gripMasks[i]?1.4f:1.f);
-                        draw->AddRectFilled({pos.x-radius,pos.y-radius},{pos.x+radius,pos.y+radius},ImGui::GetColorU32(ImGuiCol_NavCursor));
+                        draw->AddRectFilled({pos.x-radius,pos.y-radius},{pos.x+radius,pos.y+radius},ImGui::GetColorU32(ImGuiCol_PopupBg));
+                        const float inset=menuControlBorder*scale;
+                        draw->AddRect({pos.x-radius+inset,pos.y-radius+inset},{pos.x+radius-inset,pos.y+radius-inset},
+                            ImGui::GetColorU32(ImGuiCol_Text),0,0,inset);
                     }
                     draw->PopClipRect();
                     ImGui::Dummy(extent);
@@ -3643,6 +3805,9 @@ struct MenuToolsPanel {
                         draw->AddCircle(center,radius,ink,40,scale);
                         draw->AddTriangleFilled(north,left,right,labelColors[1].color);
                         draw->AddTriangleFilled(south,right,left,ink);
+                        char angle[32];std::snprintf(angle,sizeof(angle),"%.1f°",canvasAngle);
+                        MenuTextStyle status(MenuTextRole::Secondary);
+                        draw->AddText({center.x+radius+menuCompactGap*scale,center.y-ImGui::GetTextLineHeight()*.5f},ink,angle);
                         draw->PopClipRect();
                     }
                     if(supportsTable && (tablePlaced || ImGui::GetDragDropPayload()))
@@ -3654,6 +3819,8 @@ struct MenuToolsPanel {
                 }
                 ImGui::EndChild();
                 if(showFind){
+                    const auto separator=ImGui::GetCursorScreenPos();
+                    ImGui::GetWindowDrawList()->AddLine(separator,{separator.x+centerWidth,separator.y},ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
                     ImGui::BeginChild("##canvas-find-bar",{centerWidth,findHeight},ImGuiChildFlags_None);
                     ImGui::BeginDisabled(!available || !hostForeground);drawFindBar(scale,wideFind);ImGui::EndDisabled();
                     ImGui::EndChild();
@@ -3665,7 +3832,7 @@ struct MenuToolsPanel {
             ImGui::BeginChild("##text-body",{0,bodyHeight},ImGuiChildFlags_None);
             const float stacked=showTable && !tableBeside?std::floor((bodyHeight-h-gap)*.45f):0.f;
             if(stacked>0)tablePanel({0,stacked});
-            if(typeset)ImGui::BeginChild("##text-options",{0,std::max(h,bodyHeight-h-gap-(stacked>0?stacked+gap:0))},ImGuiChildFlags_None);
+            if(typeset)ImGui::BeginChild("##text-options",{0,std::max(h,bodyHeight-h-gap-(stacked>0?stacked+gap:0))},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
             drawText(scale,canEdit,typeset);
             if(typeset){ImGui::EndChild();drawTypesetAction(scale,canEdit,true);}
             ImGui::EndChild();
