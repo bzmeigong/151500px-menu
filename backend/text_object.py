@@ -233,3 +233,49 @@ def font_fallbacks(raw,text):
             raise ValueError('文字对象回退字体范围无效')
         end=row[1]
     return rows
+
+def split_sources(existing,params,prepared):
+    """Bind the measured UXP ranges to the exact UTF-16 draft and original layer."""
+    from . import text_list
+    if (prepared.get('kind')!='smart-object' or prepared.get('source')!=existing or
+            read(prepared['before_xmp'])!=existing or render_hash(prepared['before_xmp'])!=prepared.get('before_render')):
+        raise ValueError('文字对象分组源已改变')
+    raw=existing['layer']['text']
+    value=params.get('value',raw['textKey'])
+    units=value.encode('utf-16-le')
+    ends=params['breaks']
+    if ends[-1]*2!=len(units):raise ValueError('拆分范围没有覆盖草稿')
+    start=0;expected=[]
+    for end in ends:
+        section=units[2*start:2*end].decode('utf-16-le')
+        if end!=ends[-1] and not section.endswith(chr(13)):raise ValueError('拆分位置必须在段落边界')
+        text=section.removesuffix(chr(13))
+        if text.strip():expected.append((start,start+len(text.encode('utf-16-le'))//2,text))
+        start=end
+    groups=prepared.get('split_groups')
+    if not isinstance(groups,list) or len(groups)!=len(expected) or len(groups)<2:
+        raise ValueError('独立文字组数量不一致')
+    original_xmp=params.get('list_xmp',existing['layer']['xmp'])
+    layout=text_list.layout(original_xmp)
+    origins=params.get('origins',range(len(units)//2+1))
+    outputs=[]
+    for index,(group,(start,end,text)) in enumerate(zip(groups,expected),1):
+        if (group.get('from')!=start or group.get('to')!=end or group.get('text',{}).get('textKey')!=text):
+            raise ValueError('分组文字与确认的草稿不一致')
+        xmp=original_xmp
+        if layout:
+            rows=[];offset=0
+            for paragraph in text.split(chr(13)):
+                origin=start+offset if 'list_layout' in params else origins[start+offset]
+                previous=next((row for row in layout if row['from']<=origin<row['to']),None)
+                if previous is None:raise ValueError('无法核对分组列表的原缩进')
+                limit=offset+len(paragraph.encode('utf-16-le'))//2+1
+                rows.append({**previous,'from':offset,'to':limit});offset=limit
+            xmp=text_list._write(xmp,'layout',{'schema':1,'paragraphs':text_list.paragraphs(rows)})
+        name=(existing['layer']['name'][:225]+' · '+str(index))
+        model={'schema':1,'canvas':existing['canvas'],'layer':{'name':name,'text':group['text'],'xmp':xmp}}
+        digest=hashlib.sha256(source(model)).hexdigest()
+        outputs.append({'source':model,'xmp':write(prepared['before_xmp'],model),'source_sha256':digest})
+    if sum(len(row['xmp'].encode()) for row in outputs)>2*1024*1024:
+        raise ValueError('分组文字源总量超过回读上限')
+    return outputs

@@ -16,6 +16,41 @@ SOURCE={'schema':1,'canvas':{'width':600,'height':400,'resolution':300,'mode':'R
 
 
 class TextObjectTests(unittest.TestCase):
+    def test_split_binds_utf16_mixed_styles_and_verifies_group_boundaries(self):
+        initial=copy.deepcopy(SOURCE)
+        raw=initial['layer']['text']
+        def style(start,end,weight,size):
+            return {'from':start,'to':end,'textStyle':{'fontStyleName':weight,'size':{'_unit':'pointsUnit','_value':size}}}
+        raw['textStyleRange']=[style(0,1,'Bold',36),style(1,5,'Regular',18),style(5,7,'Bold',48),style(7,10,'Italic',12)]
+        raw['paragraphStyleRange']=[{'from':0,'to':5,'paragraphStyle':{'align':'right'}},{'from':5,'to':10,'paragraphStyle':{'align':'center'}}]
+        initial['layer']['xmp']=text_list._write('', 'layout', {'schema':1,'paragraphs':[
+            {'from':0,'to':5,'start':12,'first':-6},{'from':5,'to':10,'start':25,'first':-4}]})
+        xml=minidom.parseString(text_object.write(FOREIGN,initial))
+        desc=xml.getElementsByTagNameNS(text_list.RDF,'Description')[-1]
+        desc.setAttribute('xmlns:pxText',text_object.NAMESPACE)
+        desc.setAttributeNS(text_object.NAMESPACE,'pxText:render','a'*64)
+        groups=[]
+        for start,end,par in [(0,4,0),(5,9,1)]:
+            part=copy.deepcopy(raw)
+            part['textKey']=raw['textKey'].encode('utf-16-le')[start*2:end*2].decode('utf-16-le')
+            part['textStyleRange']=[{**r,'from':max(r['from']-start,0),'to':min(r['to']-start,end-start+1)}
+                                     for r in raw['textStyleRange'] if start<=r['from']<end]
+            part['paragraphStyleRange']=[{**raw['paragraphStyleRange'][par],'from':0,'to':end-start+1}]
+            groups.append({'from':start,'to':end,'text':part})
+        prepared={'source':initial,'before_xmp':xml.toxml(),'before_render':'a'*64,'kind':'smart-object','split_groups':groups}
+        params={'breaks':[5,9]}
+        out=text_object.split_sources(initial,params,prepared)
+        self.assertEqual([text_object.read(obj['xmp']) for obj in out],[obj['source'] for obj in out])
+        self.assertNotEqual(out[0]['source_sha256'],out[1]['source_sha256'])
+        for i,expected in enumerate([[(36,'Bold'),(18,'Regular')],[(48,'Bold'),(12,'Italic')]]):
+            layer=out[i]['source']['layer']
+            self.assertEqual([(r['textStyle']['size']['_value'],r['textStyle']['fontStyleName']) for r in layer['text']['textStyleRange']],expected)
+            self.assertEqual(text_list.layout(layer['xmp']),[{'from':0,'to':5,'start':[12,25][i],'first':[-6,-4][i]}])
+            self.assertEqual(layer['text']['paragraphStyleRange'][0]['paragraphStyle']['align'],['right','center'][i])
+        for invalid in ({'split_groups':groups[::-1]},{'before_render':'b'*64},{'split_groups':[groups[0]]}):
+            with self.assertRaises(ValueError):text_object.split_sources(initial,params,{**prepared,**invalid})
+        with self.assertRaises(ValueError):text_object.split_sources(initial,{'breaks':[2,9]},prepared)
+
     def test_embedded_pdf_digest_is_bound_to_placement_and_holds_read_lease(self):
         for suffix,prefix in [('render','text-object-hash-'),('before','text-object-before-hash-')]:
             with self.subTest(suffix=suffix):

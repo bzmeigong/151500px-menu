@@ -7,10 +7,10 @@
     var externalTable=source.schema===3&&prepared.external_table===true;
     var externalText=source.schema===1&&prepared.external_text_bounds instanceof Array;
     var externalPdf=externalTable||externalText;
-    var nativeTimes={};
+    var nativeTimes={},splitSources=request.split_sources,splitIndex=-1,splitFinal=[],splitInventory=null;
     var isolated=proof&&request.proof_isolated===true;
     var inPlaceFixture=request.in_place_fixture,inPlaceStamp=null;
-    var placementTitle='Vector text object',placementBaseline=null,updatedOriginal=false,pdfBounds=null;
+    var placementTitle=splitSources?'拆成多个文字对象':'Vector text object',placementBaseline=null,updatedOriginal=false,pdfBounds=null;
     var folder=new Folder(request.folder),pdf=new File(folder+'/text-object-'+request.id+'.pdf'),receipt=new File(folder+'/legacy-result-'+request.id+'.json');
     var proofFile=new File(folder+'/text-proof-'+request.id+'.png');
     __PS_MENU_TEXT_HASH_HELPER__
@@ -95,8 +95,9 @@
     }
     function finalMetadata(){
         var started=new Date().getTime();
-        var file=exportRender('render'),hashStarted=new Date().getTime();
-        var digest=backendRenderHash(file,'render');
+        var suffix=splitSources?'render-'+splitIndex:'render';
+        var file=exportRender(suffix),hashStarted=new Date().getTime();
+        var digest=backendRenderHash(file,suffix);
         nativeTimes.embedded_hash=digest?'backend':'extendscript';
         if(!digest)digest=sha256(pdfBytes(file));
         nativeTimes.embedded_hash_ms=new Date().getTime()-hashStarted;
@@ -109,14 +110,26 @@
         if(pdfBounds)meta.setProperty(ns,'pageBounds',encode(pdfBounds));
         else meta.deleteProperty(ns,'pageBounds');
         request.xmp=meta.serialize();
-        var value={schema:1,id:request.id,session:request.session,operation:request.operation,token:request.token,xmp:request.xmp},file=new File(folder+'/text-object-final-'+request.id+'.json');if(file.exists)throw Error('Final source evidence already exists');file.encoding='UTF-8';if(!file.open('w'))throw Error('Cannot persist final source evidence');try{file.write(encode(value));}finally{file.close();}
+        if(splitSources){
+            if(digest!==splitSources[splitIndex].digest)throw Error('分组嵌入 PDF 与生成文件不一致');
+            splitFinal.push({id:doc.activeLayer.id,xmp:request.xmp});
+        }else publishFinal({xmp:request.xmp});
+    }
+    function publishFinal(fields){
+        var value={schema:1,id:request.id,session:request.session,operation:request.operation,token:request.token};
+        for(var k in fields)if(fields.hasOwnProperty(k))value[k]=fields[k];
+        var file=new File(folder+'/text-object-final-'+request.id+'.json');if(file.exists)throw Error('Final source evidence already exists');file.encoding='UTF-8';if(!file.open('w'))throw Error('Cannot persist final source evidence');try{file.write(encode(value));}finally{file.close();}
     }
     function target(start){
         if(!app.documents.length||app.activeDocument.id!==request.target.document_id||app.activeDocument.activeLayer.id!==request.target.active_layer_id)throw Error('Text object target changed');
         if(request.target.layer_ids.length!==1)throw Error('Select one text object');
         if(start){
             var now=new Date().getTime();
-            if(placingPdf){
+            if(splitSources){
+                if(!(prepared.measure_started_ms<=request.expires_at_ms&&prepared.measure_started_ms>request.expires_at_ms-5000&&
+                    prepared.measure_finished_ms>=prepared.measure_started_ms&&now>=prepared.measure_finished_ms-1000&&
+                    now-prepared.measure_finished_ms<=5000&&now-prepared.measure_started_ms<=45000))throw Error('分组文字测量已过期');
+            }else if(placingPdf){
                 if(!request.rendered||now<request.rendered.finished_ms-1000||now-request.rendered.finished_ms>5000)
                     throw Error('PDF 已生成，但原确认已失效');
             }else if(source.renderer==='list-v1'||externalPdf){
@@ -304,7 +317,7 @@
         return id;
     }
     function canUpdateOriginal(){
-        if(proof||prepared.kind!=='smart-object'||(source.schema!==1&&source.schema!==3))return false;
+        if(proof||splitSources||prepared.kind!=='smart-object'||(source.schema!==1&&source.schema!==3))return false;
         try{
             var placed=object(property('smartObject')).smartObject;
             if(placed.linked!==false||placed.placed._value!=='vectorData')return false;
@@ -557,12 +570,69 @@
         }
         if(prepared.kind==='new-table')created.name='表格';
         else if(prepared.kind==='new-text')created.name=source.layer.name;
+        else if(splitSources){created.name=source.layer.name;created.visible=anchor.visible;}
         else if(!updatedOriginal){created.name=anchor.name;created.visible=anchor.visible;anchor.remove();}
         if(doc.activeLayer.id!==created.id)throw Error('Text object selection readback mismatch');
         result={verified:true,count:1,layer_id:created.id,source_sha256:prepared.source_sha256,engine:'native-pdf-vector',placement:placement};
         if(prepared.text_update)result.text_layer_id=originalId;
         if(pixelSnapped)result.placement_pixel_snap=true;
         if(pdfBounds)result.pdf_bounds=pdfBounds;
+    }
+    function layerInventory(parent){
+        var rows=[];
+        for(var i=0;i<parent.layers.length;i++){
+            var layer=parent.layers[i];
+            rows.push({id:layer.id,parent:parent.id});
+            if(layer.typename==='LayerSet')rows=rows.concat(layerInventory(layer));
+        }
+        return rows;
+    }
+    function prepareSplitPdfs(){
+        splitInventory=layerInventory(doc);
+        if(splitSources.length<2||splitSources.length>64||proof||!prepared.before_render)throw Error('文字分组无效');
+        var siblings=anchor.parent.layers;
+        for(var l=1;l<siblings.length;l++){
+            if(siblings[l].id===anchor.id&&siblings[l-1].grouped)throw Error('被上方图层剪贴的对象暂不能安全拆分');
+        }
+        var stamp=proofStamp(true);
+        for(var i=0;i<splitSources.length;i++){
+            var group=splitSources[i];source=group.source;pdf=renderFile('group-'+i);
+            if(pdf.exists||renderFile('render-'+i).exists){identityConflict=true;throw Error('分组文件身份已被占用');}
+            var canvas=source.canvas;
+            work=app.documents.add(UnitValue(canvas.width,'px'),UnitValue(canvas.height,'px'),canvas.resolution,
+                '文字分组 '+request.id+' '+(i+1),NewDocumentMode.RGB,DocumentFill.TRANSPARENT,1,BitsPerChannelType.EIGHT,canvas.profile);
+            if(contains(documentsBefore,work.id))throw Error('分组测量文档身份不明');
+            renderSource(false);
+            group.bounds=pdfBounds;group.fallbacks=fontFallbacks;group.digest=sha256(pdfBytes(pdf));
+            work.close(SaveOptions.DONOTSAVECHANGES);work=null;app.activeDocument=doc;target();
+        }
+        if(proofStamp(true)!==stamp||renderHash('before-split')!==prepared.before_render)throw Error('分组渲染期间原对象已改变');
+    }
+    function placeSplit(){
+        var oldId=embeddedId(anchor),owners={},ids=[],wanted=[],i;
+        for(i=0;i<splitSources.length;i++){
+            doc.activeLayer=anchor;target();
+            var group=splitSources[i];splitIndex=i;source=group.source;
+            pdf=renderFile('group-'+i);pdfBounds=group.bounds;fontFallbacks=group.fallbacks;
+            if(group.digest!==sha256(pdfBytes(pdf)))throw Error('分组 PDF 在置入前已改变');
+            request.xmp=group.xmp;prepared.source_sha256=group.source_sha256;
+            withCanvasSelection();
+            var layer=doc.activeLayer,key=embeddedId(layer);
+            if(key===oldId||owners[key]||result.layer_id!==layer.id)throw Error('分组对象没有独立内容');
+            owners[key]=true;ids.push(layer.id);
+        }
+        for(i=0;i<splitInventory.length;i++){
+            var row=splitInventory[i];
+            if(row.id!==anchor.id)wanted.push(row);
+            else for(var n=0;n<ids.length;n++)wanted.push({id:ids[n],parent:row.parent});
+        }
+        doc.activeLayer=anchor;target();anchor.remove();
+        var select=new ActionReference(),cmd=new ActionDescriptor();
+        select.putIdentifier(s('layer'),ids[0]);cmd.putReference(c('null'),select);cmd.putBoolean(s('makeVisible'),false);
+        executeAction(s('select'),cmd,DialogModes.NO);
+        if(doc.activeLayer.id!==ids[0]||!near(layerInventory(doc),wanted))throw Error('分组图层顺序或选区不一致');
+        publishFinal({groups:splitFinal});
+        result={verified:true,count:ids.length,layer_id:ids[0],layer_ids:ids,engine:'native-pdf-vector'};
     }
     function replaceContents(){
         var a=new ActionDescriptor();a.putPath(s('null'),pdf);a.putInteger(s('crop'),2);
@@ -723,7 +793,8 @@
            doc.saved!==placementBaseline.saved||doc.activeLayer.id!==request.target.active_layer_id||metadata()!==prepared.before_xmp||
            doc.channels.length!==placementBaseline.channels||canvasSelection()!==placementBaseline.selection||
            prepared.before_text&&encode(rawText())!==encode(prepared.before_text))throw Error('Vector placement rollback state mismatch');
-        if(updatedOriginal){
+        if(splitSources&&!near(layerInventory(doc),splitInventory))throw Error('分组回滚后图层结构未恢复');
+        if(updatedOriginal||splitSources){
             var evidence=exportRender('rollback');
             var restored=backendRenderHash(evidence,'rollback')||sha256(pdfBytes(evidence));
             if(!prepared.before_render||restored!==prepared.before_render)
@@ -828,6 +899,7 @@
         if(source.schema===3&&!externalTable)throw Error('缺少外部表格 PDF');
         if(sha256('abc')!=='ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')throw Error('SHA256 self-check failed');
         target(true);doc=app.activeDocument;anchor=doc.activeLayer;historyId=currentHistoryId();documentsBefore=documents();
+        if(splitSources&&prepared.measure_history!==historyId)throw Error('文字对象在测量后已改变');
         if(proof&&(!prepared.proofBefore||prepared.proofBefore.history!==historyId))throw Error('矢量草稿的文档历史已改变');
         dialogs=app.displayDialogs;app.displayDialogs=DialogModes.NO;
         var label=property('color'),colorKey=s('color');
@@ -851,7 +923,7 @@
             }else if(renderHash('before')!==prepared.before_render)throw Error('Vector content changed outside this tool; original object was not updated');
             nativeTimes.original_readback_ms=new Date().getTime()-readbackStarted;
         }
-        if(prepared.kind==='text'){
+        if(prepared.kind==='text'||splitSources){
             var check=new ActionReference();check.putIdentifier(s('layer'),anchor.id);var state=executeActionGet(check);
             if(anchor.opacity!==100||anchor.fillOpacity!==100||anchor.blendMode!==BlendMode.NORMAL||anchor.grouped||state.hasKey(s('layerEffects'))||state.hasKey(s('hasUserMask'))&&state.getBoolean(s('hasUserMask'))||state.hasKey(s('hasVectorMask'))&&state.getBoolean(s('hasVectorMask')))throw Error('Text object creation currently requires normal text without masks, effects or clipping');
         }
@@ -867,7 +939,9 @@
         if(proof)renderProof();
         else{
             var retainedHistory=null;
-            if(placingPdf){
+            if(splitSources){
+                prepareSplitPdfs();
+            }else if(placingPdf){
                 var staged=request.rendered;
                 if(source.schema!==1||!pdf.exists||pdf.length!==staged.pdf_size||proofStamp(!!staged.retained_history)!==staged.stamp)
                     throw Error('原文档或生成的 PDF 已改变，请重新确认');
@@ -906,7 +980,14 @@
                 initialSnapshot:initialSnapshot,
                 saved:doc.saved,channels:doc.channels.length,selection:canvasSelection()};
             var placementStarted=new Date().getTime();
-            grouped(withCanvasSelection,placementTitle);
+            grouped(splitSources?placeSplit:withCanvasSelection,placementTitle);
+            if(splitSources){
+                var after=historyIds(),lastId=after.pop();
+                var retained=beforeHistory.slice();
+                if(placementBaseline.fullHistory)retained.splice(initialSnapshot?1:0,1);
+                if(currentHistoryId()===historyId||currentHistoryId()!==lastId||
+                    !(near(beforeHistory,after)||near(retained,after)))throw Error('分组操作的撤销记录不一致');
+            }
             nativeTimes.placement_ms=new Date().getTime()-placementStarted;
             result.native_timing=nativeTimes;
             if(externalPdf){

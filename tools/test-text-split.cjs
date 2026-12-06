@@ -89,5 +89,23 @@ async function request(breaks=[3,6,8]){const read=await tools.read();return {tar
  await assert.rejects(tools.split(await request()),/无法核对文字基线/);assert.deepEqual(layers,invalidBaseline);assert.equal(commits,baselineCommits);
  reset();layers[1].textKey.textStyleRange[0].textStyle.baselineShift={_unit:'pixelsUnit',_value:2};const baselineSource=clone(layers);wrongBaseline=true;
  await assert.rejects(tools.split(await request()),/文字样式改变/);assert.deepEqual(layers,baselineSource);wrongBaseline=false;
+ reset();
+ layers[1].textKey.textStyleRange=[
+  {from:0,to:1,textStyle:{fontPostScriptName:'Bold',size:36}},
+  {from:1,to:3,textStyle:{fontPostScriptName:'Regular',size:18}},
+  {from:3,to:4,textStyle:{fontPostScriptName:'Bold',size:48}},
+  {from:4,to:9,textStyle:{fontPostScriptName:'Italic',size:12}}];
+ const query=await request([3,8]);
+ const descriptor=Object.fromEntries(['layerID','name','layerKind','layerLocking','textKey'].map(k=>[k,clone(layers[1][k])]));
+ descriptor.XMPMetadataAsUTF8='';
+ const saved={row:descriptor,revision:query.text.revision,target:query.target,time:Date.now()};
+ const measurementStart=history;
+ const measured=await tools.split(query,{saved,context:{isCancelled:false},wanted:null});
+ assert.equal(history,measurementStart);
+ assert.deepEqual(Array.from(measured,p=>p.text.textKey),['AA','BB\rCC']);
+ assert.deepEqual(Array.from(measured,p=>Array.from(p.text.textStyleRange,r=>[r.textStyle.fontPostScriptName,r.textStyle.size])),
+  [[['Bold',36],['Regular',18]],[['Bold',48],['Italic',12]]]);
+ assert.equal(measured[0].text.textClickPoint.vertical._value,20);
+ assert.equal(measured[1].text.textClickPoint.vertical._value,22.5);
  console.log('Text split: order/parent/style/position, grouping, hidden state, bounds, rollback and unknown passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

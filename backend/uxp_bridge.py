@@ -746,7 +746,7 @@ class UxpBridge(PhotoshopBridge):
             raise
 
     async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,progress=None):
-        from .text_tools import replace_parameters
+        from .text_tools import replace_parameters,split_parameters
         from . import text_object
         params=dict(params);existing=params.pop('object_source',None);render=params.pop('object_render',None)
         appearance=None
@@ -764,6 +764,10 @@ class UxpBridge(PhotoshopBridge):
             params.pop('new_text')
             position=text_object.table_position(params.pop('position',[.1,.1]))
             params={**replace_parameters(params),'new_text':True,'position':position}
+        elif 'breaks' in params:
+            if not existing or existing.get('schema')!=1 or proof_scale is not None:
+                raise ValueError('当前目标无法拆成独立文字对象')
+            params=split_parameters(params)
         else:params=replace_parameters(params,allow_xmp=True)
         if existing is not None:
             import re
@@ -784,6 +788,20 @@ class UxpBridge(PhotoshopBridge):
                 import hashlib
                 from .settings import atomic_json
                 from .text_object_native import invoke
+                def reject(error):
+                    rejected={**{k:request[k] for k in ('id','session','operation','token')},'schema':1,'phase':'failed','error':str(error),'not_executed':True,'result_unknown':False,'execution_exit':{'engine':'backend-preflight','not_started':True,'exited':True}}
+                    atomic_json(folder/('legacy-result-'+request['id']+'.json'),rejected)
+                    return json.dumps(rejected)
+                if 'breaks' in params:
+                    try:
+                        prepared=ready['prepared']
+                        if prepared.get('before_render')!=render:raise ValueError('文字对象显示身份已改变')
+                        groups=text_object.split_sources(existing,params,prepared)
+                        prepared['before_pdf_bounds']=text_object.render_bounds(prepared['before_xmp'],existing['canvas'])
+                    except (ValueError,KeyError,TypeError) as error:
+                        return reject(error)
+                    # A native invocation that loses its COM receipt must remain unknown.
+                    return invoke(application,folder,{**request,'split_sources':groups},ready,existing,prepared['before_xmp'],progress=progress)
                 try:
                     prepared=ready['prepared'];model=prepared['source']
                     if 'text_edit' in params and (prepared.get('kind')!='new-table' or
@@ -837,9 +855,7 @@ class UxpBridge(PhotoshopBridge):
                 except FileExistsError:
                     raise  # An existing identity never becomes a new preflight failure.
                 except (ValueError,KeyError,TypeError,OSError) as error:
-                    rejected={**{k:request[k] for k in ('id','session','operation','token')},'schema':1,'phase':'failed','error':str(error),'not_executed':True,'result_unknown':False,'execution_exit':{'engine':'backend-preflight','not_started':True,'exited':True}}
-                    atomic_json(folder/('legacy-result-'+request['id']+'.json'),rejected)
-                    return json.dumps(rejected)
+                    return reject(error)
                 options={'in_place_fixture':in_place_fixture} if in_place_fixture is not None else {}
                 result=invoke(application,folder,{**request,'edit':edit,**options},ready,model,xml,progress=progress)
                 if progress:progress('正在核对 Photoshop 回执')

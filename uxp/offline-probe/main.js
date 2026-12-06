@@ -325,9 +325,19 @@ async function finishResponse(folder,response) {
   if(completedReceipts.length>64) {
     const name=completedReceipts.shift();
     const id=name.slice('result-'.length,-'.json'.length);
+    let splitFiles=[];
+    try{
+      const raw=await(await folder.getEntry('legacy-prepared-'+id+'.json')).read();
+      if(raw.length<=2097152){
+        const receipt=JSON.parse(raw),groups=receipt.prepared?.split_groups;
+        if(receipt.id===id&&receipt.session===session&&Array.isArray(groups)&&groups.length>=2&&groups.length<=64)
+          splitFiles=[`text-object-before-split-${id}.pdf`,...groups.flatMap((_,i)=>[
+            `text-object-group-${i}-${id}.pdf`,`text-object-render-${i}-${id}.pdf`])];
+      }
+    }catch(_){}
     // Only IDs whose terminal result was persisted by this session enter this
     // list. Never sweep an old directory or delete an unknown request's proof.
-    for(const file of [`text-object-hash-request-${id}.json`,`text-object-hash-response-${id}.txt`,
+    for(const file of [...splitFiles,`text-object-hash-request-${id}.json`,`text-object-hash-response-${id}.txt`,
       `text-object-before-hash-request-${id}.json`,`text-object-before-hash-response-${id}.txt`,
       `text-object-before-current-${id}.pdf`,`text-object-rollback-${id}.pdf`,
       `text-object-rollback-hash-request-${id}.json`,`text-object-rollback-hash-response-${id}.txt`,name,name.replace('result-','text-proof-').replace('.json','.png'),name.replace('result-','mask-preview-'),name.replace('result-','mask-preview-status-'),name.replace('result-','preview-progress-'),name.replace('result-','execution-'),name.replace('result-','legacy-prepared-'),name.replace('result-','legacy-result-'),name.replace('result-','legacy-exited-'),name.replace('result-','text-object-page-').replace('.json','.html'),name.replace('result-','text-object-layout-'),name.replace('result-','text-object-input-'),name.replace('result-','text-object-expected-'),name.replace('result-','text-object-final-'),name.replace('result-','text-object-render-').replace('.json','.pdf'),name.replace('result-','text-object-before-').replace('.json','.pdf'),name.replace('result-','text-object-').replace('.json','.pdf')])

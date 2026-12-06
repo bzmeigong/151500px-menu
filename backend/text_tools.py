@@ -400,6 +400,16 @@ class TextTools:
                        'table_align':model.get('align','left'),'table_style':model.get('style',{}),
                        'typography_supported':False} if model['schema']==3 else None
                 snapshot={**snapshot,**(table if table is not None else {'text':model['layer']['text']['textKey'],'list_xmp':model['layer']['xmp']}),'object_source':model,'object_render':text_object.render_hash(snapshot['object_xmp']),'vector_object':True}
+                raw=model.get('layer',{}).get('text',{})
+                shapes=raw.get('textShape',[])
+                matrix=raw.get('transform',{})
+                snapshot['object_split_supported']=(snapshot.get('object_split_supported') is True and
+                    model['schema']==1 and not raw.get('kerningRange') and len(shapes)==1 and
+                    shapes[0].get('char',{}).get('_value') in ('paint','box') and
+                    shapes[0].get('rowCount',1)==shapes[0].get('columnCount',1)==1 and
+                    raw.get('orientation',{}).get('_value')=='horizontal' and
+                    raw.get('warp',{}).get('warpStyle',{}).get('_value')=='warpNone' and
+                    all(abs(matrix.get(k,v)-v)<.00001 for k,v in (('xx',1),('yy',1),('xy',0),('yx',0))))
                 canvas=model['canvas']
                 eligible=(snapshot.get('object_proof') is True and model['schema'] in (1,3) and canvas['profile']=='sRGB IEC61966-2.1'
                           and snapshot.get('proof_resolution')==canvas['resolution']
@@ -669,7 +679,7 @@ class TextTools:
             if command!='text.object' or 'cells' in params or 'list_options' in params:raise ValueError('请先置入新文字，再调整列表或插入表格')
             params={**params,'new_text':True}
         if snapshot.get('vector_object'):
-            if command=='text.split':raise ValueError('矢量文字对象暂不支持拆成图层')
+            if command=='text.split' and not snapshot.get('object_split_supported'):raise ValueError('当前对象的文字排版尚不能核对拆分位置')
             params={**params,'object_source':snapshot['object_source'],'object_render':snapshot['object_render']}
         if 'list_options' in params:
             if 'list_xmp' not in snapshot:raise ValueError('列表保存需要正常重启PS加载UXP0.3.81')

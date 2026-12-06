@@ -36,6 +36,38 @@ const clone=value=>JSON.parse(JSON.stringify(value));
  native.textStyleRange[1].textStyle.tracking=99;
  assert.throws(()=>check(native,wanted,sparse,{origins}),/style readback mismatch/);
 }
+{
+ const renderer=fs.readFileSync('jsx/text_object.jsx','utf8');
+ const part=(a,b)=>renderer.slice(renderer.indexOf('    function '+a+'('),renderer.indexOf('    function '+b+'('));
+ function runSplit(fault){
+  const doc={id:1,typename:'Document',layers:[]};
+  const anchor={id:9,parent:doc,content:'original',remove(){doc.layers.splice(doc.layers.indexOf(anchor),1);}};
+  doc.layers=[{id:3},anchor,{id:14}];doc.activeLayer=anchor;
+  const parts=[{source:{},xmp:'first',source_sha256:'a',digest:'one'},{source:{},xmp:'second',source_sha256:'b',digest:'two'}];
+  let selected,final;
+  const env={doc,anchor,splitSources:parts,splitFinal:[],prepared:{},request:{},splitIndex:-1,near:(a,b)=>JSON.stringify(a)===JSON.stringify(b),
+   renderFile:()=>parts[env.splitIndex].digest,sha256:v=>v,pdfBytes:v=>v,embeddedId:l=>l.content,
+   target:()=>assert.equal(doc.activeLayer.id,anchor.id),
+   withCanvasSelection:()=>{
+    const i=env.splitIndex,layer={id:10+i,content:fault==='linked'?'original':'independent-'+i};
+    if(fault==='lost')throw Error('host failure');
+    doc.layers.splice(fault==='ordering'?0:doc.layers.indexOf(anchor),0,layer);doc.activeLayer=layer;
+    env.result={layer_id:layer.id};env.splitFinal.push({id:layer.id,xmp:parts[i].xmp});
+   },s:k=>k,c:k=>k,DialogModes:{NO:0},
+   ActionReference:function(){this.putIdentifier=(_,id)=>{selected=id;};},
+   ActionDescriptor:function(){this.putBoolean=this.putReference=()=>{};},
+   executeAction:()=>{doc.activeLayer=doc.layers.find(l=>l.id===selected);},
+   publishFinal:v=>{final=clone(v);}
+  };
+  vm.runInNewContext(part('layerInventory','prepareSplitPdfs')+part('placeSplit','replaceContents')+
+   'splitInventory=layerInventory(doc);placeSplit()',env);
+  assert.deepEqual(clone(env.result),{verified:true,count:2,layer_id:10,layer_ids:[10,11],engine:'native-pdf-vector'});
+  assert.deepEqual(doc.layers.map(l=>l.id),[3,10,11,14]);assert.equal(doc.activeLayer.id,10);
+  assert.deepEqual(final.groups,[{id:10,xmp:'first'},{id:11,xmp:'second'}]);
+ }
+ runSplit();assert.throws(()=>runSplit('linked'),/独立内容/);
+ assert.throws(()=>runSplit('ordering'),/顺序/);assert.throws(()=>runSplit('lost'),/host failure/);
+}
 const original={layerID:11,name:'mixed',layerKind:3,layerLocking:{protectAll:false},textKey:{_obj:'textLayer',textKey:'A猫😀\rBC猫',
  textStyleRange:[{_obj:'textStyleRange',from:0,to:2,textStyle:{fontPostScriptName:'Alpha',size:12,color:{red:1}}},{_obj:'textStyleRange',from:2,to:5,textStyle:{fontPostScriptName:'Beta',size:16}},{_obj:'textStyleRange',from:5,to:9,textStyle:{fontPostScriptName:'Gamma',size:20}}],
  paragraphStyleRange:[{_obj:'paragraphStyleRange',from:0,to:5,paragraphStyle:{align:'left'}},{_obj:'paragraphStyleRange',from:5,to:9,paragraphStyle:{align:'center'}}],

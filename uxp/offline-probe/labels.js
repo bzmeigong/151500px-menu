@@ -3263,7 +3263,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       ...(fast?{canvas_history:stamp.history,fonts_available:true,...(fontCatalog?{fonts:fontCatalog}:{})}:
         {fonts:(await availableFonts()).map(([family,style,id])=>[[family,style].filter(Boolean).join(' '),id])})};
     const objectProof=supportsProof?{object_proof:true,isolated_proof:true,proof_size:[doc.width,doc.height],proof_resolution:doc.resolution}: {};
-    if(row.layerKind===5)return {target,revision,name:row.name,object_xmp:row.XMPMetadataAsUTF8,typography_supported:true,style_scope_supported:true,extended_typography:true,...capabilities,...objectProof,box_resize_available:true,object_frame:row.smartObjectMore?.transform,object_canvas_size:[doc.width,doc.height]};
+    if(row.layerKind===5)return {target,revision,name:row.name,object_xmp:row.XMPMetadataAsUTF8,object_split_supported:true,typography_supported:true,style_scope_supported:true,extended_typography:true,...capabilities,...objectProof,box_resize_available:true,object_frame:row.smartObjectMore?.transform,object_canvas_size:[doc.width,doc.height]};
     return {target,revision,proof_available:supportsProof,proof_encoding:'png',...capabilities,...objectProof,
       text:row.textKey.textKey,name:row.name,list_xmp:row.XMPMetadataAsUTF8,list_paragraphs:paragraphLayout(row.textKey),
       typography_supported:true,style_scope_supported:true,extended_typography:true,paragraph_alignment_supported:row.textKey.orientation?._value==='horizontal',paragraph_indents_supported:canIndent(row.textKey),box_size:boxSize(row.textKey),resolution:ps.app.activeDocument.resolution,style_source:{textStyleRange:row.textKey.textStyleRange,paragraphStyleRange:row.textKey.paragraphStyleRange,kerningRange:row.textKey.kerningRange||[]}};
@@ -3377,6 +3377,55 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     const row=saved.tableOnly?await tableAnchor(request.target):await descriptor(request.target,true);if(!same(row,saved.row))throw Error('文字或对象已改变，请重新读取');
     const existing=!saved.tableOnly && row.layerKind===5;
     if(saved.tableOnly && (request.object_proof || !params.cells))throw Error('独立表格只支持创建新对象');
+    if(params.breaks!==undefined){
+      if(!existing||request.object_proof||params.object_source?.schema!==1||
+          !/^[0-9a-f]{64}$/.test(params.object_render))throw Error('文字对象分组目标无效');
+      const model=params.object_source,canvas=model.canvas;
+      if(canvas.mode!=='RGB'||canvas.depth!==8)throw Error('文字对象拆分需要 RGB 8 位源');
+      const stamp=await proofStamp(doc,true);
+      const started=Date.now();
+      const groups=await ps.core.executeAsModal(async context=>{
+        if(context.isCancelled||Date.now()>request.expires_at_ms||!same(await descriptor(request.target,true),row)||
+            !same(stamp,await proofStamp(doc,true)))throw Error('拆分前文字对象已改变');
+        const inventory=()=>Array.from(ps.app.documents,d=>d.id).sort((a,b)=>a-b);
+        const before=inventory();let scratch;
+        try{
+          scratch=await ps.app.createDocument({name:'文字拆分 '+request.id,width:canvas.width,height:canvas.height,
+            resolution:canvas.resolution,mode:'RGBColorMode',fill:'transparent',profile:canvas.profile});
+          if(!scratch||before.includes(scratch.id)||scratch.id!==ps.app.activeDocument.id||scratch.width!==canvas.width||
+              scratch.height!==canvas.height||Math.abs(scratch.resolution-canvas.resolution)>.001||
+              scratch.colorProfileName!==canvas.profile||scratch.bitsPerChannel!==ps.constants.BitsPerChannelType.EIGHT)
+            throw Error('无法核对文字测量画布');
+          const raw=model.layer.text;
+          const [made]=await batch([{_obj:'make',_target:[{_ref:'textLayer'}],using:clone(raw),_options:{dialogOptions:'silent'}}]);
+          const target=await capture();
+          if(target.document_id!==scratch.id||target.layer_ids.length!==1||target.active_layer_id!==made.layerID)
+            throw Error('无法核对文字测量图层');
+          const measured=await descriptor(target);
+          if(!same(layout(measured.textKey),layout(raw))||!stylesMatch(measured.textKey,raw,canvas.resolution)||
+              measured.textKey.textKey!==raw.textKey)throw Error('文字测量源与对象排版不一致');
+          let wanted=Object.prototype.hasOwnProperty.call(params,'value')?plan(raw,params,canvas.resolution,canvas.width).value:null;
+          if(params.list_layout){
+            if(!wanted)throw Error('缺少列表文字映射');
+            await formatList(raw,wanted,params.list_layout,target,context);
+          }
+          const preview={...saved,row:measured,target};
+          return await split({...request,target,text:params},{saved:preview,context,wanted});
+        }finally{
+          try{
+            if(!scratch){
+              const added=Array.from(ps.app.documents).filter(d=>!before.includes(d.id));
+              if(added.length===1&&added[0].title==='文字拆分 '+request.id)scratch=added[0];
+            }
+            if(scratch&&!before.includes(scratch.id))await scratch.closeWithoutSaving();
+            if(!same(inventory(),before)||ps.app.activeDocument.id!==doc.id||!same(stamp,await proofStamp(doc,true))||
+                !same(await descriptor(request.target,true),row))throw Error('文字拆分测量恢复结果待核对');
+          }catch(error){error.resultUnknown=true;throw error;}
+        }
+      },{commandName:'测量分组文字',timeOut:0});
+      return {kind:'smart-object',row,before_xmp:row.XMPMetadataAsUTF8,before_render:params.object_render,
+        transform:row.smartObjectMore?.transform,split_groups:groups,source:model,measure_history:stamp.history,measure_started_ms:started,measure_finished_ms:Date.now()};
+    }
     if(params.cells){
       const cells=params.cells;
       if(!Array.isArray(cells)||!cells.length||cells.length>12||!Array.isArray(cells[0])||!cells[0].length||cells[0].length>8||
@@ -3458,6 +3507,22 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     }
     const target=await capture();
     if(target.document_id!==request.target.document_id||target.layer_ids.length!==1||target.active_layer_id!==native.result?.layer_id){const e=Error('文字对象目标结果待核对');e.resultUnknown=true;throw e;}
+    if(prepared.split_groups){
+      const ids=native.result?.layer_ids,groups=expected.groups;
+      if(native.result?.verified!==true||!Array.isArray(ids)||!Array.isArray(groups)||ids.length!==groups.length||
+          groups.length!==prepared.split_groups.length||ids.length!==native.result.count||ids[0]!==target.active_layer_id||
+          ids.includes(request.target.active_layer_id)||new Set(ids).size!==ids.length)throw Error('分组对象身份不一致');
+      for(let i=0;i<ids.length;i++){
+        const id=ids[i],specific={...target,layer_ids:[id],active_layer_id:id};
+        const [row,meta,embedded]=await batch([...descriptorCommands(specific),
+          {_obj:'get',_target:[{_ref:'property',_property:'smartObject'},...ref(specific)],_options:{dialogOptions:'silent'}}]);
+        if(row.layerID!==id||groups[i].id!==id||row.layerKind!==5||typeof groups[i].xmp!=='string'||
+            meta.XMPMetadataAsUTF8!==groups[i].xmp||embedded.smartObject?.placed?._value!=='vectorData'||
+            embedded.smartObject.linked!==false)throw Error('分组矢量内容或文字源读回不一致');
+      }
+      if(!sameTarget(await capture(),target))throw Error('核对期间分组选区已改变');
+      snapshot=null;return native.result;
+    }
     const row=await descriptor(target,true);
     if(row.layerKind!==5||row.XMPMetadataAsUTF8!==expected.xmp){const e=Error('文字对象源读回不一致');e.resultUnknown=true;throw e;}
     if(prepared.text_update){
@@ -3568,11 +3633,11 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     },{commandName:'处理文字',timeOut:0,interactive:proof});}
     catch(error){if(uncertain){const unknown=Error('文字恢复结果待核对');unknown.resultUnknown=true;throw unknown;}throw error;}
   }
-  async function split(request) {
-    const saved=snapshot,params=request.text,ends=params?.breaks;let raw=saved?.row.textKey;
+  async function split(request,measurement=null) {
+    const saved=measurement?.saved||snapshot,params=request.text,ends=params?.breaks;let raw=saved?.row.textKey;
     if(!saved||params?.revision!==saved.revision||!sameTarget(saved.target,request.target)||Date.now()-saved.time>(Object.prototype.hasOwnProperty.call(params || {},'value')?1800000:60000))throw Error('文本预览已过期，请重新读取');
     if(raw.kerningRange?.length)throw Error('含有手动字偶的文字暂不支持拆分');
-    const prepared=params&&Object.prototype.hasOwnProperty.call(params,'value')?plan(raw,params).value:null;
+    const prepared=measurement?measurement.wanted:params&&Object.prototype.hasOwnProperty.call(params,'value')?plan(raw,params).value:null;
     if(prepared)raw={...raw,...prepared};
     if(prepared&&!['original','lines'].includes(params.layout))throw Error('文字拆分布局无效');
     const flow=prepared&&params.layout==='lines';
@@ -3590,10 +3655,10 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         (shape.columnCount??1)!==1||(shape.rowCount??1)!==1||shape.char._value==='box'&&raw.orientation?._value!=='horizontal'||
         shape.transform&&(['xx','yy'].some(key=>shape.transform[key]!==1)||['xy','yx'].some(key=>shape.transform[key]!==0))||
         ['xx','xy','yx','yy'].some(key=>!Number.isFinite(matrix[key]))||Math.abs(matrix.xx*matrix.yy-matrix.xy*matrix.yx)<.000001)throw Error('此文字的路径或变形暂不能安全拆分');
-    await finishEditing(request,saved);
+    if(!measurement)await finishEditing(request,saved);
     let uncertain=false;
-    try {return await ps.core.executeAsModal(async context=>{
-      if(context.isCancelled||Date.now()>request.expires_at_ms)throw Error('文本操作已取消');
+    const perform=async context=>{
+      if(context.isCancelled||!measurement&&Date.now()>request.expires_at_ms)throw Error('文本操作已取消');
       const before=await descriptor(request.target);
       if(!same(before,saved.row))throw Error('文字内容或样式已改变，请重新读取');
       const [flags]=await batch([{_obj:'multiGet',_target:{_ref:ref(request.target)},extendedReference:[['visible','group','layerEffects','opacity']],options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'silent'}}]);
@@ -3604,7 +3669,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       if(doc.id!==request.target.document_id||!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0)throw Error('无法读取文字画布尺寸');
       const tree=await readTree(doc),original=request.target.active_layer_id,index=tree.order.indexOf(original),parent=tree.rows.find(row=>row.layerID===original)?.parentLayerID;
       if(index<0||!Number.isInteger(parent))throw Error('文字位置已改变，请重新读取');
-      const history=await context.hostControl.suspendHistory({documentID:doc.id,name:'拆分文字图层'}),created=[],positions=[];
+      const measuredGroups=[];
+      const history=measurement?null:await context.hostControl.suspendHistory({documentID:doc.id,name:'拆分文字图层'}),created=[],positions=[];
       const property=target=>({_obj:'multiGet',_target:{_ref:ref(target)},extendedReference:[['layerID','textKey','parentLayerID']],options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'silent'}});
       const opacityTo=(id,value)=>({_obj:'set',_target:[{_ref:'layer',_id:id}],to:{_obj:'layer',opacity:{_unit:'percentUnit',_value:value}},_options:{dialogOptions:'silent'}});
       const visibility=target=>({_obj:'multiGet',_target:{_ref:ref(target)},extendedReference:[['layerID','visible','opacity']],options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'silent'}});
@@ -3619,7 +3685,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       const write=value=>batch([prepareWrite(value)]);
       let preparedOriginal=before;
       try {
-        if(prepared&&prepared.textKey!==before.textKey.textKey) {
+        if(prepared&&(measurement||prepared.textKey!==before.textKey.textKey)) {
           await write(prepared);
           preparedOriginal=await descriptor(request.target);
           if(preparedOriginal.textKey.textKey!==prepared.textKey||!stylesMatch(preparedOriginal.textKey,prepared,resolution)||!same(layout(preparedOriginal.textKey),layout(before.textKey)))throw Error('拆分前的文字或样式读回不一致');
@@ -3682,9 +3748,11 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           const [placed]=await batch([property(target)]),actualClick=placed.textKey.textClickPoint;
           if(placed.layerID!==target.active_layer_id||placed.parentLayerID!==parent||placed.textKey.textKey!==group.text||!stylesMatch(placed.textKey,value,resolution)||!Number.isFinite(actualClick?.horizontal?._value)||!Number.isFinite(actualClick?.vertical?._value)||
               !same(placed.textKey.antiAlias,raw.antiAlias)||!same(placed.textKey.textGridding,raw.textGridding)||!same(placed.textKey.orientation,raw.orientation)||!same(placed.textKey.transform,raw.transform)||Math.abs((actualClick?.horizontal?._value-click.horizontal._value)*width/100)>.05||Math.abs((actualClick?.vertical?._value-click.vertical._value)*height/100)>.05)throw Error('拆分位置或样式读回不一致');
+          if(measurement)measuredGroups.push({from:group.from,to:group.to,text:placed.textKey});
           positions.push({layer_id:target.active_layer_id,dx,dy});
           context.reportProgress?.({value:positions.length/groups.length,commandName:'已定位 '+positions.length+'/'+groups.length+' 组文字'});
         }
+        if(measurement)return measuredGroups;
         await batch([{_obj:'select',_target:[{_ref:'layer',_id:original}],makeVisible:false,_options:{dialogOptions:'silent'}}]);
         if(!same(await descriptor(request.target),preparedOriginal))throw Error('原文字已改变，已取消拆分');
         phase='替换原文字层';
@@ -3700,6 +3768,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         await context.hostControl.resumeHistory(history,true);snapshot=null;
         return {verified:true,count:created.length,layer_ids:created,positions};
       } catch(error) {
+        if(measurement)throw error; // The caller closes and verifies its owned measurement document.
         try {
           await context.hostControl.resumeHistory(history,false);
           await batch([{_obj:'select',_target:[{_ref:'layer',_id:original}],makeVisible:false,_options:{dialogOptions:'silent'}}]);
@@ -3708,7 +3777,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         } catch(_) {uncertain=true;}
         throw Error(phase+'：'+String(error.message||error));
       }
-    },{commandName:'拆分文字图层',timeOut:0});}
+    };
+    try{return measurement?await perform(measurement.context):await ps.core.executeAsModal(perform,{commandName:'拆分文字图层',timeOut:0});}
     catch(error){if(uncertain){const unknown=Error('文字拆分恢复结果待核对');unknown.resultUnknown=true;throw unknown;}throw error;}
   }
   // A reference contains the original text. It must never be painted as a background under the draft.

@@ -116,6 +116,9 @@ def invoke(application,folder,request,prepared,model,xmp,progress=None):
     def run(payload):
         return application.DoJavaScript(source.replace('__PS_MENU_TEXT_OBJECT_REQUEST__',json.dumps(payload,ensure_ascii=True,allow_nan=False)))
     identity={key:request[key] for key in ('id','session','operation','token')}
+    if 'split_sources' in request:
+        if progress:progress('正在生成分组文字 PDF')
+        return run(value)
     if prepared['prepared'].get('render_finished_ms') is not None or model['schema']==3 or prepared['prepared'].get('external_text_bounds'):
         label='表格' if model['schema']==3 else '文字'
         pdf=folder/('text-object-'+request['id']+'.pdf')
