@@ -287,6 +287,7 @@ static bool layerAware=false,layerBackground=false,layerLocked=false,layerCrossP
 static unsigned layerMask=15;
 static int layerKind=0,layerCount=0;
 static bool textSourceLayer=false;
+static bool tableSourceLayer=false;
 static unsigned quickMask=0;
 static const std::array<const char*,7> quickActions={"layer.new","layer.solid","layer.group","adjustment.curves","adjustment.hueSaturation","adjustment.colorBalance","adjustment.blackWhite"};
 static const std::array<const char*,7> quickLabels={"新建空白图层","新建纯色填充图层","选中图层打组","新建曲线调整图层","新建色相饱和度调整图层","新建色彩平衡调整图层","新建黑白调整图层"};
@@ -324,6 +325,7 @@ static bool returnInputsIdle() {
 }
 static bool canExecute() {return !menuToolsVisible() && !maskPreviewStarted && (panelKind==4?homepageCapable && !taskBusy:allowed) && !busyFeedback && !inputFocused && panelKind!=3;}
 static bool hasTextToolTarget(){return layerAware && (layerKind==4 || (layerKind==5 && textSourceLayer)) && layerCount==1;}
+static const char* textToolLabel(){return layerKind==5?(tableSourceLayer?"编辑表格":"文字源"):"画布排版";}
 static bool toolEnabled(int i) {return canExecute() && panelKind!=4 && (i==0?layerSearchReady:textSplitReady && hasTextToolTarget() && !layerLocked);}
 static bool shapeToolsEnabled() {return panelKind==1 && shapeToolsReady && layerAware && layerCount && layerKind && canExecute();}
 static bool capsEnabled(int i) {
@@ -1653,6 +1655,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                 layerBackground=(flags&(1u<<16))!=0;layerCount=(flags>>17)&255;
                 layerLocked=(flags&(1u<<25))!=0;layerCrossParents=(flags&(1u<<26))!=0;quickMask=(flags>>32)&127;
                 textSourceLayer=(flags&(1ull<<58))!=0;
+                tableSourceLayer=textSourceLayer && (flags&(1ull<<60))!=0;
                 shapeEditor.prepare(value.at("shape"));hoverTip.reset();tipVisual.reset();renderedHit=pendingHit=-1;pieReady=false;
                 if(hoverReturn || busyWake){menuEpoch=value.at("next_epoch").get<LPARAM>();shapeReturning=hoverReturnConfirmed=busyMenuWake=false;
                     busyFeedback=taskHasResult=taskFailed=false;completionStarted=0;notice.clear();taskError.clear();previewProgress.clear();
@@ -1712,6 +1715,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         layerBackground=(wp&(1u<<16))!=0;layerCount=(wp>>17)&255;
         layerLocked=(wp&(1u<<25))!=0;layerCrossParents=(wp&(1u<<26))!=0;
         textSourceLayer=(wp&(1ull<<58))!=0;
+        tableSourceLayer=textSourceLayer && (wp&(1ull<<60))!=0;
         quickMask=static_cast<unsigned>((wp>>32)&127);
         contextMode=(wp&8)!=0;menuEpoch=lp;setHoldMode((wp&16)!=0);
         if(wp&(1ull<<59)){
@@ -2540,7 +2544,7 @@ static void drawToolBar() {
         }
         MenuControls::outline(draw,a,b,scale);
     };
-    if(hasTextToolTarget())row(toolRow,layerKind==5?"文字源":"画布排版","##typeset-tool","typeset",holdRows[0].top,toolEnabled(1),0);
+    if(hasTextToolTarget())row(toolRow,textToolLabel(),"##typeset-tool","typeset",holdRows[0].top,toolEnabled(1),0);
     if(panelKind==1){
         const auto top=holdRows[0].top-(toolRow.right?LONG(std::ceil(h+menuCompactGap*scale)):0);
         row(tableToolRow,"表格","##canvas-table-tool","table",top,canExecute(),86);
@@ -4622,17 +4626,21 @@ int main() {
                         };
                         boxFrame();boxFrame();ImGuiWindow* frame=nullptr;ImGuiWindow* body=nullptr;
                         ImGuiWindow* properties=nullptr;ImGuiWindow* options=nullptr;ImGuiWindow* canvas=nullptr;ImGuiWindow* toolbar=nullptr;
+                        ImGuiWindow* characterBar=nullptr;
                         for(auto* child:GImGui->Windows)if(strstr(child->Name,"##resize-text-test/")){
                             if(strstr(child->Name,"##draft"))frame=child;
                             const auto* name=strrchr(child->Name,'/');
                             if(name && strncmp(name,"/##caps-tools_",14)==0)toolbar=child;
                             if(strstr(child->Name,"##text-body") && !strstr(child->Name,"##text-options"))body=child;
                             if(strstr(child->Name,"##layout-typography"))properties=child;
+                            if(strstr(child->Name,"##layout-character-bar"))characterBar=child;
                             if(strstr(child->Name,"##text-options"))options=child;
                             if(strstr(child->Name,"##layout-canvas") && !strstr(child->Name,"##draft"))canvas=child;
                         }
                         if(!frame||!body||!properties||!options||!canvas||!toolbar || properties->ScrollMax.y<=0 || options->Pos.y+options->Size.y>=body->Pos.y+body->Size.y)
                             throw std::runtime_error("Typeset did not leave separate space for the scrollable properties and pinned action");
+                        if(!characterBar || characterBar->Rect().Max.y>canvas->Pos.y || std::abs(characterBar->Pos.x-canvas->Pos.x)>1)
+                            throw std::runtime_error("Character fields must stay above the canvas");
                         ImGuiWindow* findBar=nullptr;
                         for(auto* w:GImGui->Windows)if(w->Active && strstr(w->Name,"##resize-text-test/") && strstr(w->Name,"##canvas-find-bar"))findBar=w;
                         if(!findBar || findBar->Pos.y<canvas->Rect().Max.y || findBar->Rect().Max.y>body->Rect().Max.y+1 ||
@@ -4712,7 +4720,8 @@ int main() {
                             continue;
                         }
                         const auto activateIcon=[&](ImGuiWindow* child,const char* group,int index,const char* label){
-                            const ImGuiID groupID=child==toolbar?ImHashStr(group,0,toolbar->GetID("##canvas-toolbar")):child->GetID(group);
+                            const ImGuiID groupID=child==toolbar?ImHashStr(group,0,toolbar->GetID("##canvas-toolbar")):
+                                child==characterBar?ImHashStr(group,0,characterBar->GetID("##character-fields")):child->GetID(group);
                             ImGui::ActivateItemByID(ImHashStr(label,0,ImHashData(&index,sizeof(index),groupID)));boxFrame();
                         };
                         activateIcon(toolbar,"##canvas-zoom",1,"放大");
@@ -4749,13 +4758,22 @@ int main() {
                         io.AddInputCharactersUTF8("X");boxFrame();boxFrame();
                         if(!editor.groupFieldActive || std::string(editor.draft).rfind("Text ",0)!=0 || std::string(editor.draft).find('X',5)==std::string::npos)
                             throw std::runtime_error("Typing in the second canvas group changed the wrong range");
+                        const auto groupedText=std::string(editor.draft);
+                        const int secondEnd=editor.groupFields[1][1];
+                        editor.replaceSplitFields({{0,4},{5,6},{6,secondEnd}});
+                        boxFrame();boxFrame();
+                        if(!editor.hasSplitFields() || editor.groupFields.size()!=2 || editor.draft!=groupedText || !editor.groupFieldActive)
+                            throw std::runtime_error("Regrouping replaced the active split input");
+                        ImGui::ClearActiveID();boxFrame();boxFrame();
+                        if(editor.groupFields.size()!=3 || editor.draft!=groupedText)
+                            throw std::runtime_error("The deferred split did not apply cleanly after leaving the input");
                         editor.restoreDraft(false);ImGui::ClearActiveID();
                         if(!editor.hasSplitFields() || editor.groupFields[1][1]!=19)throw std::runtime_error("Undo lost the split canvas");
                         editor.textTab=0;editor.restoreDraftFocus=false;editor.groupFields.clear();
                         if(std::string(editor.draft)!="Text frame contents")throw std::runtime_error("Undo did not restore grouped text");
                         editor.pending=false;editor.textDirty=false;boxFrame();
                         editor.captureTable();boxFrame();boxFrame();
-                        if(options->ScrollMax.y<=options->Size.y || editor.textTab!=0)
+                        if(properties->ScrollMax.y<=0 || editor.textTab!=0)
                             throw std::runtime_error("The permanent inspector groups must scroll independently of the canvas");
                         if(editor.tablePlaced || editor.canWriteTable(true))
                             throw std::runtime_error("Unplaced table was eligible for writing");
@@ -5013,19 +5031,19 @@ int main() {
                         editor.textDirty=false;
                         editor.sourceStyles["fractions"]="开启";
                         editor.sourceStyles["ordinals"]="混合";
-                        ImGui::SetScrollY(properties,properties->ScrollMax.y);
+                        ImGui::SetScrollY(characterBar,characterBar->ScrollMax.y);
                         boxFrame();boxFrame();
-                        activateIcon(properties,"##opentype-switches",5,"分数");
-                        activateIcon(properties,"##opentype-switches",6,"序数");
+                        activateIcon(characterBar,"##opentype-switches",5,"分数");
+                        activateIcon(characterBar,"##opentype-switches",6,"序数");
                         const auto enabled=editor.styleChanges();
                         if(enabled.value("fractions",true) || !enabled.value("ordinals",false))
                             throw std::runtime_error("OpenType icons lost the source or mixed state when toggled");
-                        activateIcon(properties,"##opentype-switches",6,"序数");
+                        activateIcon(characterBar,"##opentype-switches",6,"序数");
                         if(editor.styleChanges().value("ordinals",true))
                             throw std::runtime_error("OpenType icon did not switch off the current draft value");
-                        activateIcon(properties,"##opentype-switches",7,"恢复本组原值");
+                        activateIcon(characterBar,"##opentype-switches",7,"恢复本组原值");
                         if(!editor.styleChanges().empty())throw std::runtime_error("OpenType reset retained staged edits");
-                        ImGui::SetScrollY(properties,0);
+                        ImGui::SetScrollY(characterBar,0);
                         editor.scopeSupported=true;windowWidth=520;
                         boxFrame();boxFrame();
                         if(properties->ScrollMax.x>1 || properties->ScrollMax.y<=0 ||
@@ -6719,9 +6737,13 @@ int main() {
                             layerKind=5;textSourceLayer=false;numberFrame(ImGuiKey_None,false);
                             if(toolRow.right || toolEnabled(1))throw std::runtime_error("An ordinary smart object exposed a text source");
                             textSourceLayer=true;numberFrame(ImGuiKey_None,false);
-                            if(toolRow.right!=typeset.right || toolRow.top!=typeset.top || holdRows[0].left!=select.left)
+                            if(std::strcmp(textToolLabel(),"文字源") || toolRow.right!=typeset.right || toolRow.top!=typeset.top || holdRows[0].left!=select.left)
                                 throw std::runtime_error("Opening an existing text object moved the side controls");
-                            layerKind=4;textSourceLayer=false;
+                            tableSourceLayer=true;numberFrame(ImGuiKey_None,false);
+                            if(std::strcmp(textToolLabel(),"编辑表格") || toolRow.right!=typeset.right || toolRow.top!=typeset.top ||
+                               holdActionAt({(toolRow.left+toolRow.right)/2,(toolRow.top+toolRow.bottom)/2})!=71)
+                                throw std::runtime_error("Opening an existing table lost its own label or action");
+                            layerKind=4;textSourceLayer=tableSourceLayer=false;
                         }
                         layerCount=2;numberFrame(ImGuiKey_None,false);
                         if(toolRow.right || toolEnabled(1))throw std::runtime_error("Multi-selection enabled single-text tools");

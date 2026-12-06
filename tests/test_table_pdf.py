@@ -25,7 +25,22 @@ class TablePdfTests(unittest.TestCase):
             self.assertIn(b'20.5 6.5 69 61 re S', content)
             self.assertIn(b'120.5 6.5 69 61 re S', content)
             self.assertNotIn(b'99.5 0 1 80 re f', content)
-            self.assertIn(b'q 1 0 0.501961 rg 0.2 0 0 0.2 32 31 cm /C0 Do Q', content)
+            self.assertIn(b'q 1 0 0.501961 rg 0.2 0 0 0.2 32 10 cm /C0 Do Q', content)
+
+    def test_zero_top_padding_and_explicit_vertical_alignment(self):
+        model = {'schema': 3, 'canvas': {'width': 100, 'height': 60, 'resolution': 72,
+                 'mode': 'RGB', 'depth': 8, 'profile': 'sRGB IEC61966-2.1'},
+                 'table': [['A']], 'style': {'padding_sides': [0, 0, 0, 0], 'font_size': 20}}
+        glyph = {'bounds': [0, 0, 10, 10], 'path': '0 0 10 10 re f'}
+        with tempfile.TemporaryDirectory() as folder, patch.object(table_pdf, '_glyphs', return_value=[glyph]):
+            for align, y in (('top', 1), ('center', 29), ('bottom', 57)):
+                with self.subTest(align=align):
+                    model['style']['vertical_align'] = align
+                    self.assertEqual(text_object.read(text_object.write('', model)), model)
+                    path = Path(folder) / (align + '.pdf')
+                    table_pdf.render(model, path)
+                    self.assertIn(f'0.2 0 0 0.2 1 {y} cm /C0 Do Q'.encode(),
+                                  PdfReader(path).pages[0].get_contents().get_data())
 
     def test_spacing_modes_and_oversized_values(self):
         self.assertEqual(text_object.table_style({'padding': 0, 'margin': 0}, 2), {'padding': 0, 'margin': 0})

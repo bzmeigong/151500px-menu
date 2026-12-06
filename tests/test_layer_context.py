@@ -35,11 +35,24 @@ class LayerContextTests(unittest.TestCase):
         confirmed=validate(candidate,'one',self.now)
         self.assertNotIn('text_source_xmp',confirmed)
         self.assertTrue(flags(confirmed)&(1<<58))
+        self.assertFalse(flags(confirmed)&(1<<60))
         for changes in ({'text_source_xmp':None,'text_source':True},{'locked':True},
                         {'layer_ids':[2,3]},{'kind':'pixel'},
                         {'text_source_xmp':xmp.replace('MicrosoftYaHei','ChangedFont')}):
             result=validate({**candidate,**changes},'one',self.now)
             self.assertFalse(flags(result)&(1<<58))
+    def test_only_verified_table_source_sets_caps_table_label_bit(self):
+        from backend import text_object
+        from tests.test_text_object import SOURCE
+        table={'schema':3,'canvas':SOURCE['canvas'],'table':[['One','Two']]}
+        xmp=text_object.write('',table).replace('</rdf:Description>',
+            '<pxText:render xmlns:pxText="'+text_object.NAMESPACE+'">'+'a'*64+'</pxText:render></rdf:Description>')
+        candidate={**self.value,'kind':'smart','text_source_xmp':xmp}
+        confirmed=validate(candidate,'one',self.now)
+        self.assertEqual(flags(confirmed)&((1<<58)|(1<<60)),(1<<58)|(1<<60))
+        for changes in ({'text_source_xmp':None,'table_source':True}, {'locked':True}, {'layer_ids':[2,3]},
+                        {'text_source_xmp':xmp.replace('One','Changed')}, {'session':'obsolete'}):
+            self.assertFalse(flags(validate({**candidate,**changes},'one',self.now))&(1<<60))
     def test_quick_capabilities_use_high_bits_and_frozen_selection(self):
         value={**self.value,'quick_mask':127}
         self.assertEqual(flags(value)>>32,127)

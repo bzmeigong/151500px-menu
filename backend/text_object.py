@@ -38,7 +38,7 @@ def table_layout(value):
 
 def table_style(value, columns):
     if not isinstance(value,dict) or set(value)-{'weights','alignments','fill','alternate_fill','padding','radius','mode',
-            'padding_sides','margin','margin_sides','font_family','font_size','text_color'}:
+            'padding_sides','margin','margin_sides','font_family','font_size','text_color','vertical_align'}:
         raise ValueError('表格样式无效')
     for name,valid in (
             ('weights',lambda x:type(x) is int and 1<=x<=100000),
@@ -52,6 +52,7 @@ def table_style(value, columns):
                                  any(type(x) is not int or not 0<=x<=255 for x in fill)):
             raise ValueError('表格颜色无效')
     if (value.get('mode','grid') not in ('grid','tags') or
+            value.get('vertical_align','center') not in ('top','center','bottom') or
             any(type(value[key]) is not int or not 0<=value[key]<=15000 for key in ('padding','margin','radius') if key in value)):
         raise ValueError('表格样式、内外间距或圆角无效')
     for uniform, sides in (('padding','padding_sides'),('margin','margin_sides')):

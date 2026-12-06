@@ -241,6 +241,7 @@ def render(model, path, progress=None):
         ops.extend(_op(0,r*row_h-rule/2,width,rule,'re f') for r in range(1,len(rows)))
         ops.append('Q')
     font_size = style.get('font_size')
+    vertical_align = style.get('vertical_align', 'top' if 'padding_sides' in style else 'center')
     nominal_scale = (font_size*density if font_size is not None else min(12*density,row_h*.55))/100
     if forms:
         above = max(b-y for _,_,y,_,_,b in forms.values())
@@ -274,8 +275,13 @@ def render(model, path, progress=None):
                 align = model.get('align','left')
             left = pl+(w-pl-pr-gw*scale)/2 if align=='center' else w-pr-gw*scale if align=='right' else pl
             tone = 1 if bg and sum(a*b for a,b in zip(bg,(.299,.587,.114)))<255*.42 else .125
-            top = pt+(h-pt-pb)/2+baseline_offset+(gy-baseline)*scale
-            top = max(pt,min(h-pb-gh*scale,top))
+            if vertical_align == 'top':
+                top = pt
+            elif vertical_align == 'bottom':
+                top = h-pb-gh*scale
+            else:
+                top = pt+(h-pt-pb)/2+baseline_offset+(gy-baseline)*scale
+                top = max(pt,min(h-pb-gh*scale,top))
             ink = _color(style['text_color']) if style.get('text_color') is not None else _op(tone,'g')
             ops.append(_op('q',ink,scale,0,0,scale,x+left-gx*scale,y+top-gy*scale,'cm',name,'Do Q'))
         if progress:
