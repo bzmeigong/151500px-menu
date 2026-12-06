@@ -69,39 +69,65 @@ class ToolObservation:
                 'retirement':dict(self.retirement) if self.retirement else None,
                 'last_retired_unknown':dict(self.last_retired_unknown) if self.last_retired_unknown else None}
 
+    def settled_read(self,request,folder,heartbeat):
+        """A receipt writer publishes this watermark only after its last durable write."""
+        if heartbeat['session']!=request['session'] or time.time()*1000-request['expires_at_ms']<=5000:return False
+        try:
+            path=folder/'input-tool-state.json'
+            if path.stat().st_size>2048:return False
+            value=json.loads(path.read_bytes())
+            proof=value.get('settled_read')
+            token=json.loads(self.transport.config.read_text('utf-8-sig'))['token']
+            return (type(value.get('schema')) is int and value['schema']==1 and value.get('session')==request['session'] and
+                    value.get('token')==token and isinstance(proof,dict) and proof.get('id')==request['id'] and
+                    type(proof.get('completed_at_ms')) in (int,float) and math.isfinite(proof['completed_at_ms']) and
+                    0<proof['completed_at_ms']<=value['created_at_ms']<=time.time()*1000+250)
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):return False
+
     def retire_previous(self,request,folder,heartbeat,identity):
         scope=(request['id'],heartbeat['session'],tuple(identity) if identity else None)
         now=time.monotonic()
         if scope==self.retirement_scope and now<self.retirement_retry_after:return False
         self.retirement_scope=scope;self.retirement_retry_after=now+1
         self.retirement={'state':'blocked','reason':'producer-exit-unconfirmed'}
-        if not previous_tool_producer_exited(request['session'],identity):return False
+        same_session=request['session']==heartbeat['session']
+        def stopped():
+            if same_session:return self.settled_read(request,folder,heartbeat)
+            return previous_tool_producer_exited(request['session'],identity)
+        if not identity or not stopped():return False
         self.retirement={'state':'blocked','reason':'request-newer-than-current-process'}
-        if request['expires_at_ms']>=datetime.fromisoformat(identity[2]).timestamp()*1000:return False
+        if not same_session and request['expires_at_ms']>=datetime.fromisoformat(identity[2]).timestamp()*1000:return False
         folders=[folder]
         storage=getattr(self.transport,'storage',None)
-        if storage is not None:
+        if storage is not None and not same_session:
             folders+=list(storage.glob('*/External/com.15100px.menu.offline-probe/PluginData'))
-        matches=[]
+        matches=[];conflicting=False
         for candidate in dict.fromkeys(path.resolve() for path in folders):
             try:
                 path=candidate/'input-tool-request.json'
-                if path.stat().st_size>2048:continue
+                if path.stat().st_size>2048:conflicting=True;continue
                 wire=json.loads(path.read_text('utf-8'))
                 if (isinstance(wire,dict) and set(wire)=={'schema','id','session','expires_at_ms','token'} and
                     type(wire['schema']) is int and wire['schema']==1 and
                     all(wire.get(k)==request[k] for k in ('id','session','expires_at_ms')) and
                     isinstance(wire['token'],str) and wire['token']):
                     matches.append(candidate)
+                elif not isinstance(wire,dict) or wire.get('id')==request['id'] or set(wire)!={'schema','id','session','expires_at_ms','token'}:
+                    conflicting=True
             except FileNotFoundError:continue
-        if len(matches)!=1:
+        # A missing/overwritten wire envelope need not block a strictly
+        # identified, published observation from a verified dead producer.
+        # Multiple PluginData stores cannot be attributed safely without it.
+        candidates=list(dict.fromkeys(path.resolve() for path in folders if path.is_dir()))
+        reconstructed=not matches and not conflicting and len(candidates)==1
+        if len(matches)!=1 and not reconstructed:
             self.retirement={'state':'blocked','reason':'original-readonly-envelope-unavailable' if not matches else 'original-readonly-envelope-ambiguous'}
             return False
-        original=matches[0]
+        original=candidates[0] if reconstructed else matches[0]
         self.retirement={'state':'verifying','reason':'archive-before-release'}
         paths=[('runtime',self.path),('runtime',self.path.with_suffix('.json.tmp')),('runtime',self.transport.config),
                ('runtime',self.path.with_name('input-tool-last-failure.json'))]
-        paths += [('mailbox',original/name) for name in ('input-tool-request.json','input-tool-response.json','input-tool-event.json','probe-last.json')]
+        paths += [('mailbox',original/name) for name in ('input-tool-request.json','input-tool-response.json','input-tool-event.json','input-tool-state.json','probe-last.json')]
         temporary=list(original.glob('input-tool-*.tmp'))
         if len(temporary)>64:raise ToolReadError('retirement-blocked','旧工具观察临时证据超限，保留原保护')
         paths += [('mailbox',path) for path in temporary]
@@ -117,18 +143,20 @@ class ToolObservation:
             files.append({'side':side,'name':path.name,'sha256':hashlib.sha256(data).hexdigest(),'bytes_hex':data.hex()})
         if self.path not in raw or json.loads(raw[self.path])!=request:raise ToolReadError('pending-changed','旧工具观察身份变化，保留原保护')
         files.sort(key=lambda row:(row['side'],row['name']))
-        evidence={'schema':1,'state':'unknown','request':request,'files':files,'original_producer_exited':True,
-                  'mailbox_path':str(original.resolve()),'runtime_path':str(self.path.parent.resolve()),
+        evidence={'schema':1,'state':'unknown','request':request,'files':files,'original_producer_exited':not same_session,'original_read_settled':same_session,
+                  'original_envelope_matched':not reconstructed,'mailbox_path':str(original.resolve()),'runtime_path':str(self.path.parent.resolve()),
                   'current_identity':list(identity),'current_session':heartbeat['session'],
                   'original_republished':False,'marked_successful':False,'retired_at_ms':round(time.time()*1000)}
-        archive=self.path.parent/'input-tool-unknown-history'/(request['id']+'-'+hashlib.sha256(raw[self.path]).hexdigest()+'.json')
+        name=request['id']+'-'+hashlib.sha256(raw[self.path]).hexdigest()+'.json'
+        legacy=self.path.parent/'input-tool-unknown-history'/name
+        archive=legacy if legacy.exists() else self.path.parent/'ime-readonly-archive'/name
         if not archive.exists():atomic_json(archive,evidence)
         if archive.stat().st_size>10*1024*1024:raise ToolReadError('retirement-blocked','旧工具观察归档超限，保留原保护')
         saved=json.loads(archive.read_text('utf-8'))
-        diagnostic_names=('probe-last.json','input-tool-event.json')
+        diagnostic_names=('probe-last.json','input-tool-event.json','input-tool-state.json')
         if (saved.get('state')!='unknown' or saved.get('request')!=request or not isinstance(saved.get('files'),list) or
             saved.get('mailbox_path')!=str(original.resolve()) or saved.get('runtime_path')!=str(self.path.parent.resolve()) or
-            saved.get('original_producer_exited') is not True or saved.get('original_republished') is not False or saved.get('marked_successful') is not False):
+            saved.get('original_producer_exited')!=(not same_session) or (same_session and saved.get('original_read_settled') is not True) or saved.get('original_republished') is not False or saved.get('marked_successful') is not False):
             raise ToolReadError('retirement-blocked','旧工具观察归档未核验，保留原保护')
         try:
             for row in saved['files']:
@@ -140,13 +168,13 @@ class ToolObservation:
         if ([row for row in saved['files'] if row['name'] not in diagnostic_names]!=
             [row for row in files if row['name'] not in diagnostic_names]):
             raise ToolReadError('retirement-blocked','旧工具观察归档与原始文件不同，保留原保护')
-        if (not previous_tool_producer_exited(request['session'],identity) or self.transport.observe()[1]['session']!=heartbeat['session'] or
+        if (not stopped() or self.transport.observe()[1]['session']!=heartbeat['session'] or
             any(path.read_bytes()!=data for path,data in raw.items() if path.name not in diagnostic_names)):
             raise ToolReadError('retirement-blocked','旧工具观察或宿主发生变化，保留原保护')
         self.path.unlink()
         self.recheck_generation+=1
-        self.retirement={'state':'retired-unknown','reason':'original-producer-exited'}
-        self.last_retired_unknown={'state':'unknown','request_id':request['id'],'original_producer_exited':True,
+        self.retirement={'state':'retired-unknown','reason':'receipt-writer-finished' if same_session else 'original-producer-exited'}
+        self.last_retired_unknown={'state':'unknown','request_id':request['id'],'original_producer_exited':not same_session,'original_read_settled':same_session,
                                    'original_republished':False,'retired_at_ms':round(time.time()*1000)}
         return True
 
@@ -160,7 +188,7 @@ class ToolObservation:
             stamp=value.get('created_at_ms')
             if (type(value.get('schema')) is int and value['schema']==1 and value.get('session')==heartbeat['session'] and value.get('token')==token and
                 type(value.get('sequence')) is int and value['sequence']>0 and value.get('state') in ('enter','exit') and
-                value.get('tool')=='txBx' and value.get('kind')=='tool' and
+                value.get('tool') in ('txBx','typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeMaskTool','typeVerticalMaskTool') and value.get('kind')=='tool' and
                 type(stamp) in (int,float) and math.isfinite(stamp) and 0<=time.time()*1000-stamp<=2000):
                 return {'session':value['session'],'sequence':value['sequence'],'state':value['state'],
                         'created_at_ms':stamp}
@@ -315,7 +343,7 @@ class ToolObservation:
                 if isinstance(value,dict) and all(value.get(k)==v for k,v in {'schema':1,'id':request['id'],'session':request['session'],'token':token}.items()):
                     if value.get('phase') not in ('completed','failed'):raise ToolReadError('response-invalid','ENG观察终态无效')
                     stamp=value.get('completed_at_ms')
-                    if type(stamp) not in (int,float) or not math.isfinite(stamp) or stamp>time.time()*1000:
+                    if type(stamp) not in (int,float) or not math.isfinite(stamp) or stamp>time.time()*1000+250:
                         raise ToolReadError('response-time-invalid','ENG观察终态时间无效，保留原身份')
                     if self.transport.observe()[1]['session']!=request['session']:raise ToolReadError('pending-session-changed','ENG观察会话变化')
                     if value['phase']=='completed' and (not isinstance(value.get('classID'),str) or
@@ -334,4 +362,7 @@ class ToolObservation:
                     return {'classID':value['classID'],'isModal':value['isModal']}
             except (FileNotFoundError,PermissionError,json.JSONDecodeError):pass
             if wait:time.sleep(.01)
+        if identity and self.settled_read(request,folder,heartbeat) and self.retire_previous(request,folder,heartbeat,identity):
+            self.retry_after=time.monotonic()
+            return None
         raise ToolReadError('request-unconfirmed','ENG原工具观察尚未确认，保留身份；不重发或COM回退')

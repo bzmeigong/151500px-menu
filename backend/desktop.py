@@ -326,8 +326,6 @@ class Desktop:
         guarded=guard and not guard.get('release')
         reader=getattr(getattr(self,'input_focus',None),'shortcut_context',None)
         search=reader() if callable(reader) else {}
-        ime_reader=getattr(getattr(self,'input_language',None),'ready_context',None)
-        ime_ready=ime_reader() if callable(ime_reader) else {}
         value={"enabled": self.settings["enabled"],
             "text_input": bool(self.panel_context and (self.panel_context.current['kind'] == 'text' or self.panel_context.current.get('input_focused')) or
                                callable(reader) and (search.get('state')=='input' or not self.visible and search.get('state')!='non-input')),
@@ -335,7 +333,6 @@ class Desktop:
             "search_non_input":search.get('state')=='non-input',
             "editor_input":search.get('state')=='input',
             "search_root":search.get('root',0),"search_focus":search.get('focus',0),"search_epoch":search.get('epoch',0),
-            "ime_ready":bool(ime_ready),"ime_root":ime_ready.get('root',0),"ime_focus":ime_ready.get('focus',0),"ime_epoch":ime_ready.get('epoch',0),
             "diagnostic_trace": bool(getattr(self,"diagnostic_trace",False)),
             "remote_compatibility": self.settings.get("remote_compatibility",False),
             "ime_hook": self.settings.get("ime_hook",True),
@@ -431,23 +428,6 @@ class Desktop:
                     if self.preview_input_guard is guard:self.preview_input_guard=None
         self.preview_pending_feedback()
 
-    def _input_focus_verified(self,request,result):
-        if request.get('need_ime') and result in (1,2) and self.input_language:
-            self.input_language.verify(request,self._input_verify_reply)
-        else:self._input_verify_reply(request,result)
-
-    def _input_verify_reply(self,request,result):
-        if self.input_focus:self.input_focus.report['last_verification']={'id':request['verify_id'],'result':result,'need_ime':request['need_ime'],'input_epoch':request['input_epoch'],'received_at_ms':round(time.time()*1000)}
-        logging.info('Native input verification: request=%s result=%s need_ime=%s epoch=%s',request['verify_id'],result,request['need_ime'],request['input_epoch'])
-        logging.info('Native input verification detail: guard=%s ime=%s gate=%s',getattr(self.input_focus,'report',{}).get('last_guard_verification'),getattr(self.input_language,'report',{}).get('last_ime_verification'),getattr(self.input_language,'report',{}).get('first_key_gate'))
-        self._native_config()
-        with self.native_lock:
-            if self.stop.is_set() or not self.native or self.native.poll() is not None:return
-            try:
-                self.native.stdin.write(json.dumps({'verify_reply':request['verify_id'],'input_result':result})+'\n')
-                self.native.stdin.flush()
-            except (OSError,ValueError):logging.exception('Native input verification reply failed')
-
     def _native_events(self):
         while not self.stop.is_set():
             self._read_native_events()
@@ -492,8 +472,6 @@ class Desktop:
                     with self.frame_grant_lock:self.frame_grants.clear()
                     self.ready.set()
                     if self.input_focus:self.input_focus.invalidate(event.get('input_epoch',0))
-                elif event.get('type') == 'input.verify':
-                    if self.input_focus:self.input_focus.verify(event,self._input_focus_verified)
                 elif event.get('type') == 'panel.click':
                     if self.panel_context:
                         self.panel_context.record_click(event['hwnd'], event['root'])

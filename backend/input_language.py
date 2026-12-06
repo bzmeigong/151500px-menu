@@ -213,11 +213,16 @@ class InputLanguage:
         input_panel=self.desktop.visible and (getattr(self.desktop,'color_editor_active',False) or getattr(self.desktop,'menu_tools_active',False))
         if include_accessibility and state=='unknown' and self.accessibility is not None and not self.busy() and not input_panel:
             try:
-                row=self.accessibility.read()
+                key=(pid,created,thread,root,focus,layout)
+                serial=self.snapshot()[0]
+                cached=getattr(self.accessibility,'cached_accessibility',None)
+                row=cached(key) if cached else self.accessibility.read()
                 self.report.pop('uia_error_type',None)
                 native=row.get(30020)
                 if type(native) is int and native<0:native&=0xffffffff
                 if type(native) is not int or native and ((gui.GetAncestor(native,3) or native)!=root):row={}
+                if not cached and hasattr(self,'publish_accessibility') and gui.GetForegroundWindow()==foreground:
+                    self.publish_accessibility(key,row,serial)
             except Exception as error:self.report['uia_error_type']=type(error).__name__
         if gui.GetForegroundWindow()!=foreground:return {'state':'outside'}
         return {'root':root,'identity':[root,pid,created,thread],'focus':focus,'layout':layout,'state':state,

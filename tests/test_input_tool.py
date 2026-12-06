@@ -23,7 +23,7 @@ class ToolObservationTests(unittest.TestCase):
     def test_previous_session_is_archived_unknown_before_an_independent_read(self):
         old=self.old_session();raw=self.reader.path.read_bytes();published=[]
         def publish(source,destination):
-            archive=list((self.root/'input-tool-unknown-history').glob('*.json'));self.assertEqual(len(archive),1)
+            archive=list((self.root/'ime-readonly-archive').glob('*.json'));self.assertEqual(len(archive),1)
             evidence=json.loads(archive[0].read_text());self.assertEqual(evidence['state'],'unknown')
             self.assertFalse(evidence['original_republished']);self.assertFalse(evidence['marked_successful'])
             self.assertEqual(evidence['request'],old)
@@ -44,6 +44,39 @@ class ToolObservationTests(unittest.TestCase):
             self.assertTrue(self.reader.reconcile());publish.assert_not_called()
         self.assertFalse(self.reader.path.exists())
         self.assertEqual(self.reader.snapshot()['last_retired_unknown']['request_id'],old['id'])
+
+    def test_missing_old_envelope_requires_exit_and_archives_pending_before_release(self):
+        request=self.old_session()
+        (self.folder/'input-tool-request.json').unlink()
+        atomic_json(self.folder/'probe-last.json',self.heartbeat)
+        raw=self.reader.path.read_bytes()
+        with patch('backend.input_tool.previous_tool_producer_exited',return_value=True),patch('backend.input_tool.publish_request') as publish:
+            self.assertIsNone(self.reader.read(publish=False,wait=False,identity=self.identity));publish.assert_not_called()
+        history=next((self.root/'ime-readonly-archive').glob('*.json'))
+        archive=json.loads(history.read_bytes());self.assertEqual(archive['request'],request)
+        self.assertFalse(archive['original_envelope_matched']);self.assertEqual(archive['state'],'unknown')
+        files={row['name']:bytes.fromhex(row['bytes_hex']) for row in archive['files']}
+        self.assertEqual(files['input-tool-pending.json'],raw);self.assertIn('probe-last.json',files)
+        self.assertFalse(self.reader.path.exists())
+
+    def test_expired_live_read_requires_authenticated_proof_the_receipt_writer_finished(self):
+        self.identity=[10,20,'2026-11-04 15:00:00+00:00',30]
+        self.heartbeat['session']='1793804500000-beef'
+        now=time.time()*1000
+        request=self.pending(session=self.heartbeat['session'],expires_at_ms=now-6000)
+        state={'schema':1,'session':request['session'],'token':'private-test-token','created_at_ms':now,
+               'settled_read':{'id':'b'*32,'completed_at_ms':now-5000}}
+        atomic_json(self.folder/'input-tool-state.json',state)
+        with patch('backend.input_tool.publish_request') as publish:
+            with self.assertRaises(ToolReadError):self.reader.read(publish=False,wait=False,identity=self.identity)
+            self.assertTrue(self.reader.path.exists())
+            state['settled_read']['id']=request['id']
+            atomic_json(self.folder/'input-tool-state.json',state)
+            self.assertIsNone(self.reader.read(publish=False,wait=False,identity=self.identity))
+            publish.assert_not_called()
+        archive=json.loads(next((self.root/'ime-readonly-archive').glob('*.json')).read_bytes())
+        self.assertEqual(archive['state'],'unknown');self.assertFalse(archive['original_producer_exited'])
+        self.assertTrue(archive['original_read_settled']);self.assertFalse(self.reader.path.exists())
 
     def test_unconfirmed_producer_and_non_readonly_envelope_keep_the_old_slot(self):
         old=self.old_session();raw=self.reader.path.read_bytes()
@@ -95,7 +128,7 @@ class ToolObservationTests(unittest.TestCase):
         from backend.input_tool import atomic_json as write
         self.old_session();raw=self.reader.path.read_bytes()
         def corrupt(path,value):
-            if path.parent.name=='input-tool-unknown-history':
+            if path.parent.name=='ime-readonly-archive':
                 value=json.loads(json.dumps(value));value['files'][0]['bytes_hex']='00'
             write(path,value)
         with patch('backend.input_tool.previous_tool_producer_exited',return_value=True),patch('backend.input_tool.atomic_json',side_effect=corrupt),patch('backend.input_tool.publish_request') as publish:
@@ -119,7 +152,7 @@ class ToolObservationTests(unittest.TestCase):
         wire=self.folder/'input-tool-request.json';wire.unlink()
         state={'schema':1,'session':self.heartbeat['session'],'token':'private-test-token','sequence':12,
                'tool':'moveTool','isModal':False,'created_at_ms':time.time()*1000}
-        with patch('backend.input_tool.previous_tool_producer_exited',return_value=True),patch('backend.input_tool.publish_request') as publish:
+        with patch('backend.input_tool.previous_tool_producer_exited',return_value=False),patch('backend.input_tool.publish_request') as publish:
             first=self.reader.reconciler();second=self.reader.reconciler()
             with self.assertRaises(ToolReadError):self.reader.read(identity=self.identity)
             self.assertFalse(first())

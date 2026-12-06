@@ -8,6 +8,7 @@ from .input_accessibility import FocusAccessibility,control_state,CONTAINERS
 class InputFocus(InputLanguage):
     def __init__(self,desktop):
         super().__init__(desktop)
+        self.accessibility_snapshot=None
         self.native_epoch=0
         self.current={'state':'unknown','root':0,'focus':0,'epoch':0}
         self.thread.name='photoshop-input-focus'
@@ -15,6 +16,16 @@ class InputFocus(InputLanguage):
         self.menu_origin=None
         self.verification=None
         self.report={'state':'unknown','tool_reads':0}
+
+    def publish_accessibility(self,key,row,serial):
+        with self.lock:
+            if self.serial==serial:self.accessibility_snapshot=(key,time.monotonic(),dict(row),serial)
+
+    def cached_accessibility(self,key):
+        with self.lock:
+            snap=self.accessibility_snapshot
+            if snap and key==snap[0] and self.serial==snap[3] and time.monotonic()-snap[1]<=.08:return dict(snap[2])
+        return {}
 
     def shortcut_context(self):
         with self.lock:return dict(self.current)

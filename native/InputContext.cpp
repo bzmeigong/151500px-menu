@@ -4,6 +4,7 @@
 #include <imm.h>
 #include <tlhelp32.h>
 #include "InputContextTsf.h"
+#include <initializer_list>
 
 static const wchar_t* controlClass=L"PhotoshopMenu.InputContext.v1";
 static const wchar_t* controlProperty=L"PhotoshopMenu.InputContext.Window.v1";
@@ -51,6 +52,8 @@ enum CanvasTrigger : DWORD {
 static ULONGLONG toolIntentWallMs=0;
 static bool canvasTextEditing=false,typeToolActive=false,typeToolKnown=false;
 static bool compositionActive=false,entryPending=false;
+static ULONGLONG compositionTick=0;
+static HWND canvasEditChild=nullptr;
 static DWORD candidateLists=0;
 static bool traceFirstToolKey=false;
 static ULONGLONG canvasEntryTick=0,canvasEntryWallMs=0,canvasExitTick=0,canvasExitWallMs=0;
@@ -58,7 +61,8 @@ static DWORD canvasEntryTrigger=CanvasNone,canvasExitTrigger=CanvasNone;
 static DWORD canvasEpoch=1,canvasCorrections=0;
 static constexpr int traceCapacity=20;
 static ULONGLONG policyTrace[traceCapacity]{};
-static unsigned policyTraceCount=0;
+static unsigned policyTraceCount=0,restoreRetries=0;
+static bool forcedRecheck=false;
 #ifdef INPUT_CONTEXT_SELF_TEST
 static int testCtrlHeld=-1,testAltHeld=-1;
 #endif
@@ -77,8 +81,8 @@ enum PolicyReason : DWORD {
 };
 enum PolicyTraceAction : DWORD {TraceDisable=1,TraceRestore=2,TraceEnable=3,TraceOff=4,TraceCorrection=5,TraceCanvasEnter=6,TraceCanvasExit=7,
     TraceComposition=8,TraceFirstToolKey=9,TraceProfile=10};
-struct FocusEntry { HWND window=nullptr; HIMC context=nullptr; };
-static constexpr int focusCapacity=8;
+struct FocusEntry { HWND window=nullptr; HIMC context=nullptr; ULONGLONG used=0; };
+static constexpr int focusCapacity=64;
 static FocusEntry focusEntries[focusCapacity];
 static int focusCount=0;
 static bool focusPolicy=false,policyRestoreFailed=false;
@@ -87,10 +91,10 @@ static DWORD policyReason=0;
 static ULONGLONG policyTick=0;
 
 static bool ownMenu(HWND window) {
-    if(!window || !owner || WaitForSingleObject(owner,0)!=WAIT_TIMEOUT)return false;
+    if(!window || !owner)return false;
     window=GetAncestor(window,GA_ROOTOWNER);
     wchar_t name[64]{};GetClassNameW(window,name,64);
-    if(!GradientNavigation::editorClass(name))return false;
+    if(!GradientNavigation::editorClass(name) || WaitForSingleObject(owner,0)!=WAIT_TIMEOUT)return false;
     DWORD pid=0;GetWindowThreadProcessId(window,&pid);
     if(menuProcess && menuPid==pid && WaitForSingleObject(menuProcess,0)==WAIT_TIMEOUT)return true;
     if(menuProcess){CloseHandle(menuProcess);menuProcess=nullptr;menuPid=0;}
@@ -127,8 +131,15 @@ static bool menuActive() {
 
 static void contextChanged() {
     // Defer mutation until the TSF notification callback has returned.
-    if(!changing && !contextChangeQueued && control && (disabledWindow || (focusPolicy && focusCount)))
+    if(!contextChangeQueued && control && (disabledWindow || focusPolicy)){
         contextChangeQueued=PostMessageW(control,contextChangedMessage,0,0)!=FALSE;
+        if(!contextChangeQueued)SetTimer(control,2,16,nullptr);
+    }
+}
+
+static void recheckAfterDispatch(){
+    contextChanged();
+    if(control && !forcedRecheck){forcedRecheck=SetTimer(control,2,16,nullptr)!=0;}
 }
 
 static HIMC associated(HWND window) {
@@ -165,6 +176,18 @@ static void recordPolicyTrace(DWORD action,DWORD reason,HWND window) {
         wchar_t name[64]{};
         wsprintfW(name,L"PhotoshopMenu.InputContext.PolicyTrace.%u.v1",index);
         SetPropW(control,name,reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(packed)));
+        wchar_t className[96]{};
+        const int length=window?GetClassNameW(window,className,96):0;
+        DWORD classHash=0;
+        for(int i=0;i<length;++i)classHash=(classHash*33)^className[i];
+        const unsigned sinks=(tsf.watching()?1u:0u)|(tsf.profileCookie!=TF_INVALID_COOKIE?2u:0u)|
+            (tsf.keyboardCookie!=TF_INVALID_COOKIE?4u:0u)|(tsf.openCookie!=TF_INVALID_COOKIE?8u:0u);
+        const ULONGLONG details=1u|(ULONGLONG(tsf.state())<<1)|(ULONGLONG(sinks)<<3)|
+            (ULONGLONG(tsf.openValue()+1)<<7)|(ULONGLONG(canvasTextEditing?canvasEntryTrigger:canvasExitTrigger)<<9)|
+            (ULONGLONG(action==TraceComposition && reason==3)<<13)|(ULONGLONG(classHash)<<16)|
+            (ULONGLONG(tsf.lostContexts&0xff)<<48);
+        wsprintfW(name,L"PhotoshopMenu.InputContext.PolicyTraceDetail.%u.v1",index);
+        SetPropW(control,name,reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(details)));
         SetPropW(control,policyTraceCountProperty,reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(policyTraceCount)));
     }
 }
@@ -179,21 +202,28 @@ static void publishCanvas() {
     SetPropW(control,canvasCorrectionsProperty,reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(canvasCorrections)));
 }
 static bool compositionBusy(HWND window) {
-    if(compositionActive || candidateLists)return true;
     if(!window)return false;
     const auto context=ImmGetContext(window);
-    LONG length=IMM_ERROR_NODATA;
+    LONG length=IMM_ERROR_NODATA;bool candidatesIdle=true;
     if(context){
         length=ImmGetCompositionStringW(context,GCS_COMPSTR,nullptr,0);
+        if(candidateLists){
+            for(DWORD i=0;i<32;++i)if((candidateLists&(DWORD(1)<<i)) && ImmGetCandidateListW(context,i,nullptr,0)>0)candidatesIdle=false;
+        }
         ImmReleaseContext(window,context);
         if(length>0)return true;
     }
     const auto status=InputContextTsf::composition();
     using Composition=InputContextTsf::Composition;
+    if(compositionActive || candidateLists){
+        if(GetTickCount64()-compositionTick<120 || !context || (length!=0 && length!=IMM_ERROR_NODATA) || !candidatesIdle || status!=Composition::Idle)return true;
+        compositionActive=false;candidateLists=0;recordPolicyTrace(TraceComposition,3,window);
+    }
     return status==Composition::Active || status==Composition::Unknown ||
         (canvasTextEditing && status==Composition::Unavailable && (!context || length==IMM_ERROR_GENERAL));
 }
 static void clearCanvasState(DWORD exitReason) {
+    canvasEditChild=nullptr;
     if(canvasTextEditing || entryPending) {
         canvasTextEditing=false;entryPending=false;
         canvasExitTick=GetTickCount64();canvasExitWallMs=wallMilliseconds();
@@ -217,14 +247,38 @@ static void policyChanged(DWORD reason,HWND window=nullptr) {
     }
 }
 static bool frameLayerList(HWND window);
-static bool protectedFocus(HWND window) {
+static bool explicitInputClass(const wchar_t* name) {
+    return !name[0] || !_wcsicmp(name,L"Edit") || !_wcsnicmp(name,L"RichEdit",8) ||
+        !_wcsnicmp(name,L"ComboBox",8) || !_wcsicmp(name,L"#32770") || !_wcsnicmp(name,L"Chrome_",7) ||
+        !_wcsnicmp(name,L"CEF",3) || !_wcsnicmp(name,L"OWL.Edit",8) || !_wcsnicmp(name,L"OWL.Text",8);
+}
+static bool workspaceSurface(HWND window,bool canvasOnly=false) {
     if(!window || !root || !IsWindow(window))return false;
-    if(window==root)return true;
-    wchar_t name[64]{};GetClassNameW(window,name,64);
-    // A PSViewC inside a floating dialog (PSFloatC) is a different top-level
-    // window and must keep its IME; only the canvas below the verified PS root
-    // counts as a non-input shortcut target.
-    return wcscmp(name,L"PSViewC")==0 && (GetAncestor(window,GA_ROOT)==root || frameLayerList(window));
+    DWORD pid=0;
+    if(GetWindowThreadProcessId(window,&pid)!=GetCurrentThreadId() || pid!=GetCurrentProcessId() ||
+       (window!=root && GetAncestor(window,GA_ROOTOWNER)!=root))return false;
+    if(window==root)return !canvasOnly;
+    bool known=false,document=false,palette=false;
+    for(HWND node=window;node && node!=root;node=GetParent(node)){
+        wchar_t name[96]{};GetClassNameW(node,name,96);
+        if(explicitInputClass(name))return false;
+        if(node==window){
+            known=!wcscmp(name,L"PSViewC");
+            if(!known && !canvasOnly){
+                for(auto container:{L"OWL.Document",L"OWL.DocumentWindow",L"OWL.Dock",L"OWL.Palette",L"OWL.TabPane",
+                    L"OWL.Toolbar",L"OWL.ControlBar",L"OWL.ApplicationBar"})if(!wcscmp(name,container)){known=true;break;}
+            }
+        }
+        document|=!wcscmp(name,L"OWL.DocumentWindow");
+        palette|=!wcscmp(name,L"OWL.Palette");
+    }
+    if(canvasOnly && palette)return false;
+    return known && (GetAncestor(window,GA_ROOT)==root || document || palette);
+}
+static bool protectedFocus(HWND window) {
+    GUITHREADINFO info{};info.cbSize=sizeof(info);
+    return workspaceSurface(window) && GetGUIThreadInfo(GetCurrentThreadId(),&info) &&
+        (!info.hwndCaret || (info.hwndCaret!=window && !IsChild(window,info.hwndCaret)));
 }
 static int focusIndex(HWND window) {
     for(int i=0;i<focusCount;++i)if(focusEntries[i].window==window)return i;
@@ -233,23 +287,42 @@ static int focusIndex(HWND window) {
 static DWORD focusReason(HWND window);
 static bool policyTsfForeground() {
     const auto front=GetForegroundWindow();
-    return front && (front==root || GetAncestor(front,GA_ROOTOWNER)==root);
+    if(front && (front==root || GetAncestor(front,GA_ROOTOWNER)==root))return true;
+    return menuReturning() && GetFocus() && GetActiveWindow()==root;
 }
 static bool syncPolicyTsf(HWND window) {
-    if(!policyTsfForeground() || GetFocus()!=window || changing || tsf.currentDisabled())return true;
+    if(!policyTsfForeground() || GetFocus()!=window || changing)return false;
+    if(tsf.currentDisabled())return true;
     changing=true;
     policyTsf=true;
-    const bool ok=tsf.restore() && tsf.start() && tsf.currentDisabled();
-    if(!ok && tsf.restore())policyTsf=false;
+    const bool ok=tsf.start() && tsf.state()!=InputContextTsf::State::NotDisabled;
     changing=false;
     return ok;
 }
+static bool restoreAssociation(const FocusEntry& entry) {
+    if(!IsWindow(entry.window))return true;
+    // If Photoshop already installed a new association it owns that choice.
+    if(associated(entry.window) || !entry.context)return true;
+    changing=true;
+    SetLastError(ERROR_SUCCESS);ImmAssociateContext(entry.window,entry.context);
+    const bool invalid=GetLastError()==ERROR_INVALID_HANDLE;
+    bool ok=associated(entry.window)==entry.context;
+    if(!ok && invalid && !associated(entry.window))
+        ok=ImmAssociateContextEx(entry.window,nullptr,IACE_DEFAULT) && associated(entry.window);
+    changing=false;return ok;
+}
 static bool disableFocus(HWND window,DWORD reason) {
-    if(!focusPolicy || !protectedFocus(window))return false;
+    if(!focusPolicy || changing || !policyTsfForeground() || !protectedFocus(window))return false;
     const auto current=associated(window);
     auto index=focusIndex(window);
     if(index<0) {
-        if(focusCount>=focusCapacity)return false;
+        if(focusCount==focusCapacity){
+            int oldest=0;
+            for(int i=1;i<focusCount;++i)if(!IsWindow(focusEntries[i].window) || focusEntries[i].used<focusEntries[oldest].used)oldest=i;
+            const auto entry=focusEntries[oldest];
+            if(!restoreAssociation(entry))return false;
+            focusEntries[oldest]=focusEntries[--focusCount];focusEntries[focusCount]={};
+        }
         index=focusCount++;
         focusEntries[index].window=window;
         focusEntries[index].context=current;
@@ -258,12 +331,16 @@ static bool disableFocus(HWND window,DWORD reason) {
         // newest association is the one to restore on leaving that focus.
         focusEntries[index].context=current;
     }
+    focusEntries[index].used=GetTickCount64();
     const bool tsfOk=syncPolicyTsf(window);
+    if(!focusPolicy || !policyTsfForeground() || GetFocus()!=window)return false;
     if(current) {
         changing=true;ImmAssociateContext(window,nullptr);changing=false;
     }
     if(associated(window)) {
-        focusEntries[index]=focusEntries[--focusCount];focusEntries[focusCount]={};
+        index=focusIndex(window);
+        if(index>=0){focusEntries[index]=focusEntries[--focusCount];focusEntries[focusCount]={};}
+        changing=true;tsf.restoreContext();changing=false;
         policyRestoreFailed=true;
         return false;
     }
@@ -271,45 +348,34 @@ static bool disableFocus(HWND window,DWORD reason) {
     return tsfOk;
 }
 static bool restoreFocus(DWORD reason) {
-    if(!focusCount && !policyTsf){policyRestoreFailed=false;return true;}
+    if(!focusCount && !tsf.context && (focusPolicy || !tsf.thread)){policyRestoreFailed=false;policyTsf=focusPolicy && tsf.thread;return true;}
     bool ok=true;
-    if(policyTsf){
+    if(policyTsf || tsf.thread){
         changing=true;
-        ok=tsf.restore();
+        ok=focusPolicy?tsf.restoreContext():tsf.restore();
         changing=false;
-        if(ok)policyTsf=false;
+        if(ok)policyTsf=focusPolicy && tsf.thread;
     }
     int keep=0;FocusEntry next[focusCapacity]{};
     for(int i=focusCount-1;i>=0;--i) {
         const auto entry=focusEntries[i];
         focusEntries[i]={};
-        if(!entry.window || !IsWindow(entry.window))continue;
-        const auto current=associated(entry.window);
-        // PS replaced the association itself: leave its choice untouched.
-        if(current && current!=entry.context)continue;
-        if(current!=entry.context) {
-            changing=true;ImmAssociateContext(entry.window,entry.context);changing=false;
-            if(associated(entry.window)!=entry.context) {
-                next[keep++]=entry;ok=false;continue;
-            }
-        }
+        if(!restoreAssociation(entry)){next[keep++]=entry;ok=false;}
     }
     focusCount=keep;
     for(int i=0;i<keep;++i)focusEntries[i]=next[i];
     policyRestoreFailed=!ok;
+    if(ok)restoreRetries=0;
     policyChanged(reason);
     return ok;
 }
 static bool canvasTarget(HWND window) {
-    if(!window || !root || !IsWindow(window))return false;
-    if(GetAncestor(window,GA_ROOT)!=root)return false;
-    wchar_t name[64]{};GetClassNameW(window,name,64);
-    return wcscmp(name,L"PSViewC")==0 && !frameLayerList(window);
+    return workspaceSurface(window,true) && !frameLayerList(window);
 }
 // Restore the canvas association synchronously, before PS handles the message
 // that enters text editing. focusCount>0 means our policy currently owns it.
 static bool canvasEntry(HWND target,DWORD trigger) {
-    if(!focusPolicy || !canvasTarget(target) || !focusCount)return false;
+    if(!focusPolicy || !policyTsfForeground() || !canvasTarget(target) || !focusCount)return false;
     if(canvasTextEditing)return true;
     restoreFocus(PolicyRestoreCanvasText);
     canvasTextEditing=true;entryPending=true;
@@ -336,15 +402,9 @@ static void canvasExitApply(ULONGLONG epoch,DWORD trigger) {
         return;
     }
     if(compositionBusy(focus))return;
-    if(disableFocus(focus,PolicyDisableCanvasExit)) {
-        canvasTextEditing=false;entryPending=false;compositionActive=false;
-        canvasExitTick=GetTickCount64();canvasExitWallMs=wallMilliseconds();
-        canvasExitTrigger=trigger;
-        canvasEpoch=canvasEpoch==0xffffffff?1:canvasEpoch+1;
-        publishCanvas();
-        traceFirstToolKey=true;
-        recordPolicyTrace(TraceCanvasExit,trigger,focus);
-    }
+    clearCanvasState(trigger);
+    traceFirstToolKey=true;disableFocus(focus,PolicyDisableCanvasExit);
+    contextChanged();recordPolicyTrace(TraceCanvasExit,trigger,focus);
 }
 // Background UXP correction, timestamped in Unix milliseconds so a late event
 // from an earlier round cannot affect the current one.
@@ -352,9 +412,9 @@ static void canvasCorrect(bool enter,ULONGLONG stamp) {
     if(!focusPolicy)return;
     ++canvasCorrections;publishCanvas();
     if(enter) {
-        if(canvasTextEditing || stamp<canvasExitWallMs || stamp<toolIntentWallMs)return;
+        if(canvasTextEditing || stamp<=canvasExitWallMs || stamp<toolIntentWallMs)return;
         const auto focus=GetFocus();
-        if(!protectedFocus(focus))return;
+        if(!canvasTarget(focus) || !policyTsfForeground())return;
         restoreFocus(PolicyCorrectionEnter);
         canvasTextEditing=true;entryPending=false;compositionActive=false;
         canvasEntryTick=GetTickCount64();canvasEntryWallMs=stamp;
@@ -367,14 +427,13 @@ static void canvasCorrect(bool enter,ULONGLONG stamp) {
     const auto focus=GetFocus();
     if(!protectedFocus(focus)){clearCanvasState(CanvasFocusLeave);return;}
     if(compositionBusy(focus))return;
-    if(disableFocus(focus,PolicyCorrectionExit)) {
-        canvasTextEditing=false;entryPending=false;compositionActive=false;
-        canvasExitTick=GetTickCount64();canvasExitWallMs=stamp;
-        canvasExitTrigger=CanvasCorrectionExit;
-        canvasEpoch=canvasEpoch==0xffffffff?1:canvasEpoch+1;
-        traceFirstToolKey=true;
-        publishCanvas();recordPolicyTrace(TraceCorrection,PolicyCorrectionExit,focus);
-    }
+    clearCanvasState(CanvasCorrectionExit);
+    if(stamp>canvasExitWallMs)canvasExitWallMs=stamp;
+    traceFirstToolKey=true;disableFocus(focus,PolicyCorrectionExit);
+    contextChanged();recordPolicyTrace(TraceCorrection,PolicyCorrectionExit,focus);
+}
+static bool legacyImmOnly() {
+    return originalContext && !tsf.context && !InputContextTsf::available();
 }
 static bool restore() {
     if(!disabledWindow)return true;
@@ -405,33 +464,31 @@ static void verifyContext(DWORD reason=PolicyNone) {
     if(focusPolicy) {
         const auto focus=GetFocus();
         if(canvasTextEditing) {
-            if(!policyTsfForeground() || !focus || focus==root || canvasTarget(focus)) {
+            if(!policyTsfForeground() || !focus || focus==root || (canvasEditChild && focus==canvasEditChild) || canvasTarget(focus)) {
                 // Keeping the canvas open is the whole point of this state; the
                 // 100 ms watchdog must not detach it again mid-edit.
-                if(focusCount)restoreFocus(PolicyRestoreCanvasText);
+                if(focusCount || tsf.context)restoreFocus(PolicyRestoreCanvasText);
                 return;
             }
             clearCanvasState(CanvasFocusLeave);
         }
         if(!protectedFocus(focus)) {
-            if(focusCount)restoreFocus(PolicyRestoreOther);
+            if(focusCount || tsf.context)restoreFocus(PolicyRestoreOther);
             return;
         }
         if(!policyTsfForeground())return;
         if(focusIndex(focus)<0 || associated(focus))
             disableFocus(focus,reason==PolicyNone?focusReason(focus):reason);
         else syncPolicyTsf(focus);
-        // Drop entries whose window disappeared. A non-null association that PS
-        // restored itself is left untouched (and dropped when focus leaves),
-        // matching restore()'s existing replacement protection.
+        // Live windows retain their saved association until explicitly restored.
         for(int i=focusCount-1;i>=0;--i) {
             const auto window=focusEntries[i].window;
-            if(IsWindow(window) && protectedFocus(window))continue;
+            if(IsWindow(window))continue;
             focusEntries[i]=focusEntries[--focusCount];focusEntries[focusCount]={};
         }
         return;
     }
-    if(disabledWindow && (associated(disabledWindow) || !tsf.currentDisabled())) {
+    if(disabledWindow && (associated(disabledWindow) || (tsf.state()==InputContextTsf::State::NotDisabled && !legacyImmOnly()))) {
         const bool immChanged=associated(disabledWindow)!=nullptr;
         const bool tsfChanged=!tsf.currentDisabled();
 #ifdef INPUT_CONTEXT_SELF_TEST
@@ -476,7 +533,7 @@ static LRESULT state(HWND focus,bool inspectComposition=false) {
     if(focusPolicy)value|=0x100;
     if(policyRestoreFailed || (!focusPolicy && (focusCount || policyTsf)) ||
        (focusPolicy && protectedTarget && !canvasOpen &&
-        (focusIndex(focus)<0 || (focus==GetFocus() && policyTsfForeground() && !tsf.currentDisabled()))))value|=0x200;
+        (focusIndex(focus)<0 || (focus==GetFocus() && policyTsfForeground() && tsf.state()==InputContextTsf::State::NotDisabled))))value|=0x200;
     value|=LRESULT(focusCount&0xff)<<16;
     value|=LRESULT(policyReason&0xff)<<24;
     value|=LRESULT(canvasTextEditing?1:0)<<32;
@@ -487,6 +544,7 @@ static LRESULT state(HWND focus,bool inspectComposition=false) {
     value|=LRESULT(composing?1:0)<<35;
     value|=LRESULT(tsf.profileCookie!=TF_INVALID_COOKIE?1:0)<<37;
     value|=LRESULT(entryPending?1:0)<<36;
+    value|=LRESULT(tsf.state())<<38;
     return value;
 }
 #include "InputContextFrame.h"
@@ -525,13 +583,13 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
         if(operation==9){configureFrameHost(focus);return state(GetFocus());}
         if(operation==10){if(framePressId==static_cast<ULONGLONG>(lParam)){frameKeyOwned=false;frameDrainUp=true;}return state(GetFocus());}
         if(operation==GradientNavigation::focusCanvasOperation)return restoreGradientKeyboardFocus(focus);
-        if(operation==3){restore();restoreFocus(PolicyOff);clearCanvasState(CanvasNone);return state(focus);}
+        if(operation==3){restore();if(focusCount || policyTsf)restoreFocus(PolicyOff);clearCanvasState(CanvasNone);return state(focus);}
         if(operation==1)return state(focus,true);
         if(operation==6 || operation==13) {
             // Background push: current tool is a type tool (horizontal,
             // vertical or mask variant). Stored only; no window is touched.
             const auto stamp=static_cast<ULONGLONG>(lParam)>>1;
-            if(operation==6 || stamp>toolIntentWallMs){
+            if(operation==6 || stamp>toolIntentWallMs || (stamp==toolIntentWallMs && typeToolActive==bool(lParam&1))){
                 typeToolActive=(lParam&1)!=0;typeToolKnown=true;frameTypeUntil=0;
             }
             return state(GetFocus());
@@ -559,6 +617,7 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
                     if(!restore())return state(GetFocus())|8;
                     focusPolicy=true;policyRestoreFailed=false;frameTypeUntil=0;
                     clearCanvasState(CanvasNone);typeToolKnown=false;
+                    changing=true;tsf.watchThread();changing=false;policyTsf=tsf.thread!=nullptr;
                     policyChanged(PolicyEnable);
                     const auto target=GetFocus();
                     if(protectedFocus(target))disableFocus(target,focusReason(target));
@@ -582,13 +641,14 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
             if(context && ImmGetCompositionStringW(context,GCS_COMPSTR,nullptr,0)>0)return state(focus)|8;
             restored=false;originalContext=context;disabledWindow=focus;deadline=GetTickCount64()+1500;menuHandoff=false;
             changing=true;const bool tsfDisabled=tsf.start();const auto previous=ImmAssociateContext(focus,nullptr);changing=false;
-            if(!tsfDisabled || previous!=context || associated(focus) || !tsf.currentDisabled() || !ownFocus(focus)){restore();return state(focus)|8;}
+            if(((!tsfDisabled || tsf.state()==InputContextTsf::State::NotDisabled) && !legacyImmOnly()) || previous!=context || associated(focus) || !ownFocus(focus)){restore();return state(focus)|8;}
             const auto status=state(focus);
             return status&2?status:status|8;
         }
         return state(focus)|8;
     }
     if(message==contextChangedMessage){
+        if(changing){contextChangeQueued=false;SetTimer(window,2,16,nullptr);return 0;}
         contextChangeQueued=false;
         static unsigned observedProfile=0;
         if(observedProfile!=tsf.profileChanges){
@@ -598,6 +658,7 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
         if(!focusPolicy || (owner && WaitForSingleObject(owner,0)==WAIT_TIMEOUT))verifyContext();
         return 0;
     }
+    if(message==WM_TIMER && wParam==2){KillTimer(window,2);forcedRecheck=false;contextChanged();return 0;}
     if(message==WM_TIMER) {
         if(frameKeyOwned && !(GetAsyncKeyState('F')&0x8000))frameEnd(true,true);
         const bool exited=!owner || WaitForSingleObject(owner,0)!=WAIT_TIMEOUT;
@@ -619,7 +680,11 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
             restore();
         }
         verifyContext();
-        if(!focusPolicy && (focusCount || policyTsf) && policyRestoreFailed && GetTickCount64()-policyTick>1000)restoreFocus(PolicyOff);
+        if(!focusPolicy && (focusCount || policyTsf) && policyRestoreFailed && restoreRetries<5 && GetTickCount64()-policyTick>500){
+            ++restoreRetries;
+            if(restoreFocus(PolicyOff))restoreRetries=0;
+            else if(restoreRetries==5)recordPolicyTrace(TraceOff,PolicyOff,GetFocus());
+        }
         if(exited && !disabledWindow && !focusCount && !policyTsf)DestroyWindow(window);
         return 0;
     }
@@ -628,9 +693,9 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
         focusPolicy=false;
         clearCanvasState(CanvasNone);
         typeToolActive=false;typeToolKnown=false;
-        restoreFocus(PolicyRestoreOwner);
+        if(policyTsf || focusCount)restoreFocus(PolicyRestoreOwner);
         restore();
-        KillTimer(window,1);RemovePropW(root,controlProperty);RemovePropW(window,nonceProperty);RemovePropW(window,ownerProperty);RemovePropW(window,revisionProperty);RemovePropW(window,policyTickProperty);
+        KillTimer(window,1);KillTimer(window,2);RemovePropW(root,controlProperty);RemovePropW(window,nonceProperty);RemovePropW(window,ownerProperty);RemovePropW(window,revisionProperty);RemovePropW(window,policyTickProperty);
         if(owner)CloseHandle(owner);
         if(menuProcess){CloseHandle(menuProcess);menuProcess=nullptr;menuPid=0;}
         owner=nullptr;control=nullptr;root=nullptr;ownerId=0;focusCount=0;
@@ -678,7 +743,8 @@ static void canvasInputMessage(const CWPSTRUCT& event) {
     if(!focusPolicy)return;
     if(event.message==WM_IME_STARTCOMPOSITION || event.message==WM_IME_ENDCOMPOSITION ||
        event.message==WM_IME_NOTIFY){
-        if(event.message==WM_IME_NOTIFY && (!canvasTextEditing || !(canvasTarget(event.hwnd) || event.hwnd==root)))return;
+        if(!canvasTextEditing || !(canvasTarget(event.hwnd) || (event.message!=WM_IME_STARTCOMPOSITION && event.hwnd==root)))return;
+        compositionTick=GetTickCount64();
         const bool before=compositionActive || candidateLists;
         if(event.message==WM_IME_STARTCOMPOSITION)compositionActive=true;
         else if(event.message==WM_IME_ENDCOMPOSITION)compositionActive=false;
@@ -696,15 +762,16 @@ static void canvasInputMessage(const CWPSTRUCT& event) {
         }
         if(!canvasTarget(event.hwnd) || !focusCount)return;
         const bool control=canvasControlHeld(),alt=canvasAltHeld();
-        if(event.message==WM_LBUTTONDOWN && (typeToolActive || frameTypePending()))canvasEntry(event.hwnd,CanvasClickText);
-        else if(event.message==WM_LBUTTONDBLCLK)canvasEntry(event.hwnd,CanvasDoubleClick);
-        else if(event.message==WM_KEYDOWN && event.wParam==VK_RETURN && (typeToolActive || frameTypePending()) && !control && !alt)
+        const bool typeClick=!control && !alt && !(GetKeyState(VK_SPACE)&0x8000) && ((typeToolKnown && typeToolActive) || frameTypePending());
+        if(event.message==WM_LBUTTONDOWN && typeClick)canvasEntry(event.hwnd,CanvasClickText);
+        else if(event.message==WM_LBUTTONDBLCLK && typeClick)canvasEntry(event.hwnd,CanvasDoubleClick);
+        else if(event.message==WM_KEYDOWN && event.wParam==VK_RETURN && ((typeToolKnown && typeToolActive) || frameTypePending()) && !control && !alt)
             canvasEntry(event.hwnd,CanvasEnterText);
         return;
     }
     const auto focus=GetFocus();
     if(!canvasTarget(focus) || !canvasTarget(event.hwnd)) {
-        if(event.message==WM_KEYDOWN)clearCanvasState(CanvasFocusLeave);
+        if(event.message==WM_KEYDOWN && event.hwnd!=canvasEditChild)clearCanvasState(CanvasFocusLeave);
         return;
     }
     const bool control=canvasControlHeld(),alt=canvasAltHeld();
@@ -727,13 +794,18 @@ static void observeMessage(const CWPSTRUCT& event) {
         if((disabledWindow || focusPolicy) && event.message==WM_KILLFOCUS && ownMenu(reinterpret_cast<HWND>(event.wParam)))menuHandoff=true;
         if(disabledWindow && menuHandoff && event.message==WM_KEYDOWN && !ownMenu(event.hwnd) &&
            event.wParam!=VK_RETURN && event.wParam!=VK_F2){verifyContext();menuHandoff=false;}
-        if(focusPolicy && event.hwnd!=control && !ownMenu(event.hwnd)) {
+        if(focusPolicy && !changing && event.hwnd!=control && !ownMenu(event.hwnd)) {
             canvasInputMessage(event);
             if(event.message==WM_SETFOCUS) {
                 const auto target=event.hwnd;
-                if(canvasTextEditing && target!=root && !canvasTarget(target) && policyTsfForeground())
-                    clearCanvasState(CanvasFocusLeave);
+                if(canvasTextEditing && policyTsfForeground()){
+                    wchar_t cls[64]{};GetClassNameW(target,cls,64);
+                    if(!IsWindowVisible(target) && (!_wcsicmp(cls,L"Edit") || !_wcsnicmp(cls,L"RichEdit",8)))canvasEditChild=target;
+                    else if(canvasEditChild && canvasEditChild!=target)clearCanvasState(CanvasFocusLeave);
+                    else if(target!=root && !canvasTarget(target))clearCanvasState(CanvasFocusLeave);
+                }
                 applyFocusPolicy(target,focusReason(target));
+                recheckAfterDispatch();
                 return;
             }
             if(event.message==WM_ACTIVATE && event.hwnd==root &&
@@ -744,18 +816,19 @@ static void observeMessage(const CWPSTRUCT& event) {
                 const auto target=GetFocus();
                 GUITHREADINFO info{};
                 info.cbSize=sizeof(info);
-                if(canvasTarget(target) && !canvasTextEditing && !compositionBusy(target) &&
+                if(protectedFocus(target) && !canvasTextEditing && !compositionBusy(target) &&
                    GetGUIThreadInfo(GetCurrentThreadId(),&info) && info.hwndFocus==target &&
                    !info.hwndCaret && !info.hwndCapture && !info.hwndMenuOwner && !info.hwndMoveSize) {
                     verifyContext(PolicyActivateCanvas);
                 }
-                return;
+                recheckAfterDispatch();return;
             }
-            if(event.message==WM_INPUTLANGCHANGE) {
+            if(event.message==WM_INPUTLANGCHANGE || (event.message==WM_IME_SETCONTEXT && event.wParam)) {
                 // Keep the user's chosen IME/layout; only re-detach the current
                 // non-input PS association after a manual language switch.
                 if(canvasTextEditing && canvasTarget(GetFocus()))return;
                 applyFocusPolicy(GetFocus(),PolicyReapplyLanguage);
+                recheckAfterDispatch();
                 return;
             }
             if(event.message==WM_ACTIVATEAPP && !event.wParam && !ownMenu(GetForegroundWindow()) && !ownMenuThread(DWORD(event.lParam))) {
@@ -804,12 +877,15 @@ static bool attach(HWND rootWindow,DWORD ownerProcess,ULONG_PTR nonceValue) {
                        reinterpret_cast<LPCWSTR>(&attach),&pinned);
     WNDCLASSW wc{};wc.lpfnWndProc=procedure;wc.hInstance=module;wc.lpszClassName=controlClass;RegisterClassW(&wc);
     root=rootWindow;ownerId=ownerProcess;owner=candidate;nonce=nonceValue;revision=1;tsf.notify=contextChanged;
+    restored=false;restoreFailed=false;menuHandoff=false;frameHost=nullptr;frameLayerClick=nullptr;frameInputEpoch=1;
+    frameKeyOwned=false;frameDrainUp=false;framePressId=framePressTick=0;
     focusCount=0;focusPolicy=false;policyRestoreFailed=false;contextChangeQueued=false;policyReason=0;policyTick=0;
     canvasTextEditing=false;entryPending=false;compositionActive=false;candidateLists=0;traceFirstToolKey=false;
     typeToolActive=false;typeToolKnown=false;frameTypeUntil=toolIntentWallMs=0;
     canvasEntryTick=canvasExitTick=0;canvasEntryTrigger=canvasExitTrigger=CanvasNone;
     canvasEntryWallMs=canvasExitWallMs=0;canvasEpoch=1;canvasCorrections=0;
-    policyTraceCount=0;for(auto& entry:policyTrace)entry=0;
+    policyTraceCount=0;restoreRetries=0;forcedRecheck=false;cachedLayerWindow=nullptr;
+    for(auto& entry:policyTrace)entry=0;
     control=CreateWindowExW(0,controlClass,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,module,nullptr);
     if(!control){CloseHandle(owner);owner=nullptr;ownerId=0;return false;}
     if(!SetPropW(control,nonceProperty,reinterpret_cast<HANDLE>(nonce)) ||

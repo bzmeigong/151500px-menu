@@ -23,7 +23,7 @@ class CanvasControlTests(unittest.TestCase):
         return controller
 
     def test_type_tool_names_cover_horizontal_vertical_and_mask(self):
-        for name in ('typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeMaskTool'):
+        for name in ('typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeMaskTool','typeVerticalMaskTool'):
             self.assertTrue(type_tool(name),name)
         for name in ('moveTool','typewriterTool','typeToolExtra','TypeTool',''):
             self.assertFalse(type_tool(name),name)
@@ -100,14 +100,23 @@ class CanvasControlTests(unittest.TestCase):
         controller.canvas_tick(sample,state)
         sample['canvas_composition']=False
         controller.canvas_tick(sample,{**state,'created_at_ms':19})
-        controller.canvas_tick(sample,{**state,'classID':'typeCreateOrEditTool'})
         controller.ime.canvas_correct.assert_not_called()
         controller.canvas_tick(sample,state)
         controller.ime.canvas_correct.assert_called_once_with(20,False,21)
         self.assertFalse(controller.canvas_modal_state)
 
+    def test_mouse_commit_in_same_tool_and_modal_snapshot_without_event(self):
+        controller=self.make()
+        tool={'classID':'typeVerticalMaskTool','sequence':4,'created_at_ms':200,'isModal':True}
+        controller.canvas_tick({'canvas_text_editing':False},tool)
+        controller.ime.canvas_correct.assert_called_once_with(20,True,200)
+        sample={'canvas_text_editing':True,'canvas_entry_wall_ms':150}
+        controller.canvas_tick(sample,tool)
+        controller.canvas_tick(sample,{**tool,'sequence':5,'created_at_ms':300,'isModal':False})
+        self.assertEqual(controller.ime.canvas_correct.call_args_list[-1].args,(20,False,300))
+
     def test_stale_tool_modal_after_exit_does_not_reopen_the_canvas(self):
-        controller=self.make();controller.canvas_modal_state=False
+        controller=self.make();controller.canvas_modal_state=False;controller.canvas_modal_stamp=901
         sample={'canvas_text_editing':False,'canvas_entry_pending':False,
                 'type_tool_active':True,'type_tool_known':True}
         state={'classID':'typeCreateOrEditTool','isModal':True,'sequence':9,'created_at_ms':900}

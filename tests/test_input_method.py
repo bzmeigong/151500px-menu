@@ -158,7 +158,7 @@ class ImeWorkerTests(unittest.TestCase):
         if reconcile is not None:self.desktop.input_language_reconcile=reconcile
         self.c=InputMethod(self.desktop);self.layout=0x8040804;self.native_restored=False;self.opened=1;self.kind=50033;self.focus=10;self.revision=1;self.outside=start_outside;self.posts=[]
         if legacy is not None:(self.desktop.runtime/'input-language-owned.json').write_text(json.dumps(legacy),'utf-8')
-        def observe():
+        def observe(include_accessibility=True):
             if self.outside:return {'state':'outside'}
             value={**sample(), 'identity':[1,2,created,3],'focus':self.focus,'layout':self.layout,'state':'unknown','workspace':True,'pid':2,'class':'PSViewC','accessibility':legacy_tests.FocusAccessibilityTests().row(self.kind)}
             if unknown:value.update(workspace=False,accessibility={})
@@ -189,7 +189,6 @@ class ImeWorkerTests(unittest.TestCase):
         patches=[patch('backend.input_method.ctypes.WinDLL',return_value=self.user),
                  patch('backend.input_method.ImeContext',return_value=SimpleNamespace(read=read,send=send,observe_owned=owned)),
                  patch('backend.input_method.NativeImeContext',return_value=native),
-                 patch('backend.input_method.FocusAccessibility',return_value=object()),
                  patch('backend.input_method.process_exited',side_effect=lambda identity:legacy_exited and identity[2]=='old-process')]
         if policy:patches.append(patch('win32gui.IsWindow',return_value=True))
         for p in patches:
@@ -225,6 +224,23 @@ class ImeWorkerTests(unittest.TestCase):
         self.c.activity()
         self.wait(lambda:self.c.report['focus_policy'])
         self.assertEqual(self.policy_calls,[True,False,True])
+
+    def test_active_policy_with_residual_is_owned_and_not_reenabled(self):
+        desktop=SimpleNamespace(settings={'enabled':True})
+        c=InputMethod(desktop);c.context_schema=2
+        status=1|0x100|0x200
+        c.ime=SimpleNamespace(set_policy=Mock(return_value=status),policy_state=lambda w,s:{
+            'focus_policy':True,'policy_residual':True,'policy_tick':1,'policy_windows':0})
+        c.tick=lambda:10
+        sample={'ime':12,'identity':[1,2,'created',3]}
+        with patch('win32gui.IsWindow',return_value=True):
+            self.assertIs(c.sync_focus_policy(sample),sample)
+            self.assertTrue(c.focus_policy);self.assertTrue(sample['policy_residual'])
+            c.sync_focus_policy(sample)
+            c.ime.set_policy.assert_called_once_with(12,True)
+            desktop.settings['enabled']=False
+            with patch.object(c,'stop_focus_policy',return_value=False):
+                self.assertIs(c.sync_focus_policy(sample),sample)
 
     def first_key(self):
         self.desktop.input_focus=SimpleNamespace(shortcut_context=lambda:{'state':'non-input','root':1,'focus':10,'epoch':4})
@@ -292,12 +308,12 @@ class ImeWorkerTests(unittest.TestCase):
     def test_canvas_tool_state_is_pushed_to_the_native_context(self):
         self.start(policy=True,unknown=True)
         self.wait(lambda:self.c.focus_policy)
-        self.desktop.input_tool_state=lambda:{'classID':'typeCreateOrEditTool','isModal':False,
+        self.desktop.input_tool_state=lambda **kwargs:{'classID':'typeCreateOrEditTool','isModal':False,
                                               'sequence':1,'created_at_ms':time.time()*1000}
         self.c.wake.set()
         self.wait(lambda:self.native_mock.set_canvas_tool.called)
         self.assertEqual(self.native_mock.set_canvas_tool.call_args.args[:2],(self.c.policy_window,True))
-        self.desktop.input_tool_state=lambda:{'classID':'moveTool','isModal':False,
+        self.desktop.input_tool_state=lambda **kwargs:{'classID':'moveTool','isModal':False,
                                               'sequence':2,'created_at_ms':time.time()*1000}
         self.c.wake.set()
         self.wait(lambda:self.native_mock.set_canvas_tool.call_count>=2)
@@ -516,16 +532,12 @@ class ImeWorkerTests(unittest.TestCase):
         self.kind=50004;self.c.wake.set();self.wait(lambda:self.c.report.get('state')=='input')
         self.assertEqual(self.posts,[0,1]);self.assertIsNone(self.c.policy.pending)
 
-    def test_broken_accessibility_client_is_rebuilt_without_focus_activity(self):
+    def test_shared_accessibility_recovers_without_second_client_or_focus_activity(self):
         self.start();self.wait(lambda:self.c.policy.confirmed_disables==1)
-        self.kind=None;self.c.report['uia_error_type']='COMError';self.c.wake.set()
+        self.kind=None;self.c.wake.set()
         self.wait(lambda:self.c.policy.confirmed_restores==1)
-        replacement=object()
-        with patch('backend.input_method.FocusAccessibility',return_value=replacement) as factory:
-            self.wait(lambda:self.c.accessibility is replacement)
-            self.c.report.pop('uia_error_type');self.kind=50033;self.c.wake.set()
-            self.wait(lambda:self.c.policy.confirmed_disables==2)
-            self.assertEqual(factory.call_count,1)
+        self.kind=50033;self.c.wake.set()
+        self.wait(lambda:self.c.policy.confirmed_disables==2)
         self.assertEqual(self.c.snapshot()[0],0);self.assertEqual(self.posts,[0,1,0])
 
     def test_context_change_during_final_read_rejects_old_non_input_evidence(self):

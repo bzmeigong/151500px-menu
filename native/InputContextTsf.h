@@ -11,7 +11,11 @@ struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink,ITfInputP
     VARIANT original{};
     TfClientId client=0;
     bool activated=false,changed=false;
-    ITfSource *threadSource=nullptr,*keyboardSource=nullptr;
+    ITfSource *threadSource=nullptr,*keyboardSource=nullptr,*openSource=nullptr;
+    ITfCompartment* openClose=nullptr;
+    DWORD openCookie=TF_INVALID_COOKIE;
+    unsigned lostContexts=0;
+    static bool disconnected(HRESULT hr){return hr==E_UNEXPECTED || hr==TF_E_DISCONNECTED || hr==RPC_E_DISCONNECTED;}
     DWORD threadCookie=TF_INVALID_COOKIE,keyboardCookie=TF_INVALID_COOKIE;
     DWORD profileCookie=TF_INVALID_COOKIE;
     unsigned profileChanges=0;
@@ -35,29 +39,32 @@ struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink,ITfInputP
     HRESULT STDMETHODCALLTYPE OnSetFocus(ITfDocumentMgr*,ITfDocumentMgr*) override{return signal();}
     HRESULT STDMETHODCALLTYPE OnPushContext(ITfContext*) override{return signal();}
     HRESULT STDMETHODCALLTYPE OnPopContext(ITfContext*) override{return signal();}
-    HRESULT STDMETHODCALLTYPE OnChange(REFGUID id) override{return id==GUID_COMPARTMENT_KEYBOARD_DISABLED?signal():S_OK;}
+    HRESULT STDMETHODCALLTYPE OnChange(REFGUID id) override{return (id==GUID_COMPARTMENT_KEYBOARD_DISABLED || id==GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)?signal():S_OK;}
     HRESULT STDMETHODCALLTYPE OnActivated(DWORD,LANGID,REFCLSID,REFGUID,REFGUID,HKL,DWORD) override {
         ++profileChanges;
         return signal();
     }
-    bool watching()const{return threadCookie!=TF_INVALID_COOKIE && keyboardCookie!=TF_INVALID_COOKIE;}
-    static bool unwatch(ITfSource*& source,DWORD& cookie,bool invalidated=false) {
+    bool watching()const{return threadCookie!=TF_INVALID_COOKIE;}
+    static bool unwatch(ITfSource*& source,DWORD& cookie) {
         if(!source)return true;
         if(cookie!=TF_INVALID_COOKIE) {
             const auto result=source->UnadviseSink(cookie);
             if(FAILED(result) && result!=CONNECT_E_NOCONNECTION &&
-               !(invalidated && result==E_UNEXPECTED))return false;
+               !disconnected(result))return false;
         }
         source->Release();source=nullptr;cookie=TF_INVALID_COOKIE;return true;
     }
-    static ITfContext* current(ITfThreadMgr** manager=nullptr) {
+    static ITfContext* current(ITfThreadMgr** manager=nullptr,bool* queried=nullptr) {
         const auto library=GetModuleHandleW(L"msctf.dll");
         HRESULT(WINAPI*get)(ITfThreadMgr**)=nullptr;
         const auto address=library?GetProcAddress(library,"TF_GetThreadMgr"):nullptr;
         static_assert(sizeof(get)==sizeof(address));memcpy(&get,&address,sizeof(get));
         ITfThreadMgr* thread=nullptr;ITfDocumentMgr* document=nullptr;ITfContext* context=nullptr;
+        if(queried)*queried=false;
         if(get && SUCCEEDED(get(&thread)) && thread) {
-            if(SUCCEEDED(thread->GetFocus(&document)) && document){document->GetTop(&context);document->Release();}
+            auto hr=thread->GetFocus(&document);
+            if(SUCCEEDED(hr) && document){hr=document->GetTop(&context);document->Release();}
+            if(queried)*queried=SUCCEEDED(hr);
             if(manager)*manager=thread;else thread->Release();
         }
         return context;
@@ -86,41 +93,70 @@ struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink,ITfInputP
         return next==S_FALSE && !count?Composition::Idle:Composition::Unknown;
     }
     bool disabled()const {
-        if(!keyboard)return true;
+        if(!keyboard)return false;
         VARIANT value{};const bool ok=SUCCEEDED(keyboard->GetValue(&value)) && value.vt==VT_I4 && value.lVal==1;VariantClear(&value);return ok;
     }
-    bool currentDisabled()const {
-        auto focused=current();
-        if(!context){if(focused)focused->Release();return focused==nullptr;}
+    enum class State { NotDisabled, DisabledVerified, NoTsfContext };
+    State state()const {
+        bool queried=false;
+        auto focused=current(nullptr,&queried);
+        if(!focused)return queried && watching()?State::NoTsfContext:State::NotDisabled;
         IUnknown *expected=nullptr,*actual=nullptr;
-        // Detaching IMM can temporarily remove TSF focus; keep the verified original disabled until focus returns or changes.
-        const bool same=!focused || (SUCCEEDED(context->QueryInterface(IID_IUnknown,reinterpret_cast<void**>(&expected))) &&
-            SUCCEEDED(focused->QueryInterface(IID_IUnknown,reinterpret_cast<void**>(&actual))) && expected==actual);
+        const bool same=context && SUCCEEDED(context->QueryInterface(IID_IUnknown,reinterpret_cast<void**>(&expected))) &&
+            SUCCEEDED(focused->QueryInterface(IID_IUnknown,reinterpret_cast<void**>(&actual))) && expected==actual;
         if(expected)expected->Release();
         if(actual)actual->Release();
-        if(focused)focused->Release();
-        return same && disabled();
+        focused->Release();
+        return same && disabled()?State::DisabledVerified:State::NotDisabled;
+    }
+    bool currentDisabled()const{return state()==State::DisabledVerified;}
+    int openValue()const {
+        VARIANT v{};
+        const int result=openClose && SUCCEEDED(openClose->GetValue(&v)) && v.vt==VT_I4 ? int(v.lVal!=0) : -1;
+        VariantClear(&v);return result;
+    }
+    bool watchThread() {
+        if(watching())return true;
+        if(!thread){
+            auto focused=current(&thread);
+            if(focused)focused->Release();
+        }
+        if(!thread)return false;
+        if(!activated){
+            if(FAILED(thread->Activate(&client)))return false;
+            activated=true;
+        }
+        if(!threadSource && FAILED(thread->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&threadSource))))return false;
+        if(FAILED(threadSource->AdviseSink(IID_ITfThreadMgrEventSink,static_cast<ITfThreadMgrEventSink*>(this),&threadCookie)))return false;
+        threadSource->AdviseSink(IID_ITfInputProcessorProfileActivationSink,static_cast<ITfInputProcessorProfileActivationSink*>(this),&profileCookie);
+        ITfCompartmentMgr* manager=nullptr;
+        if(SUCCEEDED(thread->QueryInterface(IID_ITfCompartmentMgr,reinterpret_cast<void**>(&manager)))){
+            if(SUCCEEDED(manager->GetCompartment(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,&openClose)) && openClose &&
+               SUCCEEDED(openClose->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&openSource))))
+                openSource->AdviseSink(IID_ITfCompartmentEventSink,static_cast<ITfCompartmentEventSink*>(this),&openCookie);
+            manager->Release();
+        }
+        return true;
     }
     bool start() {
-        context=current(&thread);
-        if(!context){if(thread){thread->Release();thread=nullptr;}return true;}
-        const auto queried=context->QueryInterface(IID_ITfCompartmentMgr,reinterpret_cast<void**>(&compartments));
-        if(FAILED(queried) || FAILED(compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_DISABLED,&keyboard)) ||
-           FAILED(keyboard->GetValue(&original)) || (original.vt!=VT_EMPTY && original.vt!=VT_I4) || FAILED(thread->Activate(&client)))return false;
-        activated=true;VARIANT value{};value.vt=VT_I4;value.lVal=1;changed=true;
-        if(FAILED(thread->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&threadSource))) ||
-           FAILED(threadSource->AdviseSink(IID_ITfThreadMgrEventSink,static_cast<ITfThreadMgrEventSink*>(this),&threadCookie)) ||
+        if(!watchThread())return false;
+        if(currentDisabled())return true;
+        if(!restoreContext())return false;
+        context=current();
+        if(!context)return true; // IMM-only focus is observed until TSF supplies a context.
+        if(FAILED(context->QueryInterface(IID_ITfCompartmentMgr,reinterpret_cast<void**>(&compartments))) ||
+           FAILED(compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_DISABLED,&keyboard)) ||
+           !keyboard || FAILED(keyboard->GetValue(&original)) || (original.vt!=VT_EMPTY && original.vt!=VT_I4) ||
            FAILED(keyboard->QueryInterface(IID_ITfSource,reinterpret_cast<void**>(&keyboardSource))) ||
            FAILED(keyboardSource->AdviseSink(IID_ITfCompartmentEventSink,static_cast<ITfCompartmentEventSink*>(this),&keyboardCookie)))return false;
-        // Older providers may only support the focus/compartment observers.
-        DWORD cookie=TF_INVALID_COOKIE;
-        if(SUCCEEDED(threadSource->AdviseSink(IID_ITfInputProcessorProfileActivationSink,
-                static_cast<ITfInputProcessorProfileActivationSink*>(this),&cookie)))profileCookie=cookie;
-        return SUCCEEDED(keyboard->SetValue(client,&value)) && disabled();
+        VARIANT value{};value.vt=VT_I4;value.lVal=1;
+        if(FAILED(keyboard->SetValue(client,&value)))return false;
+        changed=true;
+        return disabled();
     }
     bool keyboardInvalidated() const {
         VARIANT value{};
-        const bool invalidated=keyboard && keyboard->GetValue(&value)==E_UNEXPECTED;
+        const bool invalidated=keyboard && disconnected(keyboard->GetValue(&value));
         VariantClear(&value);
         return invalidated;
     }
@@ -129,7 +165,9 @@ struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink,ITfInputP
         // retained for notifications. Always verify through the saved context's
         // compartment manager, including retries after a failed readback.
         ITfCompartment* live=nullptr;
-        if(FAILED(compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_DISABLED,&live)) || !live)return false;
+        const auto fetched=compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_DISABLED,&live);
+        if(disconnected(fetched)){++lostContexts;return true;}
+        if(FAILED(fetched) || !live)return false;
         VARIANT value{};
         const auto read=live->GetValue(&value);
         const bool ours=SUCCEEDED(read) && value.vt==VT_I4 && value.lVal==1;
@@ -142,31 +180,44 @@ struct InputContextTsf : ITfThreadMgrEventSink,ITfCompartmentEventSink,ITfInputP
             result=original.vt==VT_EMPTY?compartments->ClearCompartment(client,GUID_COMPARTMENT_KEYBOARD_DISABLED):live->SetValue(client,&original);
         }
         live->Release();
+        if(disconnected(read) || disconnected(result)){++lostContexts;return true;}
         if(FAILED(read) || FAILED(result))return false;
         if(!needsRestore)return true;
         live=nullptr;
-        if(FAILED(compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_DISABLED,&live)) || !live)return false;
+        const auto reopened=compartments->GetCompartment(GUID_COMPARTMENT_KEYBOARD_DISABLED,&live);
+        if(disconnected(reopened)){++lostContexts;return true;}
+        if(FAILED(reopened) || !live)return false;
         const auto verified=live->GetValue(&value);
         live->Release();
         const bool same=SUCCEEDED(verified) && value.vt==original.vt && (value.vt==VT_EMPTY || value.lVal==original.lVal);
         VariantClear(&value);
+        if(disconnected(verified)){++lostContexts;return true;}
         return same;
     }
-    bool restore() {
+    bool restoreContext() {
         if(changed && !restoreValue())return false;
         changed=false;
-        const bool invalidated=keyboardSource && keyboardInvalidated();
-        if(profileCookie!=TF_INVALID_COOKIE){
-            const auto result=threadSource->UnadviseSink(profileCookie);
-            if(FAILED(result) && result!=CONNECT_E_NOCONNECTION)return false;
-            profileCookie=TF_INVALID_COOKIE;
-        }
-        if(!unwatch(keyboardSource,keyboardCookie,invalidated) || !unwatch(threadSource,threadCookie))return false;
-        if(activated){if(FAILED(thread->Deactivate()))return false;activated=false;}
+        if(!unwatch(keyboardSource,keyboardCookie))return false;
         if(keyboard)keyboard->Release();
         if(compartments)compartments->Release();
-        if(thread)thread->Release();
         if(context)context->Release();
-        keyboard=nullptr;compartments=nullptr;thread=nullptr;context=nullptr;VariantClear(&original);client=0;return true;
+        keyboard=nullptr;compartments=nullptr;context=nullptr;VariantClear(&original);return true;
+    }
+    bool restore() {
+        if(!restoreContext())return false;
+        if(profileCookie!=TF_INVALID_COOKIE){
+            const auto hr=threadSource->UnadviseSink(profileCookie);
+            if(FAILED(hr) && hr!=CONNECT_E_NOCONNECTION && !disconnected(hr))return false;
+            profileCookie=TF_INVALID_COOKIE;
+        }
+        if(!unwatch(openSource,openCookie) || !unwatch(threadSource,threadCookie))return false;
+        if(openClose){openClose->Release();openClose=nullptr;}
+        if(activated){
+            const auto hr=thread->Deactivate();
+            if(FAILED(hr) && !disconnected(hr))return false;
+            activated=false;
+        }
+        if(thread)thread->Release();
+        thread=nullptr;client=0;return true;
     }
 };

@@ -31,6 +31,19 @@ class NativeContextTransportTests(unittest.TestCase):
                     value.user.UnhookWindowsHookEx.assert_called_once_with(111)
                 self.assertEqual(value.hooks,{})
 
+    def test_only_confirmed_dead_hook_owners_are_retired(self):
+        value=self.context()
+        old=(1,2,'old',3);live=(4,5,'live',6);current=(7,8,'current',9)
+        value.hooks={old:(11,12),live:(21,22),current:(31,32)}
+        value.controls={old:10,live:20,current:30};value.frame_bindings={10:9,20:9}
+        value.user.UnhookWindowsHookEx=Mock(side_effect=[True,False,True])
+        with patch('backend.input_language.process_exited',side_effect=lambda identity:identity==old),patch('backend.input_context.ctypes.get_last_error',return_value=5):
+            value.retire_exited_hooks(current)
+            self.assertEqual(value.hooks[old],(12,));self.assertEqual(value.controls[old],10)
+            value.retire_exited_hooks(current)
+        self.assertEqual(set(value.hooks),{live,current});self.assertNotIn(old,value.controls)
+        self.assertEqual(value.frame_bindings,{20:9})
+
     def test_native_profile_command_has_bounded_cold_start_budget(self):
         value=NativeImeContext.__new__(NativeImeContext)
         value.user=SimpleNamespace(GetPropW=Mock(return_value=123));value.message=99

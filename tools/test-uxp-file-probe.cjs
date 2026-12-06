@@ -11,7 +11,7 @@ async function main() {
       if (!files.has(name)) throw Error('missing'); return files.get(name);
     }})
   };
-  let tick,dirty;
+  let tick,dirty,activeTool={classID:"moveTool",isModal:false};
   let now=Date.now();
   class Clock extends Date {static now(){return now;}}
   let selection={session:'test',document_id:1,layer_ids:[2],kind:'pixel',mask:15};
@@ -22,7 +22,7 @@ async function main() {
     getPluginFolder: async () => ({getEntry:async () => ({read:async () => JSON.stringify(manifest)})})}}};
   const app = {documents: [{title: 'untitled'}], activeDocument: {title: 'untitled'}};
   const context = {module: {exports: {}}, console, Date:Clock,setTimeout,clearTimeout,
-    require: name => name === 'photoshop' ? {app,action:{addNotificationListener:(events,callback)=>{dirty=callback;},batchPlay:async descriptors=>{
+    require: name => name === 'photoshop' ? {app,core:{getActiveTool:async()=>activeTool},action:{addNotificationListener:(events,callback)=>{dirty=callback;},batchPlay:async descriptors=>{
       redrawCalls++;assert.equal(descriptors.length,1);const c=descriptors[0];
       assert.equal(c._obj,'AdobeScriptAutomation Scripts');assert.equal(c.javaScript._path,'fixed-refresh-session-token');
       assert.equal(c._options.dialogOptions,'silent');return [{javaScriptMessage:redrawResult}];
@@ -37,6 +37,20 @@ async function main() {
   assert.equal(heartbeat.plugin_name,manifest.name);
   assert.equal(heartbeat.command_label,'检查连接');
   assert.equal(JSON.parse(files.get('layer-context.json')).kind,'pixel');
+  for(const classID of ['typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeMaskTool','typeVerticalMaskTool']){
+    for(const state of ['enter','exit']){
+      activeTool={classID,isModal:state==='enter'};
+      dirty('toolModalStateChanged',{state:{_value:state},kind:{_value:'tool'},tool:{ID:'test-only'}});
+      await new Promise(resolve=>setImmediate(resolve));
+      const observed=JSON.parse(files.get('input-tool-event.json'));
+      assert.equal(observed.tool,classID);assert.equal(observed.state,state);
+    }
+  }
+  activeTool={classID:'moveTool',isModal:false};
+  const eventCount=writes.filter(w=>w.name==='input-tool-event.json').length;
+  dirty('toolModalStateChanged',{state:{_value:'exit'},kind:{_value:'tool'},tool:{ID:'test-only'}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(writes.filter(w=>w.name==='input-tool-event.json').length,eventCount);
   const submit = async values => {
     files.set('probe-request.json', JSON.stringify({id: 'one', token: 'test-token',
       operation: 'inspect', expires_at_ms: Date.now() + 5000, ...values}));

@@ -19,6 +19,20 @@ class NativeImeContext:
         self.message=self.user.RegisterWindowMessageW('PhotoshopMenu.InputContext.Control.v1')
         if not self.attach or not self.message:raise OSError('Cannot register IME context protocol')
 
+    def retire_exited_hooks(self,current):
+        from .input_language import process_exited
+        for identity in tuple(self.hooks):
+            if identity==current or not process_exited(identity):continue
+            remaining=[]
+            for hook in self.hooks[identity]:
+                if not self.user.UnhookWindowsHookEx(hook) and ctypes.get_last_error()!=1404:remaining.append(hook)
+            if remaining:
+                self.hooks[identity]=tuple(remaining)
+            else:
+                del self.hooks[identity]
+                window=self.controls.pop(identity,None)
+                self.frame_bindings.pop(window,None);self.frame_rejected.pop(window,None)
+
     def control(self,sample):
         import win32gui,win32process
         root=sample['root'];thread,pid=sample['identity'][3],sample['identity'][1]
@@ -48,6 +62,7 @@ class NativeImeContext:
             self.library=ctypes.WinDLL(str(library))
         identity=tuple(sample['identity'])
         if identity not in self.hooks:
+            self.retire_exited_hooks(identity)
             hook=self.user.SetWindowsHookExW(4,ctypes.cast(self.library.InputContextHook,ctypes.c_void_p),self.library._handle,thread)
             if not hook:raise ctypes.WinError()
             queued=self.user.SetWindowsHookExW(3,ctypes.cast(self.library.InputContextQueueHook,ctypes.c_void_p),self.library._handle,thread)
@@ -106,7 +121,8 @@ class NativeImeContext:
                      policy_windows=(status>>16)&0xff,policy_reason=(status>>24)&0xff,policy_tick=tick,
                      canvas_text_editing=bool(status>>32&1),type_tool_active=bool(status>>33&1),
                      type_tool_known=bool(status>>34&1),canvas_composition=bool(status>>35&1),
-                     canvas_entry_pending=bool(status>>36&1))
+                     canvas_entry_pending=bool(status>>36&1),
+                     tsf_state=('NotDisabled','DisabledVerified','NoTsfContext','unknown')[(status>>38)&3])
         return value
 
     def set_canvas_tool(self,window,active,observed_at_ms):
@@ -151,8 +167,15 @@ class NativeImeContext:
             index=(head+offset)%20
             packed=prop('PhotoshopMenu.InputContext.PolicyTrace.%d.v1'%index)
             if not packed:continue
-            row['policy_trace'].append({'tick_ms':packed>>24,'window_kind':(packed>>20)&0xf,
-                                        'reason':(packed>>8)&0xff,'action':packed&0xff})
+            event={'tick_ms':packed>>24,'window_kind':(packed>>20)&0xf,'reason':(packed>>8)&0xff,'action':packed&0xff}
+            details=prop('PhotoshopMenu.InputContext.PolicyTraceDetail.%d.v1'%index)
+            if details&1:
+                states=('NotDisabled','DisabledVerified','NoTsfContext','unknown')
+                event.update(tsf_state=states[(details>>1)&3],tsf_sinks_advised=(details>>3)&15,
+                             openclose_val=((details>>7)&3)-1,canvas_editing_reason=(details>>9)&15,
+                             composition_healed=bool(details>>13&1),focus_class_hash=(details>>16)&0xffffffff,
+                             invalidated_contexts=(details>>48)&0xff)
+            row['policy_trace'].append(event)
         return row
 
     def set_policy(self,window,enabled):

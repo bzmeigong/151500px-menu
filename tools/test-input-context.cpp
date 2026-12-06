@@ -79,11 +79,11 @@ struct TestCompartment : ITfCompartment {
 };
 struct TestCompartmentManager : ITfCompartmentMgr {
     TestCompartment old,replacement;
-    unsigned cleared=0;
+    unsigned cleared=0;bool disconnected=false;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void**) override{return E_NOINTERFACE;}
     ULONG STDMETHODCALLTYPE AddRef() override{return 1;}
     ULONG STDMETHODCALLTYPE Release() override{return 1;}
-    HRESULT STDMETHODCALLTYPE GetCompartment(REFGUID,ITfCompartment** value) override{*value=old.valid?&old:&replacement;return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetCompartment(REFGUID,ITfCompartment** value) override{if(disconnected){*value=nullptr;return TF_E_DISCONNECTED;}*value=old.valid?&old:&replacement;return S_OK;}
     HRESULT STDMETHODCALLTYPE ClearCompartment(TfClientId,REFGUID) override{old.valid=false;++cleared;return S_OK;}
     HRESULT STDMETHODCALLTYPE EnumCompartments(IEnumGUID**) override{return E_NOTIMPL;}
 };
@@ -94,9 +94,18 @@ static void testTsfRestore() {
     observed.compartments=&manager;observed.keyboard=&manager.old;observed.changed=true;
     check(!observed.restore() && observed.changed && manager.cleared==1,"TSF readback failure must remain pending");
     check(observed.restore() && !observed.changed && manager.cleared==1,"TSF retry must verify through the live compartment");
+    observed.threadCookie=42;
+    check(!observed.currentDisabled(),"absent TSF context must not claim confirmed disabled");
+    observed.threadCookie=TF_INVALID_COOKIE;
     manager.replacement.disabled=true;
     observed.compartments=&manager;observed.keyboard=&manager.old;observed.changed=true;
     check(observed.restore() && manager.cleared==1 && manager.replacement.disabled,"TSF must preserve an externally replaced compartment");
+    manager.disconnected=true;
+    observed.compartments=&manager;observed.keyboard=&manager.replacement;observed.changed=true;
+    check(observed.restore() && observed.lostContexts==1 && !observed.compartments && !observed.keyboard && !observed.changed,
+          "TSF disconnected compartment must retire with an invalidation record");
+    static_assert(focusCapacity>=64);
+
 }
 static bool forceForeground(HWND window) {
     if(GetForegroundWindow()==window)return true;
@@ -369,6 +378,20 @@ int main(int argc,char** argv) {
         check(associated(policyCanvas)==nullptr && focusCount==1,"policy lease expiry released protection");
         SetFocus(edit);
         check(associated(policyCanvas)==policyCanvasContext && focusCount==0,"edit focus did not restore policy context");
+        HWND tabs[12]{};HIMC originalTabContexts[12]{};
+        for(int index=0;index<12;++index){
+            tabs[index]=CreateWindowW(L"PSViewC",L"",WS_CHILD|WS_VISIBLE,0,0,24,24,fixture,nullptr,module,nullptr);
+            originalTabContexts[index]=ImmCreateContext();
+            check(tabs[index] && originalTabContexts[index],"failed to create tab fixture");
+            ImmAssociateContext(tabs[index],originalTabContexts[index]);
+            SetFocus(tabs[index]);
+            check(associated(tabs[index])==nullptr,"tab failed synchronous non-input protection");
+        }
+        SetFocus(edit);
+        for(int index=0;index<12;++index){
+            check(associated(tabs[index])==originalTabContexts[index],"tab lost its original IME association");
+            ImmAssociateContext(tabs[index],nullptr);DestroyWindow(tabs[index]);ImmDestroyContext(originalTabContexts[index]);
+        }
         SetFocus(policyCanvas);
         check(associated(policyCanvas)==nullptr && focusCount==1,"canvas refocus not disabled");
         ImmAssociateContext(policyCanvas,policyCanvasContext);
@@ -478,7 +501,7 @@ int main(int argc,char** argv) {
               "A late confirmed T observation reclaimed a V canvas click");
         canvasPush(6,0);
         SendMessageW(policyCanvas,WM_KEYDOWN,'T',0);
-        check(frameTypePending() && typeToolKnown,"T did not arm a temporary canvas entry hint");
+        check(frameTypePending() && typeToolActive && !typeToolKnown,"T did not arm an unconfirmed canvas entry hint");
         SendMessageW(policyCanvas,WM_KEYDOWN,'V',0);
         SendMessageW(policyCanvas,WM_LBUTTONDOWN,0,0);
         check(!frameTypePending() && !canvasTextEditing && associated(policyCanvas)==nullptr,
@@ -512,7 +535,9 @@ int main(int argc,char** argv) {
         SendMessageW(policyCanvas,WM_LBUTTONDOWN,0,0);
         check(!canvasTextEditing && focusCount==1 && associated(policyCanvas)==nullptr,"non-type single click restored protection");
         SendMessageW(policyCanvas,WM_LBUTTONDBLCLK,0,0);
-        check(canvasTextEditing && associated(policyCanvas)==policyForeignContext,"any-tool double click did not restore");
+        check(!canvasTextEditing && !associated(policyCanvas),"non-type double click entered text editing");
+        canvasPush(6,1);SendMessageW(policyCanvas,WM_LBUTTONDBLCLK,0,0);
+        check(canvasTextEditing && associated(policyCanvas)==policyForeignContext,"type-tool double click did not restore");
         SendMessageW(policyCanvas,WM_KEYDOWN,VK_ESCAPE,0);canvasPump();
         check(!canvasTextEditing && focusCount==1,"double-click round did not exit");
         canvasPush(6,1);
@@ -522,7 +547,7 @@ int main(int argc,char** argv) {
         testCtrlHeld=1;SendMessageW(policyCanvas,WM_KEYDOWN,VK_RETURN,0);testCtrlHeld=-1;canvasPump();
         check(!canvasTextEditing && focusCount==1 && associated(policyCanvas)==nullptr,"Ctrl+Enter did not re-disable");
         check(GetPropW(control,canvasExitTriggerProperty)==reinterpret_cast<HANDLE>(ULONG_PTR(CanvasCtrlEnter)),"Ctrl+Enter exit trigger not published");
-        canvasPush(6,0);
+        canvasPush(6,1);
         SendMessageW(policyCanvas,WM_LBUTTONDBLCLK,0,0);
         SendMessageW(policyCanvas,WM_KEYDOWN,VK_RETURN,1<<24);canvasPump();
         check(!canvasTextEditing && focusCount==1,"numpad Enter did not re-disable");

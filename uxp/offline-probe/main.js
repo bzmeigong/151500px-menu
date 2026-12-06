@@ -5,14 +5,20 @@ const token = require('./probe-config.js');
 const probeVersion = '0.3.168';
 const session = String(Date.now()) + '-' + Math.random().toString(16).slice(2);
 // Independent read-only mailbox; never enters modal execution or blocks commands.
+let settledInputRead=null;
 const inputTool=(()=>{
   const core=require('photoshop').core;
   let reading=false,lastId='',pendingReceipt=null;
+  async function flushReceipt(folder){
+    await record(folder,'input-tool-response.json',pendingReceipt);
+    settledInputRead={id:pendingReceipt.id,completed_at_ms:pendingReceipt.completed_at_ms};
+    pendingReceipt=null;
+  }
   return async folder=>{
     if(reading)return;
     reading=true;
     try {
-      if(pendingReceipt){await record(folder,'input-tool-response.json',pendingReceipt);pendingReceipt=null;}
+      if(pendingReceipt)await flushReceipt(folder);
       let request;
       try {const raw=await(await folder.getEntry('input-tool-request.json')).read();if(raw.length>2048)return;request=JSON.parse(raw);}catch(_){return;}
       const now=Date.now();
@@ -34,7 +40,7 @@ const inputTool=(()=>{
       response.completed_at_ms=Date.now();
       if(response.phase==='completed')await publishInputToolState({classID:response.classID,isModal:response.isModal},observedAt,observation);
       pendingReceipt=response;
-      await record(folder,'input-tool-response.json',pendingReceipt);pendingReceipt=null;
+      await flushReceipt(folder);
     } finally {reading=false;}
   };
 })();
@@ -43,7 +49,7 @@ const inputTool=(()=>{
 // is written; this is a read-only local file and never enters modal execution.
 let inputToolStateSequence=0,inputToolStateWriting=false,inputToolStatePending=null,lastInputToolStateKey='';
 let inputToolObservationSequence=0,lastInputToolObservation=0,lastInputToolWrite=0;
-async function publishInputToolState(tool,observedAt=Date.now(),observation=++inputToolObservationSequence) {
+async function publishInputToolState(tool,observedAt=Date.now(),observation=++inputToolObservationSequence,force=false) {
   if(!heartbeatFolder)return;
   let value=tool;
   if(!value) {
@@ -55,9 +61,9 @@ async function publishInputToolState(tool,observedAt=Date.now(),observation=++in
   if(observation<lastInputToolObservation)return;
   lastInputToolObservation=observation;
   const key=classID+'|'+value.isModal;
-  if(key===lastInputToolStateKey && !inputToolStatePending && observedAt-lastInputToolWrite<1500)return;
+  if(!force && key===lastInputToolStateKey && !inputToolStatePending && observedAt-lastInputToolWrite<400)return;
   inputToolStatePending={schema:1,session,token,sequence:++inputToolStateSequence,tool:classID,
-    isModal:value.isModal,created_at_ms:observedAt};
+    isModal:value.isModal,created_at_ms:observedAt,settled_read:settledInputRead};
   if(inputToolStateWriting)return;
   inputToolStateWriting=true;
   try {
@@ -73,14 +79,22 @@ async function publishInputToolState(tool,observedAt=Date.now(),observation=++in
     console.log('Input tool state unavailable',String(error));
   } finally {inputToolStateWriting=false;}
 }
+const textToolClassIDs=new Set(['typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeMaskTool','typeVerticalMaskTool']);
 let inputToolEventSequence=0,inputToolEventWriting=false,inputToolEventPending=null;
 async function inputToolEvent(event,descriptor) {
   const state=descriptor?.state?._value;
-  // Q10: Move Tool mouse modals and Alert dialogs also emit enter/exit.
-  if(!heartbeatFolder || event!=='toolModalStateChanged' || descriptor?.tool?.ID!=='txBx' ||
-     descriptor?.kind?._value!=='tool' || !['enter','exit'].includes(state))return;
-  inputToolEventPending={schema:1,session,token,sequence:++inputToolEventSequence,state,
-    tool:'txBx',kind:'tool',created_at_ms:Date.now()};
+  if(!heartbeatFolder || event!=='toolModalStateChanged' || descriptor?.kind?._value!=='tool' ||
+     !['enter','exit'].includes(state))return;
+  const stamp=Date.now(), sequence=++inputToolEventSequence;
+  let tool=descriptor?.tool?.ID;
+  if(tool!=='txBx'){
+    // Four-character event IDs vary by tool/provider. Authenticate a
+    // non-legacy event with the actual active tool and the same modal state.
+    const active=await require('photoshop').core.getActiveTool();
+    tool=active?.classID ?? active?.classId;
+    if(sequence!==inputToolEventSequence || !textToolClassIDs.has(tool) || active.isModal!==(state==='enter'))return;
+  }
+  inputToolEventPending={schema:1,session,token,sequence,state,tool,kind:'tool',created_at_ms:stamp};
   if(inputToolEventWriting)return;
   inputToolEventWriting=true;
   try {
@@ -722,6 +736,7 @@ observation.notifications={state:'pending',received:0};
 Promise.resolve().then(()=>require('photoshop').action.addNotificationListener(
   ['select','make','delete','set','undo','redo','open','close','toolModalStateChanged','modalStateChanged'],(event,descriptor)=>{
     if(event==='toolModalStateChanged' || event==='modalStateChanged') {
+      publishInputToolState(undefined,Date.now(),++inputToolObservationSequence,true).catch(error=>console.log('Modal tool observation unavailable',String(error)));
       inputToolEvent(event,descriptor).catch(error=>console.log('Input tool event unavailable',String(error)));
       return;
     }

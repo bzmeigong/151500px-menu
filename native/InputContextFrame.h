@@ -6,7 +6,7 @@ static bool frameKeyOwned=false,frameDrainUp=false;
 static ULONGLONG frameTypeUntil=0;
 static bool frameTypePending() {return GetTickCount64()<frameTypeUntil;}
 static UINT frameBeginMessage=0,frameCommitMessage=0,frameRestoreMessage=0,frameReleaseMessage=0;
-static bool frameLayerList(HWND window) {
+static bool identifyFrameLayerList(HWND window) {
     if(!window || !IsWindowVisible(window) || GetAncestor(window,GA_ROOTOWNER)!=root)return false;
     wchar_t name[32]{};GetClassNameW(window,name,32);
     if(wcscmp(name,L"PSViewC")!=0 || GetDlgCtrlID(window)!=0)return false;
@@ -26,7 +26,18 @@ static bool frameLayerList(HWND window) {
     }
     return false;
 }
+static HWND cachedLayerWindow=nullptr,cachedLayerParent=nullptr;
+static ULONGLONG cachedLayerTick=0;
+static bool cachedLayerResult=false;
+static bool frameLayerList(HWND window) {
+    const auto now=GetTickCount64();const auto parent=window?GetParent(window):nullptr;
+    if(window && window==cachedLayerWindow && parent==cachedLayerParent && now-cachedLayerTick<250 &&
+       IsWindowVisible(window) && GetAncestor(window,GA_ROOTOWNER)==root)return cachedLayerResult;
+    cachedLayerWindow=window;cachedLayerParent=parent;cachedLayerTick=now;
+    return cachedLayerResult=identifyFrameLayerList(window);
+}
 static void frameInputChanged(const CWPSTRUCT& event) {
+    if(event.message==WM_NCDESTROY && event.hwnd==cachedLayerWindow)cachedLayerWindow=nullptr;
     if(event.hwnd==control)return;
     if(event.message==WM_KEYDOWN && event.wParam!='F'){
         frameLayerClick=nullptr;
@@ -39,8 +50,9 @@ static void frameInputChanged(const CWPSTRUCT& event) {
             // arm the next canvas click for text entry.
             if((GetKeyState(VK_LWIN)|GetKeyState(VK_RWIN))&0x8000)return;
             toolIntentWallMs=wallMilliseconds();
-            typeToolActive=false;
-            frameTypeUntil=event.wParam=='T'?GetTickCount64()+500:0;
+            typeToolActive=event.wParam=='T';
+            typeToolKnown=false;
+            frameTypeUntil=typeToolActive?GetTickCount64()+2000:0;
         }
         ++frameInputEpoch;if(control)SetPropW(control,frameCurrentProp,reinterpret_cast<HANDLE>(frameInputEpoch));return;
     }

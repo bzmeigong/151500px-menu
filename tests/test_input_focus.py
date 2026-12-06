@@ -104,13 +104,17 @@ class InputFocusTests(unittest.TestCase):
         search=Mock();self.guard.verify(self.request(verify_id=2),search);self.wait(lambda:search.called)
         self.assertEqual(search.call_args.args[1],2)
 
-    def test_coordinator_requires_ime_only_for_letters_and_never_for_f(self):
-        from backend.desktop import Desktop
-        desktop=Desktop.__new__(Desktop);desktop.input_language=Mock();desktop._input_verify_reply=Mock()
-        search={'need_ime':False};Desktop._input_focus_verified(desktop,search,2)
-        desktop._input_verify_reply.assert_called_once_with(search,2);desktop.input_language.verify.assert_not_called()
-        letter={'need_ime':True};Desktop._input_focus_verified(desktop,letter,2)
-        desktop.input_language.verify.assert_called_once_with(letter,desktop._input_verify_reply)
+    def test_shared_accessibility_expires_on_focus_or_epoch_change(self):
+        import threading
+        from unittest.mock import patch
+        guard=InputFocus.__new__(InputFocus);guard.lock=threading.Lock();guard.serial=7
+        with patch('backend.input_focus.time.monotonic',return_value=10):
+            guard.publish_accessibility((1,2),{30003:42},7)
+            self.assertEqual(guard.cached_accessibility((1,2)),{30003:42})
+            self.assertEqual(guard.cached_accessibility((1,3)),{})
+        with patch('backend.input_focus.time.monotonic',return_value=10.1):self.assertEqual(guard.cached_accessibility((1,2)),{})
+        guard.serial+=1
+        with patch('backend.input_focus.time.monotonic',return_value=10.01):self.assertEqual(guard.cached_accessibility((1,2)),{})
 
     def test_changed_or_expired_verification_never_gets_permission(self):
         self.start();self.wait(lambda:self.guard.shortcut_context()['state']=='non-input')

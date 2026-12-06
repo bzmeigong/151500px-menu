@@ -23,7 +23,7 @@
 enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, Ready, Error, Configured, PanelClick, HoldBegin, HoldRelease, HoldCancel, HoldPin, CapsTrace, HookHealth, CapsState, ActivationTrace, SelectAbove, SelectBelow, MoveUp, MoveDown, CopyStyle, PasteStyle, EditStyle, TriggerTrace, ExtendAbove, ExtendBelow, ConvertSmartObject, HoldReveal, SearchLayers, LanguageProtect, LanguageActivity, LanguageEditEnd, SearchTrace, FrameLayers, FrameCommit, FrameRestore, CycleScreenMode, TextThumbnail, TextThumbnailTrace };
 static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace"};
 struct Binding { Action action=None; std::array<int,6> keys{}; int count=0; };
-struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,imeReady=false,typesetOpen=false,imeHook=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr,imeRoot=nullptr,imeFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0,imeEpoch=0; std::array<Binding,16> bindings{}; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
+struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0; std::array<Binding,16> bindings{}; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
 static TextThumbnailGesture::Clicks thumbnailClicks;
 static TextThumbnailObserver::Observer thumbnailObserver;
 // Opt-in remote clicks qualify only on a matching release in the same verified
@@ -914,7 +914,6 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         AcquireSRWLockShared(&inputEvidenceLock);evidence=inputEvidence;ReleaseSRWLockShared(&inputEvidenceLock);
         localConfig.textInput=evidence.textInput;localConfig.editorInput=evidence.editorInput;
         localConfig.searchAllowed=evidence.searchAllowed;localConfig.searchRoot=evidence.searchRoot;localConfig.searchFocus=evidence.searchFocus;localConfig.searchEpoch=evidence.searchEpoch;
-        localConfig.imeReady=evidence.imeReady;localConfig.imeRoot=evidence.imeRoot;localConfig.imeFocus=evidence.imeFocus;localConfig.imeEpoch=evidence.imeEpoch;
         localConfig.colorEditor=evidence.colorEditor && menuWindow(foreground);
         localConfig.capsMenuKeys=down && commandScope && foreground==config.overlay &&
             GetPropW(foreground,capsMenuKeysProperty)!=nullptr;
@@ -1222,13 +1221,10 @@ static Config parse(const std::string& line) {
     next.textInput = data.value("text_input",false);
     next.searchAllowed = data.value("search_non_input",false);
     next.editorInput = data.value("editor_input",false);
-    next.imeReady = data.value("ime_ready",false);
     next.colorEditor = data.value("color_editor",false);
     next.diagnostic = data.value("diagnostic_trace",false);
     next.remoteCompatibility = data.value("remote_compatibility",false);
     next.typesetOpen = data.value("typeset_open",false);
-    next.imeRoot = handle("ime_root");
-    next.imeFocus = handle("ime_focus");
     next.searchRoot = handle("search_root");
     next.searchFocus = handle("search_focus");
     next.gradient = handle("gradient_window");
@@ -1238,7 +1234,6 @@ static Config parse(const std::string& line) {
     next.guardPanel = handle("preview_guard_panel");
     if (data.contains("configuration_sequence")) next.sequence = number(data.at("configuration_sequence"));
     if (data.contains("search_epoch")) next.searchEpoch = number(data.at("search_epoch"));
-    if (data.contains("ime_epoch")) next.imeEpoch = number(data.at("ime_epoch"));
     if (data.contains("text_thumbnail")) {
         const auto& thumb = data.at("text_thumbnail");
         if (!thumb.is_array() || thumb.size()!=4) throw std::runtime_error("Invalid thumbnail binding");

@@ -6,7 +6,7 @@ import json
 import math
 import time
 from .input_language import InputLanguage,process_exited,read_layout_journal
-from .input_accessibility import FocusAccessibility,control_state,CONTAINERS
+from .input_accessibility import control_state,CONTAINERS
 from .settings import atomic_json
 from .input_context import NativeImeContext
 
@@ -148,7 +148,8 @@ class InputMethod(InputLanguage):
         focus=guard.shortcut_context() if guard else {}
         protected=bool((self.policy.owned or sample.get('focus_policy')) and sample.get('ime_open')==0 and not sample.get('policy_residual') and
                        (sample.get('tsf_disabled') is True or
-                        (sample.get('focus_policy') and int(sample.get('policy_windows') or 0)>0)))
+                        (sample.get('tsf_state')=='NoTsfContext' and sample.get('focus_policy') and
+                         int(sample.get('policy_windows') or 0)>0)))
         ready=bool(protected and not self.policy.pending and focus.get('state')=='non-input' and
                    focus.get('root')==sample.get('root') and focus.get('focus')==sample.get('focus'))
         with self.lock:
@@ -318,35 +319,38 @@ class InputMethod(InputLanguage):
                 self.canvas_state=True;self.canvas_entry_at=time.monotonic()
                 native_entry=sample.get('canvas_entry_wall_ms')
                 self.canvas_entry_wall_ms=native_entry or time.time()*1000
-                self.canvas_modal_seen=self.canvas_modal_state
+                self.canvas_modal_seen=self.canvas_modal_state and self.canvas_modal_stamp>=self.canvas_entry_wall_ms
                 # The first poll can already contain the post-edit tool change.
                 self.canvas_entry_tool_seq=(tool_state.get('sequence',0) if tool_state and
                     (not native_entry or tool_state.get('created_at_ms',0)<=native_entry) else 0)
-            if (tool_state and tool_state.get('sequence',0)>self.canvas_entry_tool_seq and
-                    tool_state.get('created_at_ms',0)>max(self.canvas_entry_wall_ms,self.canvas_modal_stamp) and
+            stamp=tool_state.get('created_at_ms',0) if tool_state else 0
+            newer=tool_state and tool_state.get('sequence',0)>self.canvas_entry_tool_seq
+            expired=bool(sample.get('canvas_entry_pending') and self.canvas_entry_at is not None and
+                         time.monotonic()-self.canvas_entry_at>=.8)
+            if (tool_state and (newer or expired and stamp>=self.canvas_entry_wall_ms+400) and
+                    stamp>max(self.canvas_entry_wall_ms,self.canvas_modal_stamp) and
                     tool_state.get('isModal') is False and not sample.get('canvas_composition') and
-                    (sample.get('canvas_entry_pending') and not self.canvas_modal_seen or
-                     isinstance(tool_state.get('classID'),str) and not type_tool(tool_state['classID'])) and
                     self.canvas_entry_at is not None and
-                    (not type_tool(tool_state.get('classID')) or time.monotonic()-self.canvas_entry_at>=.8)):
+                    (self.canvas_modal_seen or expired or isinstance(tool_state.get('classID'),str) and not type_tool(tool_state['classID']))):
+                self.canvas_modal_stamp=stamp;self.canvas_entry_at=None
                 try:
                     self.ime.canvas_correct(self.policy_window,False,tool_state['created_at_ms'])
                     self.canvas_modal_state=False
                     self.canvas_timeouts+=1
                 except Exception as error:self.report['canvas_correction_error']=type(error).__name__
-                self.canvas_entry_at=None
             elif (tool_state and tool_state.get('sequence',0)>self.canvas_entry_tool_seq and
                   tool_state.get('isModal') and type_tool(tool_state.get('classID'))):
                 self.canvas_modal_seen=True
         else:
             self.canvas_state=False;self.canvas_entry_at=None;self.canvas_modal_seen=False
         # A modal text edit with the canvas still disabled is a missed entry.
-        if (tool_state and tool_state.get('isModal') and self.canvas_modal_state and not editing and
+        if (tool_state and tool_state.get('isModal') is True and not editing and
+                tool_state.get('created_at_ms',0)>self.canvas_modal_stamp and
                 type_tool(tool_state.get('classID')) and
                 self.canvas_last_correct_enter!=tool_state.get('sequence')):
+            self.canvas_last_correct_enter=tool_state.get('sequence')
             try:
                 self.ime.canvas_correct(self.policy_window,True,tool_state['created_at_ms'])
-                self.canvas_last_correct_enter=tool_state.get('sequence')
             except Exception as error:self.report['canvas_correction_error']=type(error).__name__
         self.report.update(canvas_text_editing=editing,canvas_entry_pending=bool(sample.get('canvas_entry_pending')),
                            type_tool_active=bool(sample.get('type_tool_active')),type_tool_known=bool(sample.get('type_tool_known')),
@@ -402,7 +406,8 @@ class InputMethod(InputLanguage):
         if self.policy_window and not win32gui.IsWindow(self.policy_window):
             self.focus_policy=False;self.policy_window=0;self.policy_identity=None
         if self.focus_policy and self.policy_window:
-            if not self.enabled():return self.stop_focus_policy()
+            if not self.enabled():
+                self.stop_focus_policy();return sample
             if (identity and self.policy_identity and identity!=self.policy_identity) or (window and window!=self.policy_window):
                 # The previous PS session/control cannot own the new session.
                 if win32gui.IsWindow(self.policy_window):
@@ -412,7 +417,7 @@ class InputMethod(InputLanguage):
                   window and identity and not self.policy.owned and not self.policy.pending)
         if not self.focus_policy and eligible:
             status=self.ime.set_policy(window,True)
-            if type(status) is int and status&1 and status&0x100 and not status&8 and not status&0x200:
+            if type(status) is int and status&1 and status&0x100 and not status&8:
                 self.focus_policy=True;self.policy_window=window;self.policy_identity=identity
                 self.policy_failures=0
                 self.report.pop('policy_error',None)
@@ -449,25 +454,22 @@ class InputMethod(InputLanguage):
                     self.legacy=InputLanguage(self.desktop);self.legacy.policy.owned=saved['owned'];self.legacy.policy.pending=saved['pending']
                     self.legacy_saved=json.loads(json.dumps(saved))
             except Exception as error:self.report.update(state='journal-invalid',error_type=type(error).__name__);return
-            try:self.accessibility=FocusAccessibility()
-            except Exception as error:
-                self.report['uia_error_type']=type(error).__name__
-                import logging
-                logging.exception('IME input observer initialization failed')
+            # Read only the focus worker's current, short-lived UIA snapshot.
+            self.accessibility=getattr(self.desktop,'input_focus',None)
             self.report.update(uia_available=self.accessibility is not None,tool_reads=0)
             old_context=self.context_schema==1 and bool(self.policy.owned or self.policy.pending)
             if not old_context:self.ime=NativeImeContext(self.user,lambda:getattr(self.desktop,'frame_host',0) if self.desktop.settings['enabled'] else 0);self.context_schema=2
             self.report['mechanism']='open-close-recovery' if old_context else 'ps-thread-context-association'
             examined=None;tool=None;context_before=None;episode=0;blocked_before=False;retry_after=0
             revision_before=None;next_tool_check=0;recovering=False;recovery_after=0;stable=None;stable_at=0
-            next_uia_check=time.monotonic()+1;tool_event=None
+            tool_event=None
             delay=.05
             while not self.desktop.stop.is_set():
                 self.wake.wait(delay);self.wake.clear()
                 if self.desktop.stop.is_set():break
                 delay=.05
                 try:
-                    serial,epoch,protected,_=self.snapshot();sample=self.sample()
+                    serial,epoch,protected,_=self.snapshot();sample=self.sample(include_accessibility=not self.focus_policy)
                     if not self.enabled() and self.focus_policy:self.sync_focus_policy(sample,old_context)
                     if not self.legacy_step(sample):
                         delay=.25
@@ -491,7 +493,7 @@ class InputMethod(InputLanguage):
                                     if key in early:sample[key]=early[key]
                         except Exception as error:self.report['policy_error']=str(error) or type(error).__name__
                     state_reader=getattr(self.desktop,'input_tool_state',None)
-                    tool_state=state_reader() if sample.get('root') and state_reader else None
+                    tool_state=state_reader(max_age_ms=2000) if sample.get('root') and state_reader else None
                     self.push_type_tool(tool_state)
                     detail_reader=getattr(self.desktop,'input_tool_event_detail',None)
                     detail=detail_reader() if sample.get('root') and detail_reader else None
@@ -507,18 +509,27 @@ class InputMethod(InputLanguage):
                         self.protect() if event[2]=='enter' else self.edit_end()
                         self.report['tool_events']=self.report.get('tool_events',0)+1
                         continue
+                    if self.focus_policy and not self.policy.owned and not self.policy.pending:
+                        if sample.get('root'):
+                            sample=self.ime.read(sample)
+                            self.canvas_focus=sample.get('focus') or 0
+                            self.sync_focus_policy(sample,old_context)
+                            self.canvas_tick(sample,tool_state)
+                        self.report.pop('error_type',None);self.report.pop('native_error_code',None)
+                        self.report.update(state=sample.get('state'),focus_policy=self.focus_policy,
+                            focus_class=sample.get('class'),keyboard_layout=sample.get('layout'),
+                            tsf_disabled=sample.get('tsf_disabled'),native_events=sample.get('native_events'),
+                            policy_windows=sample.get('policy_windows',0),policy_reason=sample.get('policy_reason',0),
+                            policy_residual=sample.get('policy_residual'),policy_age_ms=sample.get('policy_age_ms'))
+                        self.complete_verification(sample,serial)
+                        if sample.get('state')=='outside':delay=.25
+                        continue
                     if self.policy.owned and not self.policy.pending and process_exited(self.policy.owned['identity']):self.retire(path,'original-process-exited')
                     scope=tuple(sample.get('identity',[]))
                     mouse=bool(self.user.GetAsyncKeyState(1)&0x8000)
                     input_panel=self.desktop.visible and (getattr(self.desktop,'color_editor_active',False) or getattr(self.desktop,'menu_tools_active',False))
                     evidence_blocked=mouse or sample.get('blocked') or input_panel or self.busy() or not self.enabled() or old_context
                     blocked=evidence_blocked or self.desktop.visible
-                    if sample.get('root') and not evidence_blocked and 'uia_error_type' in self.report and time.monotonic()>=next_uia_check:
-                        try:
-                            self.accessibility=FocusAccessibility();self.report['uia_available']=True
-                            self.report['uia_reconnects']=self.report.get('uia_reconnects',0)+1
-                        except Exception as error:self.report['uia_error_type']=type(error).__name__
-                        next_uia_check=time.monotonic()+1
                     if bool(blocked)!=blocked_before:episode+=1;blocked_before=bool(blocked)
                     if evidence_blocked:examined=None;tool=None
                     row=sample.get('accessibility',{});context=(scope,sample.get('focus'),serial,sample.get('layout'))
