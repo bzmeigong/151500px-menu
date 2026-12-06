@@ -20,10 +20,10 @@
 #include "GradientNavigation.h"
 #include "TextThumbnailObserver.h"
 
-enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, Ready, Error, Configured, PanelClick, HoldBegin, HoldRelease, HoldCancel, HoldPin, CapsTrace, HookHealth, CapsState, ActivationTrace, SelectAbove, SelectBelow, MoveUp, MoveDown, CopyStyle, PasteStyle, EditStyle, TriggerTrace, ExtendAbove, ExtendBelow, ConvertSmartObject, HoldReveal, SearchLayers, LanguageProtect, LanguageActivity, LanguageEditEnd, SearchTrace, FrameLayers, FrameCommit, FrameRestore, CycleScreenMode, TextThumbnail, TextThumbnailTrace };
-static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace"};
+enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, Ready, Error, Configured, PanelClick, HoldBegin, HoldRelease, HoldCancel, HoldPin, CapsTrace, HookHealth, CapsState, ActivationTrace, SelectAbove, SelectBelow, MoveUp, MoveDown, CopyStyle, PasteStyle, EditStyle, TriggerTrace, ExtendAbove, ExtendBelow, ConvertSmartObject, HoldReveal, SearchLayers, LanguageProtect, LanguageActivity, LanguageEditEnd, SearchTrace, FrameLayers, FrameCommit, FrameRestore, CycleScreenMode, TextThumbnail, TextThumbnailTrace, CutMove, CancelLayerMove };
+static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace", "cutMove", "layer.move.cancel"};
 struct Binding { Action action=None; std::array<int,6> keys{}; int count=0; };
-struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0; std::array<Binding,16> bindings{}; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
+struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0; std::array<Binding,17> bindings{}; bool layerMoveActive=false; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
 static TextThumbnailGesture::Clicks thumbnailClicks;
 static TextThumbnailObserver::Observer thumbnailObserver;
 // Opt-in remote clicks qualify only on a matching release in the same verified
@@ -122,6 +122,10 @@ struct KeyMachine {
                 if (b.keys[i]==VK_CAPITAL) {consumed[key]=true;return true;}
             return false;
         }
+        if(key==VK_ESCAPE && cfg.layerMoveActive && cfg.searchAllowed && cfg.evidenceFresh && !cfg.textInput &&
+           !cfg.editorInput && !visible && !modified() && !held[VK_CAPITAL]){
+            consumed[key]=true;action=CancelLayerMove;return true;
+        }
         const bool menuKeys=cfg.capsMenuKeys && visible;
         if(key=='F' && cfg.imeHook && cfg.frameThread && (frameChord() || screenChord()) && !visible)return false;
         if(key=='F' && ((!visible && frameChord()) || (held[VK_CONTROL] && (!held[VK_SHIFT] || !visible) && !held[VK_MENU] && !held[VK_LWIN] && !held[VK_RWIN] && !held[VK_CAPITAL]))) {
@@ -134,6 +138,7 @@ struct KeyMachine {
         for (const auto& b:cfg.bindings) {
             if (!menuKeys && (cfg.textInput || (cfg.colorEditor && visible)) &&
                 ((b.action>=Select && b.action<=Bottom) || b.action>=SelectAbove)) continue;
+            if (b.action==CutMove && !menuKeys && (!cfg.searchAllowed || !cfg.evidenceFresh || cfg.textInput || cfg.editorInput))continue;
             if (!b.count || (!visible && b.action==Hide)) continue;
             for (int i=0;i<b.count-1;++i) if (b.keys[i]==9) tabPrefix=true;
             if (b.keys[b.count-1]!=key) continue;
@@ -351,7 +356,7 @@ static POINT intentOrigin{};
 static bool intentRevealed=false;
 static bool directCommand(Action a) {
     return a==Select || a==Color || a==Top || a==Bottom || a==SelectAbove || a==SelectBelow ||
-        a==ExtendAbove || a==ExtendBelow || a==MoveUp || a==MoveDown || a==CopyStyle || a==PasteStyle || a==EditStyle || a==ConvertSmartObject;
+        a==ExtendAbove || a==ExtendBelow || a==MoveUp || a==MoveDown || a==CopyStyle || a==PasteStyle || a==EditStyle || a==ConvertSmartObject || a==CutMove;
 }
 // Coalesce only input already queued together; never wait for a future chord.
 // Drain the queue before revealing the prefix so Caps alone opens immediately.
@@ -934,6 +939,13 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
                 evidenceFocus.hwndFocus==localConfig.searchFocus &&
                 GetAncestor(foreground,GA_ROOTOWNER)==localConfig.searchRoot;
         }
+        if(down && commandScope && ((config.layerMoveActive && logical==VK_ESCAPE) ||
+            std::any_of(localConfig.bindings.begin(),localConfig.bindings.end(),[&](const Binding& b){
+                return b.action==CutMove && b.count && b.keys[b.count-1]==logical;
+            }))){
+            localConfig.searchAllowed=searchInputAllowed(localConfig,foreground);
+            localConfig.evidenceFresh=localConfig.searchAllowed;
+        }
         if(input.vkCode=='F') {
             const HWND nativeControl=static_cast<HWND>(GetPropW(GetAncestor(foreground,GA_ROOTOWNER),L"PhotoshopMenu.InputContext.Window.v1"));
             localConfig.frameThread=localConfig.imeHook && processScope && nativeControl && GetPropW(nativeControl,frameHostProp)==frameEndpoint && reinterpret_cast<ULONG_PTR>(GetPropW(nativeControl,L"PhotoshopMenu.InputContext.Owner.v1"))==frameParent;
@@ -1217,6 +1229,7 @@ static Config parse(const std::string& line) {
         return data.contains(key) ? reinterpret_cast<HWND>(number(data.at(key))) : nullptr;
     };
     next.overlay = reinterpret_cast<HWND>(number(data.at("hwnd")));
+    next.layerMoveActive=data.value("layer_move_active",false);
     next.imeHook = data.value("ime_hook",next.imeHook);
     next.textInput = data.value("text_input",false);
     next.searchAllowed = data.value("search_non_input",false);
@@ -1241,7 +1254,7 @@ static Config parse(const std::string& line) {
                           number(thumb[2]), number(thumb[3])};
     }
     const auto& bindings = data.at("bindings");
-    const Action actions[]={Toggle,Hide,Select,Color,Top,Bottom,SelectAbove,SelectBelow,MoveUp,MoveDown,CopyStyle,PasteStyle,EditStyle,ExtendAbove,ExtendBelow,ConvertSmartObject};
+    const Action actions[]={Toggle,Hide,Select,Color,Top,Bottom,SelectAbove,SelectBelow,MoveUp,MoveDown,CopyStyle,PasteStyle,EditStyle,ExtendAbove,ExtendBelow,ConvertSmartObject,CutMove};
     int index=0;
     for (Action a:actions) {
         Binding& binding=next.bindings[index++];
@@ -1426,6 +1439,15 @@ static int selfTest() {
     }
     {
         Config c;c.enabled=true;c.bindings[0]={Toggle,{VK_CAPITAL},1};Action action;
+        Config moveCfg=c;moveCfg.searchAllowed=true;moveCfg.layerMoveActive=true;
+        moveCfg.bindings[1]={CutMove,{VK_CAPITAL,'X'},2};
+        KeyMachine move;
+        check(move.event(VK_CAPITAL,true,true,moveCfg,false,action,1000));
+        check(move.event('X',true,true,moveCfg,false,action,1020) && action==CutMove);
+        KeyMachine cancel;
+        check(cancel.event(VK_ESCAPE,true,true,moveCfg,false,action) && action==CancelLayerMove);
+        KeyMachine editing;moveCfg.editorInput=true;
+        check(!editing.event(VK_ESCAPE,true,true,moveCfg,false,action));
         for(int side=0;side<6;++side) {
             KeyMachine state;state.seed(VK_LSHIFT+side);
             check(state.event(VK_CAPITAL,true,true,c,false,action,1000) && action==None);

@@ -676,6 +676,7 @@ class Application(web.Application):
             if name in ('text.replace','text.split'):raise ValueError('请从文本工具预览后确认')
             if name=='document.recent':raise ValueError('请从首页最近预设列表选择尺寸')
             validate_command(name, args.get("params"))
+            if name=='layer.moveToTarget':raise ValueError('请在剪切移动浮窗中选择目标位置')
             from .commands import CAPS_ACTIONS, SHAPE_TOOLS
             if name in CAPS_ACTIONS and not isinstance(self.bridge,UxpBridge):
                 raise ValueError("参考Caps快捷键需要更新并重载UXP 0.3.16")
@@ -978,6 +979,23 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                     from .menu_tools import MenuTools
                     app.menu_tools=MenuTools(app)
                 await app.menu_tools.open_text_thumbnail(event_args['params'])
+                return
+            if action in ('cutMove','layer.move.execute','layer.move.cancel'):
+                from .layer_move import LayerMoveManager
+                if not isinstance(app.bridge,UxpBridge):raise RuntimeError('剪切移动需要 UXP')
+                manager=getattr(app,'layer_move',None)
+                if manager is None:app.layer_move=manager=LayerMoveManager(app)
+                params=event_args.get('params',{})
+                owner=manager.owner
+                try:
+                    if action=='cutMove':await manager.mark()
+                    elif action=='layer.move.execute':await manager.execute(params)
+                    elif manager.owner and params.get('epoch',manager.epoch)==manager.epoch:manager.clear()
+                except Exception as error:
+                    if action=='layer.move.execute' and manager.view and manager.epoch==params.get('epoch'):
+                        manager.publish_target(manager.view)
+                    if not owner:owner=app.desktop.target
+                    if owner:await asyncio.to_thread(app.desktop.clipboard_feedback,owner,str(error))
                 return
             if action=='isolation.exit':
                 await app.dispatch('action.execute',{'name':'layer.frame','exit_isolation':event_args['params']['id']})

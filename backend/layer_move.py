@@ -1,0 +1,200 @@
+"""Transient cut/move gesture owned by one Photoshop document and desktop session."""
+import asyncio
+import json
+import time
+
+from .layer_context import fresh
+from .operation_target import validate_target
+
+
+def ids(value):
+    if (not isinstance(value, list) or not 1 <= len(value) <= 512 or
+            any(type(i) is not int or i <= 0 for i in value) or len(set(value)) != len(value)):
+        raise ValueError('无效的移动图层选择')
+    return list(value)
+
+
+def move_params(value):
+    if (not isinstance(value, dict) or set(value) != {'source_ids', 'target_ids', 'placement'} or
+            value['placement'] not in ('before', 'after')):
+        raise ValueError('无效的图层移动参数')
+    return {'source_ids': ids(value['source_ids']), 'target_ids': ids(value['target_ids']), 'placement': value['placement']}
+
+
+class LayerMoveManager:
+    def __init__(self, app):
+        self.app = app
+        self.epoch = 0
+        self.owner = 0
+        self.sources = []
+        self.original = self.target = self.view = None
+        self.monitor = None
+
+    def emit(self, phase, **values):
+        self.app.desktop._send_menu_event({'type': 'layer.move.state', 'phase': phase, 'epoch': self.epoch,
+            'owner': self.owner, 'count': len(self.sources), **values})
+
+    def clear(self):
+        self.epoch += 1
+        self.emit('idle')
+        self.owner = 0
+        self.sources = []
+        self.original = self.target = self.view = None
+        self.app.desktop.layer_move_active = False
+        self.app.desktop._native_config()
+
+    def ensure_idle(self):
+        app = self.app
+        app.require_uxp_enabled()
+        if (app.updating or app.closing or app.photoshop_launcher.active or app.stability.active or
+                app.operation_lock.locked() or app.bridge.busy or getattr(app.bridge, '_queue', [])):
+            raise RuntimeError('正在执行其他操作，请稍后再试')
+
+    def workspace(self):
+        desk = self.app.desktop
+        owner = desk.clipboard_workspace()
+        if not desk.visible:
+            desk.require_layer_frame()
+        elif desk.menu_tools_active or desk.color_editor_active:
+            raise RuntimeError('请先退出编辑')
+        return owner
+
+    async def inspect(self, query):
+        self.ensure_idle()
+        async with self.app.operation_lock:
+            response = await asyncio.to_thread(self.app.bridge.transport.call, 'inspect', layer_move=query)
+            return response['layer_move']
+
+    async def mark(self):
+        self.ensure_idle()
+        owner = await asyncio.to_thread(self.workspace)
+        snapshot = self.app.desktop.layer_context
+        expected = None
+        if isinstance(snapshot, dict) and fresh(snapshot) and snapshot.get('layer_ids'):
+            expected = (snapshot.get('session'), snapshot.get('document_id'), tuple(snapshot['layer_ids']))
+        self.clear()
+        epoch = self.epoch
+        view = await self.inspect({'mode': 'mark'})
+        if epoch != self.epoch or owner != await asyncio.to_thread(self.workspace):
+            return
+        target = view['target']
+        validate_target(target)
+        if expected and expected != (target['session'], target['document_id'], tuple(target['layer_ids'])):
+            raise RuntimeError('标记期间选区已改变，请重新按快捷键')
+        self.sources = ids(view['source_ids'])
+        self.owner, self.original = owner, target
+        self.emit('waiting')
+        self.app.desktop.layer_move_active = True
+        self.app.desktop._native_config()
+        self.monitor = asyncio.create_task(self.watch(epoch))
+
+    def publish_target(self, view):
+        target = view['target']
+        validate_target(target)
+        if (target['session'], target['document_id']) != (self.original['session'], self.original['document_id']):
+            self.clear()
+            return
+        self.target, self.view = target, view
+        if target['layer_ids'] == self.original['layer_ids'] or set(target['layer_ids']) == set(self.sources):
+            self.emit('waiting')
+            self.target = self.view = None
+        else:
+            self.emit('target', target_ids=target['layer_ids'], target_name=view['target_name'],
+                can_before=view['can_before'], can_after=view['can_after'],
+                reason_before=view['reason_before'], reason_after=view['reason_after'])
+
+    async def watch(self, epoch):
+        previous = None
+        missing_since = None
+        while self.epoch == epoch and not self.app.closing:
+            await asyncio.sleep(.12)
+            if self.epoch != epoch:return
+            desk = self.app.desktop
+            if not desk.settings['enabled'] or desk.photoshop_absent:
+                self.clear()
+                return
+            if not desk.photoshop_foreground:
+                # A hidden gesture must not survive a plugin disconnect or reload.
+                if missing_since is None or time.monotonic()-missing_since >= 2:
+                    missing_since=time.monotonic()
+                    try:
+                        session=self.original['session']
+                        _, heartbeat=await asyncio.to_thread(self.app.bridge._observe_transport)
+                        live=(heartbeat.get('session')==session and
+                              0<=time.time()*1000-heartbeat['plugin_time_ms']<15000)
+                    except (ValueError,OSError,RuntimeError,KeyError,TypeError):
+                        live=False
+                    if self.epoch!=epoch:return
+                    if not live:
+                        self.clear()
+                        return
+                continue
+            snapshot = desk.layer_context
+            if not fresh(snapshot) or not snapshot.get('session'):
+                if missing_since is None:missing_since = time.monotonic()
+                if self.target is not None:
+                    self.target = self.view = None
+                    self.emit('waiting')
+                    previous = None
+                if time.monotonic() - missing_since > 2:
+                    self.clear()
+                    return
+                continue
+            missing_since = None
+            if (snapshot['session'], snapshot.get('document_id')) != (self.original['session'], self.original['document_id']):
+                self.clear()
+                return
+            key = (tuple(snapshot['layer_ids']),snapshot.get('locked'),snapshot.get('background'),snapshot.get('same_parent'))
+            if key == previous:continue
+            if self.target is not None:
+                self.target = self.view = None
+                self.emit('waiting')
+            if not key[0]:
+                previous = key
+                continue
+            if self.app.operation_lock.locked() or self.app.bridge.busy:continue
+            try:
+                view = await self.inspect({'mode': 'target', 'session': self.original['session'],
+                    'document_id': self.original['document_id'], 'source_ids': self.sources})
+                if self.epoch != epoch:return
+                if view.get('changed_document'):
+                    self.clear()
+                    return
+                self.publish_target(view)
+                previous = key if key[0] == tuple(view['target']['layer_ids']) else None
+            except Exception as error:
+                if self.epoch == epoch:
+                    owner = self.owner
+                    self.clear()
+                    await asyncio.to_thread(desk.clipboard_feedback, owner, str(error))
+                return
+
+    async def execute(self, click):
+        target = self.target
+        if (not target or not self.view or not isinstance(click, dict) or click.get('epoch') != self.epoch or
+                click.get('target_ids') != target['layer_ids']):
+            return
+        placement = click.get('placement')
+        params = move_params({'source_ids': self.sources, 'target_ids': target['layer_ids'], 'placement': placement})
+        if self.view.get('can_' + placement) is not True:
+            raise RuntimeError(self.view['reason_' + placement])
+        self.ensure_idle()
+        owner = self.owner
+        async with self.app.operation_lock:
+            epoch = self.epoch
+            if owner != await asyncio.to_thread(self.workspace) or epoch != self.epoch or self.target != target:
+                return
+            desk = self.app.desktop
+            input_guard = None if desk.visible else await asyncio.to_thread(desk.require_layer_frame)
+            self.clear()
+            async def guard(bound):
+                if input_guard is not None:
+                    await asyncio.to_thread(desk.require_layer_frame, input_guard, reserved=True)
+                if owner != await asyncio.to_thread(desk.clipboard_workspace if input_guard is not None else self.workspace):
+                    raise RuntimeError('移动前 Photoshop 窗口已改变')
+            result = await self.app.bridge.execute_layer_move(target, params, guard)
+            value = json.loads(result['result'])
+            if value.get('verified') is not True:raise RuntimeError('移动结果未核验')
+        message = ('图层已在目标位置' if value.get('unchanged') else
+            f"已将 {value['count']} 个图层移到目标{'上方' if placement == 'before' else '下方'}")
+        await asyncio.to_thread(self.app.desktop.clipboard_feedback, owner, message)

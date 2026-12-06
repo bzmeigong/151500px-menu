@@ -216,9 +216,13 @@ function layerReadCheckpoint(poll) {
 async function readCommand(folder) {
   try {
     const raw=await (await folder.getEntry('probe-request.json')).read();
-    if(raw.length>16384)return null;
+    if(raw.length>32768)return null;
     const command=JSON.parse(raw);
-    if(!command || raw.length>4096 && !(command.operation==='set_label' && command.command==='gradient.pasteLayers'))return null;
+    if(!command)return null;
+    const move=command.operation==='set_label' && command.command==='layer.moveToTarget' ||
+      command.operation==='inspect' && command.layer_move!==undefined;
+    const limit=move?32768:command.operation==='set_label' && command.command==='gradient.pasteLayers'?16384:4096;
+    if(raw.length>limit)return null;
     if(command.token!==token || command.session && command.session!==session ||
        !['inspect','capture','set_label','new_document'].includes(command.operation) ||
        typeof command.id!=='string' || command.id.length>128 || seen.has(command.id) ||
@@ -607,6 +611,8 @@ async function probe(reason) {
         request={...request,text:input.params};
       }
       if(request.operation==='inspect'&&request.layer_view_inspect===true)response.layer_view=await labels.inspectLayerView();
+      else if(request.operation==='inspect'&&request.layer_move!==undefined)
+        response.layer_move=await labels.inspectLayerMove(request.layer_move);
       else if(request.operation==='inspect'&&request.clipboard_options!==undefined)
         response.clipboard_options=await labels.clipboardOptions(request.clipboard_options);
       else if(request.operation==='inspect'&&request.gradient_view_target!==undefined)

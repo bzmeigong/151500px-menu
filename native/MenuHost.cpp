@@ -361,6 +361,7 @@ static bool shapeToolHit(int index,POINT point) {
 #include "GradientPanel.h"
 #include "GradientCanvasPanel.h"
 #include "GradientLayerTint.h"
+#include "LayerMovePanel.h"
 static bool gradientWindow=false;
 static bool gradientLaunching=false;
 static bool gradientOffered=false,gradientAwaitingPointer=false,gradientPointerWasOutside=false;
@@ -1187,6 +1188,7 @@ static void accept(const Json& event) {
     }
     if(type=="mask.preview") {maskPreviewStarted=event.value("active",false);if(!maskPreviewStarted)previewProgress.clear();return;}
     if (type=="diagnostic.progress") {DiagnosticHint::update(event);return;}
+    if (type=="layer.move.state") {LayerMovePanel::update(event);return;}
     if (type=="isolation.tip") {IsolationHintPanel::update(event);return;}
     if(type=="clipboard.chooser"){
         if(event.value("epoch",LPARAM(-1))==menuEpoch && holdMode && IsWindowVisible(window) &&
@@ -6964,6 +6966,7 @@ int main() {
     ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();releaseTarget();
     releaseDevice();
     DiagnosticHint::shutdown();
+    LayerMovePanel::clear();
     IsolationHintPanel::clear();
     PreviewPendingHint::shutdown();
     if (IsWindow(window)) DestroyWindow(window);UnregisterClassW(wc.lpszClassName,wc.hInstance);

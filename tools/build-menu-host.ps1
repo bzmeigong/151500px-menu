@@ -12,6 +12,7 @@ $menuVendor = Join-Path $menuRoot 'native/vendor/imgui'
 # added by the renderer before its next frame. Keep new UI labels covered.
 $menuGlyphChars = Get-Content -LiteralPath "$menuRoot/native/MenuHost.cpp" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/ShapeColorEditor.h" -Raw -Encoding utf8
+$menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/LayerMovePanel.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/ClipboardChoicePanel.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/GradientPanel.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/PaintHistoryPanel.h" -Raw -Encoding utf8

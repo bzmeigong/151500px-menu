@@ -42,6 +42,7 @@ PAINT_CLIPBOARD = {'shape.'+verb+part:{'label':label+title}
                    for verb,label in (('copy','复制'),('paste','粘贴')) for part,title in PAINT_PARTS.items()}
 COMMANDS = {**PAINT_CLIPBOARD,**CAPS_ACTIONS,**ACTIONS, **LABEL_ACTIONS, **QUICK_ACTIONS, **SHAPE_TOOLS,'shape.paint':{'label':'调整形状填充与描边'},
     'layer.focus':{'label':'定位图层'},
+    'layer.moveToTarget':{'label':'剪切移动图层'},
     'view.screenMode':{'label':'切换屏幕模式'},
     'layer.frame':{'label':'聚焦所选图层'},
     'text.proof':{'label':'读取排版草稿画布'},
@@ -88,6 +89,7 @@ REGISTRY = MappingProxyType({
         channel='uxp-local-files',parameters=('revision','fill','stroke')),
     'view.screenMode':Command('view.screenMode','切换屏幕模式','current-mode-read-back; native-menu-command-posted',channel='com-win32'),
     'layer.frame':Command('layer.frame','聚焦所选图层','view-and-selection-read-back; document-content-unchanged',channel='uxp-local-files'),
+    'layer.moveToTarget':Command('layer.moveToTarget','剪切移动图层','full-tree-parents-and-selection-read-back',channel='uxp-local-files',parameters=('source_ids','target_ids','placement')),
     'layer.focus':Command('layer.focus','定位图层','destination-and-selection-read-back',channel='uxp-local-files'),
     'text.proof':Command('text.proof','读取排版草稿画布','text-composite-and-rollback-read-back',channel='uxp-local-files'),
     'text.replace':Command('text.replace','文本查找替换','text-style-and-layout-read-back',channel='uxp-local-files'),
@@ -101,7 +103,10 @@ REGISTRY = MappingProxyType({
 def validate_command(name, params=None):
     if not isinstance(name, str) or name not in REGISTRY and name not in INTERNAL_COMMANDS:
         raise ValueError("未知的图层操作")
-    if name=='shape.paint' and params is not None:
+    if name=='layer.moveToTarget' and params is not None:
+        from .layer_move import move_params
+        move_params(params)
+    elif name=='shape.paint' and params is not None:
         from .shape_paint import parameters
         parameters(params)
     elif params is not None and (not isinstance(params, dict) or params):

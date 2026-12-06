@@ -259,8 +259,8 @@ sealed partial class ControlHost : Form
         field("menu_width","菜单宽度",new NumericUpDown {Minimum=300,Maximum=1200});
         field("menu_height","菜单高度",new NumericUpDown {Minimum=240,Maximum=1000});
         table=keysTable;
-        string[] keys={"toggle","hide","select","color","moveToTop","moveToBottom","selectAbove","selectBelow","extendAbove","extendBelow","copyStyle","pasteStyle","editStyle","convertSmartObject"};
-        string[] labels={"按住唤出 / 松开执行","收起菜单","选择组内图层","橙色图层标签","移到顶部","移到底部","单选上一个图层","单选下一个图层","向上扩展多选","向下扩展多选","复制图层样式","粘贴图层样式","打开图层样式","转换为智能对象"};
+        string[] keys={"toggle","hide","select","color","moveToTop","moveToBottom","selectAbove","selectBelow","extendAbove","extendBelow","copyStyle","pasteStyle","editStyle","convertSmartObject","cutMove"};
+        string[] labels={"按住唤出 / 松开执行","收起菜单","选择组内图层","橙色图层标签","移到顶部","移到底部","单选上一个图层","单选下一个图层","向上扩展多选","向下扩展多选","复制图层样式","粘贴图层样式","打开图层样式","转换为智能对象","剪切移动图层"};
         for(int i=0;i<keys.Length;i++)field("shortcuts."+keys[i],labels[i],new TextBox());
     }
     void LoadFields()

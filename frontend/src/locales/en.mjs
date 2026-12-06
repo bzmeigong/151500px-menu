@@ -214,6 +214,7 @@ export default {
   "部分检测未完成，可导出已有报告":"Some checks did not finish; available results can still be exported",
   "综合检测合并菜单／热键、UXP安装加载、图层读取耗时、任务与更新状态，生成一份JSON；单项失败仍可导出其余结果。":"Comprehensive diagnostics combines menu/hotkeys, UXP installation/loading, layer read timings, tasks and update state into one JSON report. Other results remain exportable if a check fails.",
   "仅读取窗口结构、插件加载日志和已有状态，不读取输入文字、文档内容或凭据，不向PS提交操作。":"Reads only window structure, plugin loading logs and existing state. Does not read input text, document content or credentials, or submit Photoshop operations.",
+  "剪切移动图层":"Mark Layers to Move",
   "转换为智能对象":"Convert to Smart Object",
   "GitHub HTTPS证书校验失败，请检查系统日期、Windows根证书及代理的证书配置":"GitHub HTTPS certificate verification failed. Check the system date, Windows root certificates and proxy certificate configuration.",
   "GitHub HTTPS连接失败（SSL），请检查代理或网络拦截；也可从GitHub Releases手动下载":"GitHub HTTPS connection failed (SSL). Check your proxy or network filtering, or download manually from GitHub Releases.",

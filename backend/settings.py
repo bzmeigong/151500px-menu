@@ -18,7 +18,7 @@ DEFAULTS = {"enabled": True, "menu_width": 360, "menu_height": 300, "render_mode
                           "extendAbove":"shift+capslock+w", "extendBelow":"shift+capslock+s",
                           "moveUp":"", "moveDown":"",
                           "copyStyle":"capslock+c", "pasteStyle":"capslock+v", "editStyle":"capslock+f",
-                          "convertSmartObject":"f5"}}
+                          "convertSmartObject":"f5", "cutMove":"capslock+x"}}
 KEYS = {"tab": 9, "esc": 27, "space": 32, "capslock": 20, "ctrl": 17, "shift": 16, "alt": 18,
         **{f"f{i}": 111+i for i in range(1, 13)},
         **{chr(i).lower(): i for i in range(65, 91)}, **{str(i): 48+i for i in range(10)}}
@@ -74,6 +74,9 @@ def validate(data):
             raise ValueError("更新清单必须使用不含账号密码的 HTTPS 地址")
     result["update_url"] = url
     shortcuts = result["shortcuts"]
+    if isinstance(shortcuts,dict) and 'cutMove' not in shortcuts:
+        occupied={value.strip().lower() for value in shortcuts.values() if isinstance(value,str)}
+        shortcuts['cutMove']='' if 'capslock+x' in occupied else 'capslock+x'
     if not isinstance(shortcuts, dict) or set(shortcuts) != set(DEFAULTS["shortcuts"]):
         raise ValueError("快捷键设置不完整")
     # User removed step movement shortcuts; these remain menu-only commands.
@@ -139,7 +142,7 @@ class Settings:
                 for key,value in DEFAULTS['shortcuts'].items():
                     if key not in shortcuts:
                         # Existing custom assignments win over new stock keys.
-                        shortcuts[key]=value if not value or value not in shortcuts.values() else ''
+                        shortcuts[key]=value if not value or value not in {v.strip().lower() for v in shortcuts.values() if isinstance(v,str)} else ''
             self.data = validate(data)
         else:
             self.data = copy.deepcopy(DEFAULTS)

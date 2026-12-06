@@ -4,6 +4,7 @@ module.exports = function createLabels(ps, session, options={}) {
   const extendedColors=extendedLabelColors(options.hostVersion);
   const layerSearch=createLayerSearch(ps,session,captureSelection);
   const textTools=createTextTools(ps,session,captureSelection,creationTree,options);
+  const layerMove=createLayerMove(ps,session,captureSelection);
   const layerView=createLayerView(ps,session,captureSelection);
   // A bounded work-planning hint only. Every result still reads and validates
   // current identity/count/locks; this never supplies target capabilities.
@@ -438,6 +439,7 @@ module.exports = function createLabels(ps, session, options={}) {
   async function setLabel(request,previewIO=null) {
     if(request.command==='text.replace'||request.command==='text.proof')return textTools.replace(request);
     if(request.command==='text.split')return textTools.split(request);
+    if(request.command==='layer.moveToTarget')return layerMove.execute(request);
     if(request.command==='layer.focus')return layerSearch.focus(request);
     if(request.command==='layer.frame')return layerView.frame(request,previewIO);
     if(request.command==='layer.thumbnail')throw Error('非静默缩略图已停用，未提交操作');
@@ -901,7 +903,7 @@ module.exports = function createLabels(ps, session, options={}) {
     return {samples,equivalent:Object.values(samples).every(sample=>signature(sample.value)===signature(samples.dom.value)),
       constant_contract:{layer_kinds:Object.fromEntries(Object.entries(ps.constants.LayerKind))}};
   }
-  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
+  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,inspectLayerMove:layerMove.inspect,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
     if(!nativeSelection)return shapePaint.observe(...args);
     // Only explicit optional editor reads enter a short read-only modal scope.
     // Idle selection polling uses batchPlay and never occupies modal execution.
@@ -1856,6 +1858,145 @@ async function readLayerEffects(ps,doc,ids,includeVectorMask=false) {
       v.layerEffects!==undefined && (!v.layerEffects || typeof v.layerEffects!=='object' || Array.isArray(v.layerEffects))))
     throw Error('Layer style readback unavailable or target changed');
   return values;
+}
+
+function createLayerMove(ps,session,capture) {
+  const valid=ids=>Array.isArray(ids) && ids.length>0 && ids.length<=512 &&
+    ids.every(id=>Number.isSafeInteger(id) && id>0) && new Set(ids).size===ids.length;
+  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const matches=(a,b)=>a && b && a.session===session && b.session===session &&
+    a.document_id===b.document_id && a.active_layer_id===b.active_layer_id && same(a.layer_ids,b.layer_ids);
+
+  function snapshot(doc,checkClipping=false) {
+    const byId=new Map(),children=new Map();
+    function walk(layers,parent) {
+      const siblings=[];children.set(parent,siblings);
+      for(const layer of layers){
+        const id=layer.id;
+        if(!Number.isSafeInteger(id) || id<=0 || byId.has(id))throw Error('图层树身份无效');
+        byId.set(id,{id,parent,layer,clipped:checkClipping?layer.isClippingMask:undefined});siblings.push(id);
+        if(layer.kind===ps.constants.LayerKind.GROUP)walk(layer.layers,id);
+      }
+    }
+    walk(doc.layers,null);
+    return {byId,children};
+  }
+
+  function plan(tree,sourceIds,target) {
+    if(!valid(sourceIds) || !valid(target.layer_ids))throw Error('图层选择数量或身份无效');
+    const selected=new Set(sourceIds),roots=[];
+    for(const id of selected)if(!tree.byId.has(id))throw Error('标记图层已删除');
+    for(const entry of tree.byId.values()){
+      if(!selected.has(entry.id))continue;
+      let nested=false;
+      for(let at=entry;at;at=tree.byId.get(at.parent)){
+        if(at.layer.isBackgroundLayer || at.layer.allLocked || at.layer.positionLocked)
+          throw Error('请先解锁标记图层及父组，背景图层无法移动');
+        if(at!==entry && selected.has(at.id))nested=true;
+      }
+      if(!nested)roots.push(entry);
+    }
+    const targets=target.layer_ids.map(id=>tree.byId.get(id));
+    if(targets.some(e=>!e))throw Error('目标图层已删除');
+    const parent=targets[0].parent;
+    let reason=targets.some(e=>e.parent!==parent)?'请选择同一父组内的目标图层':'';
+    for(const entry of targets)for(let at=entry;at;at=tree.byId.get(at.parent)){
+      if(selected.has(at.id))reason='不能移动到自身或其子树内';
+      if(at!==entry && (at.layer.allLocked || at.layer.positionLocked))reason='目标父组已锁定';
+    }
+    const targetSet=new Set(target.layer_ids);
+    const ordered=tree.children.get(parent).filter(id=>targetSet.has(id));
+    const top=tree.byId.get(ordered[0]),bottom=tree.byId.get(ordered.at(-1));
+    const afterReason=reason || (bottom.layer.isBackgroundLayer?'不能移动到背景层下方':'');
+    return {roots,parent,top,bottom,info:{source_ids:roots.map(e=>e.id),target,
+      target_name:String(top.layer.name || '').slice(0,100),can_before:!reason,can_after:!afterReason,
+      reason_before:reason,reason_after:afterReason}};
+  }
+
+  async function inspect(query) {
+    if(!query || !['mark','target'].includes(query.mode))throw Error('无效的移动观察');
+    const current=await capture();
+    if(query.mode==='target' && (query.session!==session || query.document_id!==current.document_id))return {changed_document:true};
+    const result=plan(snapshot(ps.app.activeDocument),query.mode==='mark'?current.layer_ids:query.source_ids,current).info;
+    if(!matches(current,await capture()))throw Error('读取期间选区已改变');
+    return result;
+  }
+
+  async function execute(request) {
+    const p=request.move;
+    if(!p || Object.keys(p).sort().join(',')!=='placement,source_ids,target_ids' || !valid(p.source_ids) ||
+        !valid(p.target_ids) || !['before','after'].includes(p.placement) || !same(p.target_ids,request.target?.layer_ids))
+      throw Error('无效的移动参数');
+    let uncertain=false;
+    try{return await ps.core.executeAsModal(async context=>{
+      const check=()=>{if(context.isCancelled || !Number.isFinite(request.expires_at_ms) || Date.now()>request.expires_at_ms)throw Error('移动已取消或超时');};
+      check();
+      const current=await capture();
+      if(!matches(current,request.target))throw Error('移动目标已改变');
+      const doc=ps.app.activeDocument,before=snapshot(doc,true);
+      const {roots,parent,top,bottom,info}=plan(before,p.source_ids,current);
+      const above=p.placement==='before',reason=above?info.reason_before:info.reason_after;
+      if(reason)throw Error(reason);
+      const anchor=above?top:bottom,moving=new Set(roots.map(e=>e.id)),expected=new Map();
+      for(const [id,siblings] of before.children)expected.set(id,siblings.filter(n=>!moving.has(n)));
+      const destination=expected.get(parent);
+      destination.splice(destination.indexOf(anchor.id)+(above?0:1),0,...moving);
+      // A clipped layer keeps the same base even when sources cross parent groups.
+      const clipping=(tree,order)=>{
+        const bases=new Map();
+        for(const siblings of order.values()){
+          let base=null;
+          for(let i=siblings.length-1;i>=0;--i){
+            const id=siblings[i],clipped=tree.byId.get(id).clipped;
+            if(typeof clipped!=='boolean')throw Error('无法核验图层的剪贴关系');
+            if(clipped)bases.set(id,base);else base=id;
+          }
+        }
+        return bases;
+      };
+      const links=clipping(before,before.children);
+      const preservesClipping=(tree,order)=>{
+        const now=clipping(tree,order);
+        return now.size===links.size && [...links].every(([id,base])=>now.has(id) && now.get(id)===base);
+      };
+      if(!preservesClipping(before,expected))throw Error('移动会改变剪贴关系，请一并标记剪贴层和底层');
+      const equalTree=(tree,order)=>tree.children.size===order.size && [...order].every(([id,ids])=>same(tree.children.get(id),ids));
+      if(!matches(current,await capture()))throw Error('移动前选区已改变');
+      check();
+      if(equalTree(before,expected))return {verified:true,unchanged:true,count:roots.length};
+      const history=await context.hostControl.suspendHistory({documentID:doc.id,name:'剪切移动图层'});
+      uncertain=true;
+      try {
+        for(const entry of above?roots:[...roots].reverse()){
+          check();
+          await entry.layer.move(anchor.layer,above?ps.constants.ElementPlacement.PLACEBEFORE:ps.constants.ElementPlacement.PLACEAFTER);
+        }
+        check();
+        const afterTree=snapshot(doc,true);
+        if(ps.app.activeDocument.id!==doc.id || !equalTree(afterTree,expected) || !preservesClipping(afterTree,expected))throw Error('移动后的父组或层序读回不符');
+        const descriptors=roots.map((entry,i)=>({_obj:'select',_target:[{_ref:'layer',_id:entry.id},{_ref:'document',_id:doc.id}],
+          ...(i?{selectionModifier:{_enum:'selectionModifierType',_value:'addToSelection'}}:{}),makeVisible:false,_options:{dialogOptions:'dontDisplay'}}));
+        const selected=await ps.action.batchPlay(descriptors,{}),after=await capture();
+        if(selected.length!==descriptors.length || selected.some(r=>r._obj==='error') ||
+            after.document_id!==doc.id || !same(after.layer_ids,[...moving].sort((a,b)=>a-b)))throw Error('移动后的选区读回不符');
+        check();
+      } catch(error) {
+        try{
+          await context.hostControl.resumeHistory(history,false);
+          const restored=snapshot(doc,true);
+          if(!matches(current,await capture()) || !equalTree(restored,before.children) || !preservesClipping(restored,before.children))throw Error('回滚读回不符');
+          uncertain=false;
+        }catch(_){error.resultUnknown=true;}
+        throw error;
+      }
+      try{await context.hostControl.resumeHistory(history,true);}catch(error){error.resultUnknown=true;throw error;}
+      return {verified:true,count:roots.length};
+    },{commandName:'剪切移动图层',timeOut:0});}catch(error){
+      if(uncertain){const unknown=Error('移动或回滚结果待核对');unknown.resultUnknown=true;throw unknown;}
+      throw error;
+    }
+  }
+  return {inspect,execute};
 }
 
 // Fixed reference-Caps actions. No menu letters, synthetic keys or IME changes.

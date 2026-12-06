@@ -54,6 +54,7 @@ class PendingUxp:
         value = {key: request[key] for key in ('id', 'session', 'operation')}
         if request.get('capture_current') is True:value['capture_current']=True
         if request.get('command')=='layer.thumbnail':value['thumbnail']=True
+        if request.get('command')=='layer.moveToTarget':value['layer_move_count']=len(request['move']['source_ids'])
         if request.get('command') in ('shape.preview','shape.legacy.preview','layer.frame','text.proof'):value['preview_command']=request['command']
         value.update(schema=1, folder=str(Path(folder).resolve()), task_id=task_id,
                      submitted_at_ms=int(time.time()*1000))
@@ -100,6 +101,12 @@ class PendingUxp:
             # not verified. Preserve the receipt bytes and fail closed locally.
             uncertain = result.get('result_unknown') or (result.get('phase') == 'failed' and
                 result.get('error') in ('预览回滚结果待核对', 'Error: 预览回滚结果待核对'))
+            if value.get('layer_move_count') is not None and result.get('phase')=='completed':
+                move=result.get('result')
+                if (not isinstance(move,dict) or move.get('verified') is not True or type(move.get('count')) is not int or
+                        move['count']!=value['layer_move_count']):
+                    uncertain=True
+                    result={**result,'error':'移动结果缺少有效的整树核验，保留原请求'}
             if value.get('capture_current') and result.get('phase')=='completed':
                 try:captured_target(result,value['session'])
                 except ValueError:

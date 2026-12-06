@@ -445,6 +445,47 @@ class UxpDiscoveryTests(unittest.TestCase):
                     self.transport.call('set_label',command='text.split',target={'session':'s'},text=params)
         self.assertFalse((folder/'probe-request.json').exists());self.assertIsNone(self.transport.pending.value)
 
+    def test_layer_move_requires_169_for_observation_and_write(self):
+        folder=self.heartbeat(24)
+        self.transport.config.write_text(json.dumps({'token':'a'*64}),'utf-8')
+        self.transport.pending.storage=self.transport.storage
+        self.transport.task_id='b'*32
+        target=dict(session='s',document_id=1,active_layer_id=2,layer_ids=[2])
+        move=dict(source_ids=[1],target_ids=[2],placement='before')
+        requests=[('inspect',{'layer_move':{'mode':'mark'}}),
+                  ('set_label',dict(command='layer.moveToTarget',target=target,move=move))]
+        path=folder/'probe-last.json'
+        heartbeat=json.loads(path.read_text('utf-8'))
+        def publish(source,destination):
+            request=json.loads(source.read_text('utf-8'))
+            response={key:request[key] for key in ('id','session','operation')}
+            response.update(schema=1,phase='completed',result={'verified':True,'count':1})
+            filename='probe-response.json' if request['operation']=='inspect' else 'result-'+request['id']+'.json'
+            (folder/filename).write_text(json.dumps(response),'utf-8')
+            source.replace(destination)
+        with patch('backend.uxp_bridge.publish_request',side_effect=publish) as published:
+            for version in ('0.3.168','0.3.169'):
+                path.write_text(json.dumps({**heartbeat,'probe_version':version,'session':'s'}),'utf-8')
+                for operation, params in requests:
+                    if version=='0.3.168':
+                        with self.assertRaisesRegex(RuntimeError,'0.3.169'):
+                            self.transport.call(operation,**params)
+                        published.assert_not_called()
+                        self.assertIsNone(self.transport.pending.value)
+                    else:
+                        self.assertEqual(self.transport.call(operation,**params)['result']['count'],1)
+            self.assertEqual(published.call_count,2)
+            receipt=self.transport.pending.value
+            result_path=folder/('result-'+receipt['id']+'.json')
+            response=json.loads(result_path.read_text('utf-8'))
+            response['result']['count']=0
+            result_path.write_text(json.dumps(response),'utf-8')
+            self.assertIsNone(self.transport.pending.read_result())
+            self.assertTrue(self.transport.pending.read_result(allow_unknown=True)['result_unknown'])
+            with self.assertRaisesRegex(RuntimeError,'上一项'):
+                self.transport.call('set_label',**requests[1][1])
+            self.assertEqual(published.call_count,2)
+
     def test_smart_conversion_rejects_old_plugin_before_publication(self):
         folder=self.heartbeat(24)
         heartbeat=json.loads((folder/'probe-last.json').read_text('utf-8'));heartbeat.update(probe_version='0.3.17',session='s')

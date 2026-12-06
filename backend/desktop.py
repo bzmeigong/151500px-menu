@@ -336,6 +336,7 @@ class Desktop:
             "diagnostic_trace": bool(getattr(self,"diagnostic_trace",False)),
             "remote_compatibility": self.settings.get("remote_compatibility",False),
             "ime_hook": self.settings.get("ime_hook",True),
+            "layer_move_active": getattr(self,"layer_move_active",False),
             "right_click_open": False,
             "hwnd": self.hwnd or 0, "visible": self.visible,
             "preview_guard_owner":guard['owner'] if guarded else 0,

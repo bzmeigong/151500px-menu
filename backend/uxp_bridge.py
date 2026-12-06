@@ -150,6 +150,8 @@ class UxpTransport:
                     raise RuntimeError('UXP 未就绪，请正常启动 Photoshop 并加载 0.3.x 插件')
                 identity=secrets.token_hex(16)
                 modifying=operation in ('set_label','new_document')
+                if ('layer_move' in payload or payload.get('command')=='layer.moveToTarget') and version(heartbeat.get('probe_version'))<(0,3,169):
+                    raise RuntimeError('剪切移动需要加载 UXP 0.3.169 或更新版本')
                 if 'gradient_view_target' in payload and version(heartbeat.get('probe_version'))<(0,3,110):
                     raise RuntimeError('读取渐变画布需要正常重启PS加载UXP0.3.110')
                 if payload.get('table_only') and version(heartbeat.get('probe_version'))<(0,3,161):
@@ -274,6 +276,7 @@ class UxpTransport:
                 encoded=json.dumps(request,ensure_ascii=False)
                 limit=16384 if (operation=='set_label' and payload.get('command')=='gradient.pasteLayers' and
                                 version(heartbeat.get('probe_version'))>=(0,3,145)) else 4096
+                if 'layer_move' in payload or payload.get('command')=='layer.moveToTarget':limit=32768
                 if len(encoded.encode('utf-8'))>limit:raise ValueError('UXP 请求超出本地协议长度，未提交操作')
                 temporary=folder/(identity+'.tmp')
                 task_deadline=worker_deadline.get()
@@ -325,8 +328,8 @@ class UxpTransport:
                                     try:path.unlink(missing_ok=True)
                                     except OSError:logging.warning('Could not clean completed text read request=%s',identity)
                             if preview is not None:getattr(preview,'execution_finished',preview.execution_check)()
+                            if response.get('result_unknown'):raise UxpResultUnknown(response.get('error','操作结果未知，请检查 Photoshop'))
                             if response.get('phase')!='completed':
-                                if response.get('result_unknown'):raise UxpResultUnknown(response.get('error','新建结果未知，请检查 Photoshop'))
                                 if response.get('phase')=='failed' and all(response.get(k)==request[k] for k in ('id','session','operation')):
                                     raise UxpRequestFailed(response.get('error','UXP failed'))
                                 raise RuntimeError(response.get('error','UXP failed'))
@@ -695,6 +698,32 @@ class UxpBridge(PhotoshopBridge):
             raise ValueError('Invalid frozen batch mask target')
         self._captured_app=target['session'];self._captured_target={**bound,'session':target['session']}
         return {**self._captured_target,'instance_binding':self._captured_app}
+
+    async def execute_layer_move(self, target, params, before_dispatch):
+        from .operation_target import validate_target
+        from .layer_move import move_params
+        params = move_params(params)
+        frozen = validate_target(target)
+        if not target.get('session') or params['target_ids'] != frozen['layer_ids']:
+            raise ValueError('移动目标与选区不一致')
+        frozen['session'] = target['session']
+        if self.execution_guard:self.execution_guard()
+
+        def capture():
+            bound = self._capture_target()
+            if self._captured_target != frozen:raise RuntimeError('移动前选区已改变')
+            return bound
+
+        def write(action):
+            if self.focus_guard:self.focus_guard()
+            self.transport.task_id=self._active_task_id
+            self._uxp_worker_active=True
+            try:
+                response=self.transport.call('set_label',command=action,target=frozen,move=params)
+                return json.dumps(response['result'])
+            finally:self._uxp_worker_active=False
+
+        return await self._execute_task('layer.moveToTarget',before_dispatch,capture=capture,execute=write)
 
     async def execute_focus(self,session,destination,before_dispatch=None):
         if self.execution_guard:self.execution_guard()
