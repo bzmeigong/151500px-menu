@@ -297,7 +297,8 @@ static bool capsReady=false;
 static bool documentSortReady=false;
 static bool individualSmartReady=false;
 static bool layerSearchReady=false,textSplitReady=false,layerPreviewReady=false;
-static RECT toolRow{};
+static RECT toolRow{},tableToolRow{};
+static constexpr int tableToolAction=102;
 static constexpr int shapeToolFirst=72;
 static constexpr std::array<const char*,5> shapeToolActions={"tool.rectangle","tool.ellipse","tool.triangle","tool.polygon","tool.line"};
 static constexpr std::array<const char*,5> shapeToolLabels={"矩形工具","椭圆工具","三角形工具","多边形工具","直线工具"};
@@ -924,7 +925,7 @@ static void resetMenu() {
     labelRows={};
     quickRows={};
     shapeToolRows={};
-    toolRow={};menuTools.reset();
+    toolRow={};tableToolRow={};menuTools.reset();
     recentRows.clear();
     pieReady=false;
     if (ImGui::GetCurrentContext()) { ImGui::GetCurrentContext()->OpenPopupStack.clear(); }
@@ -1259,6 +1260,7 @@ static int holdActionAt(POINT point) {
         for(int i=0;i<int(shapeToolRows.size());++i)if(PtInRect(&shapeToolRows[i],point))
             return shapeToolHit(i,point)?shapeToolFirst+i:-1;
     }
+    if(panelKind==1 && canExecute() && PtInRect(&tableToolRow,point))return tableToolAction;
     if(toolEnabled(1) && PtInRect(&toolRow,point))return 71;
     for(int i=0;i<int(capsRows.size());++i)if(capsEnabled(i) && PtInRect(&capsRows[i],point)){
         if(capsDividerAt(i,point))return -1;
@@ -1321,6 +1323,7 @@ static void finishHold(POINT point,bool requireHighlight=false,const POINT* curr
         {"cursor",{point.x,point.y}},{"frozen_hit",frozenHit},{"current_cursor",{current.x,current.y}},
         {"current_hit",currentHit},{"highlight",renderedHit},{"chosen",chosen}}).dump()<<std::endl;
     if(shapeEyedropActive){stopShapeEyedrop();chosen=-1;}
+    if(chosen==tableToolAction){pinned=true;pieReady=false;menuTools.open("table");return;}
     if(chosen==71){pinned=true;pieReady=false;menuTools.open("typeset");return;}
     if(chosen==100){commitShapeDraft();holdFinished=true;pieReady=false;setOpacity(0.f);return;}
     holdFinished=true;pieReady=false;
@@ -2218,7 +2221,7 @@ static ImVec4 actionTipBounds(int action) {
         for(auto r:capsRows)if(tipOverlaps(tip,r,2*scale))return false;
         for(auto r:quickRows)if(tipOverlaps(tip,r,2*scale))return false;
         for(auto r:shapeToolRows)if(tipOverlaps(tip,r,2*scale))return false;
-        if(tipOverlaps(tip,toolRow,2*scale))return false;
+        if(tipOverlaps(tip,toolRow,2*scale) || tipOverlaps(tip,tableToolRow,2*scale))return false;
         for(auto r:recentRows)if(tipOverlaps(tip,r,2*scale))return false;
         if(tipOverlaps(tip,shapeModeBounds,2*scale) || tipOverlaps(tip,shapeEditor.channelBounds,2*scale))return false;
         if(tipOverlaps(tip,shapeEditor.maskBounds,2*scale))return false;
@@ -2450,25 +2453,34 @@ static void drawCapsBar() {
     ImGui::SetCursorScreenPos(savedCursor);
 }
 static void drawToolBar() {
-    toolRow={};
-    if(panelKind==3 || panelKind==4 || !hasTextToolTarget())return;
-    const char* label=layerKind==5?"文字源":"画布排版";
+    toolRow={};tableToolRow={};
+    if(panelKind==3 || panelKind==4)return;
     const float h=menuControlHeight*scale;
-    const auto extent=menuFont(MenuTextRole::Control)->CalcTextSizeA(basicLabelSize(),FLT_MAX,0,label);
-    const float width=extent.x+2*figmaBasicLeftPadding*scale;
     const LONG right=LONG(std::lround(pieCenter.x-menuQuickGroupOffset*scale));
-    toolRow={right-LONG(std::lround(width)),holdRows[0].top,right,holdRows[0].bottom};
     auto* draw=ImGui::GetWindowDrawList();POINT cursor{};GetCursorPos(&cursor);
-    const ImVec2 a={float(toolRow.left),float(toolRow.top)},b={float(toolRow.right),float(toolRow.bottom)};
-    const bool enabled=toolEnabled(1),hover=enabled && !pieAnimating && PtInRect(&toolRow,cursor);
-    MenuControls::surface(draw,a,b,scale);
-    MenuControls::segment(draw,a,b,true,true,hover,scale);
-    draw->AddText(menuFont(MenuTextRole::Control),basicLabelSize(),{(a.x+b.x-extent.x)*.5f,a.y+(h-extent.y)*.5f},tint(enabled?ImGuiCol_Text:ImGuiCol_TextDisabled),label);
-    if(pinned && !pieAnimating && enabled && !holdFinished){
-        ImGui::SetCursorScreenPos(a);
-        if(ImGui::InvisibleButton("##typeset-tool",{b.x-a.x,b.y-a.y}))menuTools.open("typeset");
+    const auto row=[&](RECT& bounds,const char* label,const char* id,const char* mode,LONG top,bool enabled,int icon){
+        auto* font=menuFont(MenuTextRole::Control);
+        const auto extent=font->CalcTextSizeA(basicLabelSize(),FLT_MAX,0,label);
+        const float indent=figmaBasicLeftPadding*scale;
+        const float iconWidth=icon?menuIconContent*scale+menuCompactGap*scale:0.f;
+        bounds={right-LONG(std::ceil(extent.x+2*indent+iconWidth)),top,right,top+LONG(std::lround(h))};
+        const ImVec2 a={float(bounds.left),float(top)},b={float(right),float(bounds.bottom)};
+        const bool hover=enabled && !pieAnimating && PtInRect(&bounds,cursor);
+        MenuControls::surface(draw,a,b,scale);MenuControls::segment(draw,a,b,true,true,hover,scale);
+        const auto ink=tint(enabled?ImGuiCol_Text:ImGuiCol_TextDisabled);
+        if(icon)drawStyledMenuIcon(draw,icon,{a.x+indent,a.y+(h-menuIconContent*scale)*.5f},menuIconContent*scale,ink,tint(ImGuiCol_Button));
+        draw->AddText(font,basicLabelSize(),{a.x+indent+iconWidth,a.y+(h-extent.y)*.5f},ink,label);
+        if(pinned && !pieAnimating && enabled && !holdFinished){
+            ImGui::SetCursorScreenPos(a);
+            if(ImGui::InvisibleButton(id,{b.x-a.x,b.y-a.y}))menuTools.open(mode);
+        }
+        MenuControls::outline(draw,a,b,scale);
+    };
+    if(hasTextToolTarget())row(toolRow,layerKind==5?"文字源":"画布排版","##typeset-tool","typeset",holdRows[0].top,toolEnabled(1),0);
+    if(panelKind==1){
+        const auto top=holdRows[0].top-(toolRow.right?LONG(std::ceil(h+menuCompactGap*scale)):0);
+        row(tableToolRow,"表格","##canvas-table-tool","table",top,canExecute(),86);
     }
-    MenuControls::outline(draw,a,b,scale);
 }
 static void drawPie() {
     auto* draw=ImGui::GetWindowDrawList();
@@ -2478,7 +2490,7 @@ static void drawPie() {
     if(panelKind==4)pieCenter.x=pos.x+270*scale;
     if(pieAnchorX>=0)pieCenter.x=pos.x+pieAnchorX;
     if(clipboardChoice.waiting || clipboardChoice.active){
-        holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};pieReady=false;pieAnimating=false;
+        holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};tableToolRow={};pieReady=false;pieAnimating=false;
         pieFrameOpacity=clipboardChoice.active && IsWindowVisible(window) && !holdFinished?1.f:0.f;
         if(clipboardChoice.active)clipboardChoice.draw(pieCenter,scale,canExecute() && taskRecovery.empty() && !holdFinished);
         return;
@@ -2493,7 +2505,7 @@ static void drawPie() {
     // WM_SHOWWINDOW. Query the HWND instead of relying on that message's cache.
     pieFrameOpacity=IsWindowVisible(window) && !holdFinished?fac:0.f;
     if(menuToolsVisible()) {
-        holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};pieReady=false;
+        holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};tableToolRow={};pieReady=false;
         const bool localEditing=allowed || (capable && showingTextProof());
         const HWND foreground=GetForegroundWindow(),owner=GetWindow(window,GW_OWNER);
         DWORD foregroundPid=0;
@@ -2567,7 +2579,7 @@ static void drawPie() {
     if(!editing){
         drawCapsBar();
         drawToolBar();
-    }else toolRow={};
+    }else {toolRow={};tableToolRow={};}
     POINT cursor{};GetCursorPos(&cursor);
     if(!editing)drawShapeTools(cursor);
     int selected=holdActionAt(cursor);
@@ -4500,6 +4512,10 @@ int main() {
                         }
                         if(!frame||!body||!properties||!options||!canvas||!toolbar || properties->ScrollMax.y<=0 || options->Pos.y+options->Size.y>=body->Pos.y+body->Size.y)
                             throw std::runtime_error("Typeset did not leave separate space for the scrollable properties and pinned action");
+                        ImGuiWindow* findBar=nullptr;
+                        for(auto* w:GImGui->Windows)if(w->Active && strstr(w->Name,"##resize-text-test/") && strstr(w->Name,"##canvas-find-bar"))findBar=w;
+                        if(!findBar || findBar->Pos.y<canvas->Rect().Max.y || findBar->Rect().Max.y>body->Rect().Max.y+1 ||
+                           std::abs(findBar->Pos.x-canvas->Pos.x)>1)throw std::runtime_error("Find and replace must sit below the canvas");
                         canvas->Scroll={150*scale,60*scale};
                         ImGui::SetScrollX(canvas,150*scale);
                         ImGui::SetScrollY(canvas,60*scale);
@@ -4597,6 +4613,26 @@ int main() {
                             throw std::runtime_error("Region zoom did not preserve the draft on reverse drag");
                         activateIcon(toolbar,"##canvas-zoom",2,"适合窗口");
                         editor.tableCanvas={480,320,72};editor.cells={{"first","second"},{"third","fourth"}};
+                        // Split groups must own real canvas inputs, including after edits and undo.
+                        editor.textTab=3;editor.groupFields={{0,4},{5,19}};editor.groupDraft=editor.draft;editor.groupRule=editor.splitRule();
+                        boxFrame();boxFrame();std::vector<ImGuiWindow*> groups;
+                        for(auto* w:GImGui->Windows)if(w->Active && strstr(w->Name,"##resize-text-test/") && strstr(w->Name,"##group-text")){
+                            if(!strstr(w->Name,"##layout-canvas"))throw std::runtime_error("Split input escaped the canvas");
+                            groups.push_back(w);
+                        }
+                        std::sort(groups.begin(),groups.end(),[](auto* a,auto* b){return a->Pos.y<b->Pos.y;});
+                        if(groups.size()!=2 || groups[0]->Rect().Max.y>groups[1]->Pos.y)throw std::runtime_error("Split canvas needs two independent nonoverlapping inputs");
+                        const ImVec2 splitPoint={groups[1]->Pos.x+6*scale,groups[1]->Pos.y+4*scale};
+                        io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);io.AddMousePosEvent(splitPoint.x,splitPoint.y);boxFrame();
+                        io.AddMouseButtonEvent(0,true);boxFrame();io.AddMouseButtonEvent(0,false);boxFrame();
+                        io.AddInputCharactersUTF8("X");boxFrame();boxFrame();
+                        if(!editor.groupFieldActive || std::string(editor.draft).rfind("Text ",0)!=0 || std::string(editor.draft).find('X',5)==std::string::npos)
+                            throw std::runtime_error("Typing in the second canvas group changed the wrong range");
+                        editor.restoreDraft(false);ImGui::ClearActiveID();
+                        if(!editor.hasSplitFields() || editor.groupFields[1][1]!=19)throw std::runtime_error("Undo lost the split canvas");
+                        editor.textTab=0;editor.restoreDraftFocus=false;editor.groupFields.clear();
+                        if(std::string(editor.draft)!="Text frame contents")throw std::runtime_error("Undo did not restore grouped text");
+                        editor.pending=false;editor.textDirty=false;boxFrame();
                         editor.captureTable();boxFrame();boxFrame();
                         if(options->ScrollMax.y<=options->Size.y || editor.textTab!=0)
                             throw std::runtime_error("The permanent inspector groups must scroll independently of the canvas");
@@ -4604,7 +4640,14 @@ int main() {
                             throw std::runtime_error("Unplaced table was eligible for writing");
                         const auto drop=MenuToolsPanel::tableDropPosition({390,173},{50,45},{260,256},.5f);
                         if(drop.x!=1 || drop.y!=1)throw std::runtime_error("Table drop escaped the document");
-                        ImGui::ActivateItemByID(options->GetID("新建表格"));boxFrame();boxFrame();
+                        activateIcon(toolbar,"##table-inspector",0,"表格");boxFrame();
+                        ImGuiWindow* tableProperties=nullptr;ImGuiWindow* tableOptions=nullptr;
+                        for(auto* w:GImGui->Windows)if(w->Active && strstr(w->Name,"##resize-text-test/") && strstr(w->Name,"##table-properties")){
+                            if(strstr(w->Name,"##table-options"))tableOptions=w;
+                            else tableProperties=w;
+                        }
+                        if(!tableOptions || !tableProperties || !editor.tableInspector || editor.tablePlaced)throw std::runtime_error("Opening table properties must preserve the canvas");
+                        ImGui::ActivateItemByID(tableProperties->GetID("新建表格"));boxFrame();boxFrame();
                         if(!editor.tablePlaced || editor.tableCell!=0 || (editor.tableSize().x!=220 || editor.tableSize().y!=64))
                             throw std::runtime_error("Table placement did not expose the first cell");
                         ImGui::ClearActiveID();editor.selectTableCell(0,false);
@@ -4612,9 +4655,23 @@ int main() {
                             throw std::runtime_error("Unexpected request before combined preview fixture: "+editor.pendingAction);
                         editor.pending=false;editor.textDirty=false;boxFrame();
                         // Inserting the native control must keep the original input alive on its canvas.
+                        editor.tablePosition={1,1};editor.captureTable();
                         editor.selectTableCell(0,true);boxFrame();boxFrame();
-                        const ImVec2 textPoint={frame->Pos.x+frame->Size.x*.33f,frame->Pos.y+3*scale};
-                        io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);io.AddMousePosEvent(textPoint.x,textPoint.y);boxFrame();
+                        frame=nullptr;
+                        for(auto* w:GImGui->Windows)if(w->Active && strstr(w->Name,"##resize-text-test/") && strstr(w->Name,"##layout-canvas") && strstr(w->Name,"##draft"))frame=w;
+                        if(!frame)throw std::runtime_error("Placed table hid the current text input");
+                        // At high DPI the table header and the paragraph resize handles can cover
+                        // different parts of this small fixture. Click exposed text as a user would.
+                        io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);
+                        bool foundText=false;
+                        for(float y:{.85f,.12f,.28f,.72f,.91f}){
+                            for(float x:{.12f,.85f,.5f,.05f,.95f}){
+                                io.AddMousePosEvent(frame->Pos.x+frame->Size.x*x,frame->Pos.y+frame->Size.y*y);boxFrame();
+                                if(editor.canvasCursor==ImGuiMouseCursor_TextInput){foundText=true;break;}
+                            }
+                            if(foundText)break;
+                        }
+                        if(!foundText)throw std::runtime_error("Placed table covered the entire editable text frame");
                         io.AddMouseButtonEvent(0,true);boxFrame();io.AddMouseButtonEvent(0,false);boxFrame();
                         io.AddInputCharactersUTF8("X");boxFrame();boxFrame();
                         if(!editor.tablePlaced || std::string(editor.draft).find('X')==std::string::npos || editor.cells[0][0]!="first")
@@ -4651,21 +4708,21 @@ int main() {
                         editor.restoreDraft(true);
                         if(!editor.tablePlaced || editor.cells[1][0]!="third")throw std::runtime_error("Redo placement lost table contents");
                         ImGui::ClearActiveID();editor.selectTableCell(0,false);boxFrame();
-                        ImGui::ActivateItemByID(options->GetID("在下方添加行"));boxFrame();
+                        ImGui::ActivateItemByID(tableOptions->GetID("在下方添加行"));boxFrame();
                         if(editor.cells.size()!=3 || !editor.cells[1][0].empty() || editor.cells[2][0]!="third")
                             throw std::runtime_error("Insert row did not preserve neighboring cells: "+Json(editor.cells).dump());
-                        ImGui::ActivateItemByID(options->GetID("删除行"));boxFrame();
+                        ImGui::ActivateItemByID(tableOptions->GetID("删除行"));boxFrame();
                         if(editor.cells.size()!=2 || editor.cells[1][0]!="third")
                             throw std::runtime_error("Delete row removed the wrong cells");
                         editor.selectTableCell(0,false);
-                        ImGui::ActivateItemByID(options->GetID("在右侧添加列"));boxFrame();
+                        ImGui::ActivateItemByID(tableOptions->GetID("在右侧添加列"));boxFrame();
                         if(editor.cells[0]!=std::vector<std::string>{"first","","second"})
                             throw std::runtime_error("Insert column did not preserve neighboring cells");
-                        ImGui::ActivateItemByID(options->GetID("删除列"));boxFrame();
+                        ImGui::ActivateItemByID(tableOptions->GetID("删除列"));boxFrame();
                         if(editor.cells[0]!=std::vector<std::string>{"first","second"})
                             throw std::runtime_error("Delete column removed the wrong cells");
                         std::strcpy(editor.tableWidth,"300");std::strcpy(editor.tableHeight,"90");
-                        activateIcon(options,"##table-align",2,"右对齐");boxFrame();
+                        activateIcon(tableOptions,"##table-align",2,"右对齐");boxFrame();
                         if(editor.tableSize().x!=300 || editor.tableSize().y!=90 || editor.tableAlign!=2 || editor.tableGlyphs.empty())
                             throw std::runtime_error("Table canvas did not render the new size and alignment");
                         editor.tablePlaced=false;

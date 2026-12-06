@@ -368,7 +368,7 @@ struct IconGroupItem {
     bool showLabel=false;
 };
 template<size_t N,class ItemAt,class Activate>
-bool iconGroup(const char* id,float scale,bool fitContent,const ItemAt& itemAt,const Activate& activate){
+bool iconGroup(const char* id,float scale,bool fitContent,const ItemAt& itemAt,const Activate& activate,bool fillRow=false){
     const auto origin=ImGui::GetCursorScreenPos();
     const float width=ImGui::GetContentRegionAvail().x,w=figmaDisplayIconWidth*scale,h=figmaDisplayWidgetHeight*scale,gap=menuPanelGap*scale;
     std::array<IconGroupItem,N> items{};
@@ -376,6 +376,11 @@ bool iconGroup(const char* id,float scale,bool fitContent,const ItemAt& itemAt,c
     for(size_t i=0;i<N;++i){
         items[i]=itemAt(int(i));
         widths[i]=w+(items[i].showLabel?ImGui::CalcTextSize(items[i].title).x+menuCompactGap*scale:0);
+    }
+    if(fillRow && width>=w*N){
+        // Equal hit areas, with any subpixel remainder assigned to the last segment.
+        const float side=std::floor(width/N);
+        widths.fill(side);widths.back()=width-side*(N-1);
     }
     auto* draw=ImGui::GetWindowDrawList();bool changed=false;ImGui::PushID(id);
     float y=origin.y,usedWidth=0;
@@ -402,7 +407,7 @@ bool iconGroup(const char* id,float scale,bool fitContent,const ItemAt& itemAt,c
             segment(draw,at,itemEnd,left,right,!disabled && ((!seam && ImGui::IsItemHovered()) || item.selected),scale,false,fill);
             const float icon=controlIconSize(w,h,scale);
             const auto ink=ImGui::GetColorU32(disabled?ImGuiCol_TextDisabled:ImGuiCol_Text);
-            drawControlIcon(draw,item.glyph,{at.x+(w-icon)*.5f,at.y+(h-icon)*.5f},icon,ink,ImGui::GetColorU32(ImGuiCol_Button));
+            drawControlIcon(draw,item.glyph,{at.x+((item.showLabel?w:side)-icon)*.5f,at.y+(h-icon)*.5f},icon,ink,ImGui::GetColorU32(ImGuiCol_Button));
             if(item.showLabel)draw->AddText({at.x+w,at.y+(h-ImGui::GetTextLineHeight())*.5f},ink,item.title);
             if(item.indeterminate){
                 const float markRight=itemEnd.x-menuCompactGap*scale,markY=itemEnd.y-menuCompactGap*scale;

@@ -380,15 +380,17 @@ class TextTools:
     def available(self):
         require_available(self.app)
 
-    async def read(self,args,*,fast=False,trace=None):
+    async def read(self,args,*,fast=False,trace=None,table_only=False):
         self.available()
         if self.reading:raise RuntimeError('文字读取进行中，请等待结果')
         self.reading=True;self.snapshot=None;self.plan=None;self.proved=None
         try:
             result=await asyncio.to_thread(self.app.bridge.transport.call,'inspect',text_inspect=True,
                                            **({'read_trace':trace} if trace else {}),
+                                           **({'table_only':True} if table_only else {}),
                                            **({'text_fast':True} if fast else {}))
             snapshot=result.get('text')
+            if table_only and (not isinstance(snapshot,dict) or snapshot.get('table_only') is not True):raise RuntimeError('请更新 Photoshop 表格组件')
             if isinstance(snapshot,dict) and 'object_xmp' in snapshot:
                 model=text_object.read(snapshot['object_xmp'])
                 table={'text':'','table':model['table'],'table_canvas':[model['canvas'][key] for key in ('width','height','resolution')],
@@ -638,6 +640,7 @@ class TextTools:
         self.available()
         snapshot=self.snapshot
         if not snapshot or params['revision']!=snapshot['revision']:raise ValueError('文本预览已过期，请重新读取')
+        if snapshot.get('table_only') and (command!='text.object' or 'cells' not in params or 'origins' in params):raise ValueError('独立表格只支持创建智能对象')
         if 'table' in snapshot and 'cells' not in params:raise ValueError('请在表格页修改单元格')
         proof=command=='text.proof'
         object_operation=command=='text.object' or vector_proof or snapshot.get('vector_object') or 'cells' in params

@@ -125,6 +125,17 @@ async function request(find,replacement){const read=await tools.read();return {t
  assert.deepEqual(clone(largeObject.object_canvas_size),[6000,4000]);
  Object.assign(ps.app.activeDocument,{width:600,height:400});
  row=clone(original);
+ // A canvas table uses the selected layer only as its insertion point.
+ row={layerID:11,layerKind:1,name:'Pixels',XMPMetadataAsUTF8:'',layerLocking:{protectAll:true}};
+ const anchor=await tools.read(true,null,true);
+ assert.equal(anchor.table_only,true);assert.equal(anchor.canvas_history,sceneHistory);
+ const create={target:anchor.target,expires_at_ms:Date.now()+5000},args={revision:anchor.revision,cells:[['A']]};
+ const placed=await tools.prepareObject(create,args);
+ assert.equal(placed.kind,'new-table');assert.equal(placed.anchor_history,sceneHistory);
+ assert.equal(placed.before_text,undefined);assert.equal(placed.text_update,undefined);
+ await assert.rejects(tools.prepareObject(create,{...args,text_edit:{revision:anchor.revision}}));
+ sceneHistory++;await assert.rejects(tools.prepareObject(create,args),/改变/);sceneHistory--;
+ row=clone(original);
  let preparedRequest=await request('猫','XY');
  const cells=[['项目','数量'],['Alpha','12']];
  const table=await tools.prepareObject(preparedRequest,{revision:preparedRequest.text.revision,cells});

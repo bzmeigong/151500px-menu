@@ -64,7 +64,7 @@ struct MenuToolsPanel {
     ImVec2 proofNativeSize{};
     double proofZoomChanged=0;
     double canvasInteraction=0;
-    bool tableObject=false;
+    bool tableObject=false,standaloneTable=false;
     std::vector<std::vector<std::string>> cells;
     std::array<float,3> tableCanvas{};
     std::array<float,4> tableFrame{};
@@ -72,7 +72,7 @@ struct MenuToolsPanel {
     char tableWidth[7]{},tableHeight[7]{};
     int tableAlign=0,tableCell=-1;
     bool tableLayoutDirty=true;
-    bool tablePlaced=false,tableFocus=false,tableEditing=false;
+    bool tableInspector=false,tablePlaced=false,tableFocus=false,tableEditing=false;
     bool tableFillEnabled=false,tableAlternateEnabled=false;
     float tableFill[3]={.9f,.9f,.9f},tableAlternate[3]={.94f,.94f,.97f};
     int tableMode=0,tableRadius=0,tablePadding=-1,tableColumnDrag=-1;
@@ -167,6 +167,8 @@ struct MenuToolsPanel {
         Json list;
         bool listChanged;
         bool tableOnly=false;
+        std::vector<std::array<int,2>> groups;
+        std::string groupRule;
     };
     std::vector<DraftState> undoDrafts,redoDrafts;
     std::vector<std::array<int,2>> groupFields;
@@ -175,20 +177,35 @@ struct MenuToolsPanel {
     ImVec2 tableGrab{};
     std::vector<char> groupBuffer;
     std::string splitRule()const{return std::to_string(splitMode)+"|"+std::to_string(splitLayout)+"|"+grouping+"|"+separator;}
-    void drawGroupFields(float scale){
+    ImRect splitCanvasBounds{};
+    bool hasSplitFields()const{
+        return mode=="typeset" && textTab==3 && !groupFields.empty() && groupDraft==draft && groupRule==splitRule();
+    }
+    void drawGroupFields(ImVec2 at,float width,float em,ImU32 ink,float scale,bool reference=false){
         groupFieldActive=false;
-        if(groupDraft!=draft || groupRule!=splitRule())return;
-        ImGui::PushID(draftBufferId);
+        if(width<=0 || !hasSplitFields())return;
+        splitCanvasBounds=ImRect(at,at);
+        ImGui::PushID("##canvas-split-fields");ImGui::PushID(draftBufferId);
+        const float inset=menuCompactGap*scale;
+        const float inner=std::max(1.f,width-2*inset);
+        auto* draw=ImGui::GetWindowDrawList();
+        auto* font=menuFont(MenuTextRole::Body);
         for(size_t i=0;i<groupFields.size();++i){
             auto& range=groupFields[i];
             const int bytes=range[1]-range[0];
             const int room=int(sizeof(draft))-int(groupDraft.size())+bytes;
             if(range[0]<0 || bytes<0 || range[1]>int(groupDraft.size()) || room<=bytes)break;
-            ImGui::PushID(int(i));ImGui::Text("文字层 %d",int(i+1));
-            groupBuffer.resize(room);
+            ImGui::PushID(int(i));
+            if(groupBuffer.size()<size_t(room))groupBuffer.resize(room);
             std::memcpy(groupBuffer.data(),draft+range[0],bytes);groupBuffer[bytes]=0;
-            const float height=ImGui::GetTextLineHeightWithSpacing()*3+2*ImGui::GetStyle().FramePadding.y;
-            if(MenuControls::multiline("##group-text",groupBuffer.data(),room,{-1,height},nullptr,nullptr,true,true)){
+            const char* content=groupBuffer.data();
+            float height=std::max(em,font->CalcTextSizeA(em,FLT_MAX,inner,content,content+bytes).y);
+            if(bytes && content[bytes-1]=='\n')height+=em;
+            height=std::ceil(height)+2*inset;
+            const ImVec2 end={at.x+width,at.y+height};
+            if(reference)draw->AddRectFilled(at,end,ImGui::GetColorU32(ImGuiCol_FrameBg));
+            ImGui::SetCursorScreenPos({at.x+inset,at.y+inset});
+            if(MenuControls::canvasText("##group-text",groupBuffer.data(),room,{inner,height-inset},em,ink,true,true,nullptr,nullptr,true)){
                 checkpointDraft();
                 const int length=int(std::strlen(groupBuffer.data())),delta=length-bytes;
                 groupDraft.replace(range[0],bytes,groupBuffer.data(),length);
@@ -196,13 +213,18 @@ struct MenuToolsPanel {
                 for(size_t j=i+1;j<groupFields.size();++j){groupFields[j][0]+=delta;groupFields[j][1]+=delta;}
                 changedText();
             }
-            groupFieldActive|=ImGui::IsItemActive();
+            const bool active=ImGui::IsItemActive();
+            groupFieldActive|=active;
+            draw->AddRect(at,end,ImGui::GetColorU32(active?ImGuiCol_NavCursor:ImGuiCol_Border),0,0,menuControlBorder*scale);
+            splitCanvasBounds.Max=end;at.y=end.y+inset;
             ImGui::PopID();
         }
-        ImGui::PopID();
+        ImGui::PopID();ImGui::PopID();
     }
     DraftState draftState(const char* text)const {
-        return {tableSnapshot,text,styleDraft,kerningEdits,draftBoxSize,draftBoxOffset,nextCharacterStyles,nextCharacterAt,draftList,draftListChanged};
+        DraftState state{tableSnapshot,text,styleDraft,kerningEdits,draftBoxSize,draftBoxOffset,nextCharacterStyles,nextCharacterAt,draftList,draftListChanged};
+        if(hasSplitFields() && groupDraft==text){state.groups=groupFields;state.groupRule=groupRule;}
+        return state;
     }
     void checkpointDraft(const char* prior=nullptr,bool tableOnly=false) {
         if(!scopedStyles && mode!="typeset")return;
@@ -226,6 +248,9 @@ struct MenuToolsPanel {
         }
         if(state.tableOnly)return;
         std::snprintf(draft,sizeof(draft),"%s",state.text.c_str());
+        if(textTab==3){
+            groupFields=std::move(state.groups);groupRule=std::move(state.groupRule);groupDraft=draft;
+        }
         styleAnchor=kerningAnchor=draft;
         styleDraft=std::move(state.styles);kerningEdits=std::move(state.kerning);draftBoxSize=state.box;draftBoxOffset=state.boxOffset;
         nextCharacterStyles=std::move(state.typingStyles);nextCharacterAt=state.typingAt;
@@ -1189,6 +1214,7 @@ struct MenuToolsPanel {
         if(event.value("type",std::string())=="menu.tools.opened") {
             if(!event.value("ok",true)){reset();active=true;error=event.value("error",std::string("面板未能打开"));requireText(error);return;}
             reset();active=ready=focus=true;mode=event.at("mode").get<std::string>();
+            standaloneTable=mode=="table";if(standaloneTable)mode="typeset";
             if(mode=="typeset"){
                 openedAt=GetTickCount64();
                 const HWND owner=GetWindow(window,GW_OWNER),front=GetForegroundWindow();
@@ -1320,9 +1346,10 @@ struct MenuToolsPanel {
             if(result.contains("list_options"))restoreList(result.at("list_options"));
             if(result.contains("list_warning")){error=result.at("list_warning").get<std::string>();requireText(error);}
             if(mode=="typeset"){
-                if(!tableObject)textTab=0;
+                if(standaloneTable){textTab=6;tablePlaced=true;captureTable();textDirty=false;}
+                else if(!tableObject)textTab=0;
                 if(canvasAvailable)requestCanvas();
-                else {canvasState=CanvasState::limited;canvasMessage="当前以文字模式编辑，可直接拆分图层。";}
+                else {canvasState=CanvasState::limited;canvasMessage=standaloneTable?"当前画布背景不可用，可继续编辑表格。":"当前以文字模式编辑，可直接拆分图层。";}
             }
         } else if(action=="text.fonts"){
             loadFonts(result.value("fonts",Json::array()));
@@ -1405,7 +1432,7 @@ struct MenuToolsPanel {
             }
         } else if(action=="text.table" || result.value("continue_editing",false)){
             source.clear();revision.clear();clearPreview();clearProof();
-            if(result.value("continue_editing",false))submit("text.read",Json::object());
+            if(!standaloneTable && result.value("continue_editing",false))submit("text.read",Json::object());
             else send("hide");
         } else if(action=="text.split" || action=="text.apply" || action=="text.write" || action=="text.vector") {source.clear();revision.clear();clearPreview();clearProof();changedText();}
     }
@@ -1507,7 +1534,7 @@ struct MenuToolsPanel {
         const int selectedCol=tableCell<0?cols-1:std::min(tableCell%8,cols-1);
         ImGui::BeginDisabled(pending && !tableReadPending());
         if(!tableObject){
-            if(tablePlaced && MenuControls::button("撤下表格",scale)){tablePlaced=false;tableChanged();tableCell=-1;tableEditing=false;}
+            if(!standaloneTable && tablePlaced && MenuControls::button("撤下表格",scale)){tablePlaced=false;tableChanged();tableCell=-1;tableEditing=false;}
             if(!tablePlaced && tableCanvas[0]>0 && tableCanvas[1]>0){
                 MenuTextStyle text(MenuTextRole::Secondary);
                 ImGui::TextWrapped("点击「新建表格」居中放置，也可把按钮拖到画布上。");
@@ -1675,7 +1702,7 @@ struct MenuToolsPanel {
         draw.PushClipRect(p,end,true);
         draw.AddRectFilled(p,end,pasteboard);
         const CanvasViewTransform upright({},0);
-        const bool showDocument=thumbnail && tableHasPlacement();
+        const bool showDocument=thumbnail && (standaloneTable || tableHasPlacement());
         const auto page=backgroundMode==0 && showDocument?tableBackgroundBounds(top,documentEnd,fit):ImRect(top,documentEnd);
         drawCanvasBackground(draw,upright.quad(page.Min,page.Max),backgroundMode,showDocument);
         draw.PopClipRect();
@@ -1936,7 +1963,7 @@ struct MenuToolsPanel {
     void requestCanvas(){
         if(pending || revision.empty() || canvasState==CanvasState::stale)return;
         canvasState=CanvasState::waiting;canvasMessage.clear();
-        submit("text.canvas",Json{{"revision",revision},{"background",true}});
+        submit("text.canvas",Json{{"revision",revision},{"background",!standaloneTable}});
     }
     bool draftInCanvas()const{
         return mode=="typeset" && textTab!=6 && !revision.empty() && (!thumbnail || fallbackDraftActive);
@@ -2267,7 +2294,7 @@ struct MenuToolsPanel {
                     stageStyle(row.key,std::move(value));
                 }else if(row.draftValue)changedStyle();
                 else changedText();
-            });
+            },true);
         };
         if(section("字符",true)){
             if(mode=="typeset" && (fontsAvailable || !fonts.empty())){
@@ -2555,6 +2582,25 @@ struct MenuToolsPanel {
         }
         ImGui::EndDisabled();
     }
+    void drawFindBar(float scale,bool wide){
+        const float gap=ImGui::GetStyle().ItemSpacing.x;
+        const float width=ImGui::GetContentRegionAvail().x;
+        const float field=wide?std::max(1.f,(width-gap)*.5f):-1.f;
+        bool edited=false;
+        MenuControls::input("##find","查找内容",find,sizeof(find),MenuControls::Emphasis::Neutral,field);
+        edited|=ImGui::IsItemEdited();
+        if(wide)ImGui::SameLine();
+        const bool enter=MenuControls::input("##replacement","替换为（可留空）",replacement,sizeof(replacement),MenuControls::Emphasis::Neutral,field);
+        edited|=ImGui::IsItemEdited();
+        const char* labels[]={"正则","区分大小写"};
+        MenuControls::textSegments("##find-options",labels,scale,[&](size_t i){return i?caseMode==0:replaceMode==1;},
+            [&](size_t i){if(i)caseMode=1-caseMode;else replaceMode=1-replaceMode;edited=true;},true);
+        if(edited && directTextTool>=0){directTextTool=-1;textTab=0;changedText();}
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("正则表达式支持捕获组",scale);
+        ImGui::SameLine();
+        if(enter && find[0] && !pending && !composingText() && kerningEdits.empty())applyToTextFrame(1);
+        textFrameAction(1,"替换到文字框",scale);
+    }
     void drawText(float scale,bool available,bool pinnedAction=false) {
         ImGui::BeginDisabled(pending);
         if(MenuControls::button(revision.empty()?"重新读取文字":"重新读取文字（覆盖草稿）",scale)){
@@ -2589,12 +2635,11 @@ struct MenuToolsPanel {
             return;
         }
         sideTextActive=false;
-        if(!editingOnCanvas() && !draftInCanvas()){
+        if(!hasSplitFields() && !editingOnCanvas() && !draftInCanvas()){
             {MenuTextStyle text(MenuTextRole::Body);ImGui::TextUnformatted("编辑文字");}
             sideTextActive=drawDraft(110*scale);
             markEditable(available);
         }
-        if(unified)drawTableInsertion(scale);
         int editingTool=textTab;
         const auto section=[&](int tool,const char* label){
             editingTool=tool;
@@ -2609,13 +2654,12 @@ struct MenuToolsPanel {
             }
             textTab=editingTool;editingCanvasResult=false;changedText();
         };
-        if(section(1,"查找替换")) {
+        if(!unified && section(1,"查找替换")) {
             const char* modes[]={"普通查找","正则表达式"};if(MenuControls::segments("##replace-mode",modes,replaceMode,scale))updateTool();
             const char* cases[]={"区分大小写","忽略大小写"};if(MenuControls::segments("##replace-case",cases,caseMode,scale))updateTool();
             MenuControls::input("##find","查找内容",find,sizeof(find));if(ImGui::IsItemEdited())updateTool();
             MenuControls::input("##replacement","替换为（可留空）",replacement,sizeof(replacement));if(ImGui::IsItemEdited())updateTool();
             if(replaceMode==1){MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("Python 正则；替换可用 \\1 或 \\g<名称> 引用分组");}
-            if(unified)textFrameAction(1,"替换到文字框",scale);
         }
         if(section(2,"整理")) {
             const char* tidy[]={"去首尾空白","删空行","合并空格","合并行","大写","小写"};
@@ -2634,8 +2678,7 @@ struct MenuToolsPanel {
             if(unified && MenuControls::button(textTab==3?"结束拆分":"预览分组",scale)){
                 directTextTool=-1;textTab=textTab==3?0:3;showCanvasSource=true;editingCanvasResult=false;changedText();
             }
-            if(unified && textTab==3)drawGroupFields(scale);
-            else {MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("留空按实际换行拆分，最多64组。保留位置需要原有换行边界。");}
+            {MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("留空按实际换行拆分，最多64组。保留位置需要原有换行边界。");}
         }
         if(section(4,"列表")) {
             const char* lists[]={"项目列表","编号列表","移除列表"};const int listGlyphs[]={83,84,85};
@@ -2664,7 +2707,6 @@ struct MenuToolsPanel {
             {MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("缩进作用于选中行或当前行，最多6级；Tab增加、Shift+Tab减少。预览自动更新编号，空行保留；每级写入4个空格，写回PS后不自动续号。");}
             if(unified)textFrameAction(4,"应用列表到文字框",scale);
         }
-        if(unified && section(6,"表格"))drawTable(scale);
         if(textTab==5)drawTypography(scale);
         if(available && textDue(ImGui::GetTime())){textDirty=false;submit("text.preview",textParams());}
         if(textTab==1 && !planId.empty()) {
@@ -2730,7 +2772,7 @@ struct MenuToolsPanel {
             const char* resize=maximized?"还原":"最大化";
             const float dragWidth=std::max(1.f,ImGui::GetContentRegionAvail().x-2*(h+gap)-.5f);
             const float titleHeight=figmaDisplayWidgetHeight*scale;
-            if(MenuControls::windowDragBar("画布排版",titleHeight,dragWidth) && !maximized){
+            if(MenuControls::windowDragBar(standaloneTable?"表格":"画布排版",titleHeight,dragWidth) && !maximized){
                 dragging=true;GetCursorPos(&dragPointer);
             }
             ImGui::SameLine();
@@ -2749,7 +2791,21 @@ struct MenuToolsPanel {
         if(opening || !ready){ImGui::TextWrapped("%s",error.empty()?"正在准备输入保护…":error.c_str());if(!typeset && MenuControls::button("关闭",scale))send("hide");ImGui::EndChild();return;}
         const bool editableRead=typeset && (pendingAction=="text.canvas" || pendingAction=="text.fonts");
         ImGui::BeginDisabled((pending && mode!="search" && !editableRead && pendingAction!="text.preview" && pendingAction!="text.proof") || !available);
-        if(mode=="search") {
+        if(standaloneTable){
+            if(!error.empty())ImGui::TextWrapped("%s",error.c_str());
+            if(!canvasMessage.empty())ImGui::TextWrapped("%s",canvasMessage.c_str());
+            if(revision.empty()){if(error.empty())ImGui::TextUnformatted("正在读取表格画布…");}
+            else{
+                const auto body=ImGui::GetContentRegionAvail();
+                const float inspector=std::min(body.x*.4f,210*scale);
+                ImGui::BeginChild("##standalone-table-canvas",{std::max(1.f,body.x-inspector-gap),body.y},ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+                drawTableCanvas(scale,pasteboardColor,available && hostForeground);
+                ImGui::EndChild();ImGui::SameLine();ImGui::BeginGroup();
+                ImGui::BeginChild("##standalone-table-inspector",{inspector,std::max(h,body.y-h-gap)},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
+                drawTable(scale);ImGui::EndChild();
+                drawTypesetAction(scale,available && hostForeground);ImGui::EndGroup();
+            }
+        }else if(mode=="search") {
             if(focus){ImGui::SetKeyboardFocusHere();focus=false;}
             ImGui::PushID(int(menuEpoch));
             const bool enter=MenuControls::input("##layer","搜索图层…",name,sizeof(name),MenuControls::Emphasis::Neutral);
@@ -2822,6 +2878,13 @@ struct MenuToolsPanel {
                     else canvasZoom=std::clamp(zoomAction==0?canvasZoom/1.2f:canvasZoom*1.2f,.25f,8.f);
                     changedView();
                 }
+                if(!tableObject && !revision.empty()){
+                    const char* tools[]={"表格"};const int icons[]={86};int selected=tableInspector?0:-1;
+                    joinToolbar(iconWidth+ImGui::CalcTextSize(tools[0]).x+menuCompactGap*scale);
+                    MenuControls::iconGroup<1>("##table-inspector",scale,true,
+                        [&](int){return MenuControls::IconGroupItem{tools[0],icons[0],selected==0,true,false,{},true};},
+                        [&](int){tableInspector=!tableInspector;});
+                }
                 if(canIsolate){
                     joinToolbar(3*iconWidth);
                     const char* backgrounds[]={"文档背景","透明背景","纯色背景"};
@@ -2884,25 +2947,44 @@ struct MenuToolsPanel {
             }
             const auto body=ImGui::GetContentRegionAvail();
             const float bodyHeight=std::max(h,body.y-(typeset?0.f:h+gap));
+            const bool showTable=typeset && tableInspector && !tableObject && !revision.empty();
+            const bool tableBeside=showTable && body.x>=960*scale;
+            const float tableWidth=tableBeside?190*scale:0;
+            const auto tablePanel=[&](ImVec2 panelSize){
+                ImGui::BeginChild("##table-properties",panelSize,ImGuiChildFlags_Borders,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+                MenuControls::sectionHeading("表格",scale,false);
+                drawTableInsertion(scale);
+                ImGui::BeginChild("##table-options",{},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
+                drawTable(scale);
+                ImGui::EndChild();
+                ImGui::EndChild();
+            };
             if(typeset){
-                const float left=std::floor(std::min(250*scale,body.x*.31f));
+                const float scrollGutter=ImGui::GetStyle().ScrollbarSize;
+                const float left=std::floor(std::min(250*scale,(body.x-scrollGutter)*.31f))+scrollGutter;
                 const float right=std::floor(std::min(200*scale,body.x*.29f));
-                const float centerWidth=std::max(1.f,body.x-left-right-2*gap);
+                const float centerWidth=std::max(1.f,body.x-left-right-2*gap-(tableBeside?tableWidth+gap:0));
                 const auto origin=ImGui::GetCursorScreenPos();
                 for(const float x:{origin.x+left+gap*.5f,origin.x+left+centerWidth+gap*1.5f})
                     ImGui::GetWindowDrawList()->AddLine({x,origin.y},{x,origin.y+bodyHeight},ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
                 {
                     MenuControls::PropertyRowSpacing spacing(scale);
-                    ImGui::BeginChild("##layout-typography",{left,bodyHeight},ImGuiChildFlags_None);
+                    ImGui::BeginChild("##layout-typography",{left,bodyHeight},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
                     drawTypography(scale);
                     ImGui::EndChild();
                 }
                 ImGui::SameLine();
                 // Only canvasPan moves this viewport. ImGui can otherwise scroll the
                 // child to reveal an off-screen text caret, leaving a bare strip.
+                const bool showFind=!tableObject && !revision.empty();
+                const bool wideFind=centerWidth>=340*scale;
+                const float findHeight=showFind?(wideFind?2.f:3.f)*(h+ImGui::GetStyle().ItemSpacing.y)+2*ImGui::GetStyle().WindowPadding.y:0.f;
+                ImGui::BeginGroup();
                 ImGui::SetNextWindowScroll({0,0});
-                ImGui::BeginChild("##layout-canvas",{centerWidth,bodyHeight},
+                ImGui::BeginChild("##layout-canvas",{centerWidth,std::max(h,bodyHeight-findHeight-(showFind?gap:0))},
                     ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+                const bool splitCanvas=hasSplitFields();
+                if(!splitCanvas){groupFieldActive=false;splitCanvasBounds={};}
                 const bool processedCanvas=textTab!=3 && directTextTool<0 && showsCanvasResult();
                 const bool shapedResult=processedCanvas && textTab!=3 && editingOnCanvas() && scopedStyles && canvasGlyphTarget.prepare(device);
                 const int shownBackground=canIsolate?backgroundMode:0;
@@ -2944,7 +3026,14 @@ struct MenuToolsPanel {
                     const auto pointer=ImGui::GetIO().MousePos;
                     const bool hit=withTable && tablePlaced && tableControlBounds(top,doc,fit,h).Contains(pointer);
                     if(hit)ImGui::GetIO().MousePos={-FLT_MAX,-FLT_MAX};
-                    fallbackDraftActive=drawDraft(std::max(h,extent.y-gap));
+                    if(splitCanvas){
+                        fallbackDraftActive=canvasTextActive=false;
+                        if(ImGui::BeginChild("##split-without-background",extent)){
+                            drawGroupFields(ImGui::GetCursorScreenPos(),ImGui::GetContentRegionAvail().x,
+                                ImGui::GetFontSize(),ImGui::GetColorU32(ImGuiCol_Text),scale);
+                        }
+                        ImGui::EndChild();
+                    }else fallbackDraftActive=drawDraft(std::max(h,extent.y-gap));
                     if(hit)ImGui::GetIO().MousePos=pointer;
                     if(withTable)drawTableControl(scale,available && hostForeground && (!pending || tableReadPending()),
                         p,end,top,doc,fit,CanvasViewTransform({},0));
@@ -3075,7 +3164,7 @@ struct MenuToolsPanel {
                     std::array<ImVec2,5> handles{};
                     const bool paragraphBox=editingOnCanvas() && canvasWrap && sourceBoxSize[0]>0 && sourceBoxSize[1]>0 &&
                         inputEnd.x>inputStart.x && inputEnd.y>inputStart.y;
-                    const bool resizable=paragraphBox && (!pending || pendingAction=="text.preview" || pendingAction=="text.proof");
+                    const bool resizable=!splitCanvas && paragraphBox && (!pending || pendingAction=="text.preview" || pendingAction=="text.proof");
                     if(!resizable || !ImGui::IsMouseDown(ImGuiMouseButton_Left))resizeHandle=0;
                     const float grip=3.f*scale;
                     int gripHover=0;
@@ -3115,7 +3204,7 @@ struct MenuToolsPanel {
                             resizeGestureStart=planePointer;resizeStartSize=draftBoxSize;resizeStartOffset=draftBoxOffset;
                         }
                     }
-                    const bool onText=editingOnCanvas() && !tableHit && ImRect(textAt,textEnd).Contains(planePointer);
+                    const bool onText=!tableHit && (splitCanvas?splitCanvasBounds.Contains(pointer):editingOnCanvas() && ImRect(textAt,textEnd).Contains(planePointer));
                     if(hovered && onText && tableEditing && ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
                         selectTableCell(-1,false);
                         ImGui::ClearActiveID();
@@ -3142,7 +3231,7 @@ struct MenuToolsPanel {
                     draw->AddRectFilled(p,end,pasteboardColor);
                     const auto canvasPoints=view.quad(min,max),textPoints=view.quad(textAt,textEnd);
                     drawCanvasBackground(*draw,canvasPoints,shownBackground,true);
-                    if(editingOnCanvas())draw->AddPolyline(textPoints.data(),int(textPoints.size()),ImGui::GetColorU32(ImGuiCol_NavCursor),
+                    if(editingOnCanvas() && !splitCanvas)draw->AddPolyline(textPoints.data(),int(textPoints.size()),ImGui::GetColorU32(ImGuiCol_NavCursor),
                         ImDrawFlags_Closed,menuControlBorder*scale);
                     if(resizable)for(size_t i=0;i<(boxShiftSupported?handles.size():3);++i){
                         const auto pos=view.apply(handles[i]);
@@ -3156,7 +3245,16 @@ struct MenuToolsPanel {
                     canvasTextActive=false;
                     ImRect rotatedText(textPoints[0],textPoints[0]);
                     for(const auto point:textPoints)rotatedText.Add(point);
-                    if(editingOnCanvas() && (rotatedText.Overlaps(ImRect(p,end)) || wasTextActive)
+                    if(splitCanvas){
+                        const auto start=canvasTextFrame?view.apply(textAt):view.apply(min);
+                        const float width=std::max(h,canvasTextFrame?textEnd.x-textAt.x:imageSize.x);
+                        const float em=canvasEm>0?std::clamp(canvasEm*imageSize.y,4.f,192.f):ImGui::GetFontSize();
+                        ImGui::PushClipRect(p,end,true);
+                        if(tableHit || navigating)ImGui::GetIO().MousePos={-FLT_MAX,-FLT_MAX};
+                        drawGroupFields(start,width,em,canvasTextFrame?canvasInk:ImGui::GetColorU32(ImGuiCol_Text),scale,canvasReference);
+                        if(tableHit || navigating)ImGui::GetIO().MousePos=pointer;
+                        ImGui::PopClipRect();
+                    }else if(editingOnCanvas() && (rotatedText.Overlaps(ImRect(p,end)) || wasTextActive)
                        && textEnd.x>textAt.x && textEnd.y>textAt.y){
                         ImGui::PushClipRect(p,end,true);
                         const float layoutHeight=canvasSourceHeight>0?canvasSourceHeight:thumbnailSize.y;
@@ -3251,11 +3349,20 @@ struct MenuToolsPanel {
                     if(gripCursor){canvasCursor=view.resizeCursor(gripCursor);navigationPointer=CanvasPointer::normal;}
                     if(canvasCursor!=ImGuiMouseCursor_None)ImGui::SetMouseCursor(canvasCursor);
                 }
-                ImGui::EndChild();ImGui::SameLine();
+                ImGui::EndChild();
+                if(showFind){
+                    ImGui::BeginChild("##canvas-find-bar",{centerWidth,findHeight},ImGuiChildFlags_None);
+                    ImGui::BeginDisabled(!available || !hostForeground);drawFindBar(scale,wideFind);ImGui::EndDisabled();
+                    ImGui::EndChild();
+                }
+                ImGui::EndGroup();ImGui::SameLine();
+                if(tableBeside){tablePanel({tableWidth,bodyHeight});ImGui::SameLine();}
             }
             const bool canEdit=available && (!typeset || hostForeground);
             ImGui::BeginChild("##text-body",{0,bodyHeight},ImGuiChildFlags_None);
-            if(typeset)ImGui::BeginChild("##text-options",{0,std::max(h,bodyHeight-h-gap)},ImGuiChildFlags_None);
+            const float stacked=showTable && !tableBeside?std::floor((bodyHeight-h-gap)*.45f):0.f;
+            if(stacked>0)tablePanel({0,stacked});
+            if(typeset)ImGui::BeginChild("##text-options",{0,std::max(h,bodyHeight-h-gap-(stacked>0?stacked+gap:0))},ImGuiChildFlags_None);
             drawText(scale,canEdit,typeset);
             if(typeset){ImGui::EndChild();drawTypesetAction(scale,canEdit,true);}
             ImGui::EndChild();

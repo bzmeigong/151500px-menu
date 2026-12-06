@@ -923,6 +923,9 @@ class Desktop:
                 if getattr(self,'mask_preview',None):raise RuntimeError('请先完成颜色或羽化调整')
                 if not self.visible:self.open(hold=True,keyboard_anchor=True)
                 current=self.menu_epoch
+                if mode=='table':
+                    if not self.panel_context or self.panel_context.current['kind']!='canvas':
+                        raise RuntimeError('请在 Photoshop 画布上单选一个图层，然后按 Caps 打开表格')
                 if mode in ('split','typeset'):
                     value=selected_text if selected_text is not None else self.menu_layer_context or {}
                     if selected_text is not None and (not fresh(value) or any(
@@ -933,10 +936,10 @@ class Desktop:
                         raise RuntimeError('请单选未锁定的文字图层或文字对象后打开文本工具')
                     if selected_text is not None:self.menu_layer_context=dict(value)
                 self.hold_active=False;self.menu_tools_active=True
-                self.text_tool_owner=self.target if mode in ('split','typeset') else None
+                self.text_tool_owner=self.target if mode in ('split','typeset','table') else None
                 self.text_tool_foreground=None
-                self.typeset_open=mode=='typeset'
-                if self.input_focus:self.input_focus.menu_open(mode)
+                self.typeset_open=mode in ('typeset','table')
+                if self.input_focus:self.input_focus.menu_open('typeset' if mode=='table' else mode)
                 self.menu_epoch+=1
                 current=self.menu_epoch
                 self.gui.SendMessage(self.hwnd,0x800d,1,self.menu_epoch)
@@ -947,7 +950,7 @@ class Desktop:
                 work=win32api.GetMonitorInfo(win32api.MonitorFromWindow(self.target,2))['Work']
                 dpi=self.icons.u.GetDpiForWindow(self.hwnd) or 96
                 bounds=panel_bounds(rect,work,(round(anchor[0]+12*dpi/96),round(anchor[1]+12*dpi/96)),round((432 if mode=='search' else 632)*dpi/96),round((274 if mode=='search' else 780)*dpi/96))
-                if mode=='typeset':
+                if mode in ('typeset','table'):
                     bounds=typeset_bounds(rect,work,dpi/96)
                 self.gui.SetWindowPos(self.hwnd,0,*bounds,0x4|0x10)
                 scale=dpi/96

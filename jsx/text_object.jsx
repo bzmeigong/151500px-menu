@@ -923,6 +923,7 @@
         if(proof&&(!prepared.proofBefore||prepared.proofBefore.history!==historyId))throw Error('矢量草稿的文档历史已改变');
         dialogs=app.displayDialogs;app.displayDialogs=DialogModes.NO;
         var label=property('color');colorType=label.getEnumerationType(s('color'));colorValue=label.getEnumerationValue(s('color'));
+        if(prepared.anchor_history!==undefined && (prepared.kind!=='new-table'||currentHistoryId()!==prepared.anchor_history))throw Error('Table placement target changed');
         if(metadata()!==prepared.before_xmp)throw Error('Text object metadata changed');
         if(prepared.before_text&&encode(rawText())!==encode(prepared.before_text))throw Error('Text source changed');
         if(placingPdf&&(!request.rendered||!/^[0-9a-f]{64}$/.test(request.rendered.pdf_sha256)||

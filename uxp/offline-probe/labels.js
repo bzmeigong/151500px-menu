@@ -3164,12 +3164,28 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     fontCatalog=Array.from(rows.values()).sort((a,b)=>a[0].localeCompare(b[0])||a[1].localeCompare(b[1]));
     return fontCatalog;
   }
-  async function read(fast=false,trace=null) {
+  async function tableAnchor(target) {
+    if(target.session!==session || target.layer_ids.length!==1)throw Error('请在画布中单选一个放置表格的图层');
+    const doc=ps.app.activeDocument;
+    if(doc.mode!==ps.constants.DocumentMode.RGB || doc.bitsPerChannel!==ps.constants.BitsPerChannelType.EIGHT)throw Error('表格需要 RGB 8 位文档');
+    const [before,metadata,after]=await batch([historyRequest(),descriptorCommands(target)[1],historyRequest()]);
+    if(!Number.isSafeInteger(before.ID)||before.ID!==after.ID||!sameTarget(await capture(),target))throw Error('表格目标已改变');
+    const xmp=metadata.XMPMetadataAsUTF8??'';
+    if(typeof xmp!=='string'||xmp.length>2097152)throw Error('图层元数据无效');
+    return {history:before.ID,XMPMetadataAsUTF8:xmp,document:[doc.width,doc.height,doc.resolution]};
+  }
+  async function read(fast=false,trace=null,tableOnly=false) {
     snapshot=null;
     const now=()=>typeof performance!=='undefined'&&typeof performance.now==='function'?performance.now():Date.now();
     let started=now(),target;
     try {target=await capture();}
     finally {if(trace)trace.target_ms=Math.round(now()-started);}
+    if(tableOnly){
+      const row=await tableAnchor(target),doc=ps.app.activeDocument,revision=session+':table:'+String(++serial);
+      snapshot={target,row,revision,time:Date.now(),tableOnly:true};
+      return {target,revision,name:doc.title||doc.name||'表格',text:'',table_only:true,table_document:row.document,
+        canvas_history:row.history,canvas_reference_available:typeof ps.imaging?.getPixels==='function'||canProof(doc)};
+    }
     const stamp=fast?{}:null;
     let row;
     started=now();
@@ -3217,9 +3233,12 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     if(request.object_proof===true){
       if(!canProof(doc)||(await ps.core.getActiveTool())?.isModal!==false)throw Error('当前 Photoshop 或文档尚不能静默预览矢量对象');
       proofBefore=await proofStamp(doc,request.proof_isolated===true);
+    }else if(saved.tableOnly){
+      if(!params.cells||params.text_edit||params.object_source||(await ps.core.getActiveTool())?.isModal!==false)throw Error('请先结束当前编辑再创建独立表格');
     }else await finishEditing(request,saved);
-    const row=await descriptor(request.target,true);if(!same(row,saved.row))throw Error('文字或对象已改变，请重新读取');
-    const existing=row.layerKind===5;
+    const row=saved.tableOnly?await tableAnchor(request.target):await descriptor(request.target,true);if(!same(row,saved.row))throw Error('文字或对象已改变，请重新读取');
+    const existing=!saved.tableOnly && row.layerKind===5;
+    if(saved.tableOnly && (request.object_proof || !params.cells))throw Error('独立表格只支持创建新对象');
     if(params.cells){
       const cells=params.cells;
       if(!Array.isArray(cells)||!cells.length||cells.length>12||!Array.isArray(cells[0])||!cells[0].length||cells[0].length>8||
@@ -3248,7 +3267,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       }
       return {kind:updating?'smart-object':'new-table',row,proofBefore,...(textUpdate?{text_update:textUpdate}:{}),before_xmp:row.XMPMetadataAsUTF8,
         ...(existing?{before_render:params.object_render,transform:row.smartObjectMore?.transform}:{before_text:row.textKey}),
-        ...(position?{table_position:position}:{}),source:{schema:3,canvas,table:cells,...(align==='left'?{}:{align})}};
+        ...(saved.tableOnly?{anchor_history:row.history}:{}),...(position?{table_position:position}:{}),source:{schema:3,canvas,table:cells,...(align==='left'?{}:{align})}};
     }
     return prepareTextObject(request,params,row,proofBefore,doc);
   }
@@ -3286,7 +3305,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
   async function finishObject(request,prepared,native,expected){
     if(native.phase!=='completed'){
       let unknown=native.result_unknown===true;
-      if(!unknown)try{unknown=!same(await descriptor(request.target,true),prepared.row);}catch(_){unknown=true;}
+      if(!unknown)try{const row=prepared.anchor_history!==undefined?await tableAnchor(request.target):await descriptor(request.target,true);unknown=!same(row,prepared.row);}catch(_){unknown=true;}
       const error=Error(native.error||'文字对象执行失败');error.resultUnknown=unknown;throw error;
     }
     if(request.object_proof===true){
