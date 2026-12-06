@@ -1,5 +1,6 @@
 """Select an existing Photoshop COM class for the current Windows user."""
 import json
+from functools import lru_cache
 from pathlib import Path
 import re
 from uuid import UUID
@@ -53,6 +54,18 @@ def versions():
     return sorted(items, key=lambda item:version_tuple(item['version']), reverse=True)
 
 
+@lru_cache(maxsize=8)
+def _com_choices(path, mtime_ns):
+    expected = version_tuple(exe_version(path))[:2]
+    choices = [item['id'] for item in versions() if Path(item['path']) == path]
+    try:
+        if registered_executable() == path:
+            choices.append(ALIAS)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return expected, tuple(choices)
+
+
 def running_application(attach, expected_pid=None):
     import win32api
     import win32process
@@ -64,23 +77,19 @@ def running_application(attach, expected_pid=None):
     handle = win32api.OpenProcess(0x410, False, pids[0])
     try:
         path = Path(win32process.GetModuleFileNameEx(handle,0)).resolve(strict=True)
-        expected = version_tuple(exe_version(path))[:2]
-        choices = [item['id'] for item in versions() if Path(item['path']) == path]
-        try:
-            if registered_executable() == path:
-                choices.append(ALIAS)
-        except (OSError, RuntimeError, ValueError):
-            pass
-        for prog_id in choices:
-            try:
-                application = attach(prog_id)
-            except Exception as error:
-                if getattr(error,'hresult',None) != -2147221021:
-                    raise
-                continue
-            if version_tuple(str(application.Version))[:2] == expected and photoshop_process_ids() == pids:
-                return application
-            raise RuntimeError('Photoshop COM 实例与当前进程不匹配')
+        for attempt in range(2):
+            expected, choices = _com_choices(path, path.stat().st_mtime_ns)
+            for prog_id in choices:
+                try:
+                    application = attach(prog_id)
+                except Exception as error:
+                    if getattr(error,'hresult',None) != -2147221021:
+                        raise
+                    continue
+                if version_tuple(str(application.Version))[:2] == expected and photoshop_process_ids() == pids:
+                    return application
+                raise RuntimeError('Photoshop COM 实例与当前进程不匹配')
+            _com_choices.cache_clear()
         raise PhotoshopComUnavailable('当前 Photoshop 版本没有可连接的 COM 入口')
     finally:
         handle.Close()
@@ -118,6 +127,7 @@ def user_state():
 
 
 def write_user_state(state):
+    _com_choices.cache_clear()
     import winreg
     root = winreg.HKEY_CURRENT_USER
 

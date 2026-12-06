@@ -51,11 +51,11 @@ class MaskPreviewTests(unittest.TestCase):
             self.assertTrue(preview.lock.acquire(False))
             preview.lock.release();calls.append(preview.phase)
         preview.set_publish_notifier(notify)
-        preview.update(paint(10));self.assertEqual(calls,[])
+        preview.update(paint(10));self.assertEqual(calls,['preview'])
         preview.update(paint(25),commit=True);preview.cancel()
-        self.assertEqual(calls,['commit']);self.assertIsNotNone(preview.terminal_requested_at)
+        self.assertEqual(calls,['preview','commit']);self.assertIsNotNone(preview.terminal_requested_at)
         preview=MaskPreview(8,paint());preview.set_publish_notifier(notify)
-        preview.cancel();preview.cancel();self.assertEqual(calls,['commit','cancel'])
+        preview.cancel();preview.cancel();self.assertEqual(calls,['preview','commit','cancel'])
 
     def test_immediate_updates_still_publish_only_latest_and_cancel_wins(self):
         preview=MaskPreview(8,paint());preview.bind(self.folder,self.request)
@@ -170,7 +170,7 @@ class TerminalPublisherWakeTests(unittest.IsolatedAsyncioTestCase):
             # Disable heartbeat timeout progress altogether. Only an actual
             # terminal notification can let the publisher make another pass.
             async def no_heartbeat(awaitable,timeout):
-                self.assertEqual(timeout,.08);waiting.set();return await awaitable
+                self.assertEqual(timeout,.016);waiting.set();return await awaitable
             with patch('backend.mask_preview.asyncio.wait_for',side_effect=no_heartbeat):
                 async with asyncio.timeout(2):
                     task=asyncio.create_task(run_preview(app,preview,{}))

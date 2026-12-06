@@ -249,6 +249,7 @@ class Desktop:
         self.preview_input_guard=None
         self.gradient_window=(0,0)
         self.menu_lock = threading.Lock()
+        self.last_menu_status = None
         self.menu_thread = None
         self.menu_ready = threading.Event()
         self.window_lock = threading.RLock()
@@ -345,11 +346,10 @@ class Desktop:
             "bindings": {name: list(chord(value)) for name,value in self.settings["shortcuts"].items()}}
         thumbnail=getattr(self,'thumbnail_target',None) if not self.visible else None
         value['text_thumbnail']=thumbnail['config'] if thumbnail else [0,0,0,0]
-        payload=json.dumps(value)
         with self.native_lock:
             if self.stop.is_set() or not self.native or self.native.poll() is not None:
                 return 0
-            # Re-read guard ownership after serialization: a late monitor must
+            # Re-read guard ownership under the lock: a late monitor must
             # never re-arm a guard whose known terminal already requested release.
             guard=self.preview_input_guard
             guarded=guard and not guard.get('release')
@@ -567,7 +567,11 @@ class Desktop:
         self.hwnd = None
         self.menu_ready.clear()
         self.runtime.mkdir(parents=True, exist_ok=True)
-        with (self.runtime / "overlay.log").open("a", encoding="utf-8") as log:
+        log_path=self.runtime/'overlay.log'
+        if log_path.is_file() and log_path.stat().st_size>1024*1024:
+            try:log_path.replace(log_path.with_suffix('.log.1'))
+            except OSError:logging.warning('Could not rotate overlay.log', exc_info=True)
+        with log_path.open("a", encoding="utf-8") as log:
             self.process = subprocess.Popen(overlay_command(self.url, self.token, self.runtime),
                                             cwd=str(ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                                             text=True, encoding='utf-8', bufsize=1,
@@ -634,7 +638,8 @@ class Desktop:
                     self.graphics=event.get('graphics',{})
                     logging.info('Menu graphics: %s',self.graphics)
                 elif event.get('type') == 'action':
-                    logging.info('Dear ImGui menu action: %s', event['action'])
+                    log=logging.debug if event['action']=='mask.preview.update' else logging.info
+                    log('Dear ImGui menu action: %s', event['action'])
                     self.notify({'action':event['action'], 'menu_epoch':event.get('session',self.menu_epoch),
                         **({'params':event['params']} if 'params' in event else {}),
                         **({'after_action':event['after_action']} if 'after_action' in event else {}),
@@ -664,7 +669,7 @@ class Desktop:
             self._send_menu_event({'type':'pattern.thumbnails', 'epoch':epoch, 'request':event.get('request'), 'tiles':tiles})
 
     def event(self, event):
-        if event.get('type') not in ('status', 'operation', 'notice', 'popup.prepare', 'document', 'diagnostic.progress','mask.preview','preview.progress','preview.menu.confirmed','menu.tools.opened','menu.tools.result','menu.tools.preview.result'):
+        if event.get('type') not in ('status', 'operation', 'notice', 'popup.prepare', 'document', 'diagnostic.progress','mask.preview','preview.progress','preview.menu.confirmed','menu.tools.opened','menu.tools.result','menu.tools.preview.result','menu.tools.progress'):
             return
         preview=getattr(self,'mask_preview',None)
         if event.get('type') == 'status':
@@ -758,10 +763,28 @@ class Desktop:
         with self.menu_lock:
             if self.process and self.process is not self.overlay_closing and self.process.poll() is None:
                 try:
-                    self.process.stdin.write(json.dumps(event, ensure_ascii=False) + '\n')
+                    if event.get('type')=='status':
+                        data=event['data']
+                        ps=data['photoshop']
+                        fields=('connected','document','message','busy','queue_ready','queue_count','uxp_recovery',
+                                'photoshop_version','uxp_version','uxp_ready','extended_label_colors',
+                                'ui_theme','ui_font_size','layer_preview_available','mask_preview')
+                        reduced={k:data[k] for k in ('version','settings','recent_documents','label_colors','gradient_clipboard') if k in data}
+                        reduced['photoshop']={k:ps[k] for k in fields if k in ps}
+                        event={'type':'status','data':reduced}
+                    line=json.dumps(event,ensure_ascii=False,separators=(',',':'))
+                    key=(self.process,line) if event.get('type')=='status' else None
+                    if key is not None and key==self.last_menu_status:return
+                    self.process.stdin.write(line + '\n')
                     self.process.stdin.flush()
+                    if key is not None or event.get('type') in ('operation','document','notice'):
+                        self.last_menu_status=key
                 except (OSError, ValueError):
+                    self.last_menu_status=None
                     logging.exception('Dear ImGui menu update failed')
+
+    def _menu_message(self, hwnd, message, wparam, lparam):
+        return self.gui.SendMessageTimeout(hwnd,message,wparam,lparam,2,500)[1]
 
     def attach(self, hwnd, pid, token):
         import win32process
@@ -923,7 +946,7 @@ class Desktop:
                 if getattr(self,'mask_preview',None):raise RuntimeError('请先完成颜色或羽化调整')
                 if not self.visible:self.open(hold=True,keyboard_anchor=True)
                 current=self.menu_epoch
-                if mode=='table':
+                if mode in ('table','new-text'):
                     if not self.panel_context or self.panel_context.current['kind']!='canvas':
                         raise RuntimeError('请在 Photoshop 画布上单选一个图层，然后按 Caps 打开表格')
                 if mode in ('split','typeset'):
@@ -936,21 +959,21 @@ class Desktop:
                         raise RuntimeError('请单选未锁定的文字图层或文字对象后打开文本工具')
                     if selected_text is not None:self.menu_layer_context=dict(value)
                 self.hold_active=False;self.menu_tools_active=True
-                self.text_tool_owner=self.target if mode in ('split','typeset','table') else None
+                self.text_tool_owner=self.target if mode in ('split','typeset','table','new-text') else None
                 self.text_tool_foreground=None
-                self.typeset_open=mode in ('typeset','table')
-                if self.input_focus:self.input_focus.menu_open('typeset' if mode=='table' else mode)
+                self.typeset_open=mode in ('typeset','table','new-text')
+                if self.input_focus:self.input_focus.menu_open('typeset' if mode in ('table','new-text') else mode)
                 self.menu_epoch+=1
                 current=self.menu_epoch
-                self.gui.SendMessage(self.hwnd,0x800d,1,self.menu_epoch)
-                self.gui.SendMessage(self.hwnd,0x8010,1,0)
+                self._menu_message(self.hwnd,0x800d,1,self.menu_epoch)
+                self._menu_message(self.hwnd,0x8010,1,0)
                 import win32api
                 anchor=win32api.GetCursorPos()
                 rect=self.gui.GetWindowRect(self.target)
                 work=win32api.GetMonitorInfo(win32api.MonitorFromWindow(self.target,2))['Work']
                 dpi=self.icons.u.GetDpiForWindow(self.hwnd) or 96
                 bounds=panel_bounds(rect,work,(round(anchor[0]+12*dpi/96),round(anchor[1]+12*dpi/96)),round((432 if mode=='search' else 632)*dpi/96),round((274 if mode=='search' else 780)*dpi/96))
-                if mode in ('typeset','table'):
+                if mode in ('typeset','table','new-text'):
                     bounds=typeset_bounds(rect,work,dpi/96)
                 self.gui.SetWindowPos(self.hwnd,0,*bounds,0x4|0x10)
                 scale=dpi/96
@@ -1256,14 +1279,14 @@ class Desktop:
         bounds=self.gui.GetWindowRect(candidates[0]);cursor=((bounds[0]+bounds[2])//2,(bounds[1]+bounds[3])//2)
         inspection={'root':root,'cursor':cursor,'panel':{'kind':'layers','source':'verified-stability-list','hwnd':candidates[0],'input_focused':False},'check':check,'previous_panel':dict(panel.current)}
         with self.window_lock:
-            inspection['frames_start']=self.gui.SendMessage(self.hwnd,0x800b,0,0)
+            inspection['frames_start']=self._menu_message(self.hwnd,0x800b,0,0)
             self._stability_inspection=inspection;panel.current=inspection['panel']
             # The dedicated busy-wake lab observes real operation events. The
             # normal stability runner keeps its existing read-only suppression.
-            self.gui.SendMessage(self.hwnd,0x801a,2 if observe_busy else 1,0)
+            self._menu_message(self.hwnd,0x801a,2 if observe_busy else 1,0)
             try:
                 self._open(hold=True,origin=cursor,_inspection=inspection)
-                self.gui.SendMessage(self.hwnd,0x8010,1,0)
+                self._menu_message(self.hwnd,0x8010,1,0)
                 return self.menu_epoch
             except Exception:
                 self.end_stability_menu();raise
@@ -1274,15 +1297,15 @@ class Desktop:
         return {'epoch':epoch,'frames_start':self._stability_inspection['frames_start'],'visible':bool(self.visible and self.gui.IsWindowVisible(self.hwnd)),
             'delivery':dict(getattr(self,'menu_context_delivery',{})),
             'context':dict(self.menu_layer_context or {}),
-            'native':self.gui.SendMessage(self.hwnd,0x801b,epoch,0),
-            'frames':self.gui.SendMessage(self.hwnd,0x800b,0,0)}
+            'native':self._menu_message(self.hwnd,0x801b,epoch,0),
+            'frames':self._menu_message(self.hwnd,0x800b,0,0)}
 
     @window_transition
     def end_stability_menu(self):
         inspection=getattr(self,'_stability_inspection',None)
         if not inspection:return
         self.hide(restore=False)
-        self.gui.SendMessage(self.hwnd,0x801a,0,0)
+        self._menu_message(self.hwnd,0x801a,0,0)
         self.panel_context.current=inspection['previous_panel'];self._stability_inspection=None
 
     def _refresh_document_name(self):
@@ -1419,16 +1442,16 @@ class Desktop:
             flags |= (min(65534,anchor)+1)<<40 | int(editor_right)<<56
             flags |= int(self.settings.get('gradient_direct_overlay', True))<<57
         if clipboard_only:flags |= 1<<59
-        self.gui.SendMessage(self.hwnd, 0x8011, flags, self.menu_epoch)
+        self._menu_message(self.hwnd, 0x8011, flags, self.menu_epoch)
         if not clipboard_only:
-            if hold and origin is not None:self.gui.SendMessage(self.hwnd,0x8017,origin[0],origin[1])
+            if hold and origin is not None:self._menu_message(self.hwnd,0x8017,origin[0],origin[1])
             class CopyData(ctypes.Structure):
                 _fields_=[('tag',ctypes.c_size_t),('size',W.DWORD),('data',ctypes.c_void_p)]
             payload=json.dumps(shape,ensure_ascii=False).encode('utf-8')
             if len(payload)>65534:raise RuntimeError('形状颜色信息超出菜单限制')
             buffer=ctypes.create_string_buffer(payload)
             packet=CopyData(0x53485045,len(payload)+1,ctypes.cast(buffer,ctypes.c_void_p))
-            self.gui.SendMessage(self.hwnd,0x4a,0,ctypes.addressof(packet))
+            self._menu_message(self.hwnd,0x4a,0,ctypes.addressof(packet))
         show_popup(self.gui, self.hwnd, root, bounds, activate=not bool(_inspection))
         try:
             if not _inspection:self.gui.SetForegroundWindow(self.hwnd)
@@ -1451,8 +1474,8 @@ class Desktop:
         if getattr(self,'clipboard_epoch',None)==self.menu_epoch:return
         preview=getattr(self,'mask_preview',None)
         if preview and not preview.closed:return
-        if self.gui.SendMessage(self.hwnd,0x8018,0,0)!=1:return
-        return_mode=self.gui.SendMessage(self.hwnd,0x801c,0,0)
+        if self._menu_message(self.hwnd,0x8018,0,0)!=1:return
+        return_mode=self._menu_message(self.hwnd,0x801c,0,0)
         if return_mode in (1,2):
             if not self._scope():self.hide(restore=False);return
             panel=self.panel_context.current if self.panel_context else {}
@@ -1589,7 +1612,7 @@ class Desktop:
             class CopyData(ctypes.Structure):
                 _fields_=[('tag',ctypes.c_size_t),('size',W.DWORD),('data',ctypes.c_void_p)]
             buffer=ctypes.create_string_buffer(payload);packet=CopyData(0x4d435458,len(payload)+1,ctypes.cast(buffer,ctypes.c_void_p))
-            accepted=bool(self.gui.SendMessage(self.hwnd,0x4a,0,ctypes.addressof(packet)))
+            accepted=bool(self._menu_message(self.hwnd,0x4a,0,ctypes.addressof(packet)))
             self.menu_context_delivery={'phase':'applied' if accepted else 'native-rejected','epoch':pending['epoch'],
                 'menu_phase':phase,'kind':value['kind'],'selection_count':len(value['layer_ids']),
                 'packet_bytes':len(payload)+1,'selection_age_ms':max(0,round(time.time()*1000-value['plugin_time_ms'])),
@@ -1665,9 +1688,9 @@ class Desktop:
         if cursor is None:
             # Compatibility callers still resolve in the renderer; production
             # hook releases provide a frozen physical-key-up position.
-            self.gui.SendMessage(self.hwnd, 0x800e, 0, 0)
+            self._menu_message(self.hwnd, 0x800e, 0, 0)
         else:
-            self.gui.SendMessage(self.hwnd, 0x8015, cursor[0], cursor[1])
+            self._menu_message(self.hwnd, 0x8015, cursor[0], cursor[1])
         return {"message": "已结束菜单选择"}
 
     @window_transition
@@ -1677,7 +1700,7 @@ class Desktop:
         if not self._scope():
             return self.hide(restore=False)
         self.hold_active = False
-        self.gui.SendMessage(self.hwnd, 0x8010, 1, 0)
+        self._menu_message(self.hwnd, 0x8010, 1, 0)
         return {"message": "操作菜单已固定"}
 
     @window_transition
@@ -1770,7 +1793,7 @@ class Desktop:
                 raise RuntimeError('请先让 Photoshop 或其菜单获得焦点')
             if getattr(self,'menu_tools_active',False):return self.hide()
             if getattr(self,'color_editor_active',False):
-                self.gui.SendMessage(self.hwnd,0x8016,0,0)
+                self._menu_message(self.hwnd,0x8016,0,0)
                 return {'message':'已结束形状颜色调整'}
             return self.hide()
         return self.open()

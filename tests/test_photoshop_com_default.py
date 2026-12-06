@@ -24,11 +24,18 @@ class PhotoshopComDefaultTests(unittest.TestCase):
                             win32process=SimpleNamespace(GetModuleFileNameEx=lambda *_:str(running))), \
                     patch('backend.uxp_management.photoshop_process_ids',return_value=(9,)) as pids, \
                     patch(module+'exe_version',return_value='25.5.1'), \
-                    patch(module+'versions',return_value=[{'id':ALIAS+'.180','path':str(running.resolve())}]), \
+                    patch(module+'versions',return_value=[{'id':ALIAS+'.180','path':str(running.resolve())}]) as scan, \
                     patch(module+'registered_executable',return_value=Path(folder)/'2023'/'Photoshop.exe'):
                 self.assertIs(running_application(attach,9),attached)
                 attach.assert_called_once_with(ALIAS+'.180')
                 handle.Close.assert_called_once()
+                self.assertIs(running_application(attach,9),attached)
+                scan.assert_called_once_with()
+                unavailable=RuntimeError('MK_E_UNAVAILABLE')
+                unavailable.hresult=-2147221021
+                attach.side_effect=[unavailable,attached]
+                self.assertIs(running_application(attach,9),attached)
+                self.assertEqual(scan.call_count,2)
                 pids.return_value=(9,12)
                 with self.assertRaisesRegex(RuntimeError,'唯一'):
                     running_application(attach,9)

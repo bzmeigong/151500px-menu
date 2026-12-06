@@ -1,7 +1,10 @@
 """Read-only application resources and writable per-user application data."""
 import os
+from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 import sys
+import threading
 
 
 def resource_root():
@@ -11,6 +14,46 @@ def resource_root():
 
 
 ROOT = resource_root()
+_dll_directory_lock = threading.Lock()
+
+
+@contextmanager
+def system_dll_search():
+    """Temporarily restore system DLL lookup while creating an external process."""
+    if not getattr(sys, 'frozen', False):
+        yield
+        return
+    import ctypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.GetDllDirectoryW.argtypes = [ctypes.c_uint, ctypes.c_wchar_p]
+    kernel.SetDllDirectoryW.argtypes = [ctypes.c_wchar_p]
+    with _dll_directory_lock:
+        previous = ctypes.create_unicode_buffer(32768)
+        ctypes.set_last_error(0)
+        size = kernel.GetDllDirectoryW(len(previous), previous)
+        if size >= len(previous) or (not size and ctypes.get_last_error()):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not kernel.SetDllDirectoryW(None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            if not kernel.SetDllDirectoryW(previous.value or None):
+                raise ctypes.WinError(ctypes.get_last_error())
+
+
+def file_stamp(path):
+    stat = path.stat()
+    return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+
+@lru_cache(maxsize=8)
+def _jsx_source(path, stamp):
+    return path.read_text('utf-8')
+
+
+def jsx_source(path):
+    return _jsx_source(path, file_stamp(path))
 
 
 def application_data_root(local):

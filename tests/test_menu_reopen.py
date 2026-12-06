@@ -27,7 +27,7 @@ class MenuFocusTests(unittest.TestCase):
             GetAncestor=lambda h,mode:1 if h==4 and mode==3 else h,
             GetWindowText=lambda h:'Untitled-1 @ 100%',
             GetWindowRect=lambda h:(0,0,1000,1000), WindowFromPoint=lambda p:4,
-            SetWindowLong=Mock(), SetWindowPos=Mock(), SendMessage=Mock(),
+            SetWindowLong=Mock(), SetWindowPos=Mock(), SendMessageTimeout=Mock(return_value=(1,1)),
             SetForegroundWindow=lambda h:foreground.__setitem__(0,h), ShowWindow=Mock())
         desktop.panel_context=SimpleNamespace(snapshot=lambda h:{'kind':'layers'},current={'kind':'layers'})
         desktop.menu_context_requester=Mock()
@@ -266,14 +266,14 @@ class MenuFocusTests(unittest.TestCase):
         desktop = Desktop('http://localhost', lambda action:None)
         desktop.hwnd, desktop.visible, desktop.hold_active = 2, True, True
         desktop._scope = lambda:True
-        desktop.gui = SimpleNamespace(SendMessage=Mock())
+        desktop.gui = SimpleNamespace(SendMessageTimeout=Mock(return_value=(1,1)))
         desktop.hold_release()
         desktop.hold_release()
-        desktop.gui.SendMessage.assert_called_once_with(2, 0x800e, 0, 0)
-        desktop.gui.SendMessage.reset_mock()
+        desktop.gui.SendMessageTimeout.assert_called_once_with(2, 0x800e, 0, 0, 2, 500)
+        desktop.gui.SendMessageTimeout.reset_mock()
         desktop.hold_active, desktop.visible = True, False
         desktop.hold_release()
-        desktop.gui.SendMessage.assert_not_called()
+        desktop.gui.SendMessageTimeout.assert_not_called()
 
     def test_short_tap_pins_in_place_and_ignores_later_release(self):
         desktop = Desktop('http://localhost', lambda action:None)
@@ -283,23 +283,23 @@ class MenuFocusTests(unittest.TestCase):
             desktop.visible = True
             return {'message':'opened'}
         desktop.open = Mock(side_effect=opened)
-        desktop.gui = SimpleNamespace(SendMessage=Mock())
+        desktop.gui = SimpleNamespace(SendMessageTimeout=Mock(return_value=(1,1)))
         desktop.hold_pin()
         desktop.open.assert_not_called()
         self.assertFalse(desktop.hold_active)
-        desktop.gui.SendMessage.assert_called_once_with(2, 0x8010, 1, 0)
+        desktop.gui.SendMessageTimeout.assert_called_once_with(2, 0x8010, 1, 0, 2, 500)
         desktop.hold_release()
-        self.assertEqual(desktop.gui.SendMessage.call_count, 1)
+        self.assertEqual(desktop.gui.SendMessageTimeout.call_count, 1)
 
     def test_release_uses_frozen_keyup_coordinates_including_negative_monitor(self):
         desktop = Desktop('http://localhost', lambda action:None)
         desktop.hwnd, desktop.visible, desktop.hold_active = 2, True, True
         desktop._scope = lambda:True
-        desktop.gui = SimpleNamespace(SendMessage=Mock())
+        desktop.gui = SimpleNamespace(SendMessageTimeout=Mock(return_value=(1,1)))
         desktop.hold_release(cursor=[-250, 730])
-        desktop.gui.SendMessage.assert_called_once_with(2, 0x8015, -250, 730)
+        desktop.gui.SendMessageTimeout.assert_called_once_with(2, 0x8015, -250, 730, 2, 500)
         desktop.hold_release(cursor=[-100, 900])
-        self.assertEqual(desktop.gui.SendMessage.call_count, 1)
+        self.assertEqual(desktop.gui.SendMessageTimeout.call_count, 1)
     def test_deferred_begin_keeps_the_original_physical_press_position(self):
         desktop=Desktop('http://localhost',lambda action:None);desktop.open=Mock(return_value={'message':'opened'})
         desktop.hold_begin(cursor=[-400,200])
@@ -310,10 +310,10 @@ class MenuFocusTests(unittest.TestCase):
         desktop.hwnd, desktop.visible, desktop.hold_active = 2, True, True
         desktop._scope = lambda:False
         desktop.hide = Mock(return_value={'message':'closed'})
-        desktop.gui = SimpleNamespace(SendMessage=Mock())
+        desktop.gui = SimpleNamespace(SendMessageTimeout=Mock(return_value=(1,1)))
         desktop.hold_release()
         desktop.hide.assert_called_once_with(restore=False)
-        desktop.gui.SendMessage.assert_not_called()
+        desktop.gui.SendMessageTimeout.assert_not_called()
 
     def test_capslock_closes_input_paused_menu(self):
         desktop = Desktop('http://localhost', lambda action:None)

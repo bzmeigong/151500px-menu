@@ -77,12 +77,15 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             bridge = PhotoshopBridge(task_history=Path(folder)/'tasks.json')
             bridge.tasks._write = Mock(side_effect=OSError('disk full'))
-            bridge._capture_target = Mock()
+            target = {'document_id':1, 'active_layer_id':2, 'layer_ids':[2]}
+            bridge._capture_target = Mock(return_value=target)
             bridge._execute = Mock()
             try:
                 with self.assertRaisesRegex(RuntimeError,'保存失败'):await bridge.execute('color')
                 bridge._execute.assert_not_called()
-                bridge._capture_target.assert_not_called()
+                bridge._capture_target.assert_called_once_with()
+                first = bridge.tasks._write.call_args_list[0].args[0]['items'][0]
+                self.assertEqual((first['state'], first['target']), ('running', target))
             finally:
                 with self.assertRaises(RuntimeError):await bridge.close()
 

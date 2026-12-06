@@ -6,6 +6,7 @@ import uuid
 import time
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from pathlib import Path
 from .paths import ROOT
 from .layer_labels import LABEL_ACTIONS, label_script
@@ -13,6 +14,19 @@ from .photoshop_theme import read_theme, read_font_size
 from .commands import ACTIONS, COMMANDS, validate_command
 from .operation_target import CAPTURE_SCRIPT, validate_target, guarded_script
 from .tasks import TaskStore, TaskCancelled
+
+
+worker_deadline = ContextVar('photoshop_worker_deadline', default=None)
+
+
+def run_with_deadline(deadline, function, *args):
+    token = worker_deadline.set(deadline)
+    try:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RuntimeError('Photoshop 等待已过期，本次未执行')
+        return function(*args)
+    finally:
+        worker_deadline.reset(token)
 
 
 def load_scripts(folder=None):
@@ -234,15 +248,15 @@ class PhotoshopBridge:
         self._captured_app, self._captured_target = app, actual
         return dict(expected)
 
-    async def _execute_task(self, action, before_dispatch=None, task_id=None, binding=None, capture=None, execute=None, interactive=False, result_target=None, channel=None, frozen_clipboard=False):
+    async def _execute_task(self, action, before_dispatch=None, task_id=None, binding=None, capture=None, execute=None, interactive=False, result_target=None, channel=None):
         command = validate_command(action)
         if self.closed:
             raise RuntimeError("服务正在退出")
         if self.busy:
             raise RuntimeError("上一项操作尚未完成，请稍后再试")
         self.busy = True
-        if task_id:self.tasks.update(task_id,'capturing',wait_reason='',message='开始重新核验固定目标')
-        else:task_id = self.tasks.create(action, command.label, persist=not frozen_clipboard, **({'channel':channel} if channel else {}))
+        if task_id:self.tasks.update(task_id,'capturing',persist=False,wait_reason='',message='开始重新核验固定目标')
+        else:task_id = self.tasks.create(action, command.label, persist=False, **({'channel':channel} if channel else {}))
         self._active_task_id = task_id
         future = None
         dispatched = False
@@ -269,28 +283,30 @@ class PhotoshopBridge:
             self.last_error = str(error) if error else ""
             self._queue_changed.set()
         try:
-            # Clipboard preflight has already read the target from UXP. Its
-            # local binding cannot modify Photoshop. Save that target and the
-            # running state in one durable record before dispatching the write.
-            if not frozen_clipboard:await self.tasks.flush()
+            # Capture cannot modify Photoshop. Persist the target and running
+            # state together, then revalidate the interaction before dispatch.
+            await self.tasks.flush()  # Refuse capture on a known history or queued-write failure.
             self._check_cancel(task_id)
-            future = asyncio.get_running_loop().run_in_executor(self.executor, self._capture_queued_target, binding) if binding else asyncio.get_running_loop().run_in_executor(self.executor, capture or self._capture_target)
+            reader = self._capture_queued_target if binding else capture or self._capture_target
+            future = asyncio.get_running_loop().run_in_executor(self.executor, run_with_deadline,
+                time.monotonic()+self.operation_timeout, reader, *((binding,) if binding else ()))
             target = await asyncio.wait_for(asyncio.shield(future), self.operation_timeout)
             self._check_cancel(task_id)
             logging.info('Operation target captured: action=%s target=%s', action, target)
-            if not frozen_clipboard:self.tasks.update(task_id, 'capturing', target=target)
-            self.tasks.update(task_id, 'running', **({'target':target} if frozen_clipboard else {}))
+            self.tasks.update(task_id, 'running', target=target)
             await self.tasks.flush()
             # Recheck the menu session after the durable-write wait, so opening
             # a new menu while disk I/O completes cancels the old operation.
             if before_dispatch:
                 await before_dispatch(target)
-            future = asyncio.get_running_loop().run_in_executor(self.executor, execute or self._execute, action)
+            execution_timeout = 120 if action in ('text.split','text.object','text.proof') else self.operation_timeout
+            if action=='editStyle' or interactive:execution_timeout = None
+            deadline = time.monotonic()+execution_timeout if execution_timeout is not None else None
+            future = asyncio.get_running_loop().run_in_executor(self.executor, run_with_deadline, deadline, execute or self._execute, action)
             self._operation_future = future
             dispatched = True
             future.add_done_callback(finished)
-            execution_timeout = 120 if action in ('text.split','text.object','text.proof') else self.operation_timeout
-            result = await asyncio.wait_for(asyncio.shield(future), None if action=='editStyle' or interactive else execution_timeout)
+            result = await asyncio.wait_for(asyncio.shield(future), execution_timeout)
             if result_target:target=result_target(result)
             return {"message": self._result_message(action,result), "result": str(result or ""), "target":target, 'task_id':task_id}
         except asyncio.TimeoutError:

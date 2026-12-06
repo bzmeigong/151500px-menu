@@ -286,10 +286,12 @@ class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
         self.tools._open=AsyncMock(return_value={'epoch':8})
         event={'identity':1}
         reader=AsyncMock(return_value={'target':target,'vector_object':True})
-        with patch('backend.menu_tools.TextTools',return_value=SimpleNamespace(read=reader)):
+        source=SimpleNamespace(read=reader)
+        with patch('backend.menu_tools.TextTools',return_value=source):
             self.assertEqual(await self.tools.open_text_thumbnail(event),{'epoch':8})
         reader.assert_awaited_once_with({},fast=True)
-        self.tools._open.assert_awaited_once_with('typeset',None,selected_text=context)
+        self.tools._open.assert_awaited_once_with('typeset',None,selected_text=context,
+                                                 thumbnail_read=(source,reader.return_value))
         self.assertEqual(self.app.desktop.require_text_thumbnail.call_count,2)
 
     async def test_native_thumbnail_drops_a_selection_that_changes_during_read(self):
@@ -349,6 +351,14 @@ class MenuToolsDesktopTests(unittest.TestCase):
         desktop.event({'type':'not-a-menu-event'})
         self.assertEqual(stream.getvalue(),'')
 
+    def test_write_progress_reaches_native_transport_with_original_request(self):
+        desktop=Desktop('http://localhost',Mock())
+        stream=io.StringIO()
+        desktop.process=SimpleNamespace(poll=lambda:None,stdin=stream)
+        event={'type':'menu.tools.progress','epoch':7,'request':9,'action':'text.table','message':'表格已排版 3/4 行'}
+        desktop.event(event)
+        self.assertEqual(json.loads(stream.getvalue()),event)
+
     def test_native_menu_hands_focus_to_its_verified_owner(self):
         desktop=Desktop('http://localhost',Mock());desktop.hwnd=2;desktop.menu_epoch=7;desktop.visible=desktop.menu_tools_active=True
         foreground=[2];desktop.gui=Mock();desktop.gui.GetForegroundWindow.side_effect=lambda:foreground[0]
@@ -401,13 +411,14 @@ class MenuToolsDesktopTests(unittest.TestCase):
         desktop.visible=True;desktop.hwnd=2;desktop.target=1;desktop.menu_epoch=6
         desktop.menu_layer_context={'kind':'text','layer_ids':[3]}
         desktop.preview_hint_anchor=[500,400];desktop.gui=Mock();desktop.gui.GetWindowRect.return_value=(0,0,1920,1080)
+        desktop.gui.SendMessageTimeout.return_value=(1,1)
         desktop.icons=Mock();desktop.icons.u.GetDpiForWindow.return_value=96
         desktop.require_action_focus=Mock();desktop._native_config=Mock(return_value=9);desktop.native_applied_sequence=9
         with patch('win32api.GetCursorPos',return_value=(1100,600)),patch('win32api.GetMonitorInfo',return_value={'Work':(0,0,1920,1040)}):
             self.assertEqual(desktop.open_menu_tools('split',6),7)
         self.assertTrue(desktop.menu_tools_active);self.assertFalse(desktop.hold_active)
         self.assertEqual(desktop.text_tool_owner,1)
-        self.assertEqual(desktop.gui.SendMessage.call_args_list[0].args,(2,0x800d,1,7))
+        self.assertEqual(desktop.gui.SendMessageTimeout.call_args_list[0].args,(2,0x800d,1,7,2,500))
         desktop.gui.SetWindowPos.assert_called_once_with(2,0,1112,260,632,780,0x4|0x10)
         self.assertTrue(all(type(v) is int for v in desktop.gui.SetWindowPos.call_args.args[2:6]))
         self.assertEqual(desktop.preview_hint_anchor,[1428,650])
@@ -476,7 +487,7 @@ class MenuToolsDesktopTests(unittest.TestCase):
         desktop=Desktop('http://localhost',Mock());desktop.visible=True;desktop.hwnd=2
         desktop.menu_tools_active=desktop.color_editor_active=True
         desktop._scope=Mock(return_value=True);desktop.hide=Mock(return_value={'message':'closed'});desktop.gui=Mock()
-        desktop.toggle();desktop.hide.assert_called_once();desktop.gui.SendMessage.assert_not_called()
+        desktop.toggle();desktop.hide.assert_called_once();desktop.gui.SendMessageTimeout.assert_not_called()
 
     def test_split_rejects_non_text_unknown_locked_and_multiple_targets_before_opening(self):
         for value in ({'kind':'pixel','layer_ids':[3]}, {'kind':'unknown','layer_ids':[3]},
@@ -485,7 +496,7 @@ class MenuToolsDesktopTests(unittest.TestCase):
                 desktop=Desktop('http://localhost',Mock());desktop.visible=True;desktop.menu_epoch=6
                 desktop.menu_layer_context=value;desktop.gui=Mock();desktop.require_action_focus=Mock()
                 with self.assertRaisesRegex(RuntimeError,'未锁定的文字图层'):desktop.open_menu_tools('split',6)
-                desktop.gui.SendMessage.assert_not_called();self.assertFalse(desktop.menu_tools_active)
+                desktop.gui.SendMessageTimeout.assert_not_called();self.assertFalse(desktop.menu_tools_active)
 
 
 @unittest.skipUnless(os.name=='nt' and (ROOT/'native/MenuHost.exe').is_file(),'Windows native menu')

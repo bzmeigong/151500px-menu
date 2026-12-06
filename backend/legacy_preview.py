@@ -1,6 +1,6 @@
 """One explicit native execution channel; never a fallback for unknown UXP."""
 import json
-from .paths import ROOT
+from .paths import ROOT, jsx_source
 
 
 def returned_result(value, request):
@@ -20,7 +20,7 @@ def invoke(application, folder, request, prepared):
     if prepared.get('token') != request.get('token') or prepared.get('phase') != 'prepared':
         raise ValueError('Legacy prepare authentication mismatch')
     value = {**request, 'folder':str(folder), 'prepared':prepared['prepared']}
-    source = (ROOT/'jsx/legacy_shape_preview.jsx').read_text('utf-8')
+    source = jsx_source(ROOT/'jsx/legacy_shape_preview.jsx')
     # JSON is inserted as data; ensure_ascii also escapes JS line separators.
     script = source.replace('__PS_MENU_LEGACY_REQUEST__', json.dumps(value, ensure_ascii=True))
     return application.DoJavaScript(script)

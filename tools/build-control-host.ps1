@@ -12,6 +12,7 @@ try {
     & $compiler /nologo /optimize+ /target:winexe /platform:x64 /codepage:65001 "/out:$target\ControlHost.exe" `
         "/win32icon:$root\frontend\public\icon.ico" "/resource:$locale,management.en.json" "/resource:$palette,management.theme.json" `
         /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.Net.Http.dll `
-        /reference:System.Web.Extensions.dll "$root\native\ControlHost.cs" "$root\native\ControlClient.cs" "$root\native\ControlLayout.cs"
+        /reference:System.Web.Extensions.dll "/reference:$(Split-Path $compiler)/WPF/WindowsBase.dll" "/reference:$(Split-Path $compiler)/WPF/PresentationCore.dll" `
+        "$root\native\ControlHost.cs" "$root\native\ControlClient.cs" "$root\native\ControlLayout.cs" "$root\native\TableGlyphs.cs"
     if ($LASTEXITCODE) { throw 'Native management window build failed.' }
 } finally { Pop-Location }

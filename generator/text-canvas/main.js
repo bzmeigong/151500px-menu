@@ -141,4 +141,15 @@ exports.init = function (generator) {
         }
     }
     fs.watch(config.folder,(event,name)=>{if(typeof name==="string")read(name);});
+    const scan=setInterval(()=>{
+        if(active)return;
+        try {
+            for(const name of fs.readdirSync(config.folder)) {
+                if(/^read-[a-f0-9]{32}\.json$/.test(name)&&!seen.has(name.slice(5,-5)))read(name);
+            }
+        } catch(error) {
+            if(error.code!=="ENOENT")console.error("Canvas request scan failed",error.code);
+        }
+    },150);
+    scan.unref();
 };

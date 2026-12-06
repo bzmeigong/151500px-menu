@@ -51,7 +51,7 @@ inline bool smartBadge(const Pixels& pixels,const Rect& bounds,double scale) {
 }
 
 inline std::optional<Rect> matchThumbnail(const Pixels& pixels,Point cursor,double scale) {
-    if(!pixels.data || scale<1 || scale>3 || cursor.x<1 || cursor.y<1 || cursor.x>=pixels.width || cursor.y>=pixels.height)
+    if(!pixels.data || !std::isfinite(scale) || scale<1 || cursor.x<1 || cursor.y<1 || cursor.x>=pixels.width || cursor.y>=pixels.height)
         return {};
     const auto px=[&](double dip){return int(std::lround(dip*scale));};
     const int minArm=px(9),maxArm=px(14),minSize=px(16),maxSize=px(78),padding=px(2);

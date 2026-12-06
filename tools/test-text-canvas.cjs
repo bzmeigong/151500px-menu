@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const root = path.resolve(__dirname, '../generator/text-canvas');
 const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'ps-menu-canvas-'));
 const token = 'a'.repeat(32);
-let watch;
+let watch, scan;
 const localFs = {
     ...fs,
     watch: (_, callback) => { watch = callback; },
@@ -17,6 +17,7 @@ const localFs = {
 const plugin = {};
 vm.runInNewContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), {
     exports: plugin, __dirname: root, Buffer, process,
+    setInterval: (callback, wait) => { assert.equal(wait,150);scan=callback;return {unref(){}}; },
     require: name => name === 'fs' ? localFs : require(name)
 });
 let composite = {width: 0, height: 0, bitsPerChannel: 0, bounds: {left: 0, top: 0, right: 0, bottom: 0}};
@@ -31,11 +32,11 @@ plugin.init({
 });
 const {session} = JSON.parse(fs.readFileSync(path.join(folder, 'ready.json'), 'utf8'));
 
-async function request(id) {
+async function request(id, notify=true) {
     const name = `read-${id}.json`;
     fs.writeFileSync(path.join(folder, name), JSON.stringify({session, token, id, ...target,
         background: true, expires: Date.now() + 8000}));
-    watch('rename', name);
+    if(notify)watch('rename', name);else scan();
     await new Promise(setImmediate);
     return JSON.parse(fs.readFileSync(path.join(folder, `${id}.json`), 'utf8'));
 }
@@ -60,7 +61,7 @@ async function request(id) {
         composite = {...composite, channelCount: 4, bytesPerPixel: 4, rowBytes: 4, pixels: Buffer.from([207, 23, 42, 19]),
             getPixel4, getPixel: getPixel4};
         const packedId = 'e'.repeat(32);
-        assert.equal((await request(packedId)).error, undefined);
+        assert.equal((await request(packedId,false)).error, undefined);
         assert.deepEqual(fs.readFileSync(path.join(folder, packedId + '.rgba')), expected);
 
         composite = {width: 1, height: 1, bitsPerChannel: 0};

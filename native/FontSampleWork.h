@@ -18,6 +18,7 @@ public:
 private:
     struct Job {
         uint64_t scope;
+        HWND owner;
         int frame;
         std::string id;
         std::wstring face,sample;
@@ -29,6 +30,7 @@ private:
     std::deque<Job> queued;
     std::map<std::string,Sample> ready;
     uint64_t scope=0,runningScope=0;
+    HWND owner=nullptr;
     std::string runningFace;
     int frame=0,runningFrame=0;
     bool stop=false;
@@ -38,6 +40,7 @@ private:
         const auto com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         {
             FontSampleRaster raster;
+            HWND previousOwner=nullptr;
             for(;;){
                 std::unique_lock guard(lock);
                 changed.wait(guard,[&]{return stop || !queued.empty();});
@@ -47,7 +50,10 @@ private:
                 runningScope=job.scope;runningFace=job.id;runningFrame=job.frame;
                 guard.unlock();
                 Sample result{FontSampleRaster::Result::unavailable,{}};
-                if(SUCCEEDED(com))result.status=raster.render(job.face,job.sample,job.width,job.height,job.em,result.pixels);
+                if(SUCCEEDED(com)){
+                    if(previousOwner!=job.owner){raster.setPhotoshopOwner(job.owner);previousOwner=job.owner;}
+                    result.status=raster.render(job.face,job.sample,job.width,job.height,job.em,result.pixels);
+                }
                 guard.lock();
                 result.frame=runningFrame;
                 runningScope=0;runningFace.clear();
@@ -62,8 +68,9 @@ public:
         {std::lock_guard guard(lock);stop=true;}
         changed.notify_one();worker.join();
     }
-    uint64_t begin(){
+    uint64_t begin(HWND workspace){
         std::lock_guard guard(lock);
+        owner=workspace;
         queued.clear();ready.clear();frame=0;
         return ++scope;
     }
@@ -93,7 +100,7 @@ public:
         for(auto& job:queued)if(job.id==id){job.frame=frame;return {};}
         while(!queued.empty() && queued.front().frame+1<frame)queued.pop_front();
         if(queued.size()<12){
-            queued.push_back({scope,frame,id,std::move(face),sample,width,height,em});
+            queued.push_back({scope,owner,frame,id,std::move(face),sample,width,height,em});
             changed.notify_one();
         }
         return {};

@@ -4,6 +4,7 @@ namespace PaintHistory {
 static std::filesystem::path path;
 static Json items;
 static std::string feedback;
+static bool feedbackError=false;
 
 static std::string model(const Json& paint) {
     const auto& color=paint.at("kind")=="solid"?paint:paint.at("stops").at(0);
@@ -105,49 +106,114 @@ static bool save(const Json& value,bool pinned,bool remove=false){
     if(!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return false;
     items=std::move(data);return true;
 }
-static bool button(Json& paint,float scale){
+static const char* gradientType(const std::string& style){
+    if(style=="linear")return "线性";
+    if(style=="radial")return "径向";
+    if(style=="angle")return "角度";
+    if(style=="reflected")return "对称";
+    if(style=="diamond")return "菱形";
+    return "渐变";
+}
+static bool button(Json& paint,float scale,ImU32(*sampleRamp)(const Json&,const Json&,float),const ImRect* surface=nullptr){
     if(MenuControls::button("历史",scale,true)){
         feedback.clear();
-        if(!load(items)){items=Json::object();feedback="历史记录读取失败";}
+        feedbackError=!load(items);
+        if(feedbackError){items=Json::object();feedback="历史记录读取失败";}
         ImGui::OpenPopup("##paint-history");
     }
     if(!ImGui::IsPopupOpen("##paint-history"))return false;
+    const auto anchor=ImGui::GetItemRectMax();
     bool picked=false;
     MenuControls::PanelStyle panelStyle(scale);
+    const auto& style=ImGui::GetStyle();
+    const auto* viewport=ImGui::GetMainViewport();
+    const float margin=menuCompactGap*scale;
+    ImRect bounds(viewport->WorkPos,{viewport->WorkPos.x+viewport->WorkSize.x,viewport->WorkPos.y+viewport->WorkSize.y});
+    if(surface)bounds.ClipWith(*surface);
+    const ImVec2 minimum={bounds.Min.x+margin,bounds.Min.y+margin};
+    const ImVec2 maximum={bounds.Max.x-margin,bounds.Max.y-margin};
+    const ImRect popupBounds(minimum,maximum);
+    const float tileWidth=ImGui::GetFrameHeight()*1.6f;
+    const float inset=2*style.WindowPadding.x+style.ScrollbarSize;
+    const float availableWidth=std::max(1.f,maximum.x-minimum.x);
+    const int columns=std::clamp(int((availableWidth-inset+style.ItemSpacing.x)/(tileWidth+style.ItemSpacing.x)),1,5);
+    const float width=std::min(availableWidth,inset+columns*tileWidth+(columns-1)*style.ItemSpacing.x);
+    const float height=std::max(1.f,std::min(maximum.y-minimum.y,240.f*scale));
+    ImGui::SetNextWindowPos({std::clamp(anchor.x-width,minimum.x,std::max(minimum.x,maximum.x-width)),
+        std::clamp(anchor.y,minimum.y,std::max(minimum.y,maximum.y-height))});
+    ImGui::SetNextWindowSize({width,0});
+    ImGui::SetNextWindowSizeConstraints({0,0},{width,height});
     if(ImGui::BeginPopup("##paint-history")){
-        if(MenuControls::button("保存当前",scale,true))feedback=save(paint,true)?"已保存":"保存失败或已满";
-        if(!feedback.empty()){ImGui::SameLine();ImGui::TextUnformatted(feedback.c_str());}
-        Json removed;
+        if(MenuControls::primaryButton("保存当前")){
+            feedbackError=!save(paint,true);feedback=feedbackError?"保存失败或已满":"已保存";
+        }
+        if(!feedback.empty()){ImGui::SameLine();MenuControls::detailLine(feedback.c_str(),scale,0,feedbackError);}
+        Json added,removed;
         for(bool pinned:{true,false}){
-            ImGui::SeparatorText(pinned?"已保存":"最近使用");
-            const auto key=paint.at("kind").get<std::string>()+(pinned?"-saved":"-recent");
+            MenuControls::sectionHeading(pinned?"已保存":"最近使用",scale);
+            const auto kind=paint.at("kind").get<std::string>(),savedKey=kind+"-saved";
+            const auto key=pinned?savedKey:kind+"-recent";
             int count=0;
             if(items.contains(key))for(const auto& row:items.at(key)){
                 if(!compatible(row,paint))continue;
-                if(count%5)ImGui::SameLine();
+                if(count%columns)ImGui::SameLine();
                 ImGui::PushID(key.c_str());ImGui::PushID(count++);
                 const auto at=ImGui::GetCursorScreenPos();const float height=ImGui::GetFrameHeight(),width=height*1.6f;
                 const bool click=ImGui::InvisibleButton("paint",{width,height});
+                MenuControls::buttonCursor();
                 auto* draw=ImGui::GetWindowDrawList();const bool solid=row.at("kind")=="solid";
                 const auto rgb=[](const Json& c){const auto& v=c.at("rgb");return ImGui::ColorConvertFloat4ToU32({v[0].get<float>()/255.f,v[1].get<float>()/255.f,v[2].get<float>()/255.f,1.f});};
                 if(model(row)=="rgb"){
                     if(solid)draw->AddRectFilled(at,{at.x+width,at.y+height},rgb(row),ImGui::GetStyle().FrameRounding);
                     else {
-                        const auto& stops=row.at("stops");float left=0;auto last=rgb(stops.front());
-                        for(const auto& stop:stops){float x=width*stop.at("location").get<float>()/4096;
-                            auto next=rgb(stop);if(x>left)draw->AddRectFilledMultiColor({at.x+left,at.y},{at.x+x,at.y+height},last,next,next,last);
-                            left=x;last=next;}
-                        if(left<width)draw->AddRectFilled({at.x+left,at.y},{at.x+width,at.y+height},last);
+                        const auto& stops=row.at("stops");
+                        const auto opacity=row.value("opacity_stops",Json::array());
+                        const float inset=menuControlBorder*scale;
+                        const ImVec2 lo={at.x+inset,at.y+inset},hi={at.x+width-inset,at.y+height-inset};
+                        ImGui::RenderColorRectWithAlphaCheckerboard(draw,lo,hi,0,menuCompactGap*scale,{0,0});
+                        constexpr int samples=24;
+                        auto left=sampleRamp(stops,opacity,0);
+                        for(int i=0;i<samples;++i){
+                            const auto right=sampleRamp(stops,opacity,(i+1)*4096.f/samples);
+                            const float x=lo.x+(hi.x-lo.x)*i/samples,next=lo.x+(hi.x-lo.x)*(i+1)/samples;
+                            draw->AddRectFilledMultiColor({x,lo.y},{next,hi.y},left,right,right,left);left=right;
+                        }
                     }
-                }else draw->AddText(at,ImGui::GetColorU32(ImGuiCol_Text),model(row).c_str());
-                draw->AddRect(at,{at.x+width,at.y+height},ImGui::GetColorU32(ImGui::IsItemHovered()?ImGuiCol_Text:ImGuiCol_Border),ImGui::GetStyle().FrameRounding);
-                if(ImGui::IsItemHovered()){
-                    if(solid && model(row)=="rgb"){const auto& c=row.at("rgb");ImGui::SetTooltip("#%02X%02X%02X",int(c[0]),int(c[1]),int(c[2]));}
-                    else if(!solid)ImGui::SetTooltip("%s · %d 色标",row.value("options",Json::object()).value("style",std::string("渐变")).c_str(),int(row.at("stops").size()));
+                }else {
+                    const auto colorModel=model(row);
+                    const auto* label=colorModel=="gray"?"灰度":colorModel=="cmyk"?"CMYK":"Lab";
+                    draw->AddText({at.x+menuCompactGap*scale,at.y+(height-ImGui::GetTextLineHeight())*.5f},
+                        ImGui::GetColorU32(ImGuiCol_Text),label);
                 }
-                if(pinned && ImGui::BeginPopupContextItem("##saved-actions")){
-                    if(MenuControls::button("移除收藏",scale,true)){removed=row;ImGui::CloseCurrentPopup();}
-                    ImGui::EndPopup();
+                draw->AddRect(at,{at.x+width,at.y+height},ImGui::GetColorU32(ImGui::IsItemHovered()?ImGuiCol_Text:ImGuiCol_Border),ImGui::GetStyle().FrameRounding);
+                const bool saved=pinned || (items.contains(savedKey) && std::find(items.at(savedKey).begin(),items.at(savedKey).end(),row)!=items.at(savedKey).end());
+                if(ImGui::IsItemHovered()){
+                    char label[80];
+                    if(solid && model(row)=="rgb"){
+                        const auto& c=row.at("rgb");
+                        std::snprintf(label,sizeof(label),"#%02X%02X%02X",int(c[0]),int(c[1]),int(c[2]));
+                    }else if(!solid)std::snprintf(label,sizeof(label),"%s · %d 色标",
+                        gradientType(row.value("options",Json::object()).value("style",std::string())),int(row.at("stops").size()));
+                    else std::snprintf(label,sizeof(label),"纯色");
+                    auto help=std::string(label)+(saved?"\n右键取消收藏":"\n右键收藏");
+                    MenuControls::tip(help.c_str(),scale,&popupBounds);
+                }
+                constexpr const char* context="##saved-actions";
+                if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup) && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
+                    ImGui::OpenPopup(context);
+                if(ImGui::IsPopupOpen(context)){
+                    const auto* action=saved?"取消收藏":"收藏";
+                    const auto pad=ImGui::GetStyle().WindowPadding;
+                    const auto actionWidth=ImGui::CalcTextSize(action).x+2*(pad.x+ImGui::GetStyle().FramePadding.x);
+                    ImGui::SetNextWindowPos(MenuControls::popupPosition(popupBounds,{at,{at.x+tileWidth,at.y+height}},
+                        {actionWidth,height+2*pad.y},margin));
+                    if(ImGui::BeginPopup(context)){
+                        if(MenuControls::button(action,scale,true)){
+                            if(saved)removed=row;else added=row;
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::EndPopup();
+                    }
                 }
                 if(click){
                     Json out=row;out["enabled"]=true;if(paint.contains("width"))out["width"]=paint.at("width");
@@ -160,7 +226,12 @@ static bool button(Json& paint,float scale){
             }
             if(!count)ImGui::TextDisabled("暂无记录");
         }
-        if(!removed.is_null())feedback=save(removed,true,true)?"已移除":"移除失败";
+        if(!removed.is_null()){
+            feedbackError=!save(removed,true,true);feedback=feedbackError?"移除失败":"已移除";
+        }
+        if(!added.is_null()){
+            feedbackError=!save(added,true);feedback=feedbackError?"保存失败或已满":"已保存";
+        }
         ImGui::EndPopup();
     }
     return picked;

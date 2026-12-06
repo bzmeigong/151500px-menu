@@ -30,8 +30,8 @@ class PaintClipboardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_batch_target_not_collapsed_to_single(self):
         bridge=object.__new__(UxpBridge);bridge.execution_guard=None;bridge.focus_guard=Mock()
-        async def task(action,before_dispatch,capture,*,frozen_clipboard):
-            self.assertTrue(frozen_clipboard)
+        async def task(action,before_dispatch,capture):
+            self.assertEqual(action,'shape.pastePaint')
             return capture()
         bridge._execute_task=task
         original={'session':'s','document_id':1,'active_layer_id':3,'layer_ids':[2,3]}
@@ -41,8 +41,8 @@ class PaintClipboardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_copy_still_uses_single_binding(self):
         bridge=object.__new__(UxpBridge);bridge.execution_guard=None;bridge.focus_guard=Mock()
-        async def task(action,before_dispatch,capture,*,frozen_clipboard):
-            self.assertTrue(frozen_clipboard)
+        async def task(action,before_dispatch,capture):
+            self.assertEqual(action,'shape.copyPaint')
             return capture()
         bridge._execute_task=task
         result=await bridge.execute('shape.copyPaint',frozen_target={'session':'s','document_id':1,'active_layer_id':2,'layer_ids':[2]})

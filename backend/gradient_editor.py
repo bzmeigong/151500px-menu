@@ -119,6 +119,17 @@ def load_draft(path, base):
         raise ValueError('原渐变草稿无法读取，已保留') from error
 
 
+def write_draft(path, value):
+    new_file = not path.exists()
+    atomic_json(path, value)
+    if new_file:
+        siblings = [p for p in path.parent.glob('*.json') if p != path and len(p.stem) == 64
+                    and all(c in '0123456789abcdef' for c in p.stem) and p.is_file()]
+        if len(siblings) >= 128:
+            for old in sorted(siblings, key=lambda p: p.stat().st_mtime_ns)[:-127]:
+                old.unlink(missing_ok=True)
+
+
 class GradientEditor:
     def __init__(self, app):
         self.app = app
@@ -131,6 +142,7 @@ class GradientEditor:
         self.preview = None
         self.view = None
         self.view_read = None
+        self.view_generation = 0
         self.initial_preview_attempted = False
         self.resume_preview_after_view = False
         self.cancel_requested = False
@@ -140,6 +152,9 @@ class GradientEditor:
         self.refresh_revision = False
         self.task = None
         self.lock = asyncio.Lock()
+        self.draft_lock = asyncio.Lock()
+        self.draft_timer = None
+        self.draft_dirty = False
         self.phase = 'closed'
         self.message = ''
         self.live = False
@@ -258,8 +273,7 @@ class GradientEditor:
         if self.standby:
             key, pending = self.standby
             self.standby = None
-            if key == self.window_key(desktop, owner) and not pending.cancelled() and (
-                    not pending.done() or not pending.exception() and pending.result()[0].returncode is None):
+            if key == self.window_key(desktop, owner) and self.usable_window(pending):
                 warmup = pending
             else:
                 pending.add_done_callback(self.discard_window)
@@ -275,6 +289,11 @@ class GradientEditor:
                     desktop.gradient_window = (0, 0)
                     self.hwnd = None
                     await asyncio.to_thread(desktop.sync_native)
+
+    @staticmethod
+    def usable_window(pending):
+        return (not pending.done() or
+                not pending.cancelled() and pending.exception() is None and pending.result()[0].returncode is None)
 
     @staticmethod
     def discard_window(warmup):
@@ -307,7 +326,7 @@ class GradientEditor:
         key = self.window_key(desktop, owner)
         if self.standby:
             previous, pending = self.standby
-            if previous == key and (not pending.done() or pending.exception() or pending.result()[0].returncode is None):
+            if previous == key and self.usable_window(pending):
                 return
             pending.add_done_callback(self.discard_window)
         self.standby = key, asyncio.create_task(self.prepare_window(desktop, owner))
@@ -324,7 +343,15 @@ class GradientEditor:
         standby = self.standby
         if not standby:
             return
-        process, _ = await asyncio.shield(standby[1])
+        try:
+            process, _ = await asyncio.shield(standby[1])
+        except asyncio.CancelledError:
+            if not standby[1].cancelled() or asyncio.current_task().cancelling():
+                raise
+            return
+        except Exception:
+            logging.warning('Gradient offer window preparation failed', exc_info=True)
+            return
         if self.standby is standby and current() and process.returncode is None:
             status = self.app.bridge._status_snapshot()
             event = {'type':'gradient.offer','epoch':epoch,'theme':status.get('ui_theme') or 'dark-gray',
@@ -416,6 +443,11 @@ class GradientEditor:
             while line := await process.stdout.readline():
                 event = json.loads(line)
                 action = event.get('type')
+                if action == 'gradient.flush':
+                    await self.flush_draft()
+                    continue
+                if action in ('gradient.cancel', 'gradient.unavailable'):
+                    self.view_generation += 1
                 if view_task and action not in ('gradient.cancel', 'gradient.unavailable'):
                     await view_task
                     view_task = None
@@ -451,6 +483,7 @@ class GradientEditor:
         except (OSError, ValueError):
             logging.exception('Native gradient window stream ended')
         finally:
+            self.view_generation += 1
             if tint_task:
                 tint_task.cancel()
                 await asyncio.gather(tint_task,return_exceptions=True)
@@ -468,8 +501,25 @@ class GradientEditor:
                     self.phase = 'closed'
             if view_task:
                 await asyncio.gather(view_task, return_exceptions=True)
+            await self.flush_draft()
+
+    async def suspend_for_frame(self, owner):
+        async with self.lock:
+            if not self.owns_overlay(owner):
+                raise RuntimeError('渐变窗口或 Photoshop 目标已改变')
+            self.view_generation += 1
+            await self.send({'type':'gradient.focus','active':True})
+            preview = self.preview
+            if preview is not None and self.phase == 'preview':
+                preview.cancel()
+                await asyncio.wait_for(asyncio.shield(self.task), 8)
+            if self.phase != 'editing' or self.app.operation_lock.locked() or self.app.bridge.busy:
+                raise RuntimeError('渐变预览尚未结束，本次未聚焦')
+            if preview is not None:
+                self.resume_preview_after_view = not self.legacy_preview
 
     async def request_view(self, event):
+        generation = self.view_generation
         serial, refresh = event.get('serial'), event.get('refresh')
         tracking = event.get('tracking', False)
         entering = event.get('entering', False)
@@ -489,6 +539,8 @@ class GradientEditor:
                 # transient preview before an independent, fresh view read.
                 self.preview.cancel()
                 await asyncio.wait_for(asyncio.shield(self.task), 8)
+                if generation != self.view_generation:
+                    return
                 if self.phase != 'editing':
                     raise RuntimeError('原渐变恢复未确认')
                 self.resume_preview_after_view = not self.legacy_preview
@@ -503,16 +555,19 @@ class GradientEditor:
                         return
                     try:
                         if focus_return:
-                            self.view = await self.read_view(focus_return=True)
+                            observed = await self.read_view(focus_return=True)
                         elif refresh and not entering and self.overlay_tool:
-                            self.view = await self.read_view(self.overlay_tool)
+                            observed = await self.read_view(self.overlay_tool)
                         else:
-                            self.view = await self.read_view()
+                            observed = await self.read_view()
+                        if generation != self.view_generation:
+                            return
+                        self.view = observed
                     except Exception as error:
                         # RPC_E_CALL_REJECTED and RPC_E_SERVERCALL_RETRYLATER
                         retry = getattr(error, 'hresult', None) in (-2147418111, -2147417846)
                         raise
-            if self.phase not in ('editing', 'preview') or self.cancel_requested:
+            if generation != self.view_generation or self.phase not in ('editing', 'preview') or self.cancel_requested:
                 return
             self.require_focus()
             view = self.view
@@ -527,6 +582,8 @@ class GradientEditor:
         except Exception as error:
             logging.info('Gradient canvas view unavailable: %s', error)
             message = '无法核对当前画布位置，请重新打开渐变编辑'
+        if generation != self.view_generation:
+            return
         response = {'type':'gradient.view','serial':serial,'view':view,'message':message}
         if retry:
             response['retry'] = True
@@ -536,13 +593,13 @@ class GradientEditor:
         # Legacy COM keeps the Photoshop UI thread in a modal script during
         # preview. Showing a saved draft must leave that thread available for
         # the first navigation key. Only a new edit can start that preview.
-        if (not self.legacy_preview and (entering and not self.initial_preview_attempted or self.resume_preview_after_view)
+        if (generation == self.view_generation and not self.legacy_preview and (entering and not self.initial_preview_attempted or self.resume_preview_after_view)
                 and self.live and view is not None
                 and self.phase == 'editing' and not self.cancel_requested and self.draft != self.base):
             self.initial_preview_attempted = True
             self.resume_preview_after_view = False
             try:
-                await self.request('gradient.update', {'draft':self.draft})
+                await self.request('gradient.update', {'draft':self.draft}, view_generation=generation)
             except (RuntimeError, ValueError, OSError) as error:
                 self.message = str(error)
             await self.send_state()
@@ -649,6 +706,7 @@ class GradientEditor:
                 self.base = parameters({key: base[key] for key in ('revision', 'fill', 'stroke', 'mask') if key in base})
                 self.baseline, self.revision = shape['baseline'], self.base['revision']
                 self.refresh_revision = False
+                await self.flush_draft()
                 self.path = draft_path(app.runtime, target, shape)
                 self.draft = await asyncio.to_thread(load_draft, self.path, self.base)
                 self.target, self.owner, self.panel_hint, self.channel = target, owner, panel_hint, channel
@@ -673,9 +731,32 @@ class GradientEditor:
         return {'message': '渐变编辑已打开'}
 
     async def save(self, value):
-        if value != self.draft or not self.path.exists() and value != self.base:
-            await asyncio.to_thread(atomic_json, self.path, value)
+        if value != self.draft:
             self.draft = value
+            self.draft_dirty = True
+            if self.draft_timer:self.draft_timer.cancel()
+            self.draft_timer = asyncio.get_running_loop().call_later(.3, self.schedule_flush)
+
+    def schedule_flush(self):
+        self.draft_timer = None
+        async def persist():
+            try:
+                await self.flush_draft()
+            except OSError as error:
+                logging.exception('Could not save gradient draft')
+                self.message = f'渐变草稿保存失败：{error}'
+                await self.send_state()
+        asyncio.create_task(persist())
+
+    async def flush_draft(self):
+        if self.draft_timer:
+            self.draft_timer.cancel()
+            self.draft_timer = None
+        async with self.draft_lock:
+            if self.draft_dirty:
+                value = self.draft
+                await asyncio.to_thread(write_draft, self.path, value)
+                if value is self.draft:self.draft_dirty = False
 
     async def refresh_restored_revision(self):
         if not self.refresh_revision:
@@ -696,8 +777,10 @@ class GradientEditor:
         self.revision = fresh['revision']
         self.refresh_revision = False
 
-    async def request(self, action, args):
+    async def request(self, action, args, *, view_generation=None):
         async with self.lock:
+            if view_generation is not None and (view_generation != self.view_generation or self.cancel_requested):
+                return
             allowed = ('editing', 'preview', 'error') if action == 'gradient.cancel' else ('editing', 'preview')
             if self.phase not in allowed:
                 raise RuntimeError('渐变编辑已结束或正在确认')
@@ -710,11 +793,13 @@ class GradientEditor:
                     self.preview.cancel()
                 else:
                     self.phase = 'closed'
+                await self.flush_draft()
                 return
             value = checked_draft(self.base, args.get('draft'))
             changed = value != self.draft
             await self.save(value)
             commit = action == 'gradient.apply'
+            if commit or args.get('pointerReleased') or not self.in_scope():await self.flush_draft()
             if not self.in_scope() and not commit:
                 self.message = '草稿已保存'
                 return
@@ -727,6 +812,11 @@ class GradientEditor:
                     self.phase = 'applying'
             elif value != self.base and (commit or self.live and (changed or not self.legacy_preview)):
                 require_available(self.app)
+                if self.live and self.view is None:
+                    try:self.view = await self.read_view()
+                    except Exception:self.view = None
+                    require_available(self.app)
+                    await asyncio.to_thread(self.require_focus)
                 await self.app.operation_lock.acquire()
                 try:
                     await self.refresh_restored_revision()
@@ -735,12 +825,8 @@ class GradientEditor:
                     raise
                 value = {**value, 'revision':self.revision or value['revision']}
                 if self.live:
-                    if self.view is None:
-                        try:
-                            self.view = await self.read_view()
-                        except Exception:
-                            self.view = None
                     preview = self.preview = MaskPreview(self.app.desktop.menu_epoch, value)
+                    preview.owner_hwnd = self.owner
                     preview.panel_hint = self.panel_hint
                     if commit:
                         preview.update(value, commit=True)
@@ -753,7 +839,7 @@ class GradientEditor:
             elif commit:
                 await asyncio.to_thread(self.path.unlink, missing_ok=True)
                 self.phase = 'closed'
-            if not commit:self.message = '草稿已保存'
+            if not commit:self.message = '正在编辑渐变' if self.draft_dirty else '草稿已保存'
 
     async def preview_progress(self, preview, progress):
         if preview is not self.preview or self.phase != 'preview' or preview.phase != 'preview':
@@ -806,8 +892,10 @@ class GradientEditor:
     async def failed(self, error):
         self.phase = 'error'
         self.message = str(error)
+        await self.flush_draft()
 
     async def close(self):
+        await self.flush_draft()
         if self.standby:
             _, warmup = self.standby
             self.standby = None

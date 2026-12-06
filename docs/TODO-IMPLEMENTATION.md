@@ -14,7 +14,7 @@
 | Windows 本机后台 `151500px-menu.exe` | Python 3.11、asyncio、Tornado 6.x、pywin32／COM、PyInstaller | 调度工具请求、绑定 PS 会话与图层、保管可提交的操作计划、校验回执并交付像素。耗时的阻塞宿主调用沿用工作线程。菜单与后台通过子进程标准输入／输出交换 UTF-8 JSON 行。[后台依赖](../requirements.txt) · [进程通信](../backend/desktop.py) · [冻结构建](../build-exe.ps1) |
 | Photoshop 内的 UXP 插件 | JavaScript、manifest v5、Photoshop API v2、DOM、`batchPlay`、`executeAsModal` | 读取当前选层、文字描述符和 XMP，执行已确认的图层或样式修改。后台与 UXP 沿用带会话与请求身份的文件请求／回执。清单最低 PS 23.3.0，各项能力再按宿主验证。[插件清单](../uxp/offline-probe/manifest.json) · [后台桥接](../backend/uxp_bridge.py) · [Adobe 模态执行](https://developer.adobe.com/photoshop/uxp/2022/ps-reference/media/executeasmodal) |
 | Photoshop Generator 的 Node.js 进程 | 项目取图插件 0.2.1，清单声明 `generator-core ^3.12.0` | 读取图层树、排除正在编辑的文字层、输出背景 RGBA 和结果 JSON。Python 校验后建立 Windows 命名内存映射，MenuHost 只读打开并上传纹理。一份 2048×2048 的 RGBA 像素缓冲为 16 MiB。[取图插件](../generator/text-canvas/package.json) · [像素交接](../backend/text_canvas.py) |
-| Photoshop 的矢量输出 | UXP 预检、Python COM、ExtendScript／JSX、PS 原生 PDF 导出、图层 XMP 与 SHA-256 | UXP 核对目标，后台在同一请求内通过 `DoJavaScript` 调用现有脚本。PDF 保存可缩放的显示内容，XMP 保存可编辑文字及样式。新对象尺寸和位置要在导出、置入、读回三处一致。[调用入口](../backend/text_object_native.py) · [导出与置入](../jsx/text_object.jsx) |
+| Photoshop 的矢量输出 | UXP 预检、Python COM、ExtendScript／JSX、外部单页 PDF 或 PS 原生 PDF 导出、图层 XMP 与 SHA-256 | UXP 核对目标，后台在同一请求内通过 `DoJavaScript` 调用现有脚本。PDF 保存可缩放的显示内容，XMP 保存可编辑文字及样式。新对象尺寸和位置要在导出、置入、读回三处一致。[调用入口](../backend/text_object_native.py) · [导出与置入](../jsx/text_object.jsx) |
 | 浏览器后台管理页 | SolidJS 1.x、Vite 5、Tornado HTTP／WebSocket | 承载已有管理设置与状态。用户在 Photoshop 里操作的排版、形状和渐变面板继续由原生窗口提供。[前端清单](../frontend/package.json) · [服务入口](../backend/main.py) |
 
 ## 1 大文件能打开排版
@@ -79,6 +79,8 @@
 **状态放在 MenuHost。** 用现有 `menuEpoch`、触发分段、Win32 的 `RECT` 和“已经离开中心”标志保存一次展开。命中与绘制共用锚点，拖动／取色时消费经过事件。收起时只改可见状态和悬停命中，重新展开仍使用 `shapeEditor.draft`。原生自测分别断言收起前后动作提交数、预览确认数相同，明确确认时才增加一次。
 
 ## 5 文字智能对象
+
+0.4.531 本机候选已经从空白正文生成点文字，并用后台字形轮廓生成单页 PDF。表格与符合条件的点文字进入同一置入／替换流程，其他文字保留 Photoshop 原生排版。下面保留分步方案，后续性能对照以[实测场景](../PERFORMANCE.md#文字与表格写入)为基础。
 
 1. **先修入口识别。** 现行菜单用图层类型区分“画布排版”和“文字源”。给单选智能对象沿用现有选层刷新，异步读取该层 XMP，复用文字源的命名空间、版本、结构及摘要校验。结果按 PS 会话、文档、图层和历史绑定，换层、撤销或重开即失效。Caps 首帧直接显示已有菜单，确认有效后才画“文字源”并启用命中。正式更新时仍核对当前嵌入 PDF 的摘要。覆盖普通照片、链接对象、旧版文字、复制件、表格以及损坏的元数据。[菜单入口](../native/MenuHost.cpp) · [图层上下文](../backend/layer_context.py) · [源数据校验](../backend/text_object.py)
 2. **用现有全画布对象先修 200% 偏移。** 建立点文字、段落文字各一例，记录本地基线或段落框、嵌入对象原始尺寸、PS 置入四角、父文档分辨率和编辑器缩放。先做平移和等比缩放，以四角定义的映射将本地位置转到父画布，再用逆变换解释鼠标位置。字号随对象变换映射一次，窗口缩放仅影响显示。当前 `object_text_box` 只覆盖部分正向段落框并返回零字号，点文字和退回像素边界的情形单独测试。用原图叠合核对基线、框宽、换行、字号和写回位置。旋转、斜切、透视或变形须单独验证；无法可靠反算时说明可用范围。[对象几何](../backend/text_tools.py) · [窗口画布](../native/MenuToolsPanel.h)

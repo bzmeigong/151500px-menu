@@ -1540,6 +1540,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     const target=()=>ps.app.activeDocument.id===identity.documentID && doc.activeLayers.length===1 &&
       doc.activeLayers[0].id===identity.layerID && !anchor.allLocked;
     while(true) {
+      let frameMs=null;
       if(context.isCancelled)throw Error('Photoshop cancelled preview');
       if(io.stage)await io.stage('read-control',seq);
       const packet=await io.read(),now=Date.now();
@@ -1585,13 +1586,36 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           updates++;maxWriteMs=Math.max(maxWriteMs,Date.now()-started);seq=packet.seq;
           if(io.stage)await io.stage('publish-frame');
           if(io.applied)await io.applied({seq,...colors,...(applied?{mask:applied}:{}),updates,max_write_ms:maxWriteMs,redraw_completed:redrawCompleted,...redraw});
+          frameMs=Date.now()-started;
         }
       }
       // A slow Photoshop redraw may outlast the previously read lease. Read
       // the current mailbox before expiring a still-renewed live session.
       if(!packet && Date.now()>lease)return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'lease-expired'};
-      await new Promise(resolve=>setTimeout(resolve,40));
+      await new Promise(resolve=>setTimeout(resolve,frameMs===null?40:Math.max(8,20-frameMs)));
     }
+  }
+  async function rollbackGeometry(doc,id,vector) {
+    const scope=[{_ref:'layer',_id:id},{_ref:'document',_id:doc.id}];
+    const keys=['hasUserMask','userMaskFeather','userMaskDensity'];
+    const commands=keys.map(key=>({_obj:'get',_target:[{_ref:'property',_property:key},...scope],_options:{dialogOptions:'dontDisplay'}}));
+    if(vector)commands.push({_obj:'get',_target:[{_ref:'property',_property:'pathContents'},
+      {_ref:'path',_enum:'path',_value:'vectorMask'},...scope],_options:{dialogOptions:'dontDisplay'}});
+    const values=await ps.action.batchPlay(commands,{});
+    const exists=values[0]?.hasUserMask;
+    if(values.length!==commands.length || typeof exists!=='boolean' ||
+       exists && (values[1]?.userMaskFeather==null || values[2]?.userMaskDensity==null) ||
+       vector && !values[3]?.pathContents)return null;
+    return valueKey({exists,feather:exists?values[1].userMaskFeather:null,density:exists?values[2].userMaskDensity:null,
+      path:vector?values[3].pathContents:null});
+  }
+  function sameDescriptorNumbers(a,b) {
+    if(a===b)return true;
+    if(typeof a==='number' && typeof b==='number')return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a-b)<=.000001;
+    if(!a || !b || typeof a!=='object' || typeof b!=='object' || Array.isArray(a)!==Array.isArray(b))return false;
+    const keys=Object.keys(a);
+    return keys.length===Object.keys(b).length && keys.every(key=>Object.prototype.hasOwnProperty.call(b,key) &&
+      sameDescriptorNumbers(a[key],b[key]));
   }
   async function apply(request,previewIO=null) {
     if(request.paint?.mask_batch)return batchMasks.apply(request,previewIO);
@@ -1617,7 +1641,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       if(!before.vector && params.fill.kind!==before.fill.kind)throw Error('普通填充层保持PS原生类型；本次未修改');
       if(!before.vector && (!params.fill.enabled || valueKey(params.stroke)!==valueKey(before.stroke)))
         throw Error('普通填充层不支持形状描边或禁用填充；本次未修改');
-      const original=cache.raw,doc=ps.app.activeDocument,anchor=doc.activeLayers[0];
+      const original=cache.raw,originalSignature=cache.signature,doc=ps.app.activeDocument,anchor=doc.activeLayers[0];
       // A first shapeStyle write can materialize PS's previously absent, disabled stroke in the document model.
       const strokeMatches=value=>samePaint(value,params.stroke) || original.strokeMissing &&
         valueKey(params.stroke)===valueKey(before.stroke) && value?.enabled===false && Math.abs(value.width-before.stroke.width)<=.01;
@@ -1626,6 +1650,8 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       const target=()=>ps.app.activeDocument.id===identity.documentID && doc.activeLayers.length===1 &&
         doc.activeLayers[0].id===identity.layerID && !anchor.allLocked;
       const parent=anchor.parent,parentId=parent?.id ?? null,order=Array.from(parent?parent.layers:doc.layers,l=>l.id);
+      let originalGeometry=null;
+      if(preview)try{originalGeometry=await rollbackGeometry(doc,anchor.id,before.vector);}catch(_){}
       let appliedPaint=before,liveColors=before,appliedRaw=original,paintTouched=false;
       const rawKey=raw=>JSON.stringify([raw.fill,raw.stroke,raw.vector]);
       let appliedRawKey=rawKey(original);
@@ -1691,11 +1717,26 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       await stage('suspend-history');
       const history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu shape paint'});
       let historyOpen=true,committed=false;
-      const originalSignature=cache.signature;
+      const verifyRollback=async()=>{
+        const after=await observe(selectionContext(true),true,before,null,details);
+        const restored=cache;
+        const structure=()=>target() && (anchor.parent?.id ?? null)===parentId &&
+          Array.from(parent?parent.layers:doc.layers,l=>l.id).join(',')===order.join(',');
+        if(!after.available || !restored || !structure())return false;
+        if(originalGeometry!==null && (await rollbackGeometry(doc,anchor.id,before.vector))!==originalGeometry)return false;
+        if(!structure())return false;
+        if(restored.signature===originalSignature)return true;
+        if(originalGeometry===null || valueKey(documentColor(doc))!==originalColor ||
+           restored.raw.vector!==original.vector || restored.raw.strokeMissing!==original.strokeMissing ||
+           !sameDescriptorNumbers(restored.raw.fill,original.fill) || !sameDescriptorNumbers(restored.raw.stroke,original.stroke) ||
+           !samePaint(after.fill,before.fill) || !samePaint(after.stroke,before.stroke) ||
+           Math.abs(after.stroke.width-before.stroke.width)>.01)return false;
+        return !before.mask&&!after.mask || !!before.mask&&!!after.mask &&
+          Math.abs(before.mask.feather-after.mask.feather)<=.01 && Math.abs(before.mask.density-after.mask.density)<=100/255+.001;
+      };
       try {
         let previewStats=null;
         if(preview) {
-          const signature=cache.signature;
           previewStats=await previewMask(context,request,before,doc,anchor,identity,previewIO,applyPreviewPaint);
           if(previewStats.cancelled) {
             await stage('rollback-history');
@@ -1703,9 +1744,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             await context.hostControl.resumeHistory(history,false);cache=null;
             await redrawPreview(identity,previewIO);
             await stage('verify-rollback');
-            await observe(selectionContext(true),true,before);
-            if(!cache || cache.signature!==signature || doc.activeLayers.length!==1 || doc.activeLayers[0].id!==anchor.id ||
-              (anchor.parent?.id ?? null)!==parentId || Array.from(parent?parent.layers:doc.layers,l=>l.id).join(',')!==order.join(','))
+            if(!await verifyRollback())
               {const error=Error('预览回滚结果待核对');error.resultUnknown=true;throw error;}
             uncertain=false;
             return {cancelled:true,verified:true,rollback_verified:true,preview:previewStats,selection_context:selectionContext()};
@@ -1747,10 +1786,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             historyOpen=false;
             await context.hostControl.resumeHistory(history,false);cache=null;
             await stage('verify-error-rollback');
-            await observe(selectionContext(true),true,before);
-            if(!target() || !cache || cache.signature!==originalSignature ||
-                (anchor.parent?.id ?? null)!==parentId ||
-                Array.from(parent?parent.layers:doc.layers,l=>l.id).join(',')!==order.join(','))uncertain=true;
+            if(!await verifyRollback())uncertain=true;
           } catch(_) {uncertain=true;}
         }
         throw error;
@@ -2224,16 +2260,21 @@ function createBatchMasks(ps,session,capture,selectionContext,legacyPreview) {
         else {
           let lease=Date.now()+4000;
           while(true){
+            let frameMs=null;
             if(context.isCancelled)throw Error('Cancelled');
             const packet=await io.read(),now=Date.now();
             if(packet){
               if(packet.id!==request.id||packet.session!==request.session||packet.token!==request.token||!Number.isSafeInteger(packet.seq)||packet.seq<seq||!Number.isFinite(packet.lease_until_ms)||packet.lease_until_ms>now+5000||!['preview','commit','cancel'].includes(packet.phase))throw Error('Invalid batch mailbox');
               lease=packet.lease_until_ms;if(lease<now || packet.phase==='cancel'){cancelled=true;break;}
               validate(packet.paint);if(packet.paint.revision!==prepared.before.revision || packet.seq===seq && !same(packet.paint,params))throw Error('Batch sequence payload changed');
-              if(packet.seq>seq){progressFrame=packet.seq;await frame(packet.paint);seq=packet.seq;if(io.applied)await io.applied({seq,updates,count:baseline.members.length,mask_batch:true,redraw_completed:true});}
+              if(packet.seq>seq){
+                const started=Date.now();progressFrame=packet.seq;await frame(packet.paint);seq=packet.seq;
+                if(io.applied)await io.applied({seq,updates,count:baseline.members.length,mask_batch:true,redraw_completed:true});
+                frameMs=Date.now()-started;
+              }
               if(packet.phase==='commit')break;
             } else if(now>lease){cancelled=true;break;}
-            await new Promise(resolve=>setTimeout(resolve,40));
+            await new Promise(resolve=>setTimeout(resolve,frameMs===null?40:Math.max(8,20-frameMs)));
           }
         }
         await verify(applied);await progress(cancelled?'restore':'commit');historyOpen=false;uncertain=true;await context.hostControl.resumeHistory(history,!cancelled);committed=!cancelled;uncertain=false;
@@ -2595,7 +2636,13 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     burasagari:['burasagariNone','burasagariStandard','burasagariStrong'],
     preferredKinsokuOrder:['pushIn','pushOutFirst','pushOut']
   };
-  const supportsEastAsianParagraph=String(options.hostVersion)==='24.0.1';
+  function supportsEastAsianParagraph(raw){
+    if(String(options.hostVersion)==='24.0.1')return true;
+    return !!raw?.paragraphStyleRange?.length && raw.paragraphStyleRange.every(row=>{
+      const style={...row.paragraphStyle?.baseParentStyle,...row.paragraphStyle};
+      return Object.keys(eastAsianParagraph).every(key=>style[key]!==undefined);
+    });
+  }
   const paragraphComposition=[...paragraphSwitches,...Object.keys(hyphenationFields),...Object.keys(justificationFields),...Object.keys(eastAsianParagraph)];
   const paragraphFields=[...paragraphDistances,'align',...paragraphComposition];
   const scales=['horizontalScale','verticalScale'];
@@ -2796,7 +2843,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       for(const char of value)if(char.length===1&&char.charCodeAt(0)>=0xd800&&char.charCodeAt(0)<=0xdfff)throw Error('文字包含不完整的Unicode字符');
       const styles=plannedStyles(params);
       const includes=key=>styles.some(run=>Object.prototype.hasOwnProperty.call(run,key));
-      if(Object.keys(eastAsianParagraph).some(includes)&&(!supportsEastAsianParagraph||!canIndent(raw)))
+      if(Object.keys(eastAsianParagraph).some(includes)&&(!supportsEastAsianParagraph(raw)||!canIndent(raw)))
         throw Error('东亚段落排版需要支持的水平段落文字');
       if(indents.some(includes)){
         if(!canIndent(raw))throw Error('段落缩进需要水平段落文字');
@@ -3100,7 +3147,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     }
   }
   function canProof(doc){
-    return String(options.hostVersion)==='24.0.1' && typeof options.saveProof==='function' &&
+    return typeof options.saveProof==='function' &&
       doc.mode===ps.constants.DocumentMode.RGB && doc.bitsPerChannel===ps.constants.BitsPerChannelType.EIGHT &&
       doc.colorProfileName==='sRGB IEC61966-2.1' && doc.width<=8192 && doc.height<=8192 && doc.width*doc.height<=16777216;
   }
@@ -3174,15 +3221,27 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     if(typeof xmp!=='string'||xmp.length>2097152)throw Error('图层元数据无效');
     return {history:before.ID,XMPMetadataAsUTF8:xmp,document:[doc.width,doc.height,doc.resolution]};
   }
-  async function read(fast=false,trace=null,tableOnly=false) {
+  async function read(fast=false,trace=null,tableOnly=false,newText=false) {
     snapshot=null;
     const now=()=>typeof performance!=='undefined'&&typeof performance.now==='function'?performance.now():Date.now();
     let started=now(),target;
     try {target=await capture();}
     finally {if(trace)trace.target_ms=Math.round(now()-started);}
-    if(tableOnly){
+    if(tableOnly||newText){
       const row=await tableAnchor(target),doc=ps.app.activeDocument,revision=session+':table:'+String(++serial);
-      snapshot={target,row,revision,time:Date.now(),tableOnly:true};
+      snapshot={target,row,revision,time:Date.now(),tableOnly:true,newText};
+      if(newText){
+        const size=Math.min(24,doc.height*.075*72/doc.resolution),em=size*doc.resolution/72/doc.height;
+        const style={fontPostScriptName:'MicrosoftYaHei',size:{_unit:'pointsUnit',_value:size},
+          color:{_obj:'RGBColor',red:32,grain:32,blue:32}};
+        snapshot.newStyle=style;
+        return {target,revision,name:'新建文字',text:'',new_text:true,resolution:doc.resolution,
+          typography_supported:true,style_scope_supported:true,typography_runs_supported:true,fonts_available:true,
+          text_rgb:doc.colorProfileName==='sRGB IEC61966-2.1',table_document:row.document,canvas_history:row.history,
+          object_text_frame:{box:[.1,.1,1,1],em,wrap:false,color:[32,32,32]},
+          style_source:{textStyleRange:[{from:0,to:1,textStyle:style}],paragraphStyleRange:[{from:0,to:1,paragraphStyle:{}}]},
+          canvas_reference_available:typeof ps.imaging?.getPixels==='function'||canProof(doc)};
+      }
       return {target,revision,name:doc.title||doc.name||'表格',text:'',table_only:true,table_document:row.document,
         canvas_history:row.history,canvas_reference_available:typeof ps.imaging?.getPixels==='function'||canProof(doc)};
     }
@@ -3196,7 +3255,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     const doc=ps.app.activeDocument,supportsProof=canProof(doc);
     if(trace)Object.assign(trace,{source_width:doc.width,source_height:doc.height,characters:row.textKey?.textKey?.length??0});
     const capabilities={canvas_reference_available:typeof ps.imaging?.getPixels==='function'||supportsProof,advanced_typography:true,typography_runs_supported:true,opentype_supported:true,kerning_supported:row.layerKind===5||canKern(row.textKey),
-      east_asian_paragraph_supported:supportsEastAsianParagraph,
+      east_asian_paragraph_supported:supportsEastAsianParagraph(row.textKey),
       ...(doc.mode===ps.constants.DocumentMode.RGB && doc.bitsPerChannel===ps.constants.BitsPerChannelType.EIGHT
         ?{table_document:[doc.width,doc.height,doc.resolution]}:{}),
       box_shift_supported:row.layerKind===5||row.textKey.textClickPoint?.horizontal?._unit==='percentUnit',text_rgb:doc.mode===ps.constants.DocumentMode.RGB &&
@@ -3225,11 +3284,90 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     } catch(error) {error.resultUnknown=true;throw error;}
     if(!same(await descriptor(request.target),saved.row))throw Error('PS文字编辑已确认，最新内容已保留；请重新读取后写回');
   }
+  // Product defaults for a new point-text object. All editable typography is
+  // explicit so applying it does not depend on the last-used Photoshop type tool.
+  function newPointText(saved,origin,doc){
+    const px=value=>({_unit:'pixelsUnit',_value:value});
+    const choice=(type,value)=>({_enum:type,_value:value});
+    const em=saved.newStyle.size._value*doc.resolution/72;
+    const character={
+      _obj: 'textStyle', fontPostScriptName: 'MicrosoftYaHei', fontName: 'Microsoft YaHei',
+      fontStyleName: 'Regular', fontScript: 25, fontTechnology: 1, fontAvailable: true, horizontalScale: 100,
+      verticalScale: 100, syntheticBold: false, syntheticItalic: false, autoLeading: true, tracking: 0,
+      baselineShift: px(0), impliedBaselineShift: px(0), characterRotation: 0,
+      autoKern: choice('autoKern', 'metricsKern'), fontCaps: choice('fontCaps', 'normal'),
+      digitSet: choice('digitSet', 'defaultDigits'), dirOverride: choice('dirOverride', 'dirOverrideDefault'),
+      kashidas: choice('kashidas', 'kashidaDefault'), diacVPos: choice('diacVPos', 'diacVPosOpenType'),
+      diacXOffset: px(0), diacYOffset: px(0), markYDistFromBaseline: px(100),
+      baseline: choice('baseline', 'normal'), otbaseline: choice('otbaseline', 'normal'),
+      strikethrough: choice('strikethrough', 'strikethroughOff'), underline: choice('underline', 'underlineOff'),
+      underlineOffset: px(0), ligature: true, altligature: false, contextualLigatures: false,
+      alternateLigatures: false, oldStyle: false, fractions: false, ordinals: false, swash: false, titling: false,
+      connectionForms: false, stylisticAlternates: false, stylisticSets: 0, ornaments: false,
+      justificationAlternates: false, figureStyle: choice('figureStyle', 'normal'), proportionalMetrics: false,
+      kana: false, italics: false, ruby: false, baselineDirection: choice('baselineDirection', 'rotated'),
+      textLanguage: choice('textLanguage', 'chineseLanguage'),
+      japaneseAlternate: choice('japaneseAlternate', 'defaultForm'), mojiZume: 0,
+      gridAlignment: choice('gridAlignment', 'roman'), enableWariChu: false, wariChuCount: 2, wariChuLineGap: 0,
+      wariChuScale: 0.5, wariChuWidow: 2, wariChuOrphan: 2,
+      wariChuJustification: choice('wariChuJustification', 'wariChuAutoJustify'), tcyUpDown: 0, tcyLeftRight: 0,
+      leftAki: -1, rightAki: -1, jiDori: 0, noBreak: false,
+      color: {_obj: 'RGBColor', red: 32.00000189244747, grain: 32.00000189244747, blue: 32.00000189244747},
+      strokeColor: {_obj: 'RGBColor', red: 0, grain: 0, blue: 0}, fill: true, stroke: false, fillFirst: true,
+      fillOverPrint: false, strokeOverPrint: false, lineCap: choice('lineCap', 'buttCap'),
+      lineJoin: choice('lineJoin', 'miterJoin'), lineWidth: px(1), miterLimit: px(4), lineDashoffset: 0,
+      styleSheetHasParent: true,
+      size:px(em), impliedFontSize:px(em)
+    };
+    const paragraph={
+      _obj: 'paragraphStyle', styleSheetHasParent: true, align: choice('alignmentType', 'left'),
+      firstLineIndent: px(0), impliedFirstLineIndent: px(0), startIndent: px(0), impliedStartIndent: px(0),
+      endIndent: px(0), impliedEndIndent: px(0), spaceBefore: px(0), impliedSpaceBefore: px(0), spaceAfter: px(0),
+      impliedSpaceAfter: px(0), autoLeadingPercentage: 1.75, leadingType: choice('leadingType', 'leadingAbove'),
+      directionType: choice('directionType', 'dirLeftToRight'),
+      kashidaWidthType: choice('kashidaWidthType', 'kashidaWidthMedium'), hyphenate: false,
+      justificationWordMinimum: 0.800000011920929, justificationWordDesired: 1,
+      justificationWordMaximum: 1.3300000429153442, justificationLetterMinimum: 0, justificationLetterDesired: 0,
+      justificationLetterMaximum: 0, justificationGlyphMinimum: 1, justificationGlyphDesired: 1,
+      justificationGlyphMaximum: 1, hangingRoman: false, burasagari: choice('burasagari', 'burasagariNone'),
+      preferredKinsokuOrder: choice('preferredKinsokuOrder', 'pushIn'),
+      kinsokuSetName: choice('kinsokuSetName', 'Hard'),
+      mojiKumiName: choice('mojiKumiName', 'Photoshop6MojiKumiSet2'), textEveryLineComposer: false,
+      textComposerEngine: choice('textComposerEngine', 'textOptycaComposer')
+    };
+    const shape={
+      _obj: 'textShape', char: choice('char', 'paint'), orientation: choice('orientation', 'horizontal'),
+      transform: {_obj: 'transform', xx: 1, xy: 0, yx: 0, yy: 1, tx: 0, ty: 0}, rowCount: 1, columnCount: 1,
+      rowMajorOrder: true, rowGutter: px(0), columnGutter: px(0), spacing: px(0),
+      frameBaselineAlignment: choice('frameBaselineAlignment', 'alignByAscent'), firstBaselineMinimum: px(0),
+      base: {_obj: 'paint', horizontal: 0, vertical: 0}
+    };
+    return {_obj:'textLayer',textKey:'',textStyleRange:[{_obj:'textStyleRange',from:0,to:1,textStyle:character}],
+      paragraphStyleRange:[{_obj:'paragraphStyleRange',from:0,to:1,paragraphStyle:paragraph}],
+      orientation:shape.orientation,antiAlias:choice('antiAliasType','antiAliasSharp'),
+      textGridding:choice('textGridding','none'),textShape:[shape],kerningRange:[],
+      warp:{_obj:'warp',warpStyle:choice('warpStyle','warpNone'),warpValue:0,warpPerspective:0,
+        warpPerspectiveOther:0,warpRotate:shape.orientation},
+      textClickPoint:{_obj:'paint',horizontal:{_unit:'percentUnit',_value:origin[0]*100},
+        vertical:{_unit:'percentUnit',_value:100*(origin[1]+em/doc.height)}}};
+  }
   async function prepareObject(request,params){
     const saved=snapshot;
     if(!saved||params?.revision!==saved.revision||!sameTarget(saved.target,request.target)||Date.now()-saved.time>1800000)throw Error('文字对象读取已过期');
     let proofBefore=null;
     const doc=ps.app.activeDocument;
+    if(saved.newText){
+      if(params.new_text!==true || request.object_proof || params.cells || params.object_source ||
+         (await ps.core.getActiveTool())?.isModal!==false)throw Error('新文字放置目标已改变');
+      const row=await tableAnchor(request.target);
+      if(Date.now()>request.expires_at_ms||!same(row,saved.row))throw Error('画布已改变，请重新打开新建文字');
+      const origin=params.position;
+      if(!Array.isArray(origin)||origin.length!==2||origin.some(n=>!Number.isFinite(n)||n<0||n>1))throw Error('文字起点超出画布');
+      const raw=newPointText(saved,origin,doc),wanted=plan(raw,params,doc.resolution,doc.width).value;
+      return {kind:'new-text',row,anchor_history:row.history,before_xmp:row.XMPMetadataAsUTF8,
+        source:{schema:1,canvas:{width:doc.width,height:doc.height,resolution:doc.resolution,mode:'RGB',depth:8,profile:doc.colorProfileName},
+          layer:{name:'文字',text:{...raw,...wanted},xmp:''}}};
+    }
     if(request.object_proof===true){
       if(!canProof(doc)||(await ps.core.getActiveTool())?.isModal!==false)throw Error('当前 Photoshop 或文档尚不能静默预览矢量对象');
       proofBefore=await proofStamp(doc,request.proof_isolated===true);
@@ -3370,7 +3508,9 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         if(context.isCancelled||Date.now()>request.expires_at_ms||params.list_layout&&!sameTarget(await capture(),request.target))throw Error('文本操作已取消或目标已改变');
         const writes=[textWriteCommand(before.textKey)(wanted.value)];
         if(tagging&&params.list_xmp!==(before.XMPMetadataAsUTF8||''))writes.push({_obj:'set',_target:[{_ref:'property',_property:'XMPMetadataAsUTF8'},...ref(request.target)],to:{_obj:'layer',XMPMetadataAsUTF8:params.list_xmp},_options:{dialogOptions:'silent'}});
+        if(!proof)context.reportProgress?.({commandName:'写入文字和样式'});
         const rows=await batch([...writes,...descriptorCommands(request.target)]);
+        if(!proof)context.reportProgress?.({commandName:'核对文字和样式'});
         const after=await checkedDescriptor(request.target,rows[writes.length],rows[writes.length+1]);
         if(after.textKey.textKey!==wanted.value.textKey||!stylesMatch(after.textKey,wanted.value,undefined,styles.some(style=>style.fontPostScriptName)?undefined:before.textKey,wanted.origins,params.list_layout)||!same(layout(after.textKey),layout({...before.textKey,...wanted.value})))throw Error('文本或样式读回不一致');
         if((after.XMPMetadataAsUTF8||'')!==(tagging?params.list_xmp:(before.XMPMetadataAsUTF8||'')))throw Error('列表标记读回不一致');
@@ -3543,6 +3683,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           if(placed.layerID!==target.active_layer_id||placed.parentLayerID!==parent||placed.textKey.textKey!==group.text||!stylesMatch(placed.textKey,value,resolution)||!Number.isFinite(actualClick?.horizontal?._value)||!Number.isFinite(actualClick?.vertical?._value)||
               !same(placed.textKey.antiAlias,raw.antiAlias)||!same(placed.textKey.textGridding,raw.textGridding)||!same(placed.textKey.orientation,raw.orientation)||!same(placed.textKey.transform,raw.transform)||Math.abs((actualClick?.horizontal?._value-click.horizontal._value)*width/100)>.05||Math.abs((actualClick?.vertical?._value-click.vertical._value)*height/100)>.05)throw Error('拆分位置或样式读回不一致');
           positions.push({layer_id:target.active_layer_id,dx,dy});
+          context.reportProgress?.({value:positions.length/groups.length,commandName:'已定位 '+positions.length+'/'+groups.length+' 组文字'});
         }
         await batch([{_obj:'select',_target:[{_ref:'layer',_id:original}],makeVisible:false,_options:{dialogOptions:'silent'}}]);
         if(!same(await descriptor(request.target),preparedOriginal))throw Error('原文字已改变，已取消拆分');

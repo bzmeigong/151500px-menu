@@ -10,10 +10,11 @@ import re
 import struct
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from . import text_object,text_list
+
+from .paths import system_dll_search
 
 
 def edge_path():
@@ -85,7 +86,8 @@ def page(model):
         if font not in fonts:fonts[font]={'name':'pxfont'+str(len(fonts)),'local':[font,' '.join(str(style.get(k,'')) for k in ('fontName','fontStyleName')).strip()]}
         size=number(style.get('size'))
         if not 0<size<=2000:raise ValueError('文字字号超出范围')
-        color=style.get('color',{});channels=[color.get(k,0) for k in ('red','green','blue')]
+        color=style.get('color',{})
+        channels=[color.get('red',0),color.get('grain',color.get('green',0)),color.get('blue',0)]
         if color.get('_obj') not in (None,'RGBColor') or any(type(v) not in (int,float) or not 0<=v<=255 for v in channels):raise ValueError('智能文字对象需要RGB文字颜色')
         leading=size*float(paragraph.get('autoLeading',120))/100 if style.get('autoLeading',True) else number(style.get('leading'))
         if not math.isfinite(leading) or leading<=0:raise ValueError('文字行距无效')
@@ -161,16 +163,13 @@ def render(model,folder,identity):
         from tornado.websocket import websocket_connect
         command=[str(edge_path()),'--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check','--disable-background-networking','--disable-component-update','--disable-extensions','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+str(profile),'about:blank']
         # Frozen Python's DLL directory must not leak into the system browser.
-        import ctypes
-        kernel=ctypes.WinDLL('kernel32',use_last_error=True);kernel.GetDllDirectoryW.argtypes=[ctypes.c_uint,ctypes.c_wchar_p];kernel.SetDllDirectoryW.argtypes=[ctypes.c_wchar_p]
-        old=ctypes.create_unicode_buffer(32768);kernel.GetDllDirectoryW(len(old),old)
-        if getattr(sys,'frozen',False) and not kernel.SetDllDirectoryW(None):raise OSError(ctypes.get_last_error(),'Cannot isolate browser DLL search')
+        thread=None
         try:
-            process,thread,_,_=win32process.CreateProcess(None,subprocess.list2cmdline(command),None,None,False,win32con.CREATE_SUSPENDED|win32con.CREATE_NO_WINDOW,None,None,win32process.STARTUPINFO())
-            try:win32job.AssignProcessToJobObject(job,process);assigned=True;win32process.ResumeThread(thread)
-            finally:thread.Close()
+            with system_dll_search():
+                process,thread,_,_=win32process.CreateProcess(None,subprocess.list2cmdline(command),None,None,False,win32con.CREATE_SUSPENDED|win32con.CREATE_NO_WINDOW,None,None,win32process.STARTUPINFO())
+            win32job.AssignProcessToJobObject(job,process);assigned=True;win32process.ResumeThread(thread)
         finally:
-            if getattr(sys,'frozen',False) and not kernel.SetDllDirectoryW(old.value or None):raise OSError(ctypes.get_last_error(),'Cannot restore application DLL search')
+            if thread is not None:thread.Close()
         deadline=time.monotonic()+15
         port=profile/'DevToolsActivePort'
         while not port.exists():

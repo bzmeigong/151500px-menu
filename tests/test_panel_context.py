@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
-from backend.panel_context import PanelContext, classify_chain, panel_flags, LAYER_CONTROLS, LAYER_CONTROLS_PS25
+from backend.panel_context import (PanelContext, classify_chain, panel_flags, LAYER_CONTROLS,
+                                   LAYER_CONTROLS_RESTARTED_PS24, LAYER_CONTROLS_PS25)
 
 
 class PanelContextTests(unittest.TestCase):
@@ -71,6 +72,14 @@ class PanelContextTests(unittest.TestCase):
         self.assertEqual(classify_chain([('Edit',''),*chain],[],LAYER_CONTROLS_PS25),'text')
         self.assertEqual(classify_chain([('PSViewC',''),('OWL.Document','')],[],LAYER_CONTROLS_PS25),'canvas')
         self.assertEqual(classify_chain([('PSViewC',''),('PSFloatC','')],[],LAYER_CONTROLS_PS25),'generic')
+
+    def test_restarted_ps2401_requires_the_complete_layers_signature(self):
+        chain=[('PSViewC',''),('OWL.Palette',''),('Photoshop','')]
+        controls=LAYER_CONTROLS_RESTARTED_PS24
+        self.assertEqual(classify_chain(chain,[],controls),'layers')
+        for item in controls:
+            self.assertEqual(classify_chain(chain,[],controls-{item}),'generic')
+        self.assertEqual(classify_chain([('Edit',''),*chain],[],controls),'text')
 
     def test_visible_menu_freezes_hover_even_if_photoshop_keeps_foreground(self):
         from backend.desktop import Desktop

@@ -120,10 +120,10 @@ async def read(runtime, hwnd, target, *, background=False, trace=None, legacy_br
             logging.info('Typeset generator request=%s stage=receipt outcome=unknown elapsed_ms=%d',identity,(time.monotonic()-started)*1000)
             raise CanvasUnavailable('背景读取未获回执，已保留原读取记录')
         await asyncio.sleep(.015)
-    data=json.loads(result.read_text('utf-8'))
-    if data.get('session')!=ready['session'] or data.get('id')!=identity:
-        raise RuntimeError('画布回执身份不符')
     try:
+        data=json.loads(result.read_text('utf-8'))
+        if data.get('session')!=ready['session'] or data.get('id')!=identity:
+            raise RuntimeError('画布回执身份不符')
         if connection(runtime,hwnd)!=ready:raise CanvasTargetChanged()
         trace=data.get('trace')
         if isinstance(trace,dict):

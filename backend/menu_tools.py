@@ -17,6 +17,7 @@ class MenuTools:
         self.table_target=None
         self.pending=False
         self.last_request=0
+        self.thumbnail_read=None
         self.preview_request=None
         self.search=LayerSearch(app)
         self.text=TextTools(app)
@@ -27,12 +28,12 @@ class MenuTools:
         epoch=args.get('menu_epoch')
         if epoch is not None and (type(epoch) is not int or epoch<=0):raise ValueError('无效的菜单会话')
         mode=params.get('mode','search')
-        if mode not in ('search','split','typeset','table'):raise ValueError('未知的Caps工具')
+        if mode not in ('search','split','typeset','table','new-text'):raise ValueError('未知的Caps工具')
         require_available(self.app)
         if self.pending or self.app.panel_lock.locked():raise RuntimeError('工具正在处理，本次未接受')
         return await self._open(mode,epoch,input_guard=args.get('input_guard'))
 
-    async def _open(self,mode,epoch,*,input_guard=None,selected_text=None):
+    async def _open(self,mode,epoch,*,input_guard=None,selected_text=None,thumbnail_read=None):
         started=time.monotonic()
         async with self.app.panel_lock:
             options={}
@@ -42,7 +43,7 @@ class MenuTools:
             try:
                 require_available(self.app)
                 self.table_target=None
-                if mode=='table':
+                if mode in ('table','new-text'):
                     # Creating a new smart object uses the current insertion layer.
                     # Canvas Caps can still display the last layer seen by its background poll.
                     captured=(await asyncio.to_thread(self.app.bridge.transport.call,'capture'))['target']
@@ -56,10 +57,13 @@ class MenuTools:
                 raise
             self.epoch=epoch
             self.table_only=mode=='table'
+            self.new_text=mode=='new-text'
             self.last_request=0
-            self.search=LayerSearch(self.app);self.text=TextTools(self.app)
+            self.search=LayerSearch(self.app)
+            self.text=thumbnail_read[0] if thumbnail_read else TextTools(self.app)
+            self.thumbnail_read=thumbnail_read[1] if thumbnail_read else None
             event={'type':'menu.tools.opened','epoch':epoch,'mode':mode}
-            if mode in ('typeset','table'):
+            if mode in ('typeset','table','new-text'):
                 event['view_settings']=typeset_settings.load(self.app.runtime/'typeset-view.json')
                 event['style_library']=typeset_settings.load_styles(self.app.runtime/'typeset-styles.json')
                 logging.info('Typeset epoch=%s stage=open elapsed_ms=%d',epoch,(time.monotonic()-started)*1000)
@@ -75,12 +79,13 @@ class MenuTools:
         try:
             # This read recalculates the real Photoshop target and validates the
             # XMP. The native pixels alone never authorize opening or writing.
-            verified=await TextTools(self.app).read({},fast=True)
+            reader=TextTools(self.app)
+            verified=await reader.read({},fast=True)
             current=await asyncio.to_thread(desktop.require_text_thumbnail,event,accepted=context)
             keys=('session','document_id','layer_ids')
             if current is None or not verified.get('vector_object') or any(
                     verified['target'].get(key)!=context.get(key) or current.get(key)!=context.get(key) for key in keys):return
-            return await self._open('typeset',None,selected_text=current)
+            return await self._open('typeset',None,selected_text=current,thumbnail_read=(reader,verified))
         finally:
             self.pending=False
 
@@ -126,6 +131,14 @@ class MenuTools:
             await guard();require_available(self.app)
             if value['request']<=self.last_request:raise RuntimeError('已忽略重复工具请求')
             self.last_request=value['request']
+            initial=self.thumbnail_read
+            self.thumbnail_read=None
+            if action in ('text.vector','text.table','text.apply','text.write','text.split'):
+                loop=asyncio.get_running_loop()
+                def progress(message):
+                    loop.call_soon_threadsafe(self.app.desktop.event,{**event,'type':'menu.tools.progress','message':message})
+                self.text.progress=progress
+                progress('正在核对文档和图层')
             stage='read'
             if getattr(self,'table_only',False) and action not in ('text.read','text.canvas','text.table'):raise ValueError('独立表格不支持此操作')
             if action=='layers.search':
@@ -150,16 +163,21 @@ class MenuTools:
                     context['text_source']=True
                 return await self._open('typeset',epoch,selected_text=context)
             elif action=='text.read':
-                result=await self.text.read(params,fast=True,trace=(epoch,value['request']),**({'table_only':True} if getattr(self,'table_only',False) else {}))
+                new_text=getattr(self,'new_text',False)
+                context=self.app.desktop.layer_context if initial else {}
+                if initial and not params and fresh(context) and all(context.get(k)==initial['target'].get(k) for k in ('session','document_id','layer_ids')):
+                    result=initial
+                else:
+                    result=await self.text.read(params,fast=True,trace=(epoch,value['request']),**({'new_text':True} if new_text else {'table_only':True} if getattr(self,'table_only',False) else {}))
                 stage='target'
                 await guard()
-                target=self.table_target if getattr(self,'table_only',False) else self.app.desktop.menu_layer_context or {}
+                target=self.table_target if new_text or getattr(self,'table_only',False) else self.app.desktop.menu_layer_context or {}
                 if any(target.get(key)!=result['target'].get(key) for key in ('session','document_id','layer_ids')):
                     self.text.snapshot=None
                     raise RuntimeError('文字目标已改变，请重新打开菜单')
                 if getattr(self.app,'runtime',None):
                     canvas=text_canvas.connection(self.app.runtime,self.app.desktop.target)
-                    result['canvas_available']=bool((canvas and not result.get('table_only')) or result.get('canvas_reference_available'))
+                    result['canvas_available']=bool(canvas or result.get('canvas_reference_available'))
                     result['canvas_edit_available']=bool(canvas and canvas['version']>=2 and 'table' not in result)
             elif action=='text.fonts':
                 saved=self.text.snapshot
@@ -177,7 +195,8 @@ class MenuTools:
                         or type(background) is not bool):
                     raise ValueError('请重新读取当前排版目标')
                 reference=saved.get('canvas_reference_available') is True
-                if saved.get('table_only') and (background or not reference):raise ValueError('请重新读取表格画布背景')
+                if (saved.get('table_only') or saved.get('new_text')) and background:
+                    raise ValueError('放置新对象需要原画布')
                 if background or not reference:
                     try:
                         memory,result=await text_canvas.read(self.app.runtime,self.app.desktop.target,saved['target'],background=background,
@@ -209,6 +228,7 @@ class MenuTools:
                         if type(latest.get('canvas_history')) is int:
                             if result.get('history')!=latest['canvas_history']:raise text_canvas.CanvasTargetChanged()
                             saved['canvas_history']=latest['canvas_history']
+                    if not background:result['reference']=True
                     result['revision']=saved['revision']
                 except BaseException:memory.close();raise
                 asyncio.get_running_loop().call_later(20,memory.close)
@@ -227,14 +247,16 @@ class MenuTools:
             else:result=await self.text.split(params,menu_guard=guard)
             if action in ('text.apply','text.write','text.table','text.vector') and result.get('result'):
                 desktop=self.app.desktop
-                original=desktop.menu_layer_context or {}
+                original=self.table_target if getattr(self,'new_text',False) else desktop.menu_layer_context or {}
                 current=desktop.layer_context
                 written=json.loads(result['result'])
                 if action=='text.table' or written.get('engine')=='native-pdf-vector':
                     result['continue_editing']=bool(epoch==desktop.menu_epoch and desktop.visible and fresh(current)
                         and written.get('verified') and current.get('layer_ids')==[written.get('layer_id')]
                         and all(original.get(k)==current.get(k) for k in ('session','document_id')))
-                    if result['continue_editing']:desktop.menu_layer_context=dict(current)
+                    if result['continue_editing']:
+                        desktop.menu_layer_context=dict(current)
+                        self.new_text=False
             self.app.desktop.event({**event,'ok':True,'result':result})
             if read_trace:
                 logging.info('Typeset epoch=%s request=%s action=%s stage=sent elapsed_ms=%d',

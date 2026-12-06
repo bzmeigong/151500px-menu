@@ -72,7 +72,7 @@ class TaskStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(self.path.suffix + '.tmp')
         with temporary.open('w', encoding='utf-8') as stream:
-            json.dump(data, stream, ensure_ascii=False, indent=2)
+            json.dump(data, stream, ensure_ascii=False, separators=(',', ':'))
             stream.flush()
             os.fsync(stream.fileno())
         publish_json(temporary, self.path)
@@ -108,7 +108,7 @@ class TaskStore:
         self._changed(task_id,persist=persist)
         return task_id
 
-    def update(self, task_id, state, **details):
+    def update(self, task_id, state, *, persist=True, **details):
         record = self.records[task_id]
         if record.get('restored'):raise ValueError('历史任务只读，不能重新执行或更改结果')
         old = record['state']
@@ -123,7 +123,7 @@ class TaskStore:
         record.update(deepcopy(details))
         record['state'] = state
         record['elapsed_ms'] = elapsed
-        self._changed(task_id)
+        self._changed(task_id,persist=persist)
 
     def _changed(self, task_id, *, persist=True):
         record = self.records[task_id]

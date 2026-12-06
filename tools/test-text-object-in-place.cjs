@@ -17,11 +17,12 @@ const name = '151500px text acceptance ' + 'a'.repeat(32) + ' 72';
     let refreshed = 0;
     const geometry = vm.runInNewContext(affineFrame + correction + ';correctReplacementSnap', {
         transformPdf: (...args) => snapped.push(args),
-        movePdf: (...args) => {assert.equal(refreshed, moved.length + 1);moved.push(args);return true;},
+        movePdf: (...args) => {moved.push(args);return true;},
         app: {refresh() {refreshed++;}}
     });
     assert.equal(geometry(shifted, expected), true);
     assert.deepEqual(moved, [[-1, 0]]);
+    assert.equal(refreshed,0,"A verified pure translation needs no refresh");
     for (const other of [expected, shifted.map((v,i)=>i%2?v:v+1),
         [105,77,286,77,286,166,105,166], [105,77,285,77,284,166,105,166]])
         assert.equal(geometry(other,expected),false);
@@ -38,6 +39,9 @@ const name = '151500px text acceptance ' + 'a'.repeat(32) + ' 72';
         387.278409899019,277.664480159295,32.5617095718959,277.664480159295];
     assert.equal(geometry(reported,intended),true);
     assert.deepEqual(moved,[[-1,0],[1,0]]);
+    assert.equal(refreshed,0);
+    assert.equal(geometry(shifted,expected,true),true);
+    assert.equal(refreshed,1,"The fallback can still refresh after failed readback");
     assert.equal(snapped.length,0);
     assert.equal(pixelSnap(reported,intended),false);
     assert.equal(geometry(reported.map((n,i)=>i%2?n:n-.25),intended),false);
@@ -154,13 +158,37 @@ const layer = {id: 32, kind: 'smart', contentId: 'embedded-B'};
 const group = layers => ({typename: 'LayerSet', layers});
 function preservesLayer({layers = [anchor, group([layer])], schema = 1, proof = false, linked = false,
     version = '24.0.1'} = {}) {
+    const records = [];
+    const flatten = items => {
+        for (const value of items) {
+            if (value.typename === 'LayerSet') {
+                records.push({section: 'layerSectionStart'});
+                flatten(value.layers);
+                records.push({section: 'layerSectionEnd'});
+            } else records.push({...value, section: 'layerSectionContent'});
+        }
+    };
+    flatten(layers);
     const ctx = {
-        anchor, proof, doc: {layers}, app: {version}, source: {schema}, prepared: {kind: 'smart-object'},
-        LayerKind: {SMARTOBJECT: 'smart'}, object: value => value,
+        anchor, proof, doc: {id: 7, get backgroundLayer() {throw Error('No background');}},
+        app: {version}, source: {schema}, prepared: {kind: 'smart-object'},
+        s: value => value, name: value => value, object: value => value,
+        ActionReference: class {
+            putProperty(_, key) {this.key=key;}
+            putIdentifier() {}
+            putIndex(_, index) {this.index=index;}
+        },
+        executeActionGet(ref) {
+            if(ref.key==='numberOfLayers')return {getInteger:()=>records.length};
+            const row=records[ref.index-1];
+            return {getEnumerationValue:()=>row.section,
+                getInteger:key=>key==='layerKind'?(row.kind==='smart'?5:1):row.id};
+        },
         property: () => ({smartObject: {linked, placed: {_value: 'vectorData'}}}),
         embeddedId: value => {
-            if (!value.contentId) throw Error('unreadable content identity');
-            return value.contentId;
+            const owner=records.find(item=>item.id===value.id);
+            if (!owner?.contentId) throw Error('unreadable content identity');
+            return owner.contentId;
         }
     };
     return vm.runInNewContext(canUpdateOriginal + 'canUpdateOriginal()', ctx);
@@ -169,7 +197,8 @@ assert.equal(preservesLayer(), true);
 assert.equal(preservesLayer({layers: [anchor, group([group([{...layer, contentId: anchor.contentId}])])]}), false);
 assert.equal(preservesLayer({layers: [anchor, {...layer, contentId: ''}]}), false);
 assert.equal(preservesLayer({layers: [layer]}), false);
-for (const options of [{linked: true}, {schema: 2}, {proof: true}, {version: '25.0.0'}]) {
+assert.equal(preservesLayer({version: '25.0.0'}), true);
+for (const options of [{linked: true}, {schema: 2}, {proof: true}]) {
     assert.equal(preservesLayer(options), false);
 }
 
@@ -199,7 +228,7 @@ function failedPlacement({title = 'Vector text object', history = [41, 42, 43], 
     doc.channels = [1, 2, 3];
     if (otherDocument) ctx.app.activeDocument = {id: 8};
     Object.assign(ctx, {
-        placementTitle: 'Vector text object', placementBaseline: {histories: '[41,42]', saved: true, channels: 3, selection: null},
+        placementTitle: 'Vector text object', placementBaseline: {histories: [41,42], saved: true, channels: 3, selection: null},
         canvasSelection: () => null, updatedOriginal: false,
         encode: JSON.stringify, prepared: {before_xmp: 'baseline'}, metadata: () => 'baseline', undos: 0
     });
@@ -216,6 +245,17 @@ function failedPlacement({title = 'Vector text object', history = [41, 42, 43], 
 const placed = failedPlacement();
 vm.runInContext(restorePlacement + 'restorePlacement()', placed);
 assert.equal(placed.undos, 1);
+const capped = failedPlacement({history: [42,43]});
+capped.placementBaseline.fullHistory = true;
+vm.runInContext(restorePlacement + 'restorePlacement()', capped);
+assert.equal(capped.undos, 1);
+const snapshotCapped = failedPlacement({history: [40,42,43]});
+Object.assign(snapshotCapped.placementBaseline, {histories:[40,41,42], fullHistory:true, initialSnapshot:true});
+vm.runInContext(restorePlacement + 'restorePlacement()', snapshotCapped);
+assert.equal(snapshotCapped.undos, 1);
+const lostSnapshot = failedPlacement({history: [41,42,43]});
+Object.assign(lostSnapshot.placementBaseline, {histories:[40,41,42], fullHistory:true, initialSnapshot:true});
+assert.throws(() => vm.runInContext(restorePlacement + 'restorePlacement()', lostSnapshot), /rollback state mismatch/);
 const damagedContent = failedPlacement();
 damagedContent.updatedOriginal = true;
 damagedContent.prepared.before_render = 'expected';
@@ -229,6 +269,7 @@ damagedContent.renderFile = suffix => {
     return 'staged';
 };
 damagedContent.pdfBytes = file => file;
+damagedContent.backendRenderHash = () => 'different';
 assert.throws(() => vm.runInContext(restorePlacement + 'restorePlacement()', damagedContent), /rollback content mismatch/);
 assert.equal(damagedContent.undos, 1);
 for (const options of [{title: 'Another operation'}, {history: [41, 42, 44, 43]}, {otherDocument: true}]) {

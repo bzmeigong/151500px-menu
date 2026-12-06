@@ -1,5 +1,6 @@
 // Shared native control metrics; design geometry is imported before this header.
 static constexpr float menuControlHeight=figmaWidgetHeight;
+static constexpr float menuScrollbarSize=8.f;
 static constexpr float menuShortcutHeight=20.f;
 static constexpr float menuShortcutMinWidth=14.f;
 static constexpr float menuShortcutTextInset=2.f;

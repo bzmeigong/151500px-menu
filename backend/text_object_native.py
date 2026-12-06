@@ -1,5 +1,5 @@
 """Native PDF generation under the durable UXP reservation, never a retry path."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 from io import BytesIO
@@ -11,7 +11,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PyPdfError
 from pypdf.generic import NameObject, RectangleObject
 from . import text_object
-from .paths import ROOT
+from .paths import ROOT, jsx_source
 from .settings import atomic_json
 
 
@@ -61,15 +61,16 @@ def locked_pdf_digest(path, handles, expected_size=None):
     return hashlib.sha256(data).hexdigest()
 
 
-def _hash_placed_pdf(folder, identity, nonce, stop):
+def _hash_placed_pdf(folder, identity, nonce, stop, suffix='render'):
     # Photoshop exports the placed content inside its existing undo step.
     # The COM caller is blocked until that step returns, so hash on a separate
     # local thread and hold the read-only file lease until COM exits.
     request_id=identity['id']
-    request=folder/('text-object-hash-request-'+request_id+'.json')
-    response=folder/('text-object-hash-response-'+request_id+'.txt')
+    prefix='text-object-hash-' if suffix=='render' else f'text-object-{suffix}-hash-'
+    request=folder/(prefix+'request-'+request_id+'.json')
+    response=folder/(prefix+'response-'+request_id+'.txt')
     try:
-        while not stop.wait(.01):
+        while not stop.wait(.004):
             if not request.is_file():continue
             if request.stat().st_size>4096 or response.exists():return
             value=json.loads(request.read_text('utf-8-sig'))
@@ -79,7 +80,7 @@ def _hash_placed_pdf(folder, identity, nonce, stop):
                     type(size) is not int or not 100<=size<=16777216):
                 return
             with ExitStack() as handles:
-                digest=locked_pdf_digest(folder/('text-object-render-'+request_id+'.pdf'),handles,size)
+                digest=locked_pdf_digest(folder/(f'text-object-{suffix}-'+request_id+'.pdf'),handles,size)
                 temporary=response.with_suffix('.tmp')
                 with temporary.open('x',encoding='ascii') as stream:
                     stream.write(f'{request_id}|{nonce}|{size}|{digest}')
@@ -87,25 +88,61 @@ def _hash_placed_pdf(folder, identity, nonce, stop):
                 stop.wait()
             return
     except Exception as error:
-        logging.warning('Placed PDF digest worker request=%s error=%s',request_id,type(error).__name__)
+        logging.warning('Placed PDF digest worker request=%s stage=%s error=%s code=%s',
+                        request_id,suffix,type(error).__name__,getattr(error,'winerror',None))
 
 
-def invoke(application,folder,request,prepared,model,xmp):
+@contextmanager
+def hash_worker(folder, identity, nonce, suffix='render'):
+    stop=Event()
+    worker=Thread(target=_hash_placed_pdf,args=(folder,identity,nonce,stop,suffix),name='photoshop-pdf-digest',daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join()
+
+
+def invoke(application,folder,request,prepared,model,xmp,progress=None):
     from pywintypes import error as WindowsFileError
 
     if (request.get('command')!='text.object' or prepared.get('phase')!='prepared' or
             any(prepared.get(k)!=request.get(k) for k in ('id','session','operation','token'))):
         raise ValueError('文字对象执行身份不一致')
-    text_object.source(model)
     if text_object.read(xmp)!=model:raise ValueError('文字对象源与显示草稿不一致')
     value={**request,'folder':str(folder),'prepared':prepared['prepared'],'source':model,'xmp':xmp}
-    source=(ROOT/'jsx/text_object.jsx').read_text('utf-8').replace('__PS_MENU_TEXT_HASH_HELPER__',(ROOT/'jsx/text_object_sha256.jsx').read_text('utf-8'))
+    source=jsx_source(ROOT/'jsx/text_object.jsx').replace('__PS_MENU_TEXT_HASH_HELPER__',jsx_source(ROOT/'jsx/text_object_sha256.jsx'))
     def run(payload):
         return application.DoJavaScript(source.replace('__PS_MENU_TEXT_OBJECT_REQUEST__',json.dumps(payload,ensure_ascii=True,allow_nan=False)))
+    identity={key:request[key] for key in ('id','session','operation','token')}
+    if prepared['prepared'].get('render_finished_ms') is not None or model['schema']==3 or prepared['prepared'].get('external_text_bounds'):
+        label='表格' if model['schema']==3 else '文字'
+        pdf=folder/('text-object-'+request['id']+'.pdf')
+        with ExitStack() as handles:
+            try:
+                digest=locked_pdf_digest(pdf,handles)
+                expected=prepared['prepared'].get('vector_pdf_sha256')
+                if expected is not None and digest!=expected:
+                    raise ValueError(label+' PDF 在置入前发生变化')
+                value['prepared']={**value['prepared'],'vector_pdf_sha256':digest,'locked_pdf_size':pdf.stat().st_size}
+            except (ValueError,OSError,WindowsFileError) as error:
+                failed={**{key:request[key] for key in ('id','session','operation','token')},'schema':1,
+                        'phase':'failed','error':str(error),'not_executed':True,'result_unknown':False,
+                        'execution_exit':{'engine':'backend-preflight','not_started':True,'exited':True}}
+                atomic_json(folder/('legacy-result-'+request['id']+'.json'),failed)
+                return json.dumps(failed)
+            if progress:progress('正在替换'+label+'内容' if prepared['prepared']['kind']=='smart-object' else '正在置入'+label+' PDF')
+            nonce=secrets.token_hex(16)
+            handles.enter_context(hash_worker(folder,identity,nonce))
+            if prepared['prepared'].get('before_render'):
+                handles.enter_context(hash_worker(folder,identity,nonce,'before'))
+                handles.enter_context(hash_worker(folder,identity,nonce,'rollback'))
+            return run({**value,'native_hash_nonce':nonce})
+    if progress:progress('正在生成文字 PDF')
     if model['schema']!=1 or request.get('object_proof') is True:return run(value)
     receipt=run({**value,'render_stage':'prepare'})
     rendered=json.loads(receipt)
-    identity={key:request[key] for key in ('id','session','operation','token')}
     if rendered.get('schema')!=1 or any(rendered.get(key)!=expected for key,expected in identity.items()):
         raise RuntimeError('导出的 Photoshop PDF 执行身份不一致')
     if rendered.get('phase')=='failed':return receipt
@@ -142,10 +179,8 @@ def invoke(application,folder,request,prepared,model,xmp):
             return json.dumps(rejected)
         rendered['compact_ms']=round((time.monotonic()-start)*1000)
         nonce=secrets.token_hex(16)
-        stop=Event()
-        worker=Thread(target=_hash_placed_pdf,args=(folder,identity,nonce,stop),name='photoshop-placed-pdf-digest',daemon=True)
-        worker.start()
-        try:return run({**value,'render_stage':'place','rendered':rendered,'native_hash_nonce':nonce})
-        finally:
-            stop.set()
-            worker.join()
+        handles.enter_context(hash_worker(folder,identity,nonce))
+        if original_digest:
+            handles.enter_context(hash_worker(folder,identity,nonce,'rollback'))
+        if progress:progress('正在置入文字 PDF')
+        return run({**value,'render_stage':'place','rendered':rendered,'native_hash_nonce':nonce})

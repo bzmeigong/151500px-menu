@@ -73,8 +73,15 @@ class PendingUxp:
     def clear(self):
         # Only after a proven terminal result and durable task history, or a
         # publication failure known to precede dispatch. Never erase on timeout.
-        if self.path.exists(): self.path.unlink()
-        self.value = None
+        with self._execution_lock:
+            value=self.value
+            if self.path.exists(): self.path.unlink()
+            self.value = None
+            if value:
+                try:(self.path.parent/('uxp-execution-exit-'+value['id']+'.json')).unlink(missing_ok=True)
+                except OSError:
+                    import logging
+                    logging.warning('Could not remove completed execution receipt %s',value['id'],exc_info=True)
 
     def read_result(self, allow_unknown=False):
         value = self.value
@@ -156,7 +163,8 @@ class PendingUxp:
         message = 'UXP 结果待核对，已阻止新操作；只读取原请求结果，不自动重发'
         session_current = False
         try:
-            heartbeat = json.loads((Path(value['folder'])/'probe-last.json').read_text('utf-8-sig'))
+            from .uxp_bridge import read_heartbeat
+            heartbeat = read_heartbeat(Path(value['folder']))
             if not isinstance(heartbeat,dict):raise ValueError('Invalid heartbeat')
             if heartbeat.get('session') != value['session']:
                 message = 'UXP 会话已改变，原任务结果尚未确认；保留记录，不自动重发'

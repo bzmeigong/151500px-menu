@@ -126,6 +126,77 @@ class GradientInputRegistrationTests(unittest.TestCase):
 
 
 class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_invalidates_view_update_already_waiting_for_the_editor(self):
+        editor = GradientEditor(SimpleNamespace())
+        editor.phase = 'editing'
+        editor.save = AsyncMock()
+        async with editor.lock:
+            task = asyncio.create_task(editor.request('gradient.update', {}, view_generation=0))
+            await asyncio.sleep(0)
+            editor.view_generation += 1
+            editor.cancel_requested = True
+        await task
+        editor.save.assert_not_awaited()
+
+    async def test_draft_burst_and_release_persist_only_the_last_value(self):
+        editor = GradientEditor(SimpleNamespace())
+        with tempfile.TemporaryDirectory() as folder:
+            editor.path = Path(folder)/'draft.json'
+            editor.draft = {}
+            for i in range(10):await editor.save({'value':i})
+            self.assertFalse(editor.path.exists())
+            await asyncio.sleep(.45)
+            self.assertEqual(json.loads(editor.path.read_text()),{'value':9})
+            await editor.save({'value':10})
+            await editor.flush_draft()
+            self.assertEqual(json.loads(editor.path.read_text()),{'value':10})
+            self.assertIsNone(editor.draft_timer)
+
+    async def test_frame_suspends_the_preview_current_after_an_inflight_update(self):
+        editor = GradientEditor(SimpleNamespace(operation_lock=asyncio.Lock(), bridge=SimpleNamespace(busy=False)))
+        editor.owns_overlay = Mock(return_value=True)
+        editor.send = AsyncMock()
+        original = editor.preview = Mock()
+        editor.phase = 'preview'
+        replaced = asyncio.Event()
+
+        async def finish():
+            await replaced.wait()
+            editor.phase, editor.preview = 'editing', None
+
+        async with editor.lock:
+            suspended = asyncio.create_task(editor.suspend_for_frame(12))
+            await asyncio.sleep(0)
+            current = editor.preview = Mock()
+            current.cancel.side_effect = replaced.set
+            editor.task = asyncio.create_task(finish())
+        await asyncio.wait_for(suspended, 1)
+        original.cancel.assert_not_called()
+        current.cancel.assert_called_once_with()
+        self.assertTrue(editor.resume_preview_after_view)
+
+    async def test_offer_recovers_after_preparation_fails_or_is_cancelled(self):
+        desktop = SimpleNamespace(settings={'gradient_direct_overlay':True}, hwnd=1, visible=True,
+                                  menu_epoch=4, target=11, color_editor_active=True,
+                                  menu_layer_context=None, layer_context=None)
+        editor = GradientEditor(SimpleNamespace(desktop=desktop, bridge=Mock()))
+        editor.app.bridge._status_snapshot.return_value = {}
+        editor.window_key = Mock(return_value=(11, 20, 1, 'cpu'))
+        process = SimpleNamespace(returncode=None, stdin=Mock(drain=AsyncMock()))
+        editor.prepare_window = AsyncMock(side_effect=[OSError('launch failed'), (process, 12)])
+        with self.assertLogs(level='WARNING'):
+            await editor.offer(4)
+        await editor.offer(4)
+        process.stdin.write.assert_called_once()
+        self.assertEqual(editor.prepare_window.await_count, 2)
+        cancelled = asyncio.get_running_loop().create_future()
+        cancelled.cancel()
+        editor.standby = editor.window_key(desktop, 11), cancelled
+        editor.prepare_window = AsyncMock(return_value=(process, 12))
+        editor.prewarm(desktop, 11)
+        await editor.standby[1]
+        editor.prepare_window.assert_awaited_once_with(desktop, 11)
+
     async def test_window_exit_preserves_pending_close_and_apply(self):
         for phase in ('closing', 'applying'):
             with self.subTest(phase=phase):
@@ -368,7 +439,7 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
             editor.read_view.assert_not_awaited()
             self.assertEqual(editor.send.await_args.args[0],{'type':'gradient.view','serial':1,'tracking':True})
             await editor.request_view({'serial':2,'refresh':True,'tracking':False})
-        editor.request.assert_awaited_once_with('gradient.update',{'draft':editor.draft})
+        editor.request.assert_awaited_once_with('gradient.update',{'draft':editor.draft},view_generation=editor.view_generation)
         editor.read_view.assert_awaited_once_with('moveTool')
 
     async def test_preview_feedback_requires_the_latest_verified_host_frame(self):
@@ -420,7 +491,7 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await editor.request_view({'serial':2, 'refresh':True})
             await editor.request_view({'serial':3, 'refresh':True, 'focus_return':True})
             await editor.request_view({'serial':4, 'refresh':True, 'entering':True})
-        editor.request.assert_awaited_once_with('gradient.update',{'draft':editor.draft})
+        editor.request.assert_awaited_once_with('gradient.update',{'draft':editor.draft},view_generation=editor.view_generation)
 
     async def test_reopening_legacy_saved_draft_leaves_first_navigation_key_available(self):
         editor = GradientEditor(SimpleNamespace(operation_lock=asyncio.Lock()))

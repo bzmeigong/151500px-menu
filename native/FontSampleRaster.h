@@ -6,6 +6,7 @@
 #include <array>
 #include <filesystem>
 #include <map>
+#include <tuple>
 #include <vector>
 #include <string>
 
@@ -17,8 +18,15 @@ class FontSampleRaster {
     Ptr<IDWriteFontSet> fonts;
     Ptr<ID2D1Factory> draw;
     Ptr<IWICImagingFactory> wic;
+    Ptr<IWICBitmap> sampleBitmap;
+    Ptr<ID2D1RenderTarget> sampleTarget,inkTarget;
+    Ptr<ID2D1SolidColorBrush> sampleInk;
+    UINT sampleWidth=0,sampleHeight=0;
+    std::map<std::tuple<float,DWRITE_TEXT_ALIGNMENT,bool,float>,Ptr<IDWriteTextFormat>> draftFormats;
+    std::map<std::array<float,3>,Ptr<ID2D1SolidColorBrush>> draftBrushes;
     struct Face {
         Ptr<IDWriteFontCollection1> collection;
+        Ptr<IDWriteFontFace3> physical;
         std::wstring family;
         DWRITE_FONT_WEIGHT weight=DWRITE_FONT_WEIGHT_NORMAL;
         DWRITE_FONT_STYLE style=DWRITE_FONT_STYLE_NORMAL;
@@ -30,8 +38,7 @@ class FontSampleRaster {
         if(fonts)return true;
         if(FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory3),reinterpret_cast<IUnknown**>(write.ReleaseAndGetAddressOf()))) ||
            FAILED(write->GetSystemFontSet(fonts.ReleaseAndGetAddressOf())) ||
-           FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,draw.ReleaseAndGetAddressOf())) ||
-           FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(wic.ReleaseAndGetAddressOf())))){
+           FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,draw.ReleaseAndGetAddressOf())) || !imagingFactory()){
             fonts.Reset();return false;
         }
         return true;
@@ -54,7 +61,7 @@ class FontSampleRaster {
         return false;
     }
     const Face& draftFace(const std::wstring& name) {
-        if(draftFaces.size()>=128)draftFaces.clear();
+        if(draftFaces.size()>=128 && !draftFaces.count(name))draftFaces.clear();
         auto [at,inserted]=draftFaces.try_emplace(name);
         auto& face=at->second;
         if(!inserted || name.empty())return face;
@@ -65,6 +72,9 @@ class FontSampleRaster {
         Ptr<IDWriteFont> font;
         if((FAILED(fonts->GetMatchingFonts(&identity,1,match.GetAddressOf())) || match->GetFontCount()!=1) &&
            !findPhotoshopFace(name,identity,match))return face;
+        Ptr<IDWriteFontFaceReference> reference;
+        if(FAILED(match->GetFontFaceReference(0,reference.GetAddressOf())) || reference->GetLocality()!=DWRITE_LOCALITY_LOCAL ||
+           FAILED(reference->CreateFontFace(face.physical.GetAddressOf())))return face;
         if(FAILED(write->CreateFontCollectionFromFontSet(match.Get(),face.collection.GetAddressOf())) ||
            FAILED(static_cast<IDWriteFontCollection*>(face.collection.Get())->GetFontFamily(0,family.GetAddressOf())) ||
            FAILED(family->GetFamilyNames(names.GetAddressOf())) || FAILED(family->GetFont(0,font.GetAddressOf())))return face;
@@ -76,7 +86,23 @@ class FontSampleRaster {
         face.weight=font->GetWeight();face.style=font->GetStyle();face.stretch=font->GetStretch();
         return face;
     }
+    IDWriteTextFormat* draftFormat(float em,DWRITE_TEXT_ALIGNMENT align,bool wrap,float leading){
+        const auto key=std::make_tuple(em,align,wrap,leading);
+        if(const auto known=draftFormats.find(key);known!=draftFormats.end())return known->second.Get();
+        Ptr<IDWriteTextFormat> format;
+        if(FAILED(write->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,
+                                          DWRITE_FONT_STRETCH_NORMAL,em,L"",format.GetAddressOf())) ||
+           FAILED(format->SetTextAlignment(align)) ||
+           FAILED(format->SetWordWrapping(wrap?DWRITE_WORD_WRAPPING_WRAP:DWRITE_WORD_WRAPPING_NO_WRAP)) ||
+           (leading>0 && FAILED(format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,leading,std::min(leading,em*.85f)))))return nullptr;
+        if(draftFormats.size()>=128)draftFormats.clear();
+        return draftFormats.emplace(key,std::move(format)).first->second.Get();
+    }
 public:
+    IWICImagingFactory* imagingFactory(){
+        if(!wic)CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(wic.GetAddressOf()));
+        return wic.Get();
+    }
     void setPhotoshopOwner(HWND owner){
         DWORD pid=0;
         GetWindowThreadProcessId(owner,&pid);
@@ -98,53 +124,38 @@ public:
     Result render(const std::wstring& name,const std::wstring& sample,UINT width,UINT height,float em,std::vector<unsigned char>& pixels){
         if(!initialize())return Result::unavailable;
         if(name.empty() || sample.empty() || width<8 || width>2048 || height<8 || height>256)return Result::unavailable;
-        const DWRITE_FONT_PROPERTY identity{DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME,name.c_str(),L"en-us"};
-        Ptr<IDWriteFontSet> match;
-        if(FAILED(fonts->GetMatchingFonts(&identity,1,match.GetAddressOf())) || match->GetFontCount()!=1)return Result::noFace;
-        Ptr<IDWriteFontFaceReference> reference;
-        Ptr<IDWriteFontFace3> face;
-        if(FAILED(match->GetFontFaceReference(0,reference.GetAddressOf())) || reference->GetLocality()!=DWRITE_LOCALITY_LOCAL ||
-           FAILED(reference->CreateFontFace(face.GetAddressOf())))return Result::noFace;
+        const auto& face=draftFace(name);
+        if(!face.physical || face.family.empty())return Result::noFace;
         for(size_t index=0;index<sample.size();++index){
             UINT32 code=sample[index];
             if(code>=0xd800 && code<=0xdbff && index+1<sample.size()){
                 const UINT32 low=sample[index+1];
                 if(low>=0xdc00 && low<=0xdfff){code=0x10000+((code-0xd800)<<10)+low-0xdc00;++index;}
             }
-            if(!face->HasCharacter(code))return Result::missingGlyph;
+            if(!face.physical->HasCharacter(code))return Result::missingGlyph;
         }
-        Ptr<IDWriteFontCollection1> collection;
-        Ptr<IDWriteFontFamily> family;
-        Ptr<IDWriteLocalizedStrings> names;
-        Ptr<IDWriteFont> font;
-        if(FAILED(write->CreateFontCollectionFromFontSet(match.Get(),collection.GetAddressOf())) ||
-           FAILED(static_cast<IDWriteFontCollection*>(collection.Get())->GetFontFamily(0,family.GetAddressOf())) ||
-           FAILED(family->GetFamilyNames(names.GetAddressOf())) ||
-           FAILED(family->GetFont(0,font.GetAddressOf())))return Result::unavailable;
-        UINT32 familyLength=0;
-        if(FAILED(names->GetStringLength(0,&familyLength)) || familyLength>512)return Result::unavailable;
-        std::wstring familyName(familyLength+1,L'\0');
-        if(FAILED(names->GetString(0,familyName.data(),familyLength+1)))return Result::unavailable;
         Ptr<IDWriteTextFormat> format;
         Ptr<IDWriteTextLayout> layout;
-        if(FAILED(write->CreateTextFormat(familyName.c_str(),collection.Get(),font->GetWeight(),font->GetStyle(),font->GetStretch(),em,L"",format.GetAddressOf())) ||
+        if(FAILED(write->CreateTextFormat(face.family.c_str(),face.collection.Get(),face.weight,face.style,face.stretch,em,L"",format.GetAddressOf())) ||
            FAILED(format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)) ||
            FAILED(format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)) ||
            FAILED(write->CreateTextLayout(sample.data(),UINT32(sample.size()),format.Get(),float(width)-2,float(height),layout.GetAddressOf())))return Result::unavailable;
-        Ptr<IWICBitmap> bitmap;
-        Ptr<ID2D1RenderTarget> target;
-        Ptr<ID2D1SolidColorBrush> white;
-        const auto properties=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),96,96);
-        if(FAILED(wic->CreateBitmap(width,height,GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad,bitmap.GetAddressOf())) ||
-           FAILED(draw->CreateWicBitmapRenderTarget(bitmap.Get(),properties,target.GetAddressOf())) ||
-           FAILED(target->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White),white.GetAddressOf())))return Result::unavailable;
-        target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        target->BeginDraw();target->Clear(D2D1::ColorF(0,0));target->DrawTextLayout({2,0},layout.Get(),white.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        if(FAILED(target->EndDraw()))return Result::unavailable;
+        if(!sampleInk || sampleWidth!=width || sampleHeight!=height){
+            sampleInk.Reset();sampleTarget.Reset();sampleBitmap.Reset();
+            const auto properties=D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),96,96);
+            if(FAILED(wic->CreateBitmap(width,height,GUID_WICPixelFormat32bppPBGRA,WICBitmapCacheOnLoad,sampleBitmap.GetAddressOf())) ||
+               FAILED(draw->CreateWicBitmapRenderTarget(sampleBitmap.Get(),properties,sampleTarget.GetAddressOf())) ||
+               FAILED(sampleTarget->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White),sampleInk.GetAddressOf())))return Result::unavailable;
+            sampleWidth=width;sampleHeight=height;
+            sampleTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+        sampleTarget->BeginDraw();sampleTarget->Clear(D2D1::ColorF(0,0));
+        sampleTarget->DrawTextLayout({2,0},layout.Get(),sampleInk.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if(FAILED(sampleTarget->EndDraw())){sampleInk.Reset();return Result::unavailable;}
         pixels.resize(width*height*4);
-        if(FAILED(bitmap->CopyPixels(nullptr,width*4,UINT(pixels.size()),pixels.data())))return Result::unavailable;
-        for(size_t offset=0;offset<pixels.size();offset+=4) pixels[offset]=pixels[offset+1]=pixels[offset+2]=255;
+        if(FAILED(sampleBitmap->CopyPixels(nullptr,width*4,UINT(pixels.size()),pixels.data())))return Result::unavailable;
+        for(size_t offset=0;offset<pixels.size();offset+=4)pixels[offset]=pixels[offset+1]=pixels[offset+2]=255;
         return Result::pixels;
     }
     struct DraftRun {
@@ -175,22 +186,18 @@ public:
     bool layoutDraft(const std::vector<DraftParagraph>& paragraphs,float width,float height,float em,bool wrap,
                      ID2D1RenderTarget& target,std::vector<DraftLayout>& positions){
         if(!initialize() || paragraphs.empty() || width<=0 || height<=0)return false;
-        std::map<std::array<float,3>,Ptr<ID2D1SolidColorBrush>> inks;
+        if(inkTarget.Get()!=&target){draftBrushes.clear();inkTarget=&target;}
         float y=0;
         UINT32 start=0;
         const auto fragment=[&](const DraftParagraph& paragraph,UINT32 from,UINT32 to,bool marker,float layoutWidth){
             DraftFragment result;
-            Ptr<IDWriteTextFormat> format;
-            if(FAILED(write->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,
-                                              DWRITE_FONT_STRETCH_NORMAL,em,L"",format.GetAddressOf())))return result;
-            format->SetTextAlignment(marker?DWRITE_TEXT_ALIGNMENT_LEADING:paragraph.align);
-            format->SetWordWrapping(wrap&&!marker?DWRITE_WORD_WRAPPING_WRAP:DWRITE_WORD_WRAPPING_NO_WRAP);
-            if(paragraph.leading>0)format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,paragraph.leading,std::min(paragraph.leading,em*.85f));
+            const auto format=draftFormat(em,marker?DWRITE_TEXT_ALIGNMENT_LEADING:paragraph.align,wrap&&!marker,paragraph.leading);
+            if(!format)return result;
             Ptr<IDWriteTextLayout> layout;
             auto text=paragraph.text.substr(from,to-from);
             if(marker)text.back()=L' ';
             if(text.empty())text=L" ";
-            if(FAILED(write->CreateTextLayout(text.c_str(),UINT32(text.size()),format.Get(),
+            if(FAILED(write->CreateTextLayout(text.c_str(),UINT32(text.size()),format,
                                               layoutWidth,height,layout.GetAddressOf())))return result;
             Ptr<IDWriteTextLayout1> spacing;layout.As(&spacing);
             for(const auto& run:paragraph.runs){
@@ -217,9 +224,10 @@ public:
                     for(const auto& feature:run.features)typography->AddFontFeature(feature);
                     layout->SetTypography(typography.Get(),range);
                 }
-                auto [ink,inserted]=inks.try_emplace(run.rgb);
-                if(inserted && FAILED(target.CreateSolidColorBrush(D2D1::ColorF(run.rgb[0],run.rgb[1],run.rgb[2]),ink->second.GetAddressOf())))return result;
-                layout->SetDrawingEffect(ink->second.Get(),range);
+                if(draftBrushes.size()>=128 && !draftBrushes.count(run.rgb))draftBrushes.clear();
+                auto& ink=draftBrushes[run.rgb];
+                if(!ink && FAILED(target.CreateSolidColorBrush(D2D1::ColorF(run.rgb[0],run.rgb[1],run.rgb[2]),ink.GetAddressOf())))return result;
+                layout->SetDrawingEffect(ink.Get(),range);
             }
             DWRITE_TEXT_METRICS metrics{};
             if(FAILED(layout->GetMetrics(&metrics)))return result;

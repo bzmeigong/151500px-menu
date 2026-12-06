@@ -34,13 +34,22 @@ struct GradientLayerTint {
     HWND paintedView=nullptr,paintedBar=nullptr;
     bool registered=false;
     RECT painted{},paintedPanel{};
+    RECT sampledPanel{},sampledRow{};
+    HWND sampledView=nullptr,sampledBar=nullptr;
+    int sampledTheme=-1;
+    bool sampledPreview=false;
+    ULONGLONG sampledAt=0;
     ULONGLONG retryAt=0,paintedAt=0;
     static constexpr wchar_t name[]=L"PhotoshopGradientLayerTint";
     ~GradientLayerTint(){
         if(window)DestroyWindow(window);
         if(registered)UnregisterClassW(name,GetModuleHandleW(nullptr));
     }
-    void hide(){paintedAt=0;if(window && IsWindowVisible(window))ShowWindow(window,SW_HIDE);}
+    void hide(bool resetSample=true){
+        paintedAt=0;
+        if(resetSample)sampledAt=0;
+        if(window && IsWindowVisible(window))ShowWindow(window,SW_HIDE);
+    }
     static bool controls(HWND view){
         return GradientNavigation::windowClass(view,L"PSViewC") &&
             GradientNavigation::windowClass(GetDlgItem(view,2490),L"ComboBox") &&
@@ -69,15 +78,20 @@ struct GradientLayerTint {
         return view!=nullptr;
     }
     struct Band {int top=0,bottom=0;uint32_t color=0;};
+    static bool nearColor(uint32_t pixel,uint32_t reference){
+        for(int shift=0;shift<24;shift+=8)
+            if(std::abs(int((pixel>>shift)&255)-int((reference>>shift)&255))>2)return false;
+        return true;
+    }
     static Band selected(const uint32_t* pixels,int height,int minimum,int maximum,uint32_t gray,uint32_t blue){
         Band range{};
+        const auto matches=[&](int y,uint32_t color){return nearColor(pixels[y*3],color) &&
+            nearColor(pixels[y*3+1],color) && nearColor(pixels[y*3+2],color);};
         for(int y=0;y<height;){
-            const auto color=pixels[y*3]&0xffffff;
-            if((color!=gray && color!=blue) || (pixels[y*3+1]&0xffffff)!=color ||
-                (pixels[y*3+2]&0xffffff)!=color){++y;continue;}
+            const auto color=matches(y,gray)?gray:matches(y,blue)?blue:0;
+            if(!color){++y;continue;}
             const int first=y;
-            do{++y;}while(y<height && (pixels[y*3]&0xffffff)==color &&
-                (pixels[y*3+1]&0xffffff)==color && (pixels[y*3+2]&0xffffff)==color);
+            do{++y;}while(y<height && matches(y,color));
             if(y-first<minimum)continue;
             if(y-first>maximum || range.bottom)return {};
             range={first,y,color};
@@ -104,6 +118,13 @@ struct GradientLayerTint {
            top<0 || scroll.bottom>client.bottom || height<1 || height>8192)return {};
         panel={origin.x,scroll.top,scroll.left,scroll.bottom};
         const int n=theme=="light"?0:theme=="light-gray"?1:theme=="dark-gray"?2:3;
+        const auto now=GetTickCount64();
+        if(sampledAt && now-sampledAt<300 && sampledTheme==n && sampledPreview==preview &&
+           sampledView==view && sampledBar==bar && EqualRect(&panel,&sampledPanel)){
+            return !IsRectEmpty(&sampledRow) && visibleRow(sampledRow,panel,preview)?sampledRow:RECT{};
+        }
+        sampledAt=now;sampledTheme=n;sampledPreview=preview;sampledPanel=panel;sampledView=view;sampledBar=bar;
+        sampledRow={};
         constexpr uint32_t gray[]={0xb5b5b5,0x8a8a8a,0x6b6b6b,0x4a4a4a};
         constexpr uint32_t blue[]={0xb3cbe7,0x8aa3c1,0x50667c,0x314960};
         HDC source=GetDC(view);
@@ -114,7 +135,7 @@ struct GradientLayerTint {
             const auto band=selected(strip.data,height,MulDiv(8,dpi,96),MulDiv(96,dpi,96),gray[n],blue[n]);
             if(band.bottom && edge.read(source,0,top+band.top,right,1)){
                 int left=right;
-                while(left>0 && (edge.data[left-1]&0xffffff)==band.color)--left;
+                while(left>0 && nearColor(edge.data[left-1],band.color))--left;
                 // The native highlight begins just after the visibility column.
                 if(left>=MulDiv(12,dpi,96) && left<=MulDiv(52,dpi,96))
                     result={origin.x+left,scroll.top+band.top,scroll.left-3,scroll.top+band.bottom};
@@ -122,7 +143,7 @@ struct GradientLayerTint {
         }
         ReleaseDC(view,source);
         if(!IsRectEmpty(&result) && !visibleRow(result,panel,preview))return {};
-        return result;
+        return sampledRow=result;
     }
     void update(HWND editor,HWND owner,const std::string& theme,COLORREF color,bool preview){
         RECT panel{};
@@ -130,7 +151,7 @@ struct GradientLayerTint {
         const auto now=GetTickCount64();
         if(IsRectEmpty(&bounds)){
             // A short Photoshop repaint can temporarily erase the selected band's pixels.
-            if(!retainsRow(panel,now) || !visibleRow(painted,panel,preview))hide();
+            if(!retainsRow(panel,now) || !visibleRow(painted,panel,preview))hide(false);
             return;
         }
         if(!window){
@@ -149,7 +170,7 @@ struct GradientLayerTint {
                 DestroyWindow(window);window=nullptr;return;
             }
         }
-        paintedView=view;paintedBar=bar;paintedPanel=panel;paintedAt=now;
+        paintedView=view;paintedBar=bar;paintedPanel=panel;paintedAt=sampledAt;
         if(IsWindowVisible(window) && EqualRect(&bounds,&painted))return;
         const HWND top=GetAncestor(view,GA_ROOT);
         HWND above=GetWindow(top,GW_HWNDPREV);

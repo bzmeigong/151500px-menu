@@ -66,7 +66,7 @@ class MaskPreview:
                 self.phase = 'commit'
                 self.return_to_menu = return_to_menu
                 self.terminal_requested_at = time.perf_counter()
-            notifier = self.publish_notifier if commit or immediate else None
+            notifier = self.publish_notifier
         self.notify_publisher(notifier)
         return True
 
@@ -162,7 +162,8 @@ async def dispatch_preview(app, action, args):
             if not current.update(args.get('params'),commit=True,return_to_menu=return_to_menu):
                 raise RuntimeError('预览正在收尾，不会重复确认')
             if not return_to_menu:await asyncio.to_thread(app.desktop.hide)
-        else:current.update(args.get('params'))
+        elif not current.update(args.get('params')):
+            raise RuntimeError('预览已结束，本次更新未应用')
         return {'message':'已更新当前预览'}
     if action!='mask.preview.update':raise RuntimeError('预览已结束，未重复提交')
     app.require_uxp_enabled()
@@ -174,6 +175,7 @@ async def dispatch_preview(app, action, args):
     if snapshot.get('shape_editor',{}).get('live_preview') is not True:
         raise RuntimeError('当前PS使用本地草稿，请确认后一次提交')
     preview=MaskPreview(epoch,args.get('params'))
+    preview.owner_hwnd=getattr(app.desktop,'target',None)
     panel=getattr(app.desktop,'panel_context',None)
     preview.panel_hint=dict(panel.current) if panel else None
     target={key:snapshot.get(key) for key in ('session','document_id','layer_ids')}
@@ -204,6 +206,7 @@ async def run_preview(app, preview, target, editor=None):
     last_progress=None
     async def pump():
         nonlocal last_progress
+        last_frame = 0
         while not stopped.is_set():
             # Clear before copying the latest value. Updates arriving during
             # I/O stay signalled for another pass without queuing frames.
@@ -214,7 +217,9 @@ async def run_preview(app, preview, target, editor=None):
                     if editor:alive=await asyncio.to_thread(editor.in_scope)
                     else:alive=app.desktop.visible and app.desktop.menu_epoch==preview.epoch and await asyncio.to_thread(app.desktop._scope)
                     if not alive:preview.cancel()
-                await asyncio.to_thread(preview.publish)
+                if preview.phase != 'preview' or loop.time() - last_frame >= .016:
+                    await asyncio.to_thread(preview.publish)
+                    last_frame = loop.time()
                 feedback=getattr(app.desktop,'preview_pending_feedback',None)
                 if feedback:feedback()
                 try:
@@ -232,7 +237,7 @@ async def run_preview(app, preview, target, editor=None):
                 preview.cancel()
                 logging.exception('Mask preview publication failed')
                 return
-            try:await asyncio.wait_for(publish_wake.wait(),.08)
+            try:await asyncio.wait_for(publish_wake.wait(),.016)
             except asyncio.TimeoutError:pass
     publisher=asyncio.create_task(pump())
     cancelled_before_preview=TaskCancelled('渐变编辑已取消，本次未开始预览')

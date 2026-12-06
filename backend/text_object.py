@@ -8,6 +8,7 @@ from .text_list import packet,RDF
 NAMESPACE='https://15100px.menu/ns/text-object/1.0/'
 MAX_SOURCE=524288
 MAX_XMP=2097152
+TABLE_FONT_FAMILIES=('Microsoft YaHei','SimSun','SimHei','Arial','Calibri','Times New Roman')
 
 
 def table_cells(rows):
@@ -36,7 +37,8 @@ def table_layout(value):
 
 
 def table_style(value, columns):
-    if not isinstance(value,dict) or set(value)-{'weights','alignments','fill','alternate_fill','padding','radius','mode'}:
+    if not isinstance(value,dict) or set(value)-{'weights','alignments','fill','alternate_fill','padding','radius','mode',
+            'padding_sides','margin','margin_sides','font_family','font_size','text_color'}:
         raise ValueError('表格样式无效')
     for name,valid in (
             ('weights',lambda x:type(x) is int and 1<=x<=100000),
@@ -44,14 +46,21 @@ def table_style(value, columns):
         if name in value and (not isinstance(value[name],list) or len(value[name])!=columns or
                               not all(valid(x) for x in value[name])):
             raise ValueError('列宽或列对齐与表格列数不一致')
-    for key in ('fill','alternate_fill'):
+    for key in ('fill','alternate_fill','text_color'):
         fill=value.get(key)
         if fill is not None and (not isinstance(fill,list) or len(fill)!=3 or
                                  any(type(x) is not int or not 0<=x<=255 for x in fill)):
-            raise ValueError('表格填充色无效')
+            raise ValueError('表格颜色无效')
     if (value.get('mode','grid') not in ('grid','tags') or
-            any(type(value[key]) is not int or not 0<=value[key]<=15000 for key in ('padding','radius') if key in value)):
-        raise ValueError('表格样式、内边距或圆角无效')
+            any(type(value[key]) is not int or not 0<=value[key]<=15000 for key in ('padding','margin','radius') if key in value)):
+        raise ValueError('表格样式、内外间距或圆角无效')
+    for uniform, sides in (('padding','padding_sides'),('margin','margin_sides')):
+        if sides in value and (uniform in value or not isinstance(value[sides],list) or len(value[sides])!=4 or
+                               any(type(x) is not int or not 0<=x<=15000 for x in value[sides])):
+            raise ValueError('上右下左间距必须为四个独立数值')
+    if ('font_family' in value and value['font_family'] not in TABLE_FONT_FAMILIES or
+            'font_size' in value and (type(value['font_size']) is not int or not 1<=value['font_size']<=1296)):
+        raise ValueError('表格字体或字号无效')
     return value
 
 

@@ -181,7 +181,8 @@ async def run(test):
         params={k:plan[k] for k in ('value','origins','count')}
         if style:params['typography']=style
         value,receipt=await place(snapshot,params,fixture_name=name if in_place else None)
-        if receipt.get('source_workspace')!='in-place' or not receipt.get('retained_history_count'):
+        if (receipt.get('source_workspace')!='external' or in_place) and (
+                receipt.get('source_workspace')!='in-place' or not receipt.get('retained_history_count')):
             raise RuntimeError('原位导出或历史凭据缺失')
         return value
 
@@ -293,6 +294,67 @@ async def run(test):
             unsaved_object=await read()
             await test.step('text-object-unsaved-undo',lambda:native(test,undo_fixture(owned,unsaved,unsaved_object['target']['active_layer_id'])))
             if (await read())['target']!=fresh_text['target']:raise RuntimeError('未保存文字的撤销选层不一致')
+            # Use a pixel layer as the insertion anchor. A second read and Undo
+            # establish that the PDF retains its source and leaves that layer intact.
+            anchor=await native(test,owned+FIXTURE_LAYER_STATE+'''
+                var layer=d.artLayers[d.artLayers.length-1];
+                if(!layer.visible||layer.kind!==LayerKind.NORMAL)throw Error('Missing owned pixel anchor');
+                d.activeLayer=layer;return fixtureState(d);''')
+            new_snapshot=(await test.test_read(text_inspect=True,text_fast=True,new_text=True))['text']
+            if new_snapshot.get('new_text') is not True or new_snapshot['target']['active_layer_id']!=anchor['layer']:
+                raise RuntimeError('新文字放置图层未确认')
+            draft='中文 New'
+            plan=compute('',{'revision':new_snapshot['revision'],'draft':draft,'operation':'edit'})
+            async def create_new():
+                _,receipt=await place(new_snapshot,{'new_text':True,**{k:plan[k] for k in ('value','origins','count')}})
+                return receipt
+            placed=await test.step('text-object-from-canvas',create_new)
+            reread=await read()
+            if text_object.read(reread['object_xmp'])['layer']['text']['textKey']!=draft:
+                raise RuntimeError('新文字源与画布草稿不一致')
+            await test.step('text-object-from-canvas-undo',lambda:native(test,undo_fixture(owned,anchor,placed['layer_id'])))
+            new_snapshot=(await test.test_read(text_inspect=True,text_fast=True,new_text=True))['text']
+            await test.step('text-object-from-canvas-again',create_new)
+            created=await read()
+            placed_state=await native(test,owned+FIXTURE_LAYER_STATE+'return fixtureState(d);')
+            change=compute(draft,{'revision':created['revision'],'draft':'中文 Now','operation':'edit'})
+            async def update_new():
+                _,receipt=await place(created,{key:change[key] for key in ('value','origins','count')})
+                return receipt
+            updated=await test.step('text-object-from-canvas-update',update_new)
+            latest=await read()
+            if (placed.get('source_workspace')!='external' or updated.get('source_workspace')!='external' or
+                    updated.get('placement')!='original-layer' or latest['target']!=created['target'] or
+                    text_object.read(latest['object_xmp'])['layer']['text']['textKey']!='中文 Now'):
+                raise RuntimeError('外部文字 PDF 或原层替换凭据不一致')
+            check_frame(source_frame(latest),source_frame(created))
+            await test.step('text-object-from-canvas-update-undo',lambda:native(test,undo_fixture(owned,placed_state,updated['layer_id'])))
+            restored_new=await read()
+            if restored_new['object_xmp']!=created['object_xmp']:
+                raise RuntimeError('撤销更新后文字源不一致')
+            # A new external source must also survive a later edit that needs
+            # Photoshop typography. Test the transition before deleting the fixture.
+            await test.step('text-object-from-canvas-tracking',lambda:write(restored_new,draft,{'tracking':35}))
+            styled=await read()
+            if (styled['target']!=created['target'] or
+                    any(row['textStyle'].get('tracking')!=35 for row in text_object.read(styled['object_xmp'])['layer']['text']['textStyleRange'])):
+                raise RuntimeError('新文字切换为 Photoshop 字距排版后未保留原图层或样式')
+            await test.step('text-object-from-canvas-tracking-undo',lambda:native(test,undo_fixture(owned,placed_state,updated['layer_id'])))
+            await native(test,owned+FIXTURE_LAYER_STATE+f'''
+                if(d.activeLayer.id!=={updated['layer_id']}||d.activeLayer.kind!==LayerKind.SMARTOBJECT)
+                    throw Error('Owned text object changed before cleanup');
+                d.activeLayer.remove();
+                if(fixtureLayers(d)!=={json.dumps(anchor['layers'])})throw Error('Canvas fixture layers changed');
+                var r=new ActionReference(),a=new ActionDescriptor();
+                r.putIdentifier(stringIDToTypeID('layer'),{anchor['layer']});a.putReference(stringIDToTypeID('null'),r);
+                a.putBoolean(stringIDToTypeID('makeVisible'),false);executeAction(stringIDToTypeID('select'),a,DialogModes.NO);
+                return d.activeLayer.id;''')
+            await native(test,owned+f'''
+                if(d.activeLayer.id!=={anchor['layer']})throw Error('Canvas anchor changed');
+                var ref=new ActionReference(),a=new ActionDescriptor();
+                ref.putIdentifier(stringIDToTypeID('layer'),{unsaved['layer']});a.putReference(stringIDToTypeID('null'),ref);
+                a.putBoolean(stringIDToTypeID('makeVisible'),false);executeAction(stringIDToTypeID('select'),a,DialogModes.NO);
+                if(d.activeLayer.id!=={unsaved['layer']})throw Error('Source layer not restored');return d.activeLayer.id;''')
         # Only the verified fixture is saved to this fresh path.
         saved_path=files/(name+'.psd')
         baseline=await test.step('text-object-saved-baseline',lambda:native(test,owned+FIXTURE_LAYER_STATE+'''

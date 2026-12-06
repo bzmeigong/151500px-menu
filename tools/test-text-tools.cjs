@@ -4,7 +4,7 @@ const clone=value=>JSON.parse(JSON.stringify(value));
 {
  const renderer=fs.readFileSync('jsx/text_object.jsx','utf8');
  const part=(begin,end)=>renderer.slice(renderer.indexOf(`    function ${begin}(`),renderer.indexOf(`    function ${end}(`));
- const check=vm.runInNewContext(`${part('encode','name')}${part('signature','checkSourceFonts')}${part('near','drawTable')}checkText`);
+ const check=vm.runInNewContext(`${part('encode','name')}${part('signature','checkSourceFonts')}${part('near','embeddedId')}checkText`);
  const sparse={textKey:'AB',textStyleRange:[{from:0,to:3,textStyle:{fontPostScriptName:'MyriadPro-Regular'}}],
   paragraphStyleRange:[{from:0,to:3,paragraphStyle:{textComposerEngine:{_enum:'textComposerEngine',_value:'textOptycaComposer'},
    directionType:{_enum:'directionType',_value:'dirLeftToRight'}}}]};
@@ -135,6 +135,19 @@ async function request(find,replacement){const read=await tools.read();return {t
  assert.equal(placed.before_text,undefined);assert.equal(placed.text_update,undefined);
  await assert.rejects(tools.prepareObject(create,{...args,text_edit:{revision:anchor.revision}}));
  sceneHistory++;await assert.rejects(tools.prepareObject(create,args),/改变/);sceneHistory--;
+ const empty=await tools.read(true,null,false,true);
+ const pointRequest={target:empty.target,expires_at_ms:Date.now()+5000};
+ const draft={revision:empty.revision,new_text:true,value:'中文 A',origins:[0,0,0,0,0],count:1,position:[.2,.3]};
+ const modal=ps.core.executeAsModal;
+ ps.core.executeAsModal=async()=>{throw Error('Preparing new point text must leave Photoshop untouched');};
+ try {
+  const result=await tools.prepareObject(pointRequest,draft),raw=result.source.layer.text;
+  assert.equal(result.kind,'new-text');assert.equal(result.anchor_history,sceneHistory);
+  assert.equal(raw.textKey,draft.value);assert.equal(raw.textClickPoint.horizontal._value,20);
+  assert.equal(raw.textStyleRange[0].textStyle.size._unit,'pixelsUnit');
+  assert.equal(raw.textStyleRange[0].textStyle.fontPostScriptName,'MicrosoftYaHei');
+  sceneHistory++;await assert.rejects(tools.prepareObject(pointRequest,draft),/改变/);sceneHistory--;
+ } finally { ps.core.executeAsModal=modal; }
  row=clone(original);
  let preparedRequest=await request('猫','XY');
  const cells=[['项目','数量'],['Alpha','12']];

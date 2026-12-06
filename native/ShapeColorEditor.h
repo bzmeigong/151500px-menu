@@ -200,10 +200,12 @@ static void shapeItemTip(int index,bool allowHover=true) {
 static Json testedShapePaint;
 static size_t testedShapeGrants=0;
 static std::vector<Json> testedMaskEvents;
+static ULONGLONG maskPreviewSentAt=0;
 static void emitMaskPreview(bool commit=false,bool returnToMenu=false) {
     if(stabilityInspection)return;
     if(!shapeEditor.livePreview)return;
     maskPreviewStarted=true;
+    maskPreviewSentAt=GetTickCount64();
     shapeEditor.lastPreview=shapeEditor.draft;
     Json event={{"type","action"},{"action",commit?"mask.preview.commit":"mask.preview.update"},
         {"session",menuEpoch},{"params",shapeEditor.draft}};
@@ -432,13 +434,30 @@ static void drawGradientBar(float width) {
     };
     segment(a.x,stopX(0),color(0),color(0));
     const auto method=shapeEditor.current().value("method",std::string("classic"));
-    for(int i=0;i+1<int(stops.size());++i){
-        if(native){segment(stopX(i),stopX(i+1),color(i),color(i+1));continue;}
-        const auto c1=PerceptualPickerState::color(stops[i].at("rgb")),c2=PerceptualPickerState::color(stops[i+1].at("rgb"));
-        const int count=method=="classic"?1:std::max(1,int(std::ceil((stopX(i+1)-stopX(i))/(4*scale))));
-        for(int n=0;n<count;++n){double t1=double(n)/count,t2=double(n+1)/count;
-            segment(stopX(i)+(stopX(i+1)-stopX(i))*float(t1),stopX(i)+(stopX(i+1)-stopX(i))*float(t2),
-                PerceptualPickerState::ink(perceptual::mix(c1,c2,t1,method)),PerceptualPickerState::ink(perceptual::mix(c1,c2,t2,method)));}
+    if(native){
+        for(int i=0;i+1<int(stops.size());++i)segment(stopX(i),stopX(i+1),color(i),color(i+1));
+    }else{
+        struct RampSample {float first,last;ImU32 start,end;};
+        static Json sampledStops;
+        static std::string sampledMethod;
+        static float sampledWidth=0,sampledScale=0;
+        static std::vector<RampSample> samples;
+        if(sampledStops!=stops || sampledMethod!=method || sampledWidth!=barWidth || sampledScale!=scale){
+            sampledStops=stops;sampledMethod=method;sampledWidth=barWidth;sampledScale=scale;samples.clear();
+            for(int i=0;i+1<int(stops.size());++i){
+                const float begin=stopX(i)-left,span=stopX(i+1)-stopX(i);
+                const auto c1=PerceptualPickerState::color(stops[i].at("rgb")),c2=PerceptualPickerState::color(stops[i+1].at("rgb"));
+                const int count=method=="classic"?1:std::max(1,int(std::ceil(span/(4*scale))));
+                ImU32 previous=PerceptualPickerState::ink(perceptual::mix(c1,c2,0,method));
+                for(int n=0;n<count;++n){
+                    const double end=double(n+1)/count;
+                    const auto next=PerceptualPickerState::ink(perceptual::mix(c1,c2,end,method));
+                    samples.push_back({begin+span*(float(n)/count),begin+span*float(end),previous,next});
+                    previous=next;
+                }
+            }
+        }
+        for(const auto& sample:samples)segment(left+sample.first,left+sample.last,sample.start,sample.end);
     }
     segment(stopX(int(stops.size())-1),b.x,color(int(stops.size())-1),color(int(stops.size())-1));
     draw->AddRect(a,b,ImGui::GetColorU32(ImGuiCol_Border),ImGui::GetStyle().FrameRounding,0,scale);
@@ -1089,7 +1108,7 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
         if(shapeIconButton("##screen-eyedrop",34,shapeEyedropTip,cell,true,false,figmaDisplayWidgetHeight))beginShapeEyedrop();
         ImGui::SameLine();
     }
-    if(paintKind!="pattern" && PaintHistory::button(p,scale)){
+    if(paintKind!="pattern" && PaintHistory::button(p,scale,GradientPanel::rampColor)){
         shapeEditor.methodExplicit[shapeEditor.channel]=true;
         shapeEditor.gradients[shapeEditor.channel]=GradientPanel{};
         shapeEditor.stop=0;shapeEditor.changed();
@@ -1176,7 +1195,8 @@ static void drawShapeEditor(const RECT& anchor) {
     if(showMask)drawShapeEditorPanel(anchor,false,true,!open && gradientClipboardAvailable);
     if(open || !showMask)drawShapeEditorPanel(anchor,open,false,gradientClipboardAvailable);
     // The envelope/bridge retain hover only; separate panel rectangles remain the only commit hits.
-    // No writes for channel/stop selection or copying; one latest draft per frame.
+    // Release and confirmation send the latest draft immediately.
     if(shapeEditor.livePreview && !pieAnimating && !gradientLaunching && shapeEditor.valid() && (shapeEditor.dirty || maskPreviewStarted) &&
-       shapeEditor.draft!=shapeEditor.lastPreview)emitMaskPreview();
+       shapeEditor.draft!=shapeEditor.lastPreview && (!maskPreviewStarted || !ImGui::IsMouseDown(0) ||
+           GetTickCount64()-maskPreviewSentAt>=30))emitMaskPreview();
 }

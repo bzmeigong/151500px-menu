@@ -5,6 +5,7 @@ inline constexpr wchar_t ownerProperty[]=L"PhotoshopMenu.GradientNavigation.Owne
 inline constexpr wchar_t imageProperty[]=L"PhotoshopMenu.GradientNavigation.Image.v1";
 inline constexpr wchar_t canvasInputProperty[]=L"PhotoshopMenu.GradientNavigation.CanvasInput.v1";
 inline constexpr wchar_t sampleProperty[]=L"PhotoshopMenu.GradientNavigation.Sample.v1";
+inline constexpr wchar_t editorIdleProperty[]=L"PhotoshopMenu.GradientNavigation.EditorIdle.v1";
 inline constexpr UINT cancelSample=WM_APP+34;
 inline constexpr UINT applyOverlay=WM_APP+48;
 inline constexpr UINT deleteStops=WM_APP+49;

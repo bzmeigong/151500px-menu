@@ -3,7 +3,7 @@
     var request = __PS_MENU_LEGACY_REQUEST__;
     var s = stringIDToTypeID, c = charIDToTypeID, prepared = request.prepared;
     var doc = null, anchor = null, result, changed = false;
-    var originalHistory = null, historyStarted = false,stage='capture-target';
+    var originalHistory = null, historyStarted = false,stage='capture-target',baselineRaw=null;
     var folder = new Folder(request.folder), mailbox = new File(folder + '/mask-preview-' + request.id + '.json');
     var receipt = new File(folder + '/legacy-result-' + request.id + '.json');
     function encode(value) {
@@ -20,13 +20,13 @@
         return '{' + out.join(',') + '}';
     }
     // Presentation only: no host calls, no credentials leave the local mailbox.
-    var progressSerial=0,progressStage='',progressAt=0,progressFrame=0,restoring=false;
+    var progressSerial=0,progressAt=0,progressFrame=0,restoring=false;
     function progress(name,done,total,force){
         if(restoring && name==='verify')name='restore-verify';
         if(restoring && name==='redraw')name='restore-redraw';
         var now=new Date().getTime();
-        if(!force && name===progressStage && done!==total && now-progressAt<100)return;
-        progressStage=name;progressAt=now;
+        if(!force && now-progressAt<100)return;
+        progressAt=now;
         var f=new File(folder+'/preview-progress-'+request.id+'.json');
         try{f.encoding='UTF-8';if(f.open('w')){try{f.write(encode({id:request.id,session:request.session,token:request.token,
             serial:++progressSerial,stage:name,done:done,total:total,frame:progressFrame}));}finally{f.close();}}}catch(_){}
@@ -73,6 +73,19 @@
         var out = value(0); ws(); if (at !== text.length) throw Error('Trailing JSON'); return out;
     }
     function same(a, b) { return encode(a) === encode(b); }
+    function sameDescriptorNumbers(a,b) {
+        if(a===b)return true;
+        if(typeof a==='number' && typeof b==='number')return isFinite(a) && isFinite(b) && Math.abs(a-b)<=.000001;
+        if(!a || !b || typeof a!=='object' || typeof b!=='object' || (a instanceof Array)!==(b instanceof Array))return false;
+        if(a instanceof Array && a.length!==b.length)return false;
+        var count=0,key;
+        for(key in a)if(a.hasOwnProperty(key)){
+            count++;
+            if(!b.hasOwnProperty(key) || !sameDescriptorNumbers(a[key],b[key]))return false;
+        }
+        for(key in b)if(b.hasOwnProperty(key))count--;
+        return count===0;
+    }
     function unit(id) {
         if (id === c('#Pxl')) return 'pixelsUnit'; if (id === c('#Prc')) return 'percentUnit';
         if (id === c('#Ang')) return 'angleUnit'; if (id === c('#Pnt')) return 'pointsUnit';
@@ -315,9 +328,9 @@
     }
     function setMaskProperty(key, unitID, value) { stage='write-'+key;target();var d=new ActionDescriptor(),r=new ActionReference(),v=new ActionDescriptor();r.putIdentifier(c('Lyr '),anchor.id);d.putReference(c('null'),r);v.putUnitDouble(s(key),c(unitID),value);d.putObject(c('T   '),c('Lyr '),v);executeAction(c('setd'),d,DialogModes.NO); }
     function apply(p) {
-        progress('read',0,1,true);stage='read-before-frame';validate(p);target();var d=layerDescriptor();
+        progress('read',0,1);stage='read-before-frame';validate(p);target();var d=layerDescriptor();
         if(!same(raw(d),expectedRaw) || vectorMaskChanged(d,applied.mask || originalMask))throw Error('Style changed outside preview');
-        progress('read',1,1);progress('write',0,1,true);
+        progress('read',1,1);progress('write',0,1);
         var fillChanged=!same(p.fill,applied.fill),strokeChanged=!same(p.stroke,applied.stroke),frameChanged=false,to,newFill,newStroke,r,command;
         if(fillChanged || strokeChanged){
             to=prepared.raw.vector?new ActionDescriptor():null;
@@ -327,11 +340,13 @@
                 if(strokeChanged){newStroke.putBoolean(s('strokeEnabled'),p.stroke.enabled);var oldContent=originalStroke.getObjectValue(s('strokeStyleContent'));var content=build(p.stroke,oldContent,originalStroke.getObjectType(s('strokeStyleContent')));newStroke.putObject(s('strokeStyleContent'),content.type,content.descriptor);newStroke.putUnitDouble(s('strokeStyleLineWidth'),c('#Pxl'),p.stroke.width);}
                 to.putObject(s('strokeStyle'),s('strokeStyle'),newStroke);
             }
-            stage='write-fill-stroke';target();command=new ActionDescriptor();r=new ActionReference();r.putEnumerated(s('contentLayer'),c('Ordn'),c('Trgt'));command.putReference(c('null'),r);command.putObject(c('T   '),prepared.raw.vector?s('shapeStyle'):newFill.type,to);executeAction(c('setd'),command,DialogModes.NO);changed=true;frameChanged=true;
+            stage='write-fill-stroke';command=new ActionDescriptor();r=new ActionReference();r.putEnumerated(s('contentLayer'),c('Ordn'),c('Trgt'));command.putReference(c('null'),r);command.putObject(c('T   '),prepared.raw.vector?s('shapeStyle'):newFill.type,to);executeAction(c('setd'),command,DialogModes.NO);changed=true;frameChanged=true;
         }
         if(p.mask){if(Math.abs(p.mask.feather-(applied.mask || originalMask).feather)>.00001){setMaskProperty('vectorMaskFeather','#Pxl',p.mask.feather);changed=true;frameChanged=true;}if(Math.abs(p.mask.density-(applied.mask || originalMask).density)>.00001){setMaskProperty('vectorMaskDensity','#Prc',p.mask.density);changed=true;frameChanged=true;}}
-        progress('write',1,1);progress('verify',0,1,true);stage='verify-frame';target();d=layerDescriptor();verifyPaint(d,p);expectedRaw=raw(d);applied=p;updates++;
-        progress('verify',1,1);if(frameChanged){progress('redraw',0,0,true);stage='redraw';app.refresh();redraws++;stage='verify-after-redraw';target();}progress('ready',1,1,true);
+        progress('write',1,1);
+        if(frameChanged){progress('redraw',0,0);stage='redraw';app.refresh();redraws++;}
+        progress('verify',0,1);stage='verify-frame';target();d=layerDescriptor();verifyPaint(d,p);expectedRaw=raw(d);applied=p;updates++;
+        progress('ready',1,1,true);
     }
     function readControl() {
         if(!mailbox.exists || mailbox.length>16384)return null;mailbox.encoding='UTF-8';if(!mailbox.open('r'))return null;var text;try{text=mailbox.read();}finally{mailbox.close();}return decode(text.replace(/^\uFEFF/,''));
@@ -358,11 +373,25 @@
         // Only called immediately after restoring our captured history, with
         // target() checked before that write. Never repair an external change.
         if(app.activeDocument.id!==request.target.document_id)throw Error('Preview document changed during rollback');
+        if(doc.activeLayer.id===anchor.id && selected().join(',')===String(anchor.id))return;
         var r=new ActionReference(),d=new ActionDescriptor();
         r.putIdentifier(c('Lyr '),request.target.active_layer_id);r.putIdentifier(s('document'),request.target.document_id);
         d.putReference(c('null'),r);d.putBoolean(c('MkVs'),false);executeAction(c('slct'),d,DialogModes.NO);target();
     }
-    function rollback() { restoring=true;progress('restore',0,0,true);target();var current=layerDescriptor(),dirty=changed || !same(raw(current),raw(baseline)) || vectorMaskChanged(current,originalMask);stage='restore-history';doc.activeHistoryState=originalHistory;restoreSingleSelection();if(dirty){progress('redraw',0,0,true);stage='restore-redraw';app.refresh();redraws++;}progress('verify',0,1,true);stage='restore-verify';var d=invariants();if(!same(raw(d),raw(baseline)) || vectorMaskChanged(d,originalMask))throw Error('Legacy rollback readback mismatch');progress('verify',1,1,true); }
+    function rollback() {
+        restoring=true;progress('restore',0,0,true);target();
+        var current=layerDescriptor(),dirty=changed || !same(raw(current),baselineRaw) || vectorMaskChanged(current,originalMask);
+        stage='restore-history';doc.activeHistoryState=originalHistory;restoreSingleSelection();
+        if(dirty){progress('redraw',0,0,true);stage='restore-redraw';app.refresh();redraws++;}
+        progress('verify',0,1,true);stage='restore-verify';
+        var d=invariants(),restored=raw(d);
+        if(vectorMaskChanged(d,originalMask))throw Error('Legacy rollback mask readback mismatch');
+        if(!same(restored,baselineRaw)){
+            if(!sameDescriptorNumbers(restored,baselineRaw))throw Error('Legacy rollback readback mismatch');
+            verifyPaint(d,prepared.before);
+        }
+        progress('verify',1,1,true);
+    }
     function batchRun() {
         var records=[],batchHistory=null,batchStarted=false,batchChanged=false,batchCommit=false,batchSeq=0,batchUpdates=0,batchRedraws=0,batchLatest=request.paint;
         var batchAbort={},actionResidue='',batchNativeCalls=0,nativeReads=false;
@@ -524,8 +553,9 @@
                     progress('write',end,records.length,true);
                 }
             }
+            if(changedFrame){progress('redraw',0,0);stage='batch-redraw';app.refresh();batchRedraws++;}
             stage='batch-readback';verify(wanted);records.mapMask=wanted;batchLatest=p;batchUpdates++;
-            if(changedFrame){progress('redraw',0,0,true);stage='batch-redraw';app.refresh();batchRedraws++;verify(wanted);}progress('ready',records.length,records.length,true);
+            progress('ready',records.length,records.length,true);
         }
         function batchAck(seq){
             // Opt-in diagnostics only: publish after native readback and redraw.
@@ -588,9 +618,10 @@
     else try {
         if(!app.documents.length)throw Error('Preview document closed');doc=app.activeDocument;anchor=doc.activeLayer;originalHistory=doc.activeHistoryState;
         target();validate(request.paint);if(prepared.before.revision!==request.paint.revision)throw Error('Prepared revision changed');stage='read-baseline';baseline=layerDescriptor();
-        if(!same(raw(baseline),{fill:prepared.raw.fill,stroke:prepared.raw.stroke,vector:prepared.raw.vector}) || (prepared.before.mask && !maskClose(mask(baseline),prepared.before.mask)))throw Error('Prepared style changed before native dispatch');
+        baselineRaw=raw(baseline);
+        if(!same(baselineRaw,{fill:prepared.raw.fill,stroke:prepared.raw.stroke,vector:prepared.raw.vector}) || (prepared.before.mask && !maskClose(mask(baseline),prepared.before.mask)))throw Error('Prepared style changed before native dispatch');
         stage='clone-original';var list=baseline.getList(s('adjustment'));originalFill=clone(list.getObjectValue(0));originalFillType=list.getObjectType(0);originalStroke=baseline.hasKey(s('AGMStrokeStyleInfo'))?clone(baseline.getObjectValue(s('AGMStrokeStyleInfo'))):defaultStroke();
-        stage='snapshot-invariants';originalPath=pathStream();originalPixel=pixelMask(baseline);originalOrder=order();originalParent=parentID();originalMask=prepared.raw.vector?mask(baseline):null;expectedRaw=raw(baseline);applied=prepared.before;latest=request.paint;
+        stage='snapshot-invariants';originalPath=pathStream();originalPixel=pixelMask(baseline);originalOrder=order();originalParent=parentID();originalMask=prepared.raw.vector?mask(baseline):null;expectedRaw=baselineRaw;applied=prepared.before;latest=request.paint;
         if(originalParent!==prepared.parent_id || originalOrder.join(',')!==prepared.order.join(','))throw Error('Prepared parent or order changed');
         var key='__psMenuLegacy_'+request.id;if($.global[key])throw Error('Native request already active');$.global[key]=loop;historyStarted=true;
         stage='history-preview';try{doc.suspendHistory('Menu shape paint','$.global['+encode(key)+']()');}finally{delete $.global[key];}
@@ -609,5 +640,7 @@
     if(receipt.exists)throw Error('Native receipt already exists; never overwrite');
     temporary.encoding='UTF-8';if(!temporary.open('w'))throw Error('Cannot save native receipt');try{temporary.write(text);}finally{temporary.close();}
     if(!temporary.rename(receipt.name))throw Error('Cannot publish native receipt');
-    return text;
+    // The full payload stays in the matching file. COM only has to return
+    // the authenticated exit envelope from this invocation.
+    return encode({schema:1,id:request.id,session:request.session,operation:request.operation,token:request.token,phase:result.phase});
 })();

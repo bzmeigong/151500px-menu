@@ -7,6 +7,7 @@
 #include <atomic>
 #include <string>
 #include <regex>
+#include "vendor/json/json.hpp"
 #include <thread>
 #include <iostream>
 #include <memory>
@@ -822,6 +823,7 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         bool processScope=photoshopKeyScope(foreground);
         const bool down=message==WM_KEYDOWN || message==WM_SYSKEYDOWN;
         if(down && thumbnailClicks.tracking())thumbnailClicks.cancel();
+        if(down && config.thumbnail.panel && processScope)thumbnailObserver.invalidate();
         if(!down && logical==VK_SHIFT && keys.frameSolo && keys.framePhase==0 &&
            !(GetAsyncKeyState(input.vkCode==VK_LSHIFT?VK_RSHIFT:VK_LSHIFT)&0x8000)){
             keys.framePhase=processScope && GetTickCount64()-keys.frameStart<250?1:2;emit(keys.framePhase==1?FrameCommit:FrameRestore);finishNativeFrame();
@@ -833,6 +835,18 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         if(gradientBlocked[key]){
             if(!down)gradientBlocked[key]=false;
             return 1;
+        }
+        if(down && !repeated && foreground==config.gradient && !keys.modified() &&
+           !(input.flags&LLKHF_ALTDOWN) && (logical=='F' || logical=='Z' || logical=='R' || logical==VK_SPACE) &&
+           gradientNavigationLocked(config) && !GradientNavigation::sampling(foreground) &&
+           GetPropW(foreground,GradientNavigation::editorIdleProperty)==config.gradientOwner){
+            if(const auto canvas=GradientNavigation::keyboardCanvas(foreground,config.gradientOwner)){
+                const auto workspace=GetAncestor(canvas,GA_ROOT);
+                if(gradientWorkspace(workspace,config) && SetForegroundWindow(workspace)){
+                    foreground=GetForegroundWindow();
+                    processScope=photoshopKeyScope(foreground);
+                }
+            }
         }
         if(down && !keys.consumed[logical] && (GradientNavigation::applyKey(logical,keys.modified()) || (logical==VK_DELETE && !keys.modified())) &&
            config.gradient && gradientNavigationLocked(config) &&
@@ -1049,12 +1063,21 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
                     if(thumbnailClicks.down(panel,target,point,lastInputTick,timeout,GetSystemMetrics(SM_CXDOUBLECLK)/2,
                         GetSystemMetrics(SM_CYDOUBLECLK)/2,next!=tail.load(std::memory_order_acquire)))return 1;
                 }
-            } else if(message==WM_MOUSEWHEEL || message==WM_MOUSEHWHEEL || index>=0)thumbnailClicks.cancel();
+            } else if(message==WM_MOUSEWHEEL || message==WM_MOUSEHWHEEL || index>=0){
+                thumbnailClicks.cancel();
+                if(request.panel && WindowFromPoint(mouse.pt)==request.panel)thumbnailObserver.invalidate();
+            }
         }
-        static HWND gradientCanvasClick=nullptr;
+        static HWND gradientCanvasClick=nullptr,gradientClickEditor=nullptr;
+        if(gradientCanvasClick && (gradientClickEditor!=config.gradient || !IsWindowVisible(gradientCanvasClick) ||
+           (foreground!=gradientClickEditor && !gradientWorkspace(foreground,config)))){
+            if(GradientNavigation::canvasInput(gradientCanvasClick,gradientClickEditor))
+                PostMessageW(gradientCanvasClick,WM_CANCELMODE,0,0);
+            gradientCanvasClick=gradientClickEditor=nullptr;
+        }
         if(message==WM_LBUTTONUP && gradientCanvasClick){
             const HWND target=gradientCanvasClick;
-            gradientCanvasClick=nullptr;
+            gradientCanvasClick=gradientClickEditor=nullptr;
             if(GradientNavigation::canvasInput(target,config.gradient))
                 GradientNavigation::postCanvasButton(target,WM_LBUTTONUP,mouse.pt);
             return 1;
@@ -1086,6 +1109,7 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
                 !GradientNavigation::held() &&
                 GradientNavigation::postCanvasButton(pointed,WM_LBUTTONDOWN,mouse.pt)){
                 gradientCanvasClick=pointed;
+                gradientClickEditor=editor;
                 return 1;
             }
             if(gradientPointerScope(foreground,pointed,config,startedHere)){
@@ -1183,56 +1207,57 @@ static void stop() {
 }
 // Restricted internal JSON schema, parsed on the pipe thread, never in a hook.
 static Config parse(const std::string& line) {
+    const auto data = nlohmann::json::parse(line);
     Config next;
-    std::smatch match;
-    auto field=[&](const char* name,const char* pattern) {
-        if (!std::regex_search(line,match,std::regex(std::string("\"")+name+"\"\\s*:\\s*"+pattern)))
-            throw std::runtime_error("Missing configuration field");
-        return match[1].str();
+    next.enabled = data.at("enabled").get<bool>();
+    auto number = [](const nlohmann::json& value) {
+        if (!value.is_number_unsigned()) throw std::runtime_error("Invalid unsigned configuration field");
+        return value.get<std::uint64_t>();
     };
-    next.enabled=field("enabled","(true|false)")=="true";
-    if(std::regex_search(line,match,std::regex("\"ime_hook\"\\s*:\\s*(true|false)")))next.imeHook=match[1]=="true";
-    if(std::regex_search(line,match,std::regex(R"cfg("text_thumbnail"\s*:\s*\[\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s*\])cfg")))
-        next.thumbnail={reinterpret_cast<HWND>(std::stoull(match[1])),reinterpret_cast<HWND>(std::stoull(match[2])),
-            std::stoull(match[3]),std::stoull(match[4])};
-    if (std::regex_search(line,match,std::regex("\"text_input\"\\s*:\\s*(true|false)"))) next.textInput=match[1]=="true";
-    if (std::regex_search(line,match,std::regex("\"search_non_input\"\\s*:\\s*(true|false)"))) next.searchAllowed=match[1]=="true";
-    if (std::regex_search(line,match,std::regex("\"editor_input\"\\s*:\\s*(true|false)"))) next.editorInput=match[1]=="true";
-    if (std::regex_search(line,match,std::regex("\"ime_ready\"\\s*:\\s*(true|false)"))) next.imeReady=match[1]=="true";
-    if (std::regex_search(line,match,std::regex("\"ime_root\"\\s*:\\s*([0-9]+)"))) next.imeRoot=reinterpret_cast<HWND>(std::stoull(match[1]));
-    if (std::regex_search(line,match,std::regex("\"ime_focus\"\\s*:\\s*([0-9]+)"))) next.imeFocus=reinterpret_cast<HWND>(std::stoull(match[1]));
-    if (std::regex_search(line,match,std::regex("\"ime_epoch\"\\s*:\\s*([0-9]+)"))) next.imeEpoch=std::stoull(match[1]);
-    if (std::regex_search(line,match,std::regex("\"search_root\"\\s*:\\s*([0-9]+)"))) next.searchRoot=reinterpret_cast<HWND>(std::stoull(match[1]));
-    if (std::regex_search(line,match,std::regex("\"search_focus\"\\s*:\\s*([0-9]+)"))) next.searchFocus=reinterpret_cast<HWND>(std::stoull(match[1]));
-    if (std::regex_search(line,match,std::regex("\"search_epoch\"\\s*:\\s*([0-9]+)"))) next.searchEpoch=std::stoull(match[1]);
-    if (std::regex_search(line,match,std::regex("\"color_editor\"\\s*:\\s*(true|false)"))) next.colorEditor=match[1]=="true";
-    if (std::regex_search(line,match,std::regex("\"diagnostic_trace\"\\s*:\\s*(true|false)"))) next.diagnostic=match[1]=="true";
-    if (std::regex_search(line,match,std::regex("\"remote_compatibility\"\\s*:\\s*(true|false)"))) next.remoteCompatibility=match[1]=="true";
-    next.overlay=reinterpret_cast<HWND>(std::stoull(field("hwnd","([0-9]+)")));
-    if(std::regex_search(line,match,std::regex("\"gradient_window\"\\s*:\\s*([0-9]+)")))next.gradient=reinterpret_cast<HWND>(std::stoull(match[1]));
-    if(std::regex_search(line,match,std::regex("\"gradient_owner\"\\s*:\\s*([0-9]+)")))next.gradientOwner=reinterpret_cast<HWND>(std::stoull(match[1]));
-    if(std::regex_search(line,match,std::regex("\"text_tool_owner\"\\s*:\\s*([0-9]+)")))next.textToolOwner=reinterpret_cast<HWND>(std::stoull(match[1]));
-    if(std::regex_search(line,match,std::regex("\"typeset_open\"\\s*:\\s*(true|false)")))next.typesetOpen=match[1]=="true";
-    if(std::regex_search(line,match,std::regex("\"configuration_sequence\"\\s*:\\s*([0-9]+)")))next.sequence=std::stoull(match[1]);
-    if(std::regex_search(line,match,std::regex("\"preview_guard_owner\"\\s*:\\s*([0-9]+)")))next.guardOwner=reinterpret_cast<HWND>(std::stoull(match[1]));
-    if(std::regex_search(line,match,std::regex("\"preview_guard_panel\"\\s*:\\s*([0-9]+)")))next.guardPanel=reinterpret_cast<HWND>(std::stoull(match[1]));
+    auto handle = [&](const char* key) -> HWND {
+        return data.contains(key) ? reinterpret_cast<HWND>(number(data.at(key))) : nullptr;
+    };
+    next.overlay = reinterpret_cast<HWND>(number(data.at("hwnd")));
+    next.imeHook = data.value("ime_hook",next.imeHook);
+    next.textInput = data.value("text_input",false);
+    next.searchAllowed = data.value("search_non_input",false);
+    next.editorInput = data.value("editor_input",false);
+    next.imeReady = data.value("ime_ready",false);
+    next.colorEditor = data.value("color_editor",false);
+    next.diagnostic = data.value("diagnostic_trace",false);
+    next.remoteCompatibility = data.value("remote_compatibility",false);
+    next.typesetOpen = data.value("typeset_open",false);
+    next.imeRoot = handle("ime_root");
+    next.imeFocus = handle("ime_focus");
+    next.searchRoot = handle("search_root");
+    next.searchFocus = handle("search_focus");
+    next.gradient = handle("gradient_window");
+    next.gradientOwner = handle("gradient_owner");
+    next.textToolOwner = handle("text_tool_owner");
+    next.guardOwner = handle("preview_guard_owner");
+    next.guardPanel = handle("preview_guard_panel");
+    if (data.contains("configuration_sequence")) next.sequence = number(data.at("configuration_sequence"));
+    if (data.contains("search_epoch")) next.searchEpoch = number(data.at("search_epoch"));
+    if (data.contains("ime_epoch")) next.imeEpoch = number(data.at("ime_epoch"));
+    if (data.contains("text_thumbnail")) {
+        const auto& thumb = data.at("text_thumbnail");
+        if (!thumb.is_array() || thumb.size()!=4) throw std::runtime_error("Invalid thumbnail binding");
+        next.thumbnail = {reinterpret_cast<HWND>(number(thumb[0])), reinterpret_cast<HWND>(number(thumb[1])),
+                          number(thumb[2]), number(thumb[3])};
+    }
+    const auto& bindings = data.at("bindings");
     const Action actions[]={Toggle,Hide,Select,Color,Top,Bottom,SelectAbove,SelectBelow,MoveUp,MoveDown,CopyStyle,PasteStyle,EditStyle,ExtendAbove,ExtendBelow,ConvertSmartObject};
     int index=0;
     for (Action a:actions) {
-        Binding& b=next.bindings[index++]; b.action=a;
-        if (!std::regex_search(line,match,std::regex(std::string("\"")+names[a]+"\"\\s*:\\s*\\[([^\\]]*)\\]"))) {
-            if(a>=SelectAbove)continue;
-            throw std::runtime_error("Missing binding");
-        }
-        auto list=match[1].str();
-        size_t offset=0;
-        while (offset<list.size()) {
-            size_t consumed=0; int key=std::stoi(list.substr(offset),&consumed);
-            if (key<0 || key>=256 || b.count==6) throw std::runtime_error("Invalid binding");
-            b.keys[b.count++]=key; offset+=consumed;
-            while (offset<list.size() && isspace(static_cast<unsigned char>(list[offset]))) ++offset;
-            if (offset==list.size()) break;
-            if (list[offset++]!=',') throw std::runtime_error("Invalid binding separator");
+        Binding& binding=next.bindings[index++];
+        binding.action=a;
+        if (a>=SelectAbove && !bindings.contains(names[a])) continue;
+        const auto& keys=bindings.at(names[a]);
+        if (!keys.is_array() || keys.size()>binding.keys.size()) throw std::runtime_error("Invalid binding");
+        for (const auto& value:keys) {
+            const auto key=number(value);
+            if (key>=256) throw std::runtime_error("Invalid binding key");
+            binding.keys[binding.count++]=static_cast<int>(key);
         }
     }
     return next;

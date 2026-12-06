@@ -74,7 +74,7 @@ class LayerContextTests(unittest.TestCase):
             GetClassName=lambda h:'Photoshop' if h==1 else 'PhotoshopMenuImGui',
             GetWindowText=lambda h:'test @ 100%',GetWindowRect=lambda h:(0,0,1000,1000),
             GetAncestor=lambda h,mode:h,WindowFromPoint=lambda p:1,SetWindowLong=Mock(),
-            SetWindowPos=Mock(),SendMessage=Mock(),ShowWindow=Mock(),
+            SetWindowPos=Mock(),SendMessageTimeout=Mock(return_value=(1,1)),ShowWindow=Mock(),
             SetForegroundWindow=lambda h:foreground.__setitem__(0,h))
         with patch('win32process.GetWindowThreadProcessId',side_effect=lambda h:(1,10 if h==1 else 20)), \
              patch('win32api.GetCursorPos',return_value=(500,500)), \
@@ -82,7 +82,7 @@ class LayerContextTests(unittest.TestCase):
              patch('win32api.MonitorFromPoint',return_value=1):
             d._open(hold=True)
         d.layer_context_provider.assert_not_called()
-        sent=next(c.args for c in d.gui.SendMessage.call_args_list if c.args[1]==0x8011)
+        sent=next(c.args for c in d.gui.SendMessageTimeout.call_args_list if c.args[1]==0x8011)
         self.assertEqual((sent[2]>>8)&15,15)
         d.layer_context={'kind':'background','mask':0}
         self.assertEqual(d.menu_layer_context['kind'],'pixel')

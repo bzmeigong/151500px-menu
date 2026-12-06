@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.161';
+const probeVersion = '0.3.167';
 const session = String(Date.now()) + '-' + Math.random().toString(16).slice(2);
 // Independent read-only mailbox; never enters modal execution or blocks commands.
 const inputTool=(()=>{
@@ -324,9 +324,13 @@ async function finishResponse(folder,response) {
   if(!response.result_unknown)completedReceipts.push('result-'+response.id+'.json');
   if(completedReceipts.length>64) {
     const name=completedReceipts.shift();
+    const id=name.slice('result-'.length,-'.json'.length);
     // Only IDs whose terminal result was persisted by this session enter this
     // list. Never sweep an old directory or delete an unknown request's proof.
-    for(const file of [name,name.replace('result-','text-proof-').replace('.json','.png'),name.replace('result-','mask-preview-'),name.replace('result-','mask-preview-status-'),name.replace('result-','preview-progress-'),name.replace('result-','execution-'),name.replace('result-','legacy-prepared-'),name.replace('result-','legacy-result-'),name.replace('result-','legacy-exited-'),name.replace('result-','text-object-page-').replace('.json','.html'),name.replace('result-','text-object-layout-'),name.replace('result-','text-object-input-'),name.replace('result-','text-object-expected-'),name.replace('result-','text-object-final-'),name.replace('result-','text-object-render-').replace('.json','.pdf'),name.replace('result-','text-object-before-').replace('.json','.pdf'),name.replace('result-','text-object-').replace('.json','.pdf')])
+    for(const file of [`text-object-hash-request-${id}.json`,`text-object-hash-response-${id}.txt`,
+      `text-object-before-hash-request-${id}.json`,`text-object-before-hash-response-${id}.txt`,
+      `text-object-before-current-${id}.pdf`,`text-object-rollback-${id}.pdf`,
+      `text-object-rollback-hash-request-${id}.json`,`text-object-rollback-hash-response-${id}.txt`,name,name.replace('result-','text-proof-').replace('.json','.png'),name.replace('result-','mask-preview-'),name.replace('result-','mask-preview-status-'),name.replace('result-','preview-progress-'),name.replace('result-','execution-'),name.replace('result-','legacy-prepared-'),name.replace('result-','legacy-result-'),name.replace('result-','legacy-exited-'),name.replace('result-','text-object-page-').replace('.json','.html'),name.replace('result-','text-object-layout-'),name.replace('result-','text-object-input-'),name.replace('result-','text-object-expected-'),name.replace('result-','text-object-final-'),name.replace('result-','text-object-render-').replace('.json','.pdf'),name.replace('result-','text-object-before-').replace('.json','.pdf'),name.replace('result-','text-object-').replace('.json','.pdf')])
       try {await (await folder.getEntry(file)).delete();}catch(_){}
   }
 }
@@ -594,7 +598,7 @@ async function probe(reason) {
       else if(request.operation==='inspect'&&request.text_fonts===true)response.fonts=await labels.readTextFonts();
       else if(request.operation==='inspect'&&request.text_inspect===true){
         if(textReceipt)response.text_trace={};
-        response.text=await labels.readText(request.text_fast===true,response.text_trace,request.table_only===true);
+        response.text=await labels.readText(request.text_fast===true,response.text_trace,request.table_only===true,request.new_text===true);
       }
       else if (request.operation === 'inspect') {
         response.target = labels.documentTarget();
@@ -643,8 +647,8 @@ async function probe(reason) {
               break;
             }
           }
-          await publishHeartbeat(folder,'legacy-native',1000,{phase:'preview'});
-          await new Promise(resolve=>setTimeout(resolve,40));
+          if(Date.now()-lastHeartbeat>=1000)await publishHeartbeat(folder,'legacy-native',1000,{phase:'preview'});
+          await new Promise(resolve=>setTimeout(resolve,textObject?10:40));
         }
       }
       if (request.operation === 'set_label' && !['shape.legacy.preview','text.object'].includes(request.command)) response.result = await labels.setLabel(request,

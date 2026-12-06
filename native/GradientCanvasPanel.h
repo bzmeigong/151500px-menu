@@ -13,7 +13,7 @@ struct GradientCanvasPanel {
     struct View {
         std::array<double,6> m{};
         std::array<double,4> layer{};
-        RECT surface{},clip{};
+        RECT surface{},nativeSurface{},clip{};
         Point document;
         HWND canvas=nullptr;
         HWND image=nullptr;
@@ -36,15 +36,19 @@ struct GradientCanvasPanel {
                 std::lround(v.at(2).get<double>()),std::lround(v.at(3).get<double>())};
         }
         static bool equal(RECT a,RECT b){return EqualRect(&a,&b)!=0;}
+        static bool viewportMatch(RECT a,RECT b){
+            return std::abs(int64_t(a.left)-b.left)<=2 && std::abs(int64_t(a.top)-b.top)<=2 &&
+                   std::abs(int64_t(a.right)-b.right)<=2 && std::abs(int64_t(a.bottom)-b.bottom)<=2;
+        }
         static BOOL CALLBACK match(HWND h,LPARAM data){
             auto& view=*reinterpret_cast<View*>(data);
             RECT actual{};
             if(IsWindowVisible(h) && GradientNavigation::windowClass(h,L"PSViewC") &&
-                GetWindowRect(h,&actual) && equal(actual,view.surface)){
+                GetWindowRect(h,&actual) && viewportMatch(actual,view.surface)){
                 RECT clip{};
-                if(const HWND image=GradientNavigation::findImage(h,view.surface,clip)){
+                if(const HWND image=GradientNavigation::findImage(h,actual,clip)){
                     if(view.canvas){view.ambiguous=true;return FALSE;}
-                    view.canvas=h;view.image=image;view.clip=clip;
+                    view.canvas=h;view.image=image;view.clip=clip;view.nativeSurface=actual;
                 }
             }
             return TRUE;
@@ -62,7 +66,7 @@ struct GradientCanvasPanel {
                 haveLayer=layer[2]>layer[0] && layer[3]>layer[1];
             }
             EnumChildWindows(owner,match,reinterpret_cast<LPARAM>(this));
-            if(!canvas){
+            if(!ambiguous){
                 EnumWindows([](HWND h,LPARAM data)->BOOL{
                     auto& v=*reinterpret_cast<View*>(data);
                     if(h==v.owner || GetAncestor(h,GA_ROOTOWNER)!=v.owner)return TRUE;
@@ -75,7 +79,7 @@ struct GradientCanvasPanel {
             if(!canvas || ambiguous)return false;
             dpi=ImGui_ImplWin32_GetDpiScaleForHwnd(canvas);
             const LONG width=clip.right-clip.left,height=clip.bottom-clip.top;
-            return dpi>0 && width>0 && height>0 && int64_t(width)*height<=16000000;
+            return dpi>0 && width>0 && height>0 && int64_t(width)*height<=24000000;
         }
         bool current() const{
             RECT bounds{},actual{};
@@ -83,7 +87,7 @@ struct GradientCanvasPanel {
             return currentPid==pid && canvas && IsWindowVisible(canvas) &&
                 GetAncestor(canvas,GA_ROOTOWNER)==owner && image && GetParent(image)==canvas &&
                 GradientNavigation::windowClass(image,L"Static") && IsWindowVisible(image) &&
-                ImGui_ImplWin32_GetDpiScaleForHwnd(canvas)==dpi && GetWindowRect(canvas,&bounds) && equal(bounds,surface) &&
+                ImGui_ImplWin32_GetDpiScaleForHwnd(canvas)==dpi && GetWindowRect(canvas,&bounds) && equal(bounds,nativeSurface) &&
                 GetWindowRect(image,&actual) && equal(actual,clip);
         }
     };
@@ -173,7 +177,8 @@ struct GradientCanvasPanel {
     double radialAngle=0;
     Point pressed{},pressedScreen{};
     Axis startAxis;
-    Json startPaint,lastPaint;
+    Json startPaint;
+    uint64_t lastPaintRevision=0;
     Json rampTracks=Json::array();
     std::array<ImU32,129> rampSamples{};
     HDC surfaceDC=nullptr;
@@ -206,13 +211,13 @@ struct GradientCanvasPanel {
     void hide(){
         suspendPointer();
         if(visual)ShowWindow(visual,SW_HIDE);
-        lastPaint=nullptr;handles.clear();
+        lastPaintRevision=0;handles.clear();
     }
     void updateView(const View& updated){
         if(view.m!=updated.m || view.layer!=updated.layer || view.haveLayer!=updated.haveLayer ||
             view.dpi!=updated.dpi || view.document.x!=updated.document.x || view.document.y!=updated.document.y ||
             !View::equal(view.surface,updated.surface) || !View::equal(view.clip,updated.clip))
-            lastPaint=nullptr;
+            lastPaintRevision=0;
         view=updated;
     }
     ~GradientCanvasPanel(){
@@ -225,8 +230,11 @@ struct GradientCanvasPanel {
     bool prepareSurface(int width,int height){
         if(!surfaceDC)surfaceDC=CreateCompatibleDC(nullptr);
         if(!surfaceDC)return false;
-        if(surfaceBitmap && surfaceCapacity.cx>=width && surfaceCapacity.cy>=height)return true;
+        const bool oversize=int64_t(surfaceCapacity.cx)*surfaceCapacity.cy>4*int64_t(width)*height &&
+            int64_t(surfaceCapacity.cx)*surfaceCapacity.cy>1000000;
+        if(surfaceBitmap && !oversize && surfaceCapacity.cx>=width && surfaceCapacity.cy>=height)return true;
         if(surfaceBitmap){SelectObject(surfaceDC,oldBitmap);DeleteObject(surfaceBitmap);surfaceBitmap=nullptr;}
+        if(oversize)surfaceCapacity={};
         surfaceCapacity={std::max(surfaceCapacity.cx,LONG((width+63)&~63)),std::max(surfaceCapacity.cy,LONG((height+63)&~63))};
         BITMAPINFO info{};
         info.bmiHeader={sizeof(BITMAPINFOHEADER),surfaceCapacity.cx,-surfaceCapacity.cy,1,32,BI_RGB};
@@ -261,7 +269,11 @@ struct GradientCanvasPanel {
                     return TRUE;
                 }
             }
-            if(msg==WM_CAPTURECHANGED){self->active=-1;self->click=noClick;return 0;}
+            if(msg==WM_CAPTURECHANGED || msg==WM_CANCELMODE){
+                self->active=-1;self->click=noClick;
+                if(msg==WM_CANCELMODE && GetCapture()==hwnd)ReleaseCapture();
+                return 0;
+            }
             if(msg==WM_LBUTTONDOWN || msg==WM_MOUSEMOVE || msg==WM_LBUTTONUP){
                 POINT point{short(LOWORD(lp)),short(HIWORD(lp))};ClientToScreen(hwnd,&point);
                 if(msg==WM_LBUTTONDOWN)self->begin({double(point.x),double(point.y)});
@@ -352,7 +364,7 @@ struct GradientCanvasPanel {
     }
     Click clickAt(Point p) {
         if(!panel->editable() || panel->channel!=channel)return noClick;
-        const POINT screen{LONG(p.x),LONG(p.y)};
+        const POINT screen{std::lround(p.x),std::lround(p.y)};
         if(!PtInRect(&view.clip,screen))return noClick;
         if(GradientNavigation::sampling(editor) && panel->canSampleColor())return sampleColor;
         if(at(p)>=0)return noClick;
@@ -377,7 +389,7 @@ struct GradientCanvasPanel {
     void finishClick(Point p){
         if(click==noClick || (p-pressedScreen).length()>4*view.dpi || !foreground() || !view.current() ||
            navigationKeyHeld() || clickAt(p)!=click)return;
-        POINT screen{LONG(p.x),LONG(p.y)};
+        POINT screen{std::lround(p.x),std::lround(p.y)};
         if(WindowFromPoint(screen)!=hit)return;
         if(click==addStop || click==addOpacity){
             const int lane=click==addOpacity?0:1;
@@ -441,7 +453,7 @@ struct GradientCanvasPanel {
         return IsWindowVisible(hit);
     }
     bool dropRemovesStop(Point point) const {
-        const POINT screen{LONG(point.x),LONG(point.y)};
+        const POINT screen{std::lround(point.x),std::lround(point.y)};
         if(active<0 || pressedHandle.kind!=color ||
            !foreground() || !view.current() || !panel->editable() || channel!=panel->channel ||
            !panel->canRemove() || GetCapture()!=hit || !PtInRect(&view.clip,screen))return false;
@@ -485,7 +497,7 @@ struct GradientCanvasPanel {
                 const Point at=a.unit*a.length+delta;
                 if(at.length()>.001){
                     const double next=std::atan2(-at.y,at.x)*180/Axis::pi;
-                    if(next!=radialAngle){radialAngle=next;lastPaint=nullptr;}
+                    if(next!=radialAngle){radialAngle=next;lastPaintRevision=0;}
                 }
                 set(o["scale"],std::clamp(at.length()*100/a.span,1.,1000.));
             }else{
@@ -526,23 +538,23 @@ struct GradientCanvasPanel {
                 }
             }
         }
-        if(changed)panel->dirty=true;
+        if(changed)panel->paintChanged(false);
     }
     bool draw(bool allowPointer){
         if(!view.current() || !panel->editable()){hide();return false;}
         const bool focused=foreground();
         allowPointer=allowPointer && focused && !navigationKeyHeld();
         if(!allowPointer && IsWindowVisible(hit))suspendPointer();
-        MenuControls::PanelStyle style(float(view.dpi));
         RECT editorRect{};GetWindowRect(editor,&editorRect);
         const bool canvasPicker=panel->hasRgbPicker();
         const int colorTarget=panel->colorTarget();
-        if(channel==panel->channel && lastPaint==panel->paint() && lastSelection==panel->selection && lastColorTarget==colorTarget && lastActiveLane==panel->activeLane &&
+        if(channel==panel->channel && lastPaintRevision==panel->paintRevision && lastSelection==panel->selection && lastColorTarget==colorTarget && lastActiveLane==panel->activeLane &&
             View::equal(editorRect,lastEditor) && (!allowPointer || IsWindowVisible(hit) || (!canvasPicker && !IsWindowVisible(visual))))return true;
+        MenuControls::PanelStyle style(float(view.dpi));
         if(channel!=panel->channel && GetCapture()==hit)ReleaseCapture();
         lastActiveLane=panel->activeLane;channel=panel->channel;lastEditor=editorRect;lastSelection=panel->selection;lastColorTarget=colorTarget;
-        lastPaint=panel->paint();
-        if(!axis.read(view,lastPaint,vector,radialAngle)){hide();return false;}
+        lastPaintRevision=panel->paintRevision;
+        if(!axis.read(view,panel->paint(),vector,radialAngle)){hide();return false;}
         using namespace Gdiplus;
         const auto clip=view.clip;
         const UINT dpi=std::lround(view.dpi*96);

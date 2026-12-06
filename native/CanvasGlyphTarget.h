@@ -9,7 +9,14 @@ class CanvasGlyphTarget {
     ID3D11Device* device=nullptr;
     Ptr<ID2D1DeviceContext> painter;
     Ptr<ID3D11RenderTargetView> frame;
+    Ptr<ID2D1SolidColorBrush> black;
+    uint64_t revision=0;
 public:
+    uint64_t generation()const{return revision;}
+    ID2D1SolidColorBrush* blackBrush(){
+        if(painter && !black)painter->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::Black),black.GetAddressOf());
+        return black.Get();
+    }
     ID2D1DeviceContext* prepare(ID3D11Device* source){
         if(source==device && painter)return painter.Get();
         reset();
@@ -44,6 +51,6 @@ public:
         return true;
     }
     void detach(){if(painter)painter->SetTarget(nullptr);frame.Reset();}
-    void reset(){detach();painter.Reset();device=nullptr;}
+    void reset(){detach();black.Reset();painter.Reset();device=nullptr;++revision;}
 };
 static CanvasGlyphTarget canvasGlyphTarget;

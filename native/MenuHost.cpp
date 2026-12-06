@@ -168,6 +168,8 @@ struct ShapeExpansion {
 static ShapeExpansion shapeExpansion;
 static ULONGLONG pieStarted=0;
 static bool pieAnimating=false;
+static bool frameDirty=true;
+static ULONGLONG inputAnimationUntil=0;
 // Presentation-only timing: never participates in hover hits or dispatch.
 struct HoverTipState {
     int shown=-1,group=-1,pending=-1;
@@ -297,7 +299,7 @@ static bool capsReady=false;
 static bool documentSortReady=false;
 static bool individualSmartReady=false;
 static bool layerSearchReady=false,textSplitReady=false,layerPreviewReady=false;
-static RECT toolRow{},tableToolRow{};
+static RECT toolRow{},tableToolRow{},newTextToolRow{};
 static constexpr int tableToolAction=102;
 static constexpr int shapeToolFirst=72;
 static constexpr std::array<const char*,5> shapeToolActions={"tool.rectangle","tool.ellipse","tool.triangle","tool.polygon","tool.line"};
@@ -417,6 +419,7 @@ static void stopGradientSample();
 static void endGradientNavigation(){
     RemovePropW(window,GradientNavigation::ownerProperty);
     RemovePropW(window,GradientNavigation::imageProperty);
+    RemovePropW(window,GradientNavigation::editorIdleProperty);
     gradientFocusRecovery={};
 }
 static void requestGradientView(bool refresh,bool tracking=false){
@@ -522,6 +525,10 @@ static void stackGradientWindows(HWND editor,HWND workspace,HWND visual,HWND hit
 static struct GradientOwner {
     HWND hwnd=nullptr;
     HWND previousForeground=nullptr;
+    HWND stackedWorkspace=nullptr,workspaceAbove=nullptr;
+    RECT stackedWorkArea{},stackedWorkspaceBounds{},stackedDock{};
+    unsigned stackedVisibility=0;
+    bool stackedActive=false;
     HANDLE process=nullptr;
     HWINEVENTHOOK foregroundHook=nullptr;
     DWORD pid=0;
@@ -562,6 +569,7 @@ static struct GradientOwner {
     void update(HWND editor){
         const HWND front=GetForegroundWindow();
         const auto now=GetTickCount64();
+        if(front!=previousForeground)frameDirty=true;
         if(!alive()){
             gradientLayerTint.hide();
             gradientCanvas.hide();
@@ -607,13 +615,26 @@ static struct GradientOwner {
             if(!active){
                 stopGradientSample();
                 gradientCanvas.suspendPointer();
-                if(front!=previousForeground)gradientPanel.flush();
+                if(front!=previousForeground)gradientPanel.flush(true);
             }
             {
                 HWND workspace=gradientPanel.overlay?GetAncestor(gradientCanvas.view.canvas,GA_ROOT):hwnd;
                 if(!workspace)workspace=hwnd;
-                stackGradientWindows(editor,workspace,gradientCanvas.visual,gradientCanvas.hit,
-                    gradientPanel.overlay && active && IsWindowEnabled(hwnd));
+                RECT workspaceBounds{},dock{};
+                GetWindowRect(workspace,&workspaceBounds);GetWindowRect(editor,&dock);
+                const RECT workArea=gradientWorkArea(workspaceBounds);
+                const bool stackActive=gradientPanel.overlay && active && IsWindowEnabled(hwnd);
+                const unsigned visibility=unsigned(IsWindowVisible(gradientCanvas.visual)!=0) |
+                    (unsigned(IsWindowVisible(gradientCanvas.hit)!=0)<<1) | (unsigned(IsWindowVisible(editor)!=0)<<2);
+                if(front!=previousForeground || stackedWorkspace!=workspace || stackedActive!=stackActive ||
+                   stackedVisibility!=visibility || workspaceAbove!=GetWindow(workspace,GW_HWNDPREV) ||
+                   !EqualRect(&stackedWorkArea,&workArea) || !EqualRect(&stackedWorkspaceBounds,&workspaceBounds) ||
+                   !EqualRect(&stackedDock,&dock)){
+                    stackGradientWindows(editor,workspace,gradientCanvas.visual,gradientCanvas.hit,stackActive);
+                    stackedWorkspace=workspace;stackedActive=stackActive;stackedVisibility=visibility;
+                    workspaceAbove=GetWindow(workspace,GW_HWNDPREV);
+                    stackedWorkArea=workArea;stackedWorkspaceBounds=workspaceBounds;stackedDock=dock;
+                }
             }
         }
         previousForeground=front;
@@ -622,6 +643,7 @@ static struct GradientOwner {
             if(gradientGeometryCheck && current){
                 gradientGeometryCheck=gradientViewDirty=false;
                 gradientRefreshAt=0;
+                frameDirty=true;
             }else if(!gradientViewDirty && !current){
                 invalidateGradientView(true);
             }
@@ -925,7 +947,7 @@ static void resetMenu() {
     labelRows={};
     quickRows={};
     shapeToolRows={};
-    toolRow={};tableToolRow={};menuTools.reset();
+    toolRow={};tableToolRow={};newTextToolRow={};menuTools.reset();
     recentRows.clear();
     pieReady=false;
     if (ImGui::GetCurrentContext()) { ImGui::GetCurrentContext()->OpenPopupStack.clear(); }
@@ -1004,8 +1026,11 @@ static void accept(const Json& event) {
             if(knownTheme(nextTheme))uiTheme=nextTheme;
             if(nextFont=="small" || nextFont=="medium" || nextFont=="large")uiFontSize=nextFont;
             theme();
-            RECT clip{};GetWindowRect(gradientOwner.hwnd,&clip);
-            EnumChildWindows(gradientOwner.hwnd,[](HWND child,LPARAM data)->BOOL{
+            HWND workspace=gradientOwner.hwnd;
+            const HWND active=GetForegroundWindow();
+            if(gradientOwner.foreground(active) && GradientNavigation::windowClass(active,L"OWL.DocumentWindow"))workspace=active;
+            RECT clip{};GetWindowRect(workspace,&clip);
+            EnumChildWindows(workspace,[](HWND child,LPARAM data)->BOOL{
                 RECT surface{},image{};
                 if(IsWindowVisible(child) && GradientNavigation::windowClass(child,L"PSViewC") &&
                    GetWindowRect(child,&surface) && GradientNavigation::findImage(child,surface,image)){
@@ -1013,7 +1038,7 @@ static void accept(const Json& event) {
                 }
                 return TRUE;
             },reinterpret_cast<LPARAM>(&clip));
-            const auto dpi=UINT(std::lround(96*ImGui_ImplWin32_GetDpiScaleForHwnd(gradientOwner.hwnd)));
+            const auto dpi=UINT(std::lround(96*ImGui_ImplWin32_GetDpiScaleForHwnd(workspace)));
             const auto frame=GradientPanel::dockBounds(clip,dpi,gradientWorkArea(clip));
             if(!SetWindowPos(window,HWND_TOP,frame.left,frame.top,frame.right-frame.left,frame.bottom-frame.top,SWP_NOACTIVATE) ||
                !updateGradientDockRegion(false) || !SetTimer(window,gradientOwnerTimer,80,nullptr)){
@@ -1140,7 +1165,7 @@ static void accept(const Json& event) {
         }
         return;
     }
-    if(type=="menu.tools.opened" || type=="menu.tools.result" || type=="menu.tools.preview.result" || type=="menu.tools.styles"){
+    if(type=="menu.tools.opened" || type=="menu.tools.result" || type=="menu.tools.preview.result" || type=="menu.tools.styles" || type=="menu.tools.progress"){
         const bool pending=menuTools.previewPending;menuTools.receive(event);
         if(type=="menu.tools.preview.result" && pending && !menuTools.previewPending && !taskBusy)busyFeedback=false;
         return;
@@ -1260,6 +1285,7 @@ static int holdActionAt(POINT point) {
         for(int i=0;i<int(shapeToolRows.size());++i)if(PtInRect(&shapeToolRows[i],point))
             return shapeToolHit(i,point)?shapeToolFirst+i:-1;
     }
+    if(panelKind==1 && canExecute() && PtInRect(&newTextToolRow,point))return 103;
     if(panelKind==1 && canExecute() && PtInRect(&tableToolRow,point))return tableToolAction;
     if(toolEnabled(1) && PtInRect(&toolRow,point))return 71;
     for(int i=0;i<int(capsRows.size());++i)if(capsEnabled(i) && PtInRect(&capsRows[i],point)){
@@ -1323,6 +1349,7 @@ static void finishHold(POINT point,bool requireHighlight=false,const POINT* curr
         {"cursor",{point.x,point.y}},{"frozen_hit",frozenHit},{"current_cursor",{current.x,current.y}},
         {"current_hit",currentHit},{"highlight",renderedHit},{"chosen",chosen}}).dump()<<std::endl;
     if(shapeEyedropActive){stopShapeEyedrop();chosen=-1;}
+    if(chosen==103){pinned=true;pieReady=false;menuTools.open("new-text");return;}
     if(chosen==tableToolAction){pinned=true;pieReady=false;menuTools.open("table");return;}
     if(chosen==71){pinned=true;pieReady=false;menuTools.open("typeset");return;}
     if(chosen==100){commitShapeDraft();holdFinished=true;pieReady=false;setOpacity(0.f);return;}
@@ -1415,6 +1442,11 @@ static void gradientKeyboardFocus(){
     windowNavigationIme(window,!input);
     const HWND front=GetForegroundWindow();
     const bool idle=!input && !ImGui::IsAnyMouseDown() && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup);
+    if(idle && gradientCanvas.view.current() && !gradientLoadingEpoch && !gradientDockMoving){
+        if(GetPropW(window,GradientNavigation::editorIdleProperty)!=gradientOwner.hwnd)
+            SetPropW(window,GradientNavigation::editorIdleProperty,gradientOwner.hwnd);
+    }else RemovePropW(window,GradientNavigation::editorIdleProperty);
+    if(previousInput && !input)returnAt=0;
     const bool returnToHost=idle && front==window && IsWindowEnabled(gradientOwner.hwnd);
     if(input && !previousInput && front!=window && gradientOwner.foreground(front) &&
        GetAncestor(front,GA_ROOTOWNER)==gradientOwner.hwnd){
@@ -1443,8 +1475,22 @@ static RECT gradientWindowBounds(RECT work,UINT dpi) {
     return {x,y,x+width,y+height};
 }
 static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    if(menuToolsVisible() && (msg==WM_LBUTTONUP || msg==WM_CAPTURECHANGED))menuTools.finishTableColumnDrag();
+    const bool inspection=msg==WM_APP+11 || msg==WM_APP+18 || msg==WM_APP+19 || msg==WM_APP+24 ||
+        msg==WM_APP+27 || msg==WM_APP+28 || msg==WM_APP+29 || msg==WM_APP+36;
+    if((msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) || (msg>=WM_KEYFIRST && msg<=WM_KEYLAST) ||
+       (msg>=WM_IME_STARTCOMPOSITION && msg<=WM_IME_COMPOSITION)){
+        frameDirty=true;
+        inputAnimationUntil=GetTickCount64()+120;
+    }else if((msg>=WM_APP && !inspection) || msg==WM_SHOWWINDOW || msg==WM_SIZE || msg==WM_MOVE ||
+             msg==WM_DPICHANGED || msg==WM_PAINT || msg==WM_ACTIVATE || msg==WM_SETFOCUS || msg==WM_KILLFOCUS ||
+             msg==WM_CAPTURECHANGED || msg==WM_DISPLAYCHANGE || msg==WM_SETTINGCHANGE){
+        frameDirty=true;
+    }
     if(msg==WM_KILLFOCUS || msg==WM_DESTROY || (msg==WM_SHOWWINDOW && !wp))windowNavigationIme(hwnd,false);
     if(gradientWindow){
+        if(msg==WM_LBUTTONDOWN || msg==WM_RBUTTONDOWN || msg==WM_KILLFOCUS ||
+           (msg==WM_KEYDOWN && wp==VK_TAB))RemovePropW(hwnd,GradientNavigation::editorIdleProperty);
         if(msg==WM_SETFOCUS && gradientPanel.overlay && ImGui::GetCurrentContext())
             windowNavigationIme(hwnd,!GImGui->PlatformImeData.WantTextInput);
         if(gradientAwaitingPointer && (msg==WM_MOUSEMOVE || (msg==WM_TIMER && wp==gradientOwnerTimer))){
@@ -1461,6 +1507,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             else if(gradientPointerWasOutside && !((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000) &&
                     SendMessageW(gradientAnchor,WM_APP+37,0,gradientLoadingEpoch)){
                 gradientAwaitingPointer=false;
+                frameDirty=true;
             }
             return 0;
         }
@@ -1614,6 +1661,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             }else {shapeEditor.prepare(value);expandCurrentShapeFill();}
         }
         catch(...) {shapeEditor.prepare(Json{{"available",false}});}
+        frameDirty=true;
         return TRUE;
     }
     if(msg==WM_APP+22){
@@ -1806,15 +1854,23 @@ static void theme() {
     auto& style=ImGui::GetStyle();style=ImGuiStyle();
     if (i<2) ImGui::StyleColorsLight();else ImGui::StyleColorsDark();
     auto gray=[](int v){float f=v/255.f;return ImVec4(f,f,f,1);};
+    auto rgb=[](int r,int g,int b){return ImVec4(r/255.f,g/255.f,b/255.f,1);};
     const int background[]={240,184,83,50},field[]={252,209,69,41};
     const int text[]={41,15,240,225},muted[]={84,56,214,173},disabled[]={190,150,112,90};
     const int border[]={204,148,102,71},divider[]={217,153,62,38};
+    const int scrollTrack[]={231,175,77,45},scrollGrab[]={174,128,111,82},
+        scrollHover[]={151,108,132,104},scrollActive[]={126,91,154,126};
     // Less saturated blue on light themes; subdued blue on dark themes.
     // Keep the theme's normal text readable on every hover surface.
     const ImVec4 hover[]={ImVec4(220/255.f,238/255.f,1,1),ImVec4(168/255.f,199/255.f,226/255.f,1),
         ImVec4(53/255.f,79/255.f,108/255.f,1),ImVec4(46/255.f,64/255.f,84/255.f,1)};
     const ImVec4 active[]={ImVec4(195/255.f,221/255.f,248/255.f,1),ImVec4(146/255.f,183/255.f,216/255.f,1),
         ImVec4(44/255.f,68/255.f,96/255.f,1),ImVec4(39/255.f,56/255.f,76/255.f,1)};
+    const ImVec4 selected[]={rgb(205,229,253),rgb(156,190,224),rgb(62,88,119),rgb(54,77,104)};
+    const ImVec4 confirm[]={rgb(27,86,163),rgb(24,77,148),rgb(34,90,167),rgb(39,91,169)};
+    const ImVec4 confirmHover[]={rgb(35,100,183),rgb(36,94,176),rgb(45,105,185),rgb(48,106,186)};
+    const ImVec4 confirmActive[]={rgb(19,72,143),rgb(18,65,126),rgb(26,76,144),rgb(32,76,146)};
+    const ImVec4 warning[]={rgb(153,36,50),rgb(122,28,43),rgb(255,190,188),rgb(251,166,167)};
     auto& c=style.Colors;
     c[ImGuiCol_WindowBg]=c[ImGuiCol_PopupBg]=c[ImGuiCol_Button]=gray(background[i]);
     c[ImGuiCol_Text]=gray(text[i]);c[ImGuiCol_TextDisabled]=gray(disabled[i]);
@@ -1822,15 +1878,23 @@ static void theme() {
     c[ImGuiCol_FrameBg]=gray(field[i]);
     c[ImGuiCol_FrameBgHovered]=c[ImGuiCol_ButtonHovered]=c[ImGuiCol_HeaderHovered]=hover[i];
     c[ImGuiCol_FrameBgActive]=c[ImGuiCol_ButtonActive]=c[ImGuiCol_HeaderActive]=active[i];
-    c[ImGuiCol_Header]=c[ImGuiCol_TextSelectedBg]=hover[i];
+    c[ImGuiCol_Header]=selected[i];c[ImGuiCol_TextSelectedBg]=hover[i];
     // Reuse PlotLines for secondary labels; all hand-drawn UI uses this palette.
     c[ImGuiCol_PlotLines]=gray(muted[i]);
+    c[MenuControls::warningText]=warning[i];
+    c[MenuControls::primaryFill]=confirm[i];
+    c[MenuControls::primaryHover]=confirmHover[i];
+    c[MenuControls::primaryActive]=confirmActive[i];
+    c[MenuControls::primaryText]=gray(255);
+    c[ImGuiCol_ScrollbarBg]=gray(scrollTrack[i]);c[ImGuiCol_ScrollbarGrab]=gray(scrollGrab[i]);
+    c[ImGuiCol_ScrollbarGrabHovered]=gray(scrollHover[i]);c[ImGuiCol_ScrollbarGrabActive]=gray(scrollActive[i]);
     c[ImGuiCol_CheckMark]=c[ImGuiCol_NavHighlight]=i<2?ImVec4(.08f,.45f,.90f,1):ImVec4(.30f,.65f,1,1);
     c[ImGuiCol_SliderGrab]=c[ImGuiCol_SliderGrabActive]=c[ImGuiCol_CheckMark];
     style.WindowPadding={figmaPadding,figmaPadding};style.FramePadding={figmaPadding,figmaPadding};style.ItemSpacing={figmaGap,figmaGap};
     style.WindowRounding=style.PopupRounding=style.ChildRounding=style.FrameRounding=
         style.TabRounding=style.GrabRounding=style.ScrollbarRounding=figmaCornerRadius;
     style.WindowBorderSize=1;
+    style.ScrollbarSize=menuScrollbarSize;
     style.ScaleAllSizes(scale);
 }
 
@@ -2221,7 +2285,7 @@ static ImVec4 actionTipBounds(int action) {
         for(auto r:capsRows)if(tipOverlaps(tip,r,2*scale))return false;
         for(auto r:quickRows)if(tipOverlaps(tip,r,2*scale))return false;
         for(auto r:shapeToolRows)if(tipOverlaps(tip,r,2*scale))return false;
-        if(tipOverlaps(tip,toolRow,2*scale) || tipOverlaps(tip,tableToolRow,2*scale))return false;
+        if(tipOverlaps(tip,toolRow,2*scale) || tipOverlaps(tip,tableToolRow,2*scale) || tipOverlaps(tip,newTextToolRow,2*scale))return false;
         for(auto r:recentRows)if(tipOverlaps(tip,r,2*scale))return false;
         if(tipOverlaps(tip,shapeModeBounds,2*scale) || tipOverlaps(tip,shapeEditor.channelBounds,2*scale))return false;
         if(tipOverlaps(tip,shapeEditor.maskBounds,2*scale))return false;
@@ -2453,7 +2517,7 @@ static void drawCapsBar() {
     ImGui::SetCursorScreenPos(savedCursor);
 }
 static void drawToolBar() {
-    toolRow={};tableToolRow={};
+    toolRow={};tableToolRow={};newTextToolRow={};
     if(panelKind==3 || panelKind==4)return;
     const float h=menuControlHeight*scale;
     const LONG right=LONG(std::lround(pieCenter.x-menuQuickGroupOffset*scale));
@@ -2480,6 +2544,7 @@ static void drawToolBar() {
     if(panelKind==1){
         const auto top=holdRows[0].top-(toolRow.right?LONG(std::ceil(h+menuCompactGap*scale)):0);
         row(tableToolRow,"表格","##canvas-table-tool","table",top,canExecute(),86);
+        row(newTextToolRow,"新建文字","##canvas-new-text","new-text",top-LONG(std::ceil(h+menuCompactGap*scale)),canExecute(),0);
     }
 }
 static void drawPie() {
@@ -2490,7 +2555,7 @@ static void drawPie() {
     if(panelKind==4)pieCenter.x=pos.x+270*scale;
     if(pieAnchorX>=0)pieCenter.x=pos.x+pieAnchorX;
     if(clipboardChoice.waiting || clipboardChoice.active){
-        holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};tableToolRow={};pieReady=false;pieAnimating=false;
+        holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};tableToolRow={};newTextToolRow={};pieReady=false;pieAnimating=false;
         pieFrameOpacity=clipboardChoice.active && IsWindowVisible(window) && !holdFinished?1.f:0.f;
         if(clipboardChoice.active)clipboardChoice.draw(pieCenter,scale,canExecute() && taskRecovery.empty() && !holdFinished);
         return;
@@ -2505,7 +2570,7 @@ static void drawPie() {
     // WM_SHOWWINDOW. Query the HWND instead of relying on that message's cache.
     pieFrameOpacity=IsWindowVisible(window) && !holdFinished?fac:0.f;
     if(menuToolsVisible()) {
-        holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};tableToolRow={};pieReady=false;
+        holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};tableToolRow={};newTextToolRow={};pieReady=false;
         const bool localEditing=allowed || (capable && showingTextProof());
         const HWND foreground=GetForegroundWindow(),owner=GetWindow(window,GW_OWNER);
         DWORD foregroundPid=0;
@@ -2579,7 +2644,7 @@ static void drawPie() {
     if(!editing){
         drawCapsBar();
         drawToolBar();
-    }else {toolRow={};tableToolRow={};}
+    }else {toolRow={};tableToolRow={};newTextToolRow={};}
     POINT cursor{};GetCursorPos(&cursor);
     if(!editing)drawShapeTools(cursor);
     int selected=holdActionAt(cursor);
@@ -2726,7 +2791,10 @@ static void drawBusyFeedback() {
     }
     draw->AddCircle(pieCenter,12*scale,tint(ImGuiCol_Border),40,scale);
     draw->AddCircle(pieCenter,19*scale,tint(ImGuiCol_Border),40,scale);
-    drawFooter({panelKind==4?"":document,taskStatus()+(taskFailed && !taskError.empty()?"\n"+taskError:"")},pieCenter.y+32*scale,false,false,true);
+    const bool toolProgress=taskRecovery.empty() && menuTools.active &&
+        menuTools.pending && !menuTools.writeProgress.empty();
+    const auto status=toolProgress?menuTools.writeProgress:taskStatus();
+    drawFooter({panelKind==4?"":document,status+(taskFailed && !taskError.empty()?"\n"+taskError:"")},pieCenter.y+32*scale,false,false,true);
 }
 static void drawMenu() {
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->Pos);
@@ -3084,15 +3152,24 @@ int main() {
     int size=WideCharToMultiByte(CP_UTF8,0,fontPath.c_str(),-1,nullptr,0,nullptr,nullptr);std::string font(size,0);WideCharToMultiByte(CP_UTF8,0,fontPath.c_str(),-1,font.data(),size,nullptr,nullptr);
     requiredGlyphs.AddRanges(io.Fonts->GetGlyphRangesDefault());
     for (ImWchar c:menuStaticGlyphs) requiredGlyphs.AddChar(c);
-    ImVector<ImWchar> glyphs;
+    ImVector<ImWchar> glyphs,supplementaryGlyphs;
     wchar_t executable[MAX_PATH]{};GetModuleFileNameW(nullptr,executable,MAX_PATH);
     auto fontFolder=std::filesystem::path(executable).parent_path()/L"fonts";
     auto utf8=[](const std::filesystem::path& path) {return path.u8string();};
+    const auto windowsFonts=std::filesystem::path(windowsPath)/L"Fonts";
+    const auto extensionFont=windowsFonts/L"simsunb.ttf", extensionGFont=windowsFonts/L"SimsunExtG.ttf";
     auto loadFont=[&]{
         const ULONGLONG fontStart=GetTickCount64();
         io.FontDefault=nullptr;
         io.Fonts->Clear();
         glyphs.clear();requiredGlyphs.BuildRanges(&glyphs);
+        supplementaryGlyphs.clear();
+        for(const ImWchar* range=glyphs.Data;range[0];range+=2){
+            if(range[1]<=0xffff)continue;
+            supplementaryGlyphs.push_back(std::max<ImWchar>(range[0],0x10000));
+            supplementaryGlyphs.push_back(range[1]);
+        }
+        if(!supplementaryGlyphs.empty())supplementaryGlyphs.push_back(0);
         auto inter=utf8(fontFolder/L"Inter.ttf"),cjk=utf8(fontFolder/L"NotoSansCJK.otf");
         for (int index=0;index<int(std::size(menuFontEms));++index) {
         const float em=menuFontEms[index];
@@ -3105,6 +3182,13 @@ int main() {
         } else {
             menuFonts[index]=io.Fonts->AddFontFromFileTTF(font.c_str(),std::floor(em*scale),nullptr,glyphs.Data);
             if (!menuFonts[index]) menuFonts[index]=io.Fonts->AddFontDefault();
+        }
+        if(!supplementaryGlyphs.empty()){
+            ImFontConfig merge;merge.MergeMode=true;
+            for(const auto& fallback:{extensionFont,extensionGFont}){
+                if(std::filesystem::exists(fallback))
+                    io.Fonts->AddFontFromFileTTF(utf8(fallback).c_str(),std::floor(em*scale),&merge,supplementaryGlyphs.Data);
+            }
         }
         }
         // Preload the same bounded glyph set before opening, including all PS sizes.
@@ -3248,6 +3332,12 @@ int main() {
                    contrast(c[ImGuiCol_Text],c[ImGuiCol_HeaderHovered])<4.5f ||
                    contrast(c[ImGuiCol_PlotLines],c[ImGuiCol_Button])<4.5f)
                     throw std::runtime_error("Theme preset text contrast failed");
+                for(const ImGuiCol fill:{MenuControls::primaryFill,MenuControls::primaryHover,MenuControls::primaryActive})
+                    if(contrast(c[MenuControls::primaryText],c[fill])<4.5f)
+                        throw std::runtime_error("Primary button contrast failed");
+                if(contrast(c[MenuControls::warningText],c[ImGuiCol_WindowBg])<4.5f ||
+                   ImGui::GetStyle().ScrollbarSize!=std::floor(menuScrollbarSize*scale))
+                    throw std::runtime_error("Warning contrast or scrollbar DPI metric failed");
                 const bool light=uiTheme=="dark-gray" || uiTheme=="light-gray";
                 if (uiTheme!=name || (c[ImGuiCol_Text].x<c[ImGuiCol_WindowBg].x)!=light ||
                     scale!=savedScale || ImGui::GetStyle().WindowPadding.x!=padding)
@@ -3376,15 +3466,21 @@ int main() {
         }
     }
     int frames=0;
+    std::string scannedDocument,scannedNotice,scannedTask,scannedSearch,scannedGradientMessage;
+    decltype(shortcuts) scannedShortcuts{};
+    const auto requireChangedText=[](std::string& previous,const std::string& current){
+        if(previous==current)return;
+        requireText(current);
+        previous=current;
+    };
+    const auto activeAnimation=[&]{
+        return !preview.empty() || pieAnimating || busyFeedback || GetCapture()==window ||
+               GetTickCount64()<inputAnimationUntil || GImGui->InputEventsQueue.Size!=0 ||
+               hoverTip.pending!=hoverTip.shown || (tipVisual.ready && tipVisual.blend<1.f) ||
+               (gradientWindow && (gradientFocusing || gradientViewDirty || gradientPanel.dirty));
+    };
     try {
         while (running) {
-            // Wait BEFORE sampling input/building the next frame. Messages wake
-            // this wait, so release/cancel/prepare do not queue behind v-sync.
-            if (!selfTest && IsWindowVisible(window) && frameLatency && !frameGranted) {
-                DWORD result=MsgWaitForMultipleObjectsEx(1,&frameLatency,100,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
-                if (result==WAIT_FAILED) throw std::runtime_error("Frame wait failed");
-                frameGranted=result==WAIT_OBJECT_0;
-            }
             if(!pumpMessages())break;
             if(queuedTypesetResize.cx){
                 const auto size=queuedTypesetResize;queuedTypesetResize={};
@@ -3397,9 +3493,10 @@ int main() {
                 if (previewLifecycle) {ShowWindow(window,SW_MINIMIZE);ShowWindow(window,SW_HIDE);ShowWindow(window,SW_RESTORE);}
             }
             float dpi=ImGui_ImplWin32_GetDpiScaleForHwnd(window);
-            requireText(document);requireText(notice);requireText(taskName);requireText(search);
-            if(gradientWindow)requireText(gradientPanel.message);
-            for (const auto& text:shortcuts) requireText(text);
+            requireChangedText(scannedDocument,document);requireChangedText(scannedNotice,notice);
+            requireChangedText(scannedTask,taskName);requireChangedText(scannedSearch,search);
+            if(gradientWindow)requireChangedText(scannedGradientMessage,gradientPanel.message);
+            for(size_t i=0;i<shortcuts.size();++i)requireChangedText(scannedShortcuts[i],shortcuts[i]);
             if (selfTest && frames>=1 && frames<=3) {
                 uiFontSize=frames==1?"large":frames==2?"medium":"small";
                 if (frames==2) requireText("\xE9\xBE\x98"); // Rare document-name glyph U+9F98.
@@ -3431,13 +3528,34 @@ int main() {
             // Deferring this until ShowWindow blocked the first CapsLock frame.
             // Preserve an acquired slot if a hide arrived during the wait.
             // Dropping it without Present can strand the next reopen.
-            if ((!IsWindowVisible(window) || gradientWindow && IsIconic(window)) && !selfTest) {WaitMessage();continue;}
+            if ((!IsWindowVisible(window) || gradientWindow && IsIconic(window)) && !selfTest) {
+                frameDirty=true;WaitMessage();continue;
+            }
+            if(!selfTest && !frameDirty && !activeAnimation()){
+                // Debounced controls and the caret can advance without more input.
+                const bool shapeHoverWaiting=shapeDirectHoverSince && !gradientOffered && !gradientOfferFailed &&
+                    ImGui::GetTime()-shapeDirectHoverSince<.15;
+                const bool heartbeat=GImGui->PlatformImeData.WantTextInput || shapeHoverWaiting ||
+                    (menuToolsVisible() && menuTools.needsIdleTick()) ||
+                    (gradientWindow && GetForegroundWindow()==window && ImGui::IsAnyItemActive());
+                const DWORD wake=MsgWaitForMultipleObjectsEx(0,nullptr,heartbeat?125:INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+                if(wake==WAIT_FAILED)throw std::runtime_error("Idle menu wait failed");
+                if(wake==WAIT_TIMEOUT)frameDirty=true;
+                continue;
+            }
             if (FAILED(device->GetDeviceRemovedReason()) || !target) {
                 if (!recoverRenderer()) throw std::runtime_error("Unable to recover removed graphics device");
                 continue;
             }
-            if (!selfTest && frameLatency && !frameGranted) continue;
-            frameGranted=false;
+            // Only acquire a presentation slot for a needed frame. Input and
+            // IPC still wake this wait without queuing behind v-sync.
+            if(!selfTest && frameLatency && !frameGranted){
+                const DWORD wake=MsgWaitForMultipleObjectsEx(1,&frameLatency,100,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+                if(wake==WAIT_FAILED)throw std::runtime_error("Frame wait failed");
+                frameGranted=wake==WAIT_OBJECT_0;
+                continue;
+            }
+            frameDirty=false;frameGranted=false;
             ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();
             if (io.Fonts->Fonts.empty() || !io.Fonts->TexData || io.Fonts->TexData->Width<=0)
                 throw std::runtime_error("Prepared CPU font data unavailable");
@@ -4076,10 +4194,13 @@ int main() {
                                 -3000,-3000,220,180,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
                             HWND canvas=CreateWindowW(L"PSViewC",L"",WS_CHILD|WS_VISIBLE,0,0,200,160,workspace,nullptr,GetModuleHandleW(nullptr),nullptr);
                             HWND image=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE,0,0,200,160,canvas,nullptr,GetModuleHandleW(nullptr),nullptr);
-                            Canvas::View stable;stable.owner=workspace;stable.canvas=canvas;stable.image=image;
-                            stable.pid=GetCurrentProcessId();stable.dpi=ImGui_ImplWin32_GetDpiScaleForHwnd(canvas);
-                            GetWindowRect(canvas,&stable.surface);GetWindowRect(image,&stable.clip);
-                            if(!workspace || !canvas || !image || !stable.current())throw std::runtime_error("Modal repaint fixture unavailable");
+                            Canvas::View stable;
+                            RECT reported{};GetWindowRect(canvas,&reported);
+                            OffsetRect(&reported,2,-2);
+                            const Json reportedView={{"matrix",{1,0,0,1,0,0}},{"document",{200,160}},{"layer",nullptr},
+                                {"viewport",{reported.left,reported.top,reported.right,reported.bottom}}};
+                            if(!workspace || !canvas || !image || !stable.bind(reportedView,workspace) || !stable.current())
+                                throw std::runtime_error("Modal repaint fixture or mixed-DPI tolerance unavailable");
                             EnableWindow(canvas,FALSE);EnableWindow(workspace,FALSE);
                             GradientOwner owner;owner.hwnd=workspace;
                             if(!stable.current() || !owner.usable())throw std::runtime_error("Modal repaint invalidated unchanged gradient geometry");
@@ -4100,10 +4221,10 @@ int main() {
                         if(std::abs(afterScroll.x-beforeScroll.x)>.001 || std::abs(afterScroll.y-beforeScroll.y+544)>.001)
                             throw std::runtime_error("Gradient canvas did not follow the reported Photoshop scroll");
                         Canvas reprojection;reprojection.updateView(view);
-                        reprojection.lastPaint=Json::object();
+                        reprojection.lastPaintRevision=1;
                         view.m[0]*=.5;view.m[3]*=.5;
                         reprojection.updateView(view);
-                        if(!reprojection.lastPaint.is_null() ||
+                        if(reprojection.lastPaintRevision!=0 ||
                             std::abs((view.toScreen({100,0})-view.toScreen({0,0})).length()-400/.77884615384615)>.001)
                             throw std::runtime_error("Gradient strip length stayed in screen pixels after zoom");
                         view.m={0,1,-1,0,185,240};view.surface={-1920,-100,0,1000};view.dpi=1.5;
@@ -4722,7 +4843,7 @@ int main() {
                         if(editor.cells[0]!=std::vector<std::string>{"first","second"})
                             throw std::runtime_error("Delete column removed the wrong cells");
                         std::strcpy(editor.tableWidth,"300");std::strcpy(editor.tableHeight,"90");
-                        activateIcon(tableOptions,"##table-align",2,"右对齐");boxFrame();
+                        activateIcon(properties,"##table-align",2,"右对齐");boxFrame();
                         if(editor.tableSize().x!=300 || editor.tableSize().y!=90 || editor.tableAlign!=2 || editor.tableGlyphs.empty())
                             throw std::runtime_error("Table canvas did not render the new size and alignment");
                         editor.tablePlaced=false;
@@ -4764,6 +4885,11 @@ int main() {
                                 {"start",{canvasStart.x,canvasStart.y}},{"end",{canvasEnd.x,canvasEnd.y}},
                                 {"pointer",{io.MousePos.x,io.MousePos.y}},{"cell",editor.tableCell}}.dump());
                         io.AddMousePosEvent(divider.x+12*scale,divider.y);boxFrame();
+                        const auto resizedWeights=editor.tableWeights;
+                        editor.finishTableColumnDrag();
+                        io.AddMousePosEvent(divider.x+120*scale,divider.y+12*scale);boxFrame();
+                        if(editor.tableWeights!=resizedWeights)
+                            throw std::runtime_error("A released table divider followed the pointer into another control");
                         io.AddMouseButtonEvent(0,false);boxFrame();
                         if(editor.tableColumnDrag!=-1 || editor.tableWeights[0]<=1024 ||
                            editor.tableWeights[0]+editor.tableWeights[1]!=2048)
@@ -5192,6 +5318,9 @@ int main() {
                     controlsFrame(false);
                     if(std::string(query)!="\xE9\xBE\x97" || !menuFont(MenuTextRole::Control)->GetFontBaked(menuFont(MenuTextRole::Control)->LegacySize)->IsGlyphLoaded(0x9F97))
                         throw std::runtime_error("Chinese input was lost after font update");
+                    procedure(window,WM_CHAR,0xD840,0);procedure(window,WM_CHAR,0xDC00,0);controlsFrame(false);
+                    if(std::string(query)!="\xE9\xBE\x97\xF0\xA0\x80\x80" || !requiredGlyphs.GetBit(0x20000))
+                        throw std::runtime_error("Supplementary CJK input was truncated");
                     auto* viewport=ImGui::GetMainViewport();auto himc=ImmGetContext(window);
                     if(!himc || !ImGui::GetPlatformIO().Platform_SetImeDataFn)
                         throw std::runtime_error("Windows IME context/handler missing");
@@ -5533,7 +5662,10 @@ int main() {
                         throw std::runtime_error("Perceptual gamut map changed hue or lightness");}
                 {PerceptualPickerState standard;standard.cache();
                     const ImU32 stops[]={IM_COL32(255,0,0,255),IM_COL32(255,255,0,255),IM_COL32(0,255,0,255),IM_COL32(0,255,255,255),IM_COL32(0,0,255,255),IM_COL32(255,0,255,255),IM_COL32(255,0,0,255)};
-                    for(int i=0;i<7;++i)if(standard.mesh[i*32]!=stops[i])throw std::runtime_error("Standard HSV hue stops differ from RGB picker");
+                    static_assert(PerceptualPickerState::hueSegments%6==0);
+                    for(int i=0;i<7;++i)
+                        if(standard.mesh[i*PerceptualPickerState::hueSegments/6]!=stops[i])
+                            throw std::runtime_error("Standard HSV hue stops differ from RGB picker");
                     for(double l:{.2,.5,.8})for(double c:{.02,.1,.25})for(int role=0;role<4;++role)for(int h=0;h<360;h+=30){
                         standard.base={l,c,40};standard.dragHue(h,role);
                         const double actual=PerceptualPickerState::stripHue(perceptual::wheelColor(standard.base,role),h);
@@ -6309,8 +6441,9 @@ int main() {
                     if(payload.size()<=65536)throw std::runtime_error("Large layer-context fixture too small");
                     layerAware=true;layerMask=0;layerKind=0;quickMask=0;
                     COPYDATASTRUCT packet{0x4d435458,DWORD(payload.size()+1),const_cast<char*>(payload.c_str())};
+                    frameDirty=false;
                     if(!SendMessageW(window,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&packet)) ||
-                       layerMask!=15 || layerKind!=6 || quickMask!=127 || !shapeEditor.available)
+                       !frameDirty || layerMask!=15 || layerKind!=6 || quickMask!=127 || !shapeEditor.available)
                         throw std::runtime_error("Valid completed layer snapshot rejected; all layer actions remain disabled: bytes="+std::to_string(payload.size()+1));
                     const auto eventCount=testedActions.size(),previewCount=testedMaskEvents.size();
                     numberFrame(ImGuiKey_None,false);
@@ -6319,7 +6452,8 @@ int main() {
                         throw std::runtime_error("Large snapshot did not enable visible controls without executing an action");
                     auto stale=update;stale["epoch"]=menuEpoch-1;const auto stalePayload=stale.dump(-1,' ',true);
                     COPYDATASTRUCT stalePacket{0x4d435458,DWORD(stalePayload.size()+1),const_cast<char*>(stalePayload.c_str())};
-                    if(SendMessageW(window,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&stalePacket)))
+                    frameDirty=false;
+                    if(SendMessageW(window,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&stalePacket)) || frameDirty)
                         throw std::runtime_error("Large snapshot bypassed the current-menu epoch guard");
                     auto oversized=update;oversized["padding"]=std::string(256*1024,'x');const auto oversizedPayload=oversized.dump();
                     COPYDATASTRUCT oversizedPacket{0x4d435458,DWORD(oversizedPayload.size()+1),const_cast<char*>(oversizedPayload.c_str())};

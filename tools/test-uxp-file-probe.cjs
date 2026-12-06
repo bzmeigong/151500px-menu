@@ -26,7 +26,7 @@ async function main() {
       redrawCalls++;assert.equal(descriptors.length,1);const c=descriptors[0];
       assert.equal(c._obj,'AdobeScriptAutomation Scripts');assert.equal(c.javaScript._path,'fixed-refresh-session-token');
       assert.equal(c._options.dialogOptions,'silent');return [{javaScriptMessage:redrawResult}];
-    }}} : name === 'uxp' ? uxp : name === './labels.js' ? (()=>({interfacePreferences:async()=>({}),selectionContext:()=>selection,selectionContextFresh:async()=>selection,documentTarget:()=>({session:'test',document_ids:[1],active_document_id:1})})) : 'test-token',
+    }}} : name === 'uxp' ? uxp : name === './labels.js' ? (()=>({isolationID:()=>undefined,interfacePreferences:async()=>({}),selectionContext:()=>selection,selectionContextFresh:async()=>selection,documentTarget:()=>({session:'test',document_ids:[1],active_document_id:1})})) : 'test-token',
     setInterval: (fn,ms) => { if(ms===16)tick = fn; }, fetch: () => {throw Error('network must not be used');}};
   vm.runInNewContext(source, context);
   await new Promise(resolve => setImmediate(resolve));
@@ -86,7 +86,7 @@ async function capabilityMatrix() {
       vm.runInNewContext(source,{module:{exports:{}},console,Date,setTimeout,clearTimeout,setInterval(){},
         require:name=>name==='photoshop'?ps:name==='uxp'?{host:{version:host},versions:{uxp:'6.3'},storage:{localFileSystem:{
           getDataFolder:async()=>folder,getPluginFolder:async()=>({getEntry:async()=>({read:async()=>JSON.stringify(manifest)})})
-        }}}:name==='./labels.js'?((ps,session,settings)=>{options=settings;return {interfacePreferences:async()=>({}),selectionContext:()=>({}),selectionContextFresh:async()=>({})};}):'test-token'});
+        }}}:name==='./labels.js'?((ps,session,settings)=>{options=settings;return {isolationID:()=>undefined,interfacePreferences:async()=>({}),selectionContext:()=>({}),selectionContextFresh:async()=>({})};}):'test-token'});
       await new Promise(resolve=>setImmediate(resolve));
       const heartbeat=JSON.parse(files.get('probe-last.json'));
       assert.equal(options.legacyPreview,expected,host);

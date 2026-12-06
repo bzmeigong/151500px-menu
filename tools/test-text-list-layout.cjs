@@ -16,7 +16,7 @@ const ps={app:{activeDocument:{resolution:300},fonts:{getByName:name=>({postScri
 })}};
 let source=fs.readFileSync('uxp/offline-probe/labels.js','utf8');
 source=source.slice(source.lastIndexOf('function createTextTools('));
-const exportedTools=/return \{read,replace,split,[^\r\n]*\};/;
+const exportedTools=/return \{read,canvas,replace,split,[^\r\n]*\};/;
 assert.match(source,exportedTools);
 source=source.replace(exportedTools,'return {formatList,stylesMatch};');
 const context={ps,session:'s',capture:async()=>({...target,active_layer_id:active,layer_ids:[active]})};vm.createContext(context);vm.runInContext(source+'\nthis.tools=createTextTools(ps,session,capture);',context);

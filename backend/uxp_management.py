@@ -1,5 +1,6 @@
 """Offline UXP lifecycle owned by the main application, not a separate installer."""
 import hashlib
+from functools import lru_cache
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import shutil
 import uuid
 import zipfile
 from .settings import atomic_json
+from .paths import file_stamp
 from .photoshop_version import MIN_PHOTOSHOP_TEXT, check_install_hosts, installed_paths
 from .plugins import version, MAX_PACKAGE
 from .language import read_language, localized_manifest, plugin_name
@@ -20,6 +22,20 @@ OWNED = (*FILES, 'probe-config.js')
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+@lru_cache(maxsize=32)
+def _status_digest(path, stamp):
+    return digest(path)
+
+
+@lru_cache(maxsize=12)
+def _status_manifest(folder, stamps, previous):
+    return validate(folder, allow_previous_floor=previous)
+
+
+def status_manifest(folder, previous=False):
+    return _status_manifest(folder, tuple(file_stamp(folder/name) for name in FILES), previous)
 
 def validate(folder, *, allow_previous_floor=False):
     folder = Path(folder)
@@ -88,29 +104,32 @@ class UxpManager:
 
     def status(self):
         language=read_language(self.runtime)
-        result={'enabled':self.enabled,'installed':False,'version':None,'bundled_version':validate(self.builtin)['version'],
-                'minimum_photoshop':MIN_PHOTOSHOP_TEXT,'can_rollback':bool(self.state()['history']),
+        builtin=status_manifest(self.builtin)
+        state=self.state()
+        result={'enabled':state.get('enabled') is True,'installed':False,'version':None,'bundled_version':builtin['version'],
+                'minimum_photoshop':MIN_PHOTOSHOP_TEXT,'can_rollback':bool(state['history']),
                 'plugin_dir':str(self.plugin),'matches_builtin':False,'error':'',
                 'minimum_declaration_pending':False,
-                'installation':'missing','name':None,'desired_name':plugin_name(language,validate(self.builtin)['version']),
+                'installation':'missing','name':None,'desired_name':plugin_name(language,builtin['version']),
                 'language':language,'language_pending':False}
         try:
             if self.plugin.exists():
                 result['installation']='invalid'
-                data=validate(self.plugin,allow_previous_floor=True)
+                data=status_manifest(self.plugin,previous=True)
                 result['minimum_declaration_pending']=data['host']['minVersion']!=MIN_PHOTOSHOP_TEXT
                 result.update(installed=True,version=data['version'],name=data.get('name'))
                 result['desired_name']=plugin_name(language,data['version'])
                 result['language_pending']=data!=localized_manifest(data,language)
-                builtin=validate(self.builtin)
+                def observed_digest(path):
+                    return _status_digest(path,file_stamp(path))
                 result['matches_builtin']=(localized_manifest(data,language)==localized_manifest(builtin,language)
-                                          and all(digest(self.plugin/n)==digest(self.builtin/n) for n in ('main.js','labels.js')))
+                                          and all(observed_digest(self.plugin/n)==observed_digest(self.builtin/n) for n in ('main.js','labels.js')))
                 token=json.loads(self.config.read_text('utf-8-sig'))['token']
                 if (self.plugin/'probe-config.js').read_text('utf-8-sig').strip() != 'module.exports = '+json.dumps(token)+';':
                     result['error']='插件凭据与当前后台不一致，请关闭 PS 后重新安装内置插件'
                 else:
-                    tracked=self.state().get('owned',{})
-                    changed=[n for n,wanted in tracked.items() if n in OWNED and digest(self.plugin/n)!=wanted]
+                    tracked=state.get('owned',{})
+                    changed=[n for n,wanted in tracked.items() if n in OWNED and observed_digest(self.plugin/n)!=wanted]
                     if changed:result['error']='插件文件被外部修改：'+', '.join(changed)
                     else:result['installation']='installed'
         except (OSError,ValueError,KeyError) as error:result['error']=str(error)

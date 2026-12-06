@@ -37,6 +37,10 @@ sealed partial class ControlHost : Form
     [STAThread]
     static int Main(string[] args)
     {
+        if (args.Length==1 && args[0]=="--self-test") return SelfTest();
+        if (args.Length==1 && args[0]=="--table-glyphs") return TableGlyphs.Run(null);
+        if (args.Length==1 && args[0]=="--table-glyphs-daemon") return TableGlyphs.RunDaemon();
+        if (args.Length==2 && args[0]=="--text-glyphs") return TableGlyphs.Run(args[1]);
         Uri address; int pid;
         if (args.Length != 2 || !Uri.TryCreate(args[0],UriKind.Absolute,out address) ||
             address.Scheme != "http" || address.Host != "127.0.0.1" || !int.TryParse(args[1],out pid)) return 2;
@@ -47,6 +51,32 @@ sealed partial class ControlHost : Form
             using(var form=new ControlHost(address,pid,owner)) Application.Run(form);
         }
         return 0;
+    }
+    static int SelfTest()
+    {
+        try {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            using (var process=System.Diagnostics.Process.GetCurrentProcess())
+            using (var owner=OpenProcess(0x00100000,false,process.Id))
+            using (var form=new ControlHost(new Uri("http://127.0.0.1/"),process.Id,owner)) {
+                if (owner.IsInvalid || form.translations.Count==0 || form.themes.Count!=4)
+                    throw new InvalidDataException("Management resources or owner handle unavailable");
+                form.state["settings"]=new Map { {"menu_width",640}, {"menu_height",480} };
+                form.Build();
+                foreach (var page in new[]{"overview","settings","plugins","updates"}) {
+                    form.ShowSection(page);
+                    if (form.currentPage!=page || !form.sections.ContainsKey(page) ||
+                        !Equals(form.primaryLinks[page].Tag,"selected"))
+                        throw new InvalidOperationException("Navigation failed: "+page);
+                }
+            }
+            Console.WriteLine("ControlHost resources and navigation passed");
+            return 0;
+        } catch (Exception error) {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
     }
     ControlHost(Uri address,int pid,SafeWaitHandle owner)
     {

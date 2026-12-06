@@ -17,6 +17,11 @@ SOURCE={'schema':1,'canvas':{'width':600,'height':400,'resolution':300,'mode':'R
 
 class TextObjectTests(unittest.TestCase):
     def test_embedded_pdf_digest_is_bound_to_placement_and_holds_read_lease(self):
+        for suffix,prefix in [('render','text-object-hash-'),('before','text-object-before-hash-')]:
+            with self.subTest(suffix=suffix):
+                self.check_pdf_lease(suffix,prefix)
+
+    def check_pdf_lease(self,suffix,prefix):
         import os
         import time
         from tempfile import TemporaryDirectory
@@ -29,13 +34,13 @@ class TextObjectTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             folder=Path(temporary)
             identifier=identity['id']
-            pdf=folder/f'text-object-render-{identifier}.pdf'
+            pdf=folder/f'text-object-{suffix}-{identifier}.pdf'
             pdf.write_bytes(payload)
-            marker=folder/f'text-object-hash-request-{identifier}.json'
+            marker=folder/f'{prefix}request-{identifier}.json'
             marker.write_text(json.dumps({**identity,'schema':1,'nonce':nonce,'size':len(payload)}),'utf-8')
-            answer=folder/f'text-object-hash-response-{identifier}.txt'
+            answer=folder/f'{prefix}response-{identifier}.txt'
             stop=Event()
-            worker=Thread(target=_hash_placed_pdf,args=(folder,identity,nonce,stop))
+            worker=Thread(target=_hash_placed_pdf,args=(folder,identity,nonce,stop,suffix))
             worker.start()
             try:
                 deadline=time.monotonic()+2

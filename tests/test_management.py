@@ -161,7 +161,7 @@ class ManagementTests(unittest.TestCase):
         desktop.hwnd = 2
         desktop.gui = SimpleNamespace(GetForegroundWindow=lambda:1, IsWindow=lambda hwnd:True,
             IsIconic=lambda hwnd:False, GetAncestor=lambda hwnd,mode:hwnd,IsWindowVisible=lambda hwnd:True,IsWindowEnabled=lambda hwnd:True,WindowFromPoint=lambda point:1, GetClassName=lambda hwnd:'Photoshop' if hwnd==1 else 'Other',
-            GetWindowRect=lambda hwnd:(100,100,900,900),SetWindowLong=Mock(),SetWindowPos=Mock(),SetForegroundWindow=Mock(),SendMessage=Mock())
+            GetWindowRect=lambda hwnd:(100,100,900,900),SetWindowLong=Mock(),SetWindowPos=Mock(),SetForegroundWindow=Mock(),SendMessageTimeout=Mock(return_value=(1,1)))
         with patch('win32api.GetCursorPos',return_value=(50,50)):
             with self.assertRaisesRegex(RuntimeError,'鼠标'):
                 desktop._open()

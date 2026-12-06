@@ -370,7 +370,8 @@ class Application(web.Application):
         if not isinstance(self.bridge,UxpBridge):return True
         try:
             folder=await asyncio.to_thread(lambda:self.bridge.transport.folder)
-            heartbeat=json.loads((folder/'probe-last.json').read_text('utf-8-sig'))
+            from .uxp_bridge import read_heartbeat
+            heartbeat=await asyncio.to_thread(read_heartbeat,folder)
             return heartbeat.get('phase')=='ready' and int(heartbeat['session'].split('-')[0])>=started_at_ms
         except (OSError,ValueError,RuntimeError,KeyError):return False
 
@@ -731,13 +732,7 @@ class Application(web.Application):
                 frame_publisher=asyncio.create_task(frame_preview.pump(self.desktop,frame_stopped))
             try:
                 if gradient:
-                    await gradient.send({'type':'gradient.focus','active':True})
-                    if gradient_preview:
-                        gradient_preview.cancel()
-                        await asyncio.wait_for(asyncio.shield(gradient.task),8)
-                    if gradient.phase!='editing' or self.operation_lock.locked() or self.bridge.busy:
-                        raise RuntimeError('渐变预览尚未结束，本次未聚焦')
-                    if gradient_preview:gradient.resume_preview_after_view=not gradient.legacy_preview
+                    await gradient.suspend_for_frame(frame_context.get('root'))
                 async with self.operation_lock:
                     # Reserve before any awaited focus/target work. A repeat
                     # arriving during that work is rejected, never postponed.
@@ -949,6 +944,8 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
         server = app.listen(port, address="127.0.0.1", max_buffer_size=MAX_PACKAGE + 65536)
     except OSError:
         await app.bridge.close()
+        from .table_pdf import close_glyph_worker
+        await asyncio.to_thread(close_glyph_worker)
         await reuse(port, headless)
         return
     loop = asyncio.get_running_loop()

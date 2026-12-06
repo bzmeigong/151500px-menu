@@ -17,6 +17,14 @@ def model():
 
 
 class VectorListRenderTests(unittest.TestCase):
+    def test_rgb_green_accepts_photoshop_grain_and_legacy_green(self):
+        for color in ({'grain':143,'green':0}, {'green':143}):
+            source=model()
+            style=source['layer']['text']['textStyleRange'][0]['textStyle']
+            style['color']={'_obj':'RGBColor','red':12,'blue':34,**color}
+            document,_,_=page(source)
+            self.assertIn('color:rgb(12,143,34)',document)
+
     def test_high_dpi_untagged_shape_bounds_are_document_pixels(self):
         source=model();source['canvas']['resolution']=300
         document,width,height=page(source)

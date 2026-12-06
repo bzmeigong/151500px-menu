@@ -376,11 +376,12 @@ class TextTools:
         self.plan=None
         self.transient_plan=None
         self.proved=None
+        self.progress=None
 
     def available(self):
         require_available(self.app)
 
-    async def read(self,args,*,fast=False,trace=None,table_only=False):
+    async def read(self,args,*,fast=False,trace=None,table_only=False,new_text=False):
         self.available()
         if self.reading:raise RuntimeError('文字读取进行中，请等待结果')
         self.reading=True;self.snapshot=None;self.plan=None;self.proved=None
@@ -388,8 +389,10 @@ class TextTools:
             result=await asyncio.to_thread(self.app.bridge.transport.call,'inspect',text_inspect=True,
                                            **({'read_trace':trace} if trace else {}),
                                            **({'table_only':True} if table_only else {}),
+                                           **({'new_text':True} if new_text else {}),
                                            **({'text_fast':True} if fast else {}))
             snapshot=result.get('text')
+            if new_text and (not isinstance(snapshot,dict) or snapshot.get('new_text') is not True):raise RuntimeError('请更新 Photoshop 文字组件')
             if table_only and (not isinstance(snapshot,dict) or snapshot.get('table_only') is not True):raise RuntimeError('请更新 Photoshop 表格组件')
             if isinstance(snapshot,dict) and 'object_xmp' in snapshot:
                 model=text_object.read(snapshot['object_xmp'])
@@ -507,6 +510,11 @@ class TextTools:
                 json.dumps(params.get('style',{}),sort_keys=True))
     async def vector(self,args,menu_guard=None):
         history=None
+        position=None
+        if isinstance(args,dict) and 'position' in args:
+            if not self.snapshot or not self.snapshot.get('new_text'):raise ValueError('当前文字位置由图层控制')
+            args=dict(args)
+            position=text_object.table_position(args.pop('position'))
         if isinstance(args,dict) and set(args)=={'revision','plan_id'}:
             if not self.plan or args['plan_id']==self.transient_plan or (args['plan_id'],args['revision'])!=(self.plan[0],self.plan[1]['revision']) or self.plan[2]!='text.replace':raise ValueError('文字对象预览已改变，请先选定字体')
             identity,params,_=self.plan;self.plan=None
@@ -514,6 +522,7 @@ class TextTools:
         else:
             if not isinstance(args,dict) or set(args) not in ({'revision','draft'},{'revision','draft','list_options'}):raise ValueError('文字对象草稿无效')
             result=await self.preview({**args,'operation':'edit'});_,params,_=self.plan;self.plan=None
+        if position is not None:params={**params,'position':position}
         return await self._apply(params,'text.object',menu_guard,proof_history=history)
 
     async def preview(self,args):
@@ -603,9 +612,11 @@ class TextTools:
         if type(isolated) is not bool or (isolated and saved.get('isolated_proof') is not True):
             raise ValueError('当前文档尚不支持独立背景预览')
         if table:
-            if set(args)-{'revision','cells','scale','isolated'} or not saved.get('object_proof'):
+            if set(args)-{'revision','cells','scale','isolated','layout','style'} or not saved.get('object_proof'):
                 raise ValueError('当前文档尚不支持表格草稿预览')
             params={'revision':saved['revision'],'cells':text_object.table_cells(args['cells'])}
+            if 'layout' in args:params['layout']=text_object.table_layout(args['layout'])
+            if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]))
             key=self.table_proof_key(params)
         else:
             if (set(args)-{'revision','plan_id','scale','isolated','vector'} or not self.plan or args.get('plan_id')!=self.plan[0]
@@ -644,6 +655,9 @@ class TextTools:
         if 'table' in snapshot and 'cells' not in params:raise ValueError('请在表格页修改单元格')
         proof=command=='text.proof'
         object_operation=command=='text.object' or vector_proof or snapshot.get('vector_object') or 'cells' in params
+        if snapshot.get('new_text'):
+            if command!='text.object' or 'cells' in params or 'list_options' in params:raise ValueError('请先置入新文字，再调整列表或插入表格')
+            params={**params,'new_text':True}
         if snapshot.get('vector_object'):
             if command=='text.split':raise ValueError('矢量文字对象暂不支持拆成图层')
             params={**params,'object_source':snapshot['object_source'],'object_render':snapshot['object_render']}
@@ -683,6 +697,7 @@ class TextTools:
                     if command!='text.proof':await asyncio.to_thread(app.desktop.focus_search_result,keep_menu=True)
                 else:await asyncio.to_thread(app.desktop.focus_search_result)
                 if object_operation:result=await app.bridge.execute_text_object(snapshot['target'],params,
+                    **({'progress':self.progress} if self.progress and not proof else {}),
                     **({'before_dispatch':menu_guard} if menu_guard else {}),
                     **({'proof_scale':proof_scale} if proof else {}),
                     **({'proof_isolated':True} if proof_isolated else {}),

@@ -6,7 +6,9 @@ struct PerceptualPickerState {
     perceptual::Color base{},last{},layoutBase{};
     std::string key;int active=0,drag=-1,hoverPart=-1;
     bool meshReady=false;
-    std::array<ImU32,193> mesh{};
+    static constexpr int hueSegments=48;
+    std::array<ImU32,hueSegments+1> mesh{};
+    std::array<ImU32,perceptual::wheelCount> markerColors{};
     RECT wheelBounds{},hueBounds{},lightnessBounds{},squareBounds{};
     float svHue=0;
     std::array<ImVec2,perceptual::wheelCount> points{},rawPoints{};
@@ -78,7 +80,9 @@ struct PerceptualPickerState {
         const float top=center.y-radius,bottom=center.y+radius;
         std::array<int,perceptual::wheelCount> order{};
         for(int i=0;i<perceptual::wheelCount;++i){
-            order[i]=i;rawPoints[i]={center.x,top+float(stripHue(perceptual::wheelColor(base,i),perceptual::hue(base[2]+perceptual::wheelOffsets[i]))/360)*2*radius};
+            const auto rgb=perceptual::wheelColor(base,i);
+            markerColors[i]=ink(rgb);
+            order[i]=i;rawPoints[i]={center.x,top+float(stripHue(rgb,perceptual::hue(base[2]+perceptual::wheelOffsets[i]))/360)*2*radius};
             points[i]=rawPoints[i];
         }
         std::stable_sort(order.begin(),order.end(),[&](int a,int b){return rawPoints[a].y<rawPoints[b].y;});
@@ -99,7 +103,7 @@ struct PerceptualPickerState {
     void cache(){
         if(meshReady)return;
         meshReady=true;++meshBuilds;
-        for(int a=0;a<=192;++a){float r,g,b;ImGui::ColorConvertHSVtoRGB(a/192.f,1,1,r,g,b);
+        for(int a=0;a<=hueSegments;++a){float r,g,b;ImGui::ColorConvertHSVtoRGB(float(a)/hueSegments,1,1,r,g,b);
             mesh[a]=ImGui::ColorConvertFloat4ToU32({r,g,b,1});}
     }
 };
@@ -147,8 +151,8 @@ static bool drawPerceptualPicker(PerceptualPickerState& state,Json& rgb,float wi
     }
     if(!ImGui::IsMouseDown(0))state.drag=-1;
     state.cache();state.layout(lane,side*.5f,scale);
-    for(int a=0;a<192;++a){
-        const ImVec2 p={barLo.x,barLo.y+side*a/192.f},q={barHi.x,barLo.y+side*(a+1)/192.f};
+    for(int a=0;a<State::hueSegments;++a){
+        const ImVec2 p={barLo.x,barLo.y+side*a/State::hueSegments},q={barHi.x,barLo.y+side*(a+1)/State::hueSegments};
         draw->AddRectFilledMultiColor(p,q,state.mesh[a],state.mesh[a],state.mesh[a+1],state.mesh[a+1]);
     }
     draw->AddRect(barLo,barHi,ImGui::GetColorU32(ImGuiCol_Border),ImGui::GetStyle().FrameRounding,0,scale);
@@ -165,7 +169,7 @@ static bool drawPerceptualPicker(PerceptualPickerState& state,Json& rgb,float wi
     for(int i=0;i<perceptual::wheelCount;++i){
         const auto p=state.points[i],anchor=state.rawPoints[i];
         draw->AddLine({barHi.x,anchor.y},{p.x-State::markerExtent(i)*scale-2*scale,p.y},ImGui::GetColorU32(ImGuiCol_TextDisabled),scale);
-        State::drawMarker(draw,i,p,scale,State::ink(perceptual::wheelColor(state.base,i)),i==state.active);
+        State::drawMarker(draw,i,p,scale,state.markerColors[i],i==state.active);
     }
     ImGui::SetCursorScreenPos({at.x,at.y+side+gap});
     return changed;

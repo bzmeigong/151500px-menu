@@ -15,11 +15,14 @@ PANEL_IDS = {'generic': 0, 'canvas': 1, 'layers': 2, 'text': 3, 'home': 4}
 # counts or empty localized labels alone must never enable layer operations.
 LAYER_CONTROLS = frozenset({('PSViewC',0), ('ComboBox',2490), ('ComboBox',2493),
                             ('Edit',6093), ('Edit',6097), ('ScrollBar',6098)})
+# Photoshop 24.0.1 also instantiates this complete signature after a fresh launch.
+LAYER_CONTROLS_RESTARTED_PS24 = frozenset({('PSViewC',0), ('ComboBox',2490), ('ComboBox',2493),
+                                            ('Edit',6037), ('Edit',6038), ('ScrollBar',6039)})
 # Complete identity from the user's PS 25.5.1 diagnostic. Keep signatures
 # separate: mixing IDs from different palettes/versions must not match.
 LAYER_CONTROLS_PS25 = frozenset({('PSViewC',0), ('ComboBox',2490), ('ComboBox',2493),
                                ('Edit',6092), ('Edit',6093), ('ScrollBar',6094)})
-LAYER_SIGNATURES = (LAYER_CONTROLS,LAYER_CONTROLS_PS25)
+LAYER_SIGNATURES = (LAYER_CONTROLS,LAYER_CONTROLS_RESTARTED_PS24,LAYER_CONTROLS_PS25)
 
 
 def panel_flags(panel, context=False, hold=False):

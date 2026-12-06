@@ -1,13 +1,11 @@
 """Independent native Windows management window."""
-import ctypes
 import os
 from pathlib import Path
 import subprocess
-import sys
 import time
 import webbrowser
 
-from .paths import ROOT, runtime_dir
+from .paths import ROOT, runtime_dir, system_dll_search
 
 
 TITLE = "151500px-menu — 后台管理"
@@ -49,19 +47,12 @@ class ControlWindow:
                 host = ROOT / "native/control/ControlHost.exe"
                 if not host.is_file():
                     raise RuntimeError(f"后台窗口组件缺失，可手动访问 {self.url}")
-                kernel = ctypes.WinDLL("kernel32", use_last_error=True) if getattr(sys, "frozen", False) else None
-                if kernel:
-                    kernel.SetDllDirectoryW.argtypes = [ctypes.c_wchar_p]
-                    kernel.SetDllDirectoryW(None)
-                try:
+                with system_dll_search():
                     self.process = subprocess.Popen(
                         [str(host), self.url, str(os.getpid())],
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         creationflags=subprocess.CREATE_NO_WINDOW,
                     )
-                finally:
-                    if kernel:
-                        kernel.SetDllDirectoryW(sys._MEIPASS)
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline and self.process.poll() is None:
                 self.hwnd = self._find_window()

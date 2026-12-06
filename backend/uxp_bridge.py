@@ -8,11 +8,12 @@ from pathlib import Path
 import secrets
 import time
 import threading
-from .photoshop_bridge import PhotoshopBridge
+from .photoshop_bridge import PhotoshopBridge, worker_deadline
 from .photoshop_com_default import running_application
 from .commands import PAINT_CLIPBOARD, SHAPE_TOOLS
 from .photoshop_version import MIN_PHOTOSHOP_TEXT, require_version, version_tuple
 from .plugins import version
+from .paths import file_stamp
 from .layer_context import unavailable,validate,fresh
 from .uxp_recovery import PendingUxp,captured_target
 
@@ -81,6 +82,7 @@ class UxpTransport:
         self.pending=PendingUxp(self.config.parent/'uxp-pending.json',self.storage)
         self.task_id=None
         self.response_timeout=120
+        self._token_cache=None
         self._observation_lock=threading.Lock()
         self._observation_binding=None
         self._observation_until=0
@@ -126,17 +128,24 @@ class UxpTransport:
             self._observation_until=now+.5
             return folder,heartbeat
 
-    def call(self, operation, preview=None, native_preview=None, *, read_trace=None, **payload):
+    def call(self, operation, preview=None, native_preview=None, *, read_trace=None, timeout=None, **payload):
         import msvcrt
         if self.pending.value or self.pending.error:raise RuntimeError('上一项 UXP 结果待核对，未提交新请求')
-        token=json.loads(self.config.read_text('utf-8-sig'))['token']
-        folder=self.folder # Pin this host for the entire request, including its response.
+        stamp=file_stamp(self.config)
+        cached=self._token_cache
+        if cached is None or cached[0]!=stamp:
+            cached=stamp,json.loads(self.config.read_text('utf-8-sig'))['token']
+            self._token_cache=cached
+        token=cached[1]
+        folder,heartbeat=self._discover()
         with (folder/'transport.lock').open('a+b') as lease:
             lease.seek(0);lease.write(b'0');lease.flush();lease.seek(0)
             try:msvcrt.locking(lease.fileno(),msvcrt.LK_NBLCK,1)
             except OSError:raise RuntimeError('UXP 正在执行其他请求，未排队') from None
             try:
-                heartbeat=read_heartbeat(folder)
+                # Writes require a fresh session check after taking the transport lock.
+                if operation in ('set_label','new_document'):
+                    heartbeat=read_heartbeat(folder)
                 if not compatible(heartbeat.get('probe_version')) or time.time()*1000-heartbeat.get('plugin_time_ms',0)>15000:
                     raise RuntimeError('UXP 未就绪，请正常启动 Photoshop 并加载 0.3.x 插件')
                 identity=secrets.token_hex(16)
@@ -145,6 +154,8 @@ class UxpTransport:
                     raise RuntimeError('读取渐变画布需要正常重启PS加载UXP0.3.110')
                 if payload.get('table_only') and version(heartbeat.get('probe_version'))<(0,3,161):
                     raise RuntimeError('画布表格需要加载 UXP 0.3.161')
+                if (payload.get('new_text') or payload.get('text',{}).get('new_text')) and version(heartbeat.get('probe_version'))<(0,3,163):
+                    raise RuntimeError('画布新建文字需要加载 UXP 0.3.163')
                 if (payload.get('text_inspect') or payload.get('command')=='text.replace') and version(heartbeat.get('probe_version'))<(0,3,58):
                     raise RuntimeError('文本工具需要正常重启PS加载UXP0.3.58')
                 if payload.get('command')=='text.split' and version(heartbeat.get('probe_version'))<(0,3,59):
@@ -253,17 +264,21 @@ class UxpTransport:
                                payload.get('command')=='text.split' and version(heartbeat.get('probe_version'))>=(0,3,157))
                 if external_text and len(json.dumps(request).encode())>4000:
                     request['external_text']=True
+                input_path=None
                 if text_object or request.get('external_text'):
                     from .settings import atomic_json
                     params=request.pop('text');request['text']={'revision':params['revision']}
                     data={**{k:request[k] for k in ('id','session','operation','token')},'params':params}
                     if len(json.dumps(data,ensure_ascii=False).encode('utf-8'))>2097152:raise ValueError('文字对象参数超出上限')
-                    atomic_json(folder/('text-object-input-'+identity+'.json'),data)
+                    input_path=folder/('text-object-input-'+identity+'.json')
                 encoded=json.dumps(request,ensure_ascii=False)
                 limit=16384 if (operation=='set_label' and payload.get('command')=='gradient.pasteLayers' and
                                 version(heartbeat.get('probe_version'))>=(0,3,145)) else 4096
                 if len(encoded.encode('utf-8'))>limit:raise ValueError('UXP 请求超出本地协议长度，未提交操作')
                 temporary=folder/(identity+'.tmp')
+                task_deadline=worker_deadline.get()
+                if task_deadline is not None and time.monotonic() >= task_deadline:
+                    raise RuntimeError('Photoshop 等待已过期，未提交请求')
                 if modifying:self.pending.begin(request,folder,self.task_id)
                 native_exit={'returned':False}
                 if preview is not None:
@@ -273,6 +288,7 @@ class UxpTransport:
                                     and self.pending.execution_has_exited(native_exit['returned']))
                     preview.execution_check=execution_check
                 try:
+                    if input_path is not None:atomic_json(input_path,data)
                     if preview is not None:preview.bind(folder,request)
                     if text_request is not None:
                         from .settings import atomic_json
@@ -280,11 +296,15 @@ class UxpTransport:
                     temporary.write_text(encoded,'utf-8');publish_request(temporary,folder/'probe-request.json')
                 except Exception:
                     if modifying:self.pending.clear()
+                    if input_path is not None:input_path.unlink(missing_ok=True)
                     if text_request is not None:text_request.unlink(missing_ok=True)
                     raise
                 interactive=operation=='set_label' and (payload.get('command') in ('editStyle','shape.preview','shape.legacy.preview') or payload.get('command')=='layer.frame' and payload.get('frame_preview') is True)
                 started=time.monotonic()
-                deadline=None if interactive else started+(min(self.response_timeout,30) if text_read else self.response_timeout)
+                response_timeout=self.response_timeout if timeout is None else min(timeout,self.response_timeout)
+                deadline=None if interactive else started+(min(response_timeout,30) if text_read else response_timeout)
+                if task_deadline is not None:
+                    deadline=min(task_deadline,deadline) if deadline is not None else task_deadline
                 if text_read and read_trace:
                     logging.info('Typeset epoch=%s request=%s UXP request=%s stage=published',*read_trace,identity)
                 checked=0;native_started=False;native_error_at=None
@@ -334,6 +354,8 @@ class UxpTransport:
                                     finally:
                                         if preview is not None:getattr(preview,'execution_finished',preview.execution_check)()
                                 else:
+                                    logging.warning('Legacy Photoshop exit return did not match request %s (type=%s, characters=%s)',
+                                                    identity,type(native_value).__name__,len(native_value) if isinstance(native_value,str) else None)
                                     native_error_at=time.monotonic()
                             except Exception as exc:
                                 logging.warning('Legacy Photoshop call or exit receipt failed for %s: %s',identity,type(exc).__name__)
@@ -646,8 +668,7 @@ class UxpBridge(PhotoshopBridge):
             # another capture IPC would only rediscover the same identity.
             frozen={**frozen_target,'layer_ids':list(frozen_target.get('layer_ids',[]))}
             binder=self._bind_batch_mask_target if (action in ('shape.pastePaint','pasteStyle') or action in PAINT_CLIPBOARD and action.startswith('shape.paste')) and len(frozen['layer_ids'])>1 else self._bind_menu_target
-            return await self._execute_task(action,before_dispatch,capture=lambda:binder(frozen),
-                frozen_clipboard=action in PAINT_CLIPBOARD or action in ('copyStyle','pasteStyle','shape.copyPaint','shape.pastePaint'))
+            return await self._execute_task(action,before_dispatch,capture=lambda:binder(frozen))
         if capture_current and action in DIRECT_CAPS:
             return await self._execute_task(action,before_dispatch,capture=self._prepare_direct_caps,result_target=self._direct_caps_result_target)
         return await super().execute(action,before_dispatch,enqueue=False)
@@ -724,7 +745,7 @@ class UxpBridge(PhotoshopBridge):
             if proof_frame:proof_frame[0].close()
             raise
 
-    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None):
+    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,progress=None):
         from .text_tools import replace_parameters
         from . import text_object
         params=dict(params);existing=params.pop('object_source',None);render=params.pop('object_render',None)
@@ -739,6 +760,10 @@ class UxpBridge(PhotoshopBridge):
             if 'layout' in params:text_object.table_layout(params['layout'])
             appearance=params.pop('style',existing.get('style') if isinstance(existing,dict) else None)
             if appearance is not None:text_object.table_style(appearance,len(params['cells'][0]))
+        elif params.get('new_text') is True and existing is None and proof_scale is None:
+            params.pop('new_text')
+            position=text_object.table_position(params.pop('position',[.1,.1]))
+            params={**replace_parameters(params),'new_text':True,'position':position}
         else:params=replace_parameters(params,allow_xmp=True)
         if existing is not None:
             import re
@@ -775,7 +800,8 @@ class UxpBridge(PhotoshopBridge):
                             prepared['before_pdf_bounds']=[0,0,canvas['width'],canvas['height']]
                         if appearance:model={**model,'style':appearance};prepared['source']=model
                     encoded=text_object.source(model)
-                    xml=text_object.write('' if ready['prepared']['kind']=='new-table' else ready['prepared']['before_xmp'],model)
+                    if params.get('new_text') and prepared.get('kind')!='new-text':raise ValueError('新文字放置目标未确认')
+                    xml=text_object.write('' if ready['prepared']['kind'] in ('new-table','new-text') else ready['prepared']['before_xmp'],model)
                     text_params=params.get('text_edit',params)
                     edit={key:text_params[key] for key in ('origins','typography','typography_runs','list_layout') if key in text_params}
                     if existing and existing['schema']==1:
@@ -783,14 +809,31 @@ class UxpBridge(PhotoshopBridge):
                         edit['previous_fallbacks']=text_object.font_fallbacks(ready['prepared']['before_xmp'],edit['original_text'])
                         ready['prepared']['before_pdf_bounds']=text_object.render_bounds(ready['prepared']['before_xmp'],existing['canvas'])
                     ready['prepared']['source_sha256']=hashlib.sha256(encoded).hexdigest()
-                    if model.get('renderer')=='list-v1':
-                        from .text_object_render import render
+                    from . import point_text_pdf
+                    point_plan = (point_text_pdf.layout(model) if model['schema']==1 and in_place_fixture is None
+                                  and not edit.get('previous_fallbacks') else None)
+                    if point_plan or model['schema']==3 or model.get('renderer')=='list-v1':
                         started=int(time.time()*1000)
                         if started>request['expires_at_ms']:raise ValueError('智能文字对象在开始排版前已过期；未提交修改')
-                        ready['prepared']['render_started_ms']=started
-                        pdf=render(model,folder,request['id'])
-                        ready['prepared'].update(vector_pdf_sha256=hashlib.sha256(pdf.read_bytes()).hexdigest(),render_finished_ms=int(time.time()*1000))
-                    atomic_json(folder/('text-object-expected-'+request['id']+'.json'),{**{k:request[k] for k in ('id','session','operation','token')},'xmp':xml})
+                        pdf=folder/('text-object-'+request['id']+'.pdf')
+                        if model['schema']==3:
+                            from .table_pdf import render as render_table
+                            render_table(model,pdf,progress)
+                            prepared['external_table']=True
+                        elif point_plan:
+                            previous=prepared.get('before_pdf_bounds')
+                            if existing and not previous:
+                                previous=[0,0,round(model['canvas']['width']),round(model['canvas']['height'])]
+                            bounds=point_text_pdf.render(model,point_plan,pdf,previous,progress)
+                            if bounds:
+                                prepared['external_text_bounds']=bounds
+                            else:
+                                pdf=None
+                        else:
+                            from .text_object_render import render
+                            pdf=render(model,folder,request['id'])
+                        if pdf:
+                            prepared.update(render_started_ms=started,render_finished_ms=int(time.time()*1000))
                 except FileExistsError:
                     raise  # An existing identity never becomes a new preflight failure.
                 except (ValueError,KeyError,TypeError,OSError) as error:
@@ -798,7 +841,9 @@ class UxpBridge(PhotoshopBridge):
                     atomic_json(folder/('legacy-result-'+request['id']+'.json'),rejected)
                     return json.dumps(rejected)
                 options={'in_place_fixture':in_place_fixture} if in_place_fixture is not None else {}
-                return invoke(application,folder,{**request,'edit':edit,**options},ready,model,xml)
+                result=invoke(application,folder,{**request,'edit':edit,**options},ready,model,xml,progress=progress)
+                if progress:progress('正在核对 Photoshop 回执')
+                return result
             try:
                 response=self.transport.call('set_label',command='text.object',target=self._captured_target,text=params,native_preview=native,
                     **({'object_proof':True,'proof_scale':proof_scale} if proof_scale is not None else {}),
@@ -835,7 +880,14 @@ class UxpBridge(PhotoshopBridge):
                         # Bind the COM instance before the UXP preparation. A host
                         # restart can only invalidate this proxy, never attach a
                         # later process that might reuse document/layer IDs.
-                        application=running_application(self._application)
+                        owner=getattr(preview,'owner_hwnd',None)
+                        if type(owner) is int and owner:
+                            import win32process
+                            pid=win32process.GetWindowThreadProcessId(owner)[1]
+                            if not pid:raise RuntimeError('无法核对 Photoshop 窗口')
+                            application=running_application(self._application,pid)
+                        else:
+                            application=running_application(self._application)
                         from .legacy_preview import invoke
                         native=lambda folder,request,ready:invoke(application,folder,request,ready)
                         command='shape.legacy.preview'
