@@ -4220,10 +4220,21 @@ int main() {
                            (color>>IM_COL32_A_SHIFT)!=(opacity*255+50)/100)
                             throw std::runtime_error("Gradient opacity swatch did not preserve alpha");
                     }
-                    pressAt(opacityAt.x+menuPanelWidth*scale*.25f,opacityAt.y+menuControlHeight*scale);
-                    if(std::abs(panel.track(0)[0]["opacity"].get<double>()-25)>.01 || panel.track(0)[1]!=alphaBefore[1] ||
-                        panel.track(1)!=beforeOpacity || !panel.dirty)
-                        throw std::runtime_error("Opacity picker changed the wrong stops");
+                    // ImGui floors mouse events to screen pixels. At 350%, the
+                    // quarter of this 714 px picker lies between two pixels.
+                    const float opacityWidth=menuPanelWidth*scale;
+                    const ImVec2 quarter{opacityAt.x+opacityWidth*.25f,opacityAt.y+menuControlHeight*scale};
+                    const ImVec2 click{std::round(quarter.x),std::round(quarter.y)};
+                    const double expectedOpacity=100.*(click.x-opacityAt.x)/opacityWidth;
+                    pressAt(click.x,click.y);
+                    const auto delivered=io.MousePos;
+                    const double actualOpacity=panel.track(0)[0]["opacity"].get<double>();
+                    const bool clickMatched=delivered.x==click.x && delivered.y==click.y && std::abs(delivered.x-quarter.x)<=.5f;
+                    const bool untouched=panel.track(0)[1]==alphaBefore[1] && panel.track(1)==beforeOpacity;
+                    if(!clickMatched || !(std::abs(actualOpacity-expectedOpacity)<=.01) || !untouched || !panel.dirty)
+                        throw std::runtime_error("Opacity picker changed the wrong stops "+Json{{"scale",scale},
+                            {"quarter",quarter.x},{"sent",{click.x,click.y}},{"delivered",{delivered.x,delivered.y}},
+                            {"expected",expectedOpacity},{"actual",actualOpacity},{"untouched",untouched},{"dirty",panel.dirty}}.dump());
                     panel.select(1,0,true,false);
                     if(panel.editingOpacity() || !panel.canSampleColor() || panel.track(1)!=beforeOpacity)
                         throw std::runtime_error("Color selection did not restore the RGB picker");
