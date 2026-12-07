@@ -31,7 +31,7 @@ class InputFocus(InputLanguage):
     def shortcut_context(self):
         with self.lock:return dict(self.current)
 
-    def verify_mark_focus(self,root,focus,epoch):
+    def verify_mark_focus(self,root,focus,epoch,*,timeout=2.5):
         # Use the existing UIA worker. Its COM client belongs to that thread.
         import threading
         done=threading.Event()
@@ -42,7 +42,7 @@ class InputFocus(InputLanguage):
             self.mark_probe=probe
         self.wake.set()
         try:
-            if done.wait(2.5):return result.get('identity')
+            if done.wait(timeout):return result.get('identity')
         finally:
             with self.lock:
                 if self.mark_probe is probe:self.mark_probe=None

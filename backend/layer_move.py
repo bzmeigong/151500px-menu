@@ -213,7 +213,7 @@ class LayerMoveManager:
                     await asyncio.to_thread(desk.clipboard_feedback, owner, str(error))
                 return
 
-    async def execute(self, click):
+    async def execute(self, click, menu_epoch=None):
         target = self.target
         if (not target or not self.view or not isinstance(click, dict) or click.get('epoch') != self.epoch or
                 click.get('target_ids') != target['layer_ids']):
@@ -223,24 +223,43 @@ class LayerMoveManager:
         if self.view.get('can_' + placement) is not True:
             raise RuntimeError(self.view['reason_' + placement])
         self.ensure_idle()
-        owner = self.owner
-        async with self.app.operation_lock:
-            epoch = self.epoch
-            if owner != await asyncio.to_thread(self.workspace) or epoch != self.epoch or self.target != target:
-                return
-            desk = self.app.desktop
-            input_guard = None if desk.visible else await asyncio.to_thread(desk.require_layer_frame)
-            if epoch!=self.epoch or self.target!=target:return
+        if self.observation_lock.locked():raise RuntimeError('正在核对图层移动目标，请稍后再试')
+        desk = self.app.desktop
+        owner, epoch, visible = self.owner, self.epoch, desk.visible
+        if menu_epoch is None:menu_epoch=desk.menu_epoch
+
+        def current():
+            if epoch!=self.epoch or self.target!=target or desk.menu_epoch!=menu_epoch or desk.visible!=visible:
+                return False
             if not current_selection(desk.layer_context,target):
                 self.target=self.view=None
                 self.emit('waiting')
-                return
-            self.clear()
-            async def guard(bound):
-                if input_guard is not None:
-                    await asyncio.to_thread(desk.require_layer_frame, input_guard, reserved=True)
-                if owner != await asyncio.to_thread(desk.clipboard_workspace if input_guard is not None else self.workspace):
+                return False
+            return True
+
+        async with self.observation_lock:
+            if not current():return
+            ticket=None
+            if visible:
+                if owner!=await asyncio.to_thread(self.workspace):return
+            else:
+                ticket=await asyncio.to_thread(desk.layer_move_click_workspace,owner,menu_epoch)
+        if not current():return
+        self.ensure_idle()
+        async with self.app.operation_lock:
+            async def require_workspace():
+                if ticket is not None:
+                    await asyncio.to_thread(desk.layer_move_click_workspace,owner,menu_epoch,ticket)
+                elif owner!=await asyncio.to_thread(self.workspace):
                     raise RuntimeError('移动前 Photoshop 窗口已改变')
+            await require_workspace()
+            if not current():return
+            self.clear()
+            dispatch_epoch=self.epoch
+            async def guard(bound):
+                await require_workspace()
+                if self.epoch!=dispatch_epoch or desk.menu_epoch!=menu_epoch or desk.visible!=visible or not current_selection(desk.layer_context,target):
+                    raise RuntimeError('移动前菜单或目标选区已改变')
             result = await self.app.bridge.execute_layer_move(target, params, guard)
             value = json.loads(result['result'])
             if value.get('verified') is not True:raise RuntimeError('移动结果未核验')

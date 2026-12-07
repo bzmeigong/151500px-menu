@@ -713,6 +713,49 @@ class Desktop:
         # remains foreground during the handoff back to Photoshop.
         return self.target
 
+    def layer_move_click_workspace(self, owner, menu_epoch, ticket=None):
+        focus=self.input_focus
+        def sample():
+            self.require_action_focus()
+            if (not focus or self.visible or self.menu_epoch!=menu_epoch or self.target!=owner or
+                    self._workspace_root(self.gui.GetForegroundWindow())!=owner):
+                raise RuntimeError('图层移动菜单或 Photoshop 前台已改变')
+            generation=(focus.native_epoch,focus.snapshot()[0])
+            native=focus.native_sample()
+            observed=focus.shortcut_context()
+            hwnd=native.get('focus')
+            if (not native.get('workspace') or native.get('blocked') or native.get('root')!=owner or not hwnd or
+                    native.get('state')=='input' or observed.get('state') not in ('non-input','unknown') or
+                    observed.get('epoch')!=generation[0] or observed.get('root') not in (0,owner) or
+                    observed.get('focus') not in (0,hwnd) or generation!=(focus.native_epoch,focus.snapshot()[0])):
+                raise RuntimeError('输入焦点已改变或被占用，未移动图层')
+            identity={'root':owner,'focus':hwnd,'epoch':generation[0]}
+            return identity,(self.hwnd,generation,native.get('identity'),native.get('layout')),observed
+
+        with self.window_lock:
+            identity,scope,observed=sample()
+            current=(identity,scope)
+            if ticket is not None:
+                if current!=ticket:raise RuntimeError('图层移动确认后的输入焦点已改变')
+                self.require_layer_frame(identity,reserved=True)
+                return current
+            if observed['state']=='non-input':
+                self.require_layer_frame(identity,accepted=observed)
+                return current
+
+        # The writer's operation lock suppresses UIA and tool observation.
+        # Only request the independent read before reserving that lock.
+        timeout=.25
+        deadline=time.monotonic()+timeout
+        verified=focus.verify_mark_focus(owner,identity['focus'],identity['epoch'],timeout=timeout)
+        with self.window_lock:
+            latest,latest_scope,_=sample()
+            if time.monotonic()>=deadline:raise RuntimeError('输入状态核对已过期，未移动图层')
+            if (latest,latest_scope)!=current or verified!={'state':'non-input',**identity}:
+                raise RuntimeError('输入状态未确认，未移动图层')
+            self.require_layer_frame(identity,accepted=verified)
+            return current
+
     def layer_move_mark_workspace(self, expected=None):
         import win32api
         with self.window_lock:
