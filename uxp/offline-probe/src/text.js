@@ -1053,22 +1053,73 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       const history=await context.hostControl.suspendHistory({documentID:target.document_id,name:'新建普通文字'});
       let committing=false;
       try{
-        if(context.isCancelled||Date.now()>request.expires_at_ms||!sameTarget(await capture(),target))
-          throw Error('新建普通文字操作已取消');
+        async function requireSelection(expected) {
+          if(context.isCancelled||Date.now()>request.expires_at_ms||!sameTarget(await capture(),expected))
+            throw Error('新建普通文字操作已取消或选区已改变');
+        }
+        const original=stamp.visibility;
+        const anchorIndex=original.findIndex(layer=>layer[0]===target.active_layer_id);
+        await requireSelection(target);
+        const [anchor]=doc.activeLayers;
+        if(anchorIndex<0||anchor?.id!==target.active_layer_id)throw Error('新建文字锚点读取失败');
+
+        // As with fill/adjustment creation, Photoshop can consume an empty
+        // non-background pixel layer. Unknown pixel bounds require protection.
+        let mayConsume=anchor.kind===ps.constants.LayerKind.NORMAL&&!anchor.isBackgroundLayer;
+        if(mayConsume) {
+          try {
+            const bounds=anchor.boundsNoEffects;
+            if(bounds&&['left','top','right','bottom'].every(key=>Number.isFinite(bounds[key]))&&
+               bounds.right>bounds.left&&bounds.bottom>bounds.top)mayConsume=false;
+          } catch(_) {}
+        }
+        let insertTarget=target,protection=null;
+        if(mayConsume) {
+          const [blank]=await batch([{_obj:'make',_target:[{_ref:'layer'}],_options:{dialogOptions:'dontDisplay'}}]);
+          insertTarget=await capture();
+          const id=insertTarget.active_layer_id,[layer]=doc.activeLayers,tree=proofVisibility(doc.layers);
+          protection=tree[anchorIndex];
+          if(!Number.isSafeInteger(id)||id<=0||insertTarget.document_id!==target.document_id||
+             insertTarget.session!==target.session||insertTarget.layer_ids.length!==1||insertTarget.layer_ids[0]!==id||layer?.id!==id||
+             layer.kind!==ps.constants.LayerKind.NORMAL||layer.isBackgroundLayer||
+             blank.layerID!==undefined&&blank.layerID!==id||original.some(row=>row[0]===id)||
+             tree.length!==original.length+1||protection?.[0]!==id||protection[1]!==original[anchorIndex][1]||
+             !same(tree.filter(row=>row[0]!==id),original))throw Error('新建文字保护层身份或位置不一致');
+        }
+        await requireSelection(insertTarget);
         const [made]=await batch([{_obj:'make',_target:[{_ref:'textLayer'}],using:clone(wanted),_options:{dialogOptions:'silent'}}]);
-        const selected=await capture(),id=selected.active_layer_id;
-        const inventory=proofVisibility(doc.layers);
-        if(!Number.isSafeInteger(id)||id<=0||id!==made.layerID||selected.document_id!==target.document_id||
-           selected.layer_ids.length!==1||stamp.visibility.some(layer=>layer[0]===id)||
-           inventory.filter(layer=>layer[0]===id).length!==1||
-           !same(inventory.filter(layer=>layer[0]!==id),stamp.visibility))throw Error('新建文字图层身份或选区不一致');
+        const selected=await capture(),id=selected.active_layer_id,protectionId=protection?.[0];
+        let inventory=proofVisibility(doc.layers);
+        const transient=protection&&inventory.find(row=>row[0]===protectionId);
+        if(!Number.isSafeInteger(id)||id<=0||id!==made.layerID||id===protectionId||
+           selected.session!==target.session||selected.document_id!==target.document_id||
+           selected.layer_ids.length!==1||selected.layer_ids[0]!==id||
+           original.some(layer=>layer[0]===id)||inventory.filter(layer=>layer[0]===id).length!==1||
+           !same(inventory.filter(layer=>layer[0]!==id&&layer[0]!==protectionId),original)||
+           protection&&(inventory.filter(layer=>layer[0]!==protectionId)[anchorIndex]?.[0]!==id||
+             inventory.find(layer=>layer[0]===id)?.[1]!==protection[1])||
+           transient&&(!same(transient,protection)||inventory.filter(layer=>layer[0]===protectionId).length!==1))
+          throw Error('新建文字图层身份或选区不一致');
+        if(transient) {
+          await requireSelection(selected);
+          const retained=Array.from(anchor.parent?.layers??doc.layers).find(layer=>layer.id===protectionId);
+          if(retained?.kind!==ps.constants.LayerKind.NORMAL||retained.isBackgroundLayer)
+            throw Error('无法核对待删除的新建文字保护层');
+          const expected=inventory.filter(layer=>layer[0]!==protectionId);
+          await batch([{_obj:'delete',_target:ref(insertTarget),_options:{dialogOptions:'silent'}}]);
+          inventory=proofVisibility(doc.layers);
+          if(!same(inventory,expected))throw Error('新建文字保护层删除后图层树不一致');
+        }
         // A bare make can materialize the host defaults on the final paragraph.
         const afterMake=await descriptor(selected);
+        await requireSelection(selected);
         await batch([textWriteCommand(afterMake.textKey,true)(wanted)]);
         const after=await descriptor(selected);
+        await requireSelection(selected);
         if(after.textKey.textKey!==wanted.textKey||!stylesMatch(after.textKey,wanted,doc.resolution,undefined,undefined,false,true)||
-           !reconstructedEqual(layout(after.textKey),layout(wanted))||
-           !same(proofVisibility(doc.layers),inventory)||context.isCancelled)throw Error('新建文字或样式读回不一致');
+           !reconstructedEqual(layout(after.textKey),layout(wanted))||!same(proofVisibility(doc.layers),inventory)||
+           !same([doc.width,doc.height,doc.resolution],stamp.size)||
+           !same(Array.from(ps.app.documents,d=>d.id),stamp.documents))throw Error('新建文字或样式读回不一致');
         const result=rememberNewText({verified:true,count:1,layer_id:id,engine:'native-text-layer'},after.textKey,doc.resolution);
         committing=true;
         await context.hostControl.resumeHistory(history,true);

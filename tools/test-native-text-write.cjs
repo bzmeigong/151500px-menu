@@ -3,10 +3,14 @@ const createTextTools=require('../uxp/offline-probe/src/text.js');
 const clone=value=>JSON.parse(JSON.stringify(value));
 const layer=id=>({id,kind:'pixel',visible:true,boundsNoEffects:{left:18,top:25,right:138,bottom:70}});
 
-function fixture(){
-  let scene={history:72, selected:11, layers:[layer(11)], row:{layerID:11,name:'Background',layerKind:1,XMPMetadataAsUTF8:''}};
+function fixture({empty=false,unknownBounds=false,consume=false,keepSibling=false}={}){
+  const anchor=layer(11);
+  if(empty)anchor.boundsNoEffects={left:0,top:0,right:0,bottom:0};
+  if(unknownBounds)delete anchor.boundsNoEffects;
+  const layers=keepSibling?[anchor,{...layer(14),visible:false}]:[anchor];
+  let scene={history:72, selected:11, layers, row:{layerID:11,name:'Background',layerKind:1,XMPMetadataAsUTF8:''}};
   let restore, fault='';
-  const counts={start:0,commit:0,rollback:0,make:0};
+  const counts={start:0,commit:0,rollback:0,make:0,protect:0,cleanup:0};
   const doc={id:4,width:600,height:400,resolution:144,mode:'rgb',bitsPerChannel:8,
     colorProfileName:'sRGB IEC61966-2.1',saved:true,historyStates:[0]};
   Object.defineProperties(doc,{
@@ -15,7 +19,7 @@ function fixture(){
   const face={postScriptName:'Example-Regular',family:'Example',style:'Regular'};
   const ps={app:{activeDocument:doc,documents:[doc],foregroundColor:{rgb:{red:11,green:45,blue:82}},
     fonts:{getByName:id=>id===face.postScriptName?face:null}},
-    constants:{DocumentMode:{RGB:'rgb'},BitsPerChannelType:{EIGHT:8},LayerKind:{GROUP:'group'}},
+    constants:{DocumentMode:{RGB:'rgb'},BitsPerChannelType:{EIGHT:8},LayerKind:{GROUP:'group',NORMAL:'pixel'}},
     core:{getActiveTool:async()=>({isModal:false}),executeAsModal:async fn=>fn({isCancelled:false,hostControl:{
       suspendHistory:async()=>{++counts.start;restore=clone(scene);return 'history';},
       resumeHistory:async(id,commit)=>{
@@ -25,16 +29,37 @@ function fixture(){
       }
     }})},
     action:{batchPlay:async commands=>commands.map(cmd=>{
-      assert.equal(cmd._options.dialogOptions,'silent');
+      assert.equal(cmd._options.dialogOptions,cmd._obj==='make'&&cmd._target[0]._ref==='layer'?'dontDisplay':'silent');
       if(cmd._obj==='get'&&cmd._target[0]._ref==='historyState')return {ID:scene.history};
       if(cmd._obj==='get'&&cmd._target[0]._property==='XMPMetadataAsUTF8')return {XMPMetadataAsUTF8:scene.row.XMPMetadataAsUTF8};
       if(cmd._obj==='multiGet'){assert.equal(cmd._target._ref[0]._id,scene.selected);return clone(scene.row);}
+      if(cmd._obj==='make'&&cmd._target[0]._ref==='layer'){
+        assert.equal(scene.selected,11);
+        ++counts.protect;
+        scene.selected=21;
+        scene.layers.unshift({...layer(21),boundsNoEffects:{left:0,top:0,right:0,bottom:0}});
+        // The generic layer make has no layerID on some hosts.
+        return {};
+      }
       if(cmd._obj==='make'){
         ++counts.make;assert.equal(cmd._target[0]._ref,'textLayer');
-        scene.selected=12;scene.layers.unshift(layer(12));
+        if(consume){
+          // PS 24.0.1 may consume either the user's empty pixel anchor or
+          // our disposable substitute. The test must fail without protection.
+          scene.layers=scene.layers.filter(item=>item.id!==scene.selected);
+        }
+        if(fault==='changed-protection')scene.layers.find(item=>item.id===21).kind='shape';
+        scene.selected=12;scene.layers.unshift({...layer(12),kind:'text'});
         scene.row={layerID:12,name:'文字',layerKind:3,textKey:clone(cmd.using),XMPMetadataAsUTF8:'',layerLocking:{protectAll:false}};
         if(fault==='extra-layer')scene.layers.unshift(layer(13));
         return {layerID:12};
+      }
+      if(cmd._obj==='delete'){
+        ++counts.cleanup;
+        assert.deepEqual(clone(cmd._target),[{_ref:'layer',_id:21},{_ref:'document',_id:4}]);
+        assert.equal(scene.selected,12);
+        scene.layers=scene.layers.filter(item=>item.id!==21);
+        return {};
       }
       if(cmd._obj==='set'){
         assert.equal(cmd._target[0]._value,'targetEnum');
@@ -61,7 +86,7 @@ async function main(){
   const created=await tools.replace(request(blank,draft));
   assert.deepEqual(clone(created),{verified:true,count:1,layer_id:12,engine:'native-text-layer',
     new_text_style:{font:'Example-Regular',size:18.25,family:'Example'}});
-  assert.deepEqual(counts,{start:1,commit:1,rollback:0,make:1});
+  assert.deepEqual(counts,{start:1,commit:1,rollback:0,make:1,protect:0,cleanup:0});
   assert.deepEqual(successful.scene().layers.map(l=>l.id),[12,11]);
   const original=successful.scene().row.textKey,identity=[0,1,2,3,4,5];
   assert.equal(original.textStyleRange[1].from,1);assert.equal(original.textStyleRange[1].to,3);
@@ -79,7 +104,7 @@ async function main(){
   await tools.replace(request(paragraph,{...geometry,text_kind:'paint'}));
   assert.equal(successful.scene().row.textKey.textShape[0].char._value,'paint');
   assert.equal(successful.scene().row.textKey.textKey,'甲😀\r尾');
-  assert.deepEqual(counts,{start:3,commit:3,rollback:0,make:1});
+  assert.deepEqual(counts,{start:3,commit:3,rollback:0,make:1,protect:0,cleanup:0});
   const oldBounds=await tools.read(true);successful.changeBounds();
   await assert.rejects(tools.replace(request(oldBounds,{...geometry,text_kind:'box',box_size:[120,45]})),/边界已改变/);
   assert.equal(counts.start,3);
@@ -99,6 +124,26 @@ async function main(){
     assert.equal(test.counts.make,1);
     if(!unknown){assert.equal(test.counts.rollback,1);assert.deepEqual(test.scene(),before);}
   }
+  for(const options of [
+    {empty:true,consume:true,keepSibling:true},
+    {empty:true,keepSibling:true},
+    {unknownBounds:true,keepSibling:true},
+  ]){
+    const test=fixture(options),read=await test.initial(),before=test.scene();
+    const created=await test.tools.replace(test.request(read,test.draft));
+    assert.equal(created.layer_id,12);
+    assert.equal(created.verified,true);
+    assert.equal(test.scene().selected,12);
+    assert.deepEqual(test.scene().layers.slice(1),before.layers);
+    assert.deepEqual(test.counts,{start:1,commit:1,rollback:0,make:1,protect:1,cleanup:options.consume?0:1});
+  }
+  const changedProtection=fixture({empty:true,keepSibling:true}),read=await changedProtection.initial();
+  const originalTree=changedProtection.scene();
+  changedProtection.change('changed-protection');
+  await assert.rejects(changedProtection.tools.replace(changedProtection.request(read,changedProtection.draft)),/保护层/);
+  assert.equal(changedProtection.counts.cleanup,0);
+  assert.equal(changedProtection.counts.rollback,1);
+  assert.deepEqual(changedProtection.scene(),originalTree);
   console.log('Native text creation and shape conversion passed simulated target, UTF-16, history and rollback checks');
 }
 
