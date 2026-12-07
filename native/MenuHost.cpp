@@ -4371,6 +4371,14 @@ int main() {
                             auto solid=Json{{"kind","solid"},{"enabled",true},{"rgb",Json::array({12,34,56})}};
                             if(!PaintHistory::save(solid,false) || !PaintHistory::save(solid,false) || !PaintHistory::save(solid,true))
                                 throw std::runtime_error("Solid paint history could not persist");
+                            // A reader may overlap a user's next preset save.
+                            HANDLE reader=CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                                nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+                            if(reader==INVALID_HANDLE_VALUE)throw std::runtime_error("Could not open preset for reading");
+                            std::thread closeReader([reader]{Sleep(12);CloseHandle(reader);});
+                            bool savedWhileReading=PaintHistory::save(paint,true);
+                            closeReader.join();
+                            if(!savedWhileReading)throw std::runtime_error("Could not save after preset reader closed");
                             for(const char* style:{"linear","radial","angle","reflected","diamond"}){
                                 auto stored=paint;stored["options"]["style"]=style;
                                 if(!PaintHistory::save(stored,true))throw std::runtime_error("Gradient history could not persist");

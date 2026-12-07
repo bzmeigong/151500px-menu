@@ -113,7 +113,16 @@ static bool save(const Json& value,bool pinned,bool remove=false){
     if(!pinned && rows.size()>12)rows.erase(rows.end()-1);
     const auto tmp=path.wstring()+L".tmp";
     {std::ofstream stream(std::filesystem::path(tmp),std::ios::binary|std::ios::trunc);stream<<data.dump();stream.close();if(!stream)return false;}
-    if(!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return false;
+    // Windows readers can briefly hold the old file without FILE_SHARE_DELETE.
+    for(unsigned attempt=0;!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);++attempt){
+        const DWORD error=GetLastError();
+        const bool locked=error==ERROR_SHARING_VIOLATION || error==ERROR_LOCK_VIOLATION || error==ERROR_ACCESS_DENIED;
+        if(attempt==5 || !locked){
+            std::cerr<<"Could not replace paint history (Win32 "<<error<<")"<<std::endl;
+            return false;
+        }
+        Sleep(5);
+    }
     items=std::move(data);return true;
 }
 static const char* gradientType(const std::string& style){
