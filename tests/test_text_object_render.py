@@ -17,6 +17,21 @@ def model():
 
 
 class VectorListRenderTests(unittest.TestCase):
+    def test_launcher_exit_does_not_discard_its_live_private_job(self):
+        import asyncio,tempfile
+        from backend.text_object_render import _debug_endpoint
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);file=root/'DevToolsActivePort'
+            path='/devtools/browser/12345678-1234-1234-1234-123456789abc'
+            def running():
+                file.write_text('47000\n'+path,'utf8')
+                return 2
+            file.write_text('47000','utf8')
+            self.assertEqual(asyncio.run(_debug_endpoint(root,running,lambda:0)), 'ws://127.0.0.1:47000'+path)
+            file.write_text('99999\n'+path,'utf8')
+            with self.assertRaisesRegex(ValueError,'作业中 0'):
+                asyncio.run(_debug_endpoint(root,lambda:0,lambda:0))
+
     def test_rgb_green_accepts_photoshop_grain_and_legacy_green(self):
         for color in ({'grain':143,'green':0}, {'green':143}):
             source=model()
