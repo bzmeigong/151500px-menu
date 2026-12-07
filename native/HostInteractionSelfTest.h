@@ -203,6 +203,28 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         const auto gradient=Json::parse(R"({"kind":"gradient","method":"perceptual","stops":[{"location":0,"midpoint":30,"rgb":[24,60,92]},{"location":4096,"midpoint":50,"rgb":[255,255,255]}],"opacity_stops":[{"location":0,"midpoint":40,"opacity":90},{"location":4096,"midpoint":50,"opacity":100}],"options":{"style":"linear","angle":90,"scale":100,"smoothness":4096,"reverse":false,"dither":true,"align":true}})");
         {
             using Canvas=GradientCanvasPanel;
+            Canvas::View geometryView;
+            geometryView.document={320,160};
+            auto geometryPaint=gradient;
+            geometryPaint["options"].update(Json{{"offset_x",7},{"offset_y",-9}});
+            Canvas::Axis initialAxis;
+            if(!initialAxis.read(geometryView,geometryPaint,false,0))
+                throw std::runtime_error("Linear gradient geometry was unavailable");
+            for(bool movingEnd:{false,true}){
+                const auto fixed=initialAxis.at(movingEnd?0.:1.);
+                const auto moving=initialAxis.at(movingEnd?1.:0.)+Canvas::Point{37,-15};
+                Canvas::Axis::LinearPlacement geometry;
+                if(initialAxis.pinOppositeEndpoint(fixed,movingEnd,geometry) ||
+                   !initialAxis.pinOppositeEndpoint(moving,movingEnd,geometry))
+                    throw std::runtime_error("Linear gradient accepted a collapsed axis");
+                geometryPaint["options"].update(Json{{"offset_x",geometry.offset.x},{"offset_y",geometry.offset.y},
+                    {"angle",geometry.angle},{"scale",geometry.scale}});
+                Canvas::Axis updatedAxis;
+                if(!updatedAxis.read(geometryView,geometryPaint,false,0) ||
+                   (updatedAxis.at(movingEnd?0.:1.)-fixed).length()>1e-8 ||
+                   (updatedAxis.at(movingEnd?1.:0.)-moving).length()>1e-8)
+                    throw std::runtime_error("Dragging a gradient endpoint moved the opposite endpoint");
+            }
             GradientPanel range;
             range.resizeOverview(GradientPanel::viewportLeft,1024);
             range.resizeOverview(GradientPanel::viewportRight,3072);

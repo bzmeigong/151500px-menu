@@ -115,6 +115,22 @@ struct GradientCanvasPanel {
             return span>0 && length>0;
         }
         Point at(double t) const{return center+unit*(length*(linear?2*t-1:t));}
+        struct LinearPlacement {Point offset;double angle=0,scale=0;};
+        bool pinOppositeEndpoint(Point moving,bool movingEnd,LinearPlacement& result) const {
+            const Point fixed=at(movingEnd?0.:1.);
+            const Point travel=moving-fixed;
+            const double distance=travel.length();
+            if(!std::isfinite(distance) || distance<.0001)return false;
+            const Point outward=travel*(1/distance),direction=outward*(movingEnd?1.:-1.);
+            const double fullSpan=size.x*std::abs(direction.x)+size.y*std::abs(direction.y);
+            if(!(fullSpan>0))return false;
+            const double scale=std::clamp(distance*100/fullSpan,1.,1000.);
+            const Point midpoint=fixed+outward*(fullSpan*scale/200);
+            const Point offset{100*((midpoint.x-origin.x)/size.x-.5),100*((midpoint.y-origin.y)/size.y-.5)};
+            if(std::abs(offset.x)>1000 || std::abs(offset.y)>1000)return false;
+            result={offset,std::atan2(-direction.y,direction.x)*180/pi,scale};
+            return true;
+        }
         Point arc(double t,double radius) const {
             const double a=angle+t*2*pi;return center+Point{std::cos(a),-std::sin(a)}*radius;
         }
@@ -284,7 +300,8 @@ struct GradientCanvasPanel {
                         self->hoveredHandle=hover;self->lastPaintRevision=0;self->panel->handleHint.clear();
                         if(hover>=0){
                             const auto& h=self->handles[hover];
-                            self->panel->handleHint=h.kind==center?"拖动移动渐变中心":h.kind==range?"拖动调整渐变范围":
+                            self->panel->handleHint=h.kind==center?"拖动移动渐变中心":h.kind==range?
+                                (self->axis.linear?"拖动独立端点 · Alt 对称缩放":"拖动调整渐变范围"):
                                 h.kind==direction?"拖动调整方向 · Shift 吸附 15°":h.kind==midpoint?"拖动调整中点":
                                 h.lane?"颜色标 · Alt 拖动复制":"透明度 · Alt 拖动复制";
                         }
@@ -524,7 +541,18 @@ struct GradientCanvasPanel {
                     if(next!=radialAngle){radialAngle=next;lastPaintRevision=0;}
                 }
                 set(o["scale"],std::clamp(at.length()*100/a.span,1.,1000.));
+            }else if(a.linear && !(GetAsyncKeyState(VK_MENU)&0x8000)){
+                const bool movingEnd=h.index==0;
+                Axis::LinearPlacement geometry;
+                if(a.pinOppositeEndpoint(a.at(movingEnd?1.:0.)+delta,movingEnd,geometry)){
+                    set(o["offset_x"],geometry.offset.x);
+                    set(o["offset_y"],geometry.offset.y);
+                    set(o["angle"],geometry.angle);
+                    set(o["scale"],geometry.scale);
+                }
             }else{
+                if(a.linear)for(const char* key:{"offset_x","offset_y","angle"})
+                    set(o[key],startPaint["options"][key].get<double>());
                 const auto grabbed=view.fromScreen(h.p)-a.center;
                 const auto outward=grabbed*(1/std::max(.001,grabbed.length()));
                 set(o["scale"],std::clamp((a.length+delta.dot(outward))*100/a.span,1.,1000.));
