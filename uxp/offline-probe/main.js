@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.174';
+const probeVersion = '0.3.175';
 const smartPasteCommand = 'clipboard.smartPaste';
 const clipboardPasteCommands = new Set(['pasteStyle','shape.pasteFill','shape.pasteFillStyle',
   'shape.pastePaint','shape.pasteStroke','shape.pasteStrokeColor']);

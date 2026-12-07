@@ -25,7 +25,7 @@ class SmartClipboardMenuTests(unittest.IsolatedAsyncioTestCase):
             hide_if_epoch=Mock(), clipboard_feedback=Mock(), _send_menu_event=Mock())
         bridge=object.__new__(UxpBridge)
         bridge.busy=False
-        bridge.clipboard_protocol=Mock(return_value=((0,3,174),'s'))
+        bridge.clipboard_protocol=Mock(return_value=((0,3,175),'s'))
         bridge.copy_clipboard=Mock()
         bridge.paste_clipboard=AsyncMock()
         bridge.transport=Mock()
@@ -108,7 +108,7 @@ class SmartClipboardMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(hasattr(self.desktop,'layer_context'))
 
     async def test_old_uxp_still_inspects_and_dispatches_the_frozen_target(self):
-        self.bridge.clipboard_protocol.return_value=((0,3,173),'s')
+        self.bridge.clipboard_protocol.return_value=((0,3,174),'s')
         self.bridge.transport.call.return_value={'clipboard_options':{'commands':['copyStyle'],'target':TARGET}}
         self.app.dispatch.return_value={'message':'完成'}
         await self.run_action()
@@ -133,7 +133,7 @@ class FixedPaintCopyTests(unittest.IsolatedAsyncioTestCase):
         self.bridge._queue_changed=asyncio.Event()
         self.bridge.execution_guard=Mock()
         self.bridge.focus_guard=Mock()
-        self.bridge.clipboard_protocol=Mock(return_value=((0,3,174),'s'))
+        self.bridge.clipboard_protocol=Mock(return_value=((0,3,175),'s'))
         self.bridge._execute_task=AsyncMock(side_effect=AssertionError('Read-only copy cannot create a write task'))
         self.bridge.executor=ThreadPoolExecutor(1)
         self.addCleanup(self.bridge.executor.shutdown)
@@ -189,7 +189,7 @@ class SmartClipboardMailboxTests(unittest.TestCase):
             self.transport=UxpTransport(root/'config.json')
         self.folder=self.transport.storage/'24/External/com.15100px.menu.offline-probe/PluginData'
         self.folder.mkdir(parents=True)
-        (self.folder/'probe-last.json').write_text(json.dumps({'session':'s','probe_version':'0.3.174',
+        (self.folder/'probe-last.json').write_text(json.dumps({'session':'s','probe_version':'0.3.175',
             'photoshop_version':'24.0.1','plugin_time_ms':time()*1000}),'utf-8')
         self.transport.config.write_text('{"token":"test-only"}','utf-8')
         self.transport.task_id='b'*32

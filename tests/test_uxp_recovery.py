@@ -221,7 +221,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def smart_paste(self):
         heartbeat=self.folder/'probe-last.json'
-        ready=json.loads(heartbeat.read_text('utf-8'));ready['probe_version']='0.3.174'
+        ready=json.loads(heartbeat.read_text('utf-8'));ready['probe_version']='0.3.175'
         heartbeat.write_text(json.dumps(ready),'utf-8')
         return await self.bridge.paste_clipboard('one',None,lambda:None)
 
