@@ -22,6 +22,21 @@ class MenuTools:
         self.search=LayerSearch(app)
         self.text=TextTools(app)
 
+    async def split_selection(self,desktop,epoch,original,first):
+        # UXP publishes selection independently of the completed history step.
+        # Wait only while the monitor still sees the source or has no sample.
+        deadline=time.monotonic()+1.5
+        while desktop.visible and desktop.menu_epoch==epoch:
+            current=desktop.layer_context
+            if current.get('session') and current['session']!=original.get('session'):break
+            if current.get('document_id') and current['document_id']!=original.get('document_id'):break
+            if fresh(current):
+                if current.get('layer_ids')==[first]:return current
+                if current.get('layer_ids') and current['layer_ids']!=original.get('layer_ids'):break
+            if time.monotonic()>=deadline:break
+            await asyncio.sleep(.04)
+        return {}
+
     async def open(self,args):
         params=args.get('params',{})
         if not isinstance(params,dict) or set(params)-{'mode'}:raise ValueError('无效的工具参数')
@@ -254,14 +269,17 @@ class MenuTools:
                 current=desktop.layer_context
                 written=json.loads(result['result'])
                 next_layer=None
-                if action=='text.table' or written.get('engine')=='native-pdf-vector':
-                    next_layer=written.get('layer_id')
-                elif action in ('text.apply','text.split','text.write'):
-                    created=written.get('layer_ids')
-                    if isinstance(created,list) and 2<=len(created)<=64 and all(type(i) is int and i>0 for i in created) and len(set(created))==len(created) and written.get('count')==len(created):
+                created=written.get('layer_ids')
+                if created is not None:
+                    if (isinstance(created,list) and 2<=len(created)<=64 and all(type(i) is int and i>0 for i in created)
+                            and len(set(created))==len(created) and written.get('count')==len(created)
+                            and written.get('layer_id',created[0])==created[0] and written.get('verified') is True):
                         next_layer=created[0]
-                    elif created is None and action!='text.split' and original.get('kind')=='text' and len(original.get('layer_ids',[]))==1:
-                        next_layer=original['layer_ids'][0]
+                        current=await self.split_selection(desktop,epoch,original,next_layer)
+                elif action=='text.table' or written.get('engine')=='native-pdf-vector':
+                    next_layer=written.get('layer_id')
+                elif action in ('text.apply','text.write') and original.get('kind')=='text' and len(original.get('layer_ids',[]))==1:
+                    next_layer=original['layer_ids'][0]
                 if type(next_layer) is int and next_layer>0:
                     result['continue_editing']=bool(epoch==desktop.menu_epoch and desktop.visible and fresh(current)
                         and written.get('verified') and current.get('layer_ids')==[next_layer]
