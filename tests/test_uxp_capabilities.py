@@ -1,12 +1,15 @@
 import json
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from tornado.testing import AsyncHTTPTestCase
 
 from backend.capabilities import UxpCapabilities
+from backend.desktop import Desktop
 from backend.main import Application
+from backend.settings import DEFAULTS
 from backend.tasks import TaskStore
 from backend.uxp_bridge import UxpBridge
 
@@ -99,3 +102,20 @@ class UxpCapabilityApiTests(AsyncHTTPTestCase):
         self.assertFalse(value['uxp_ready'])
         self.assertTrue(value['capabilities']['host_supported'])
         self.assertFalse(any(flag for key, flag in value['capabilities'].items() if key != 'host_supported'))
+
+
+class UxpCapabilityDesktopTests(unittest.TestCase):
+    def test_native_status_receives_matrix_with_compatible_fields_and_deduplicates(self):
+        desktop = Desktop('http://localhost', lambda event: None, DEFAULTS)
+        sink = Mock()
+        desktop.process = SimpleNamespace(poll=lambda: None, stdin=sink)
+        snapshot = {'type': 'status', 'data': {'photoshop': {
+            'uxp_ready': True, 'extended_label_colors': True, 'uxp_version': '0.3.174',
+            'capabilities': {'extended_label_colors': False}, 'private_observation': 'omitted',
+        }}}
+        desktop._send_menu_event(snapshot)
+        desktop._send_menu_event(snapshot)
+        sink.write.assert_called_once()
+        sent = json.loads(sink.write.call_args.args[0])['data']['photoshop']
+        self.assertEqual(sent, {'uxp_ready': True, 'extended_label_colors': True, 'uxp_version': '0.3.174',
+                                'capabilities': {'extended_label_colors': False}})

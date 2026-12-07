@@ -211,6 +211,13 @@ static int labelCount=8;
 static int labelColumns(){return 4;}
 static int labelRowCount(){return labelCount/labelColumns();}
 static int supportedLabelCount(const Json& ps) {
+    if(const auto capabilities=ps.find("capabilities");capabilities!=ps.end()){
+        const auto ready=ps.find("uxp_ready");
+        if(!capabilities->is_object() || ready==ps.end() || !ready->is_boolean() || !ready->get<bool>())return 8;
+        const auto extended=capabilities->find("extended_label_colors");
+        return extended!=capabilities->end() && extended->is_boolean() && extended->get<bool>()?12:8;
+    }
+    // Older service status and recorded preview fixtures predate the matrix.
     int host=0,hostMinor=0,major=0,minor=0,patch=0;
     std::sscanf(ps.value("photoshop_version",std::string()).c_str(),"%d.%d",&host,&hostMinor);
     std::sscanf(ps.value("uxp_version",std::string()).c_str(),"%d.%d.%d",&major,&minor,&patch);

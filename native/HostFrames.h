@@ -346,6 +346,17 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                     state["extended_label_colors"]=true;state["uxp_version"]="0.3.78";
                     if(supportedLabelCount(state)!=8)throw std::runtime_error("Old executor enabled extended labels");
                 }
+                Json labelCapability={{"uxp_ready",true},{"capabilities",{{"extended_label_colors",true}}}};
+                if(supportedLabelCount(labelCapability)!=12)throw std::runtime_error("Matrix-confirmed extended labels hidden");
+                labelCapability["uxp_ready"]=false;
+                if(supportedLabelCount(labelCapability)!=8)throw std::runtime_error("Unavailable UXP enabled matrix labels");
+                labelCapability.update(Json{{"uxp_ready",true},{"photoshop_version","26.0"},{"uxp_version","0.3.174"},{"extended_label_colors",true}});
+                for(const auto& disabled: {Json(false),Json("true"),Json()}){
+                    labelCapability["capabilities"]["extended_label_colors"]=disabled;
+                    if(supportedLabelCount(labelCapability)!=8)throw std::runtime_error("Unconfirmed matrix extended labels enabled");
+                }
+                labelCapability["capabilities"]=Json::object();
+                if(supportedLabelCount(labelCapability)!=8)throw std::runtime_error("Missing matrix extended-label capability enabled");
                 {
                     const bool oldCaps=capsReady,oldAware=layerAware;capsReady=layerAware=true;
                     labelCount=8;redrawPresets();const auto legacy=holdRows[1],bar=capsRows[0];
