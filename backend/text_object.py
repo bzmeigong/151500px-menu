@@ -41,7 +41,7 @@ def table_style(value, columns):
     if not isinstance(value,dict) or set(value)-{'weights','alignments','fill','alternate_fill','padding','radius','mode',
             'padding_sides','margin','margin_sides','font_family','font_size','text_color','vertical_align',
             'header','header_fill','header_text_color','header_bold','header_rule','border_style','border_color','border_width',
-            'tag_border'}:
+            'tag_border','wrap'}:
         raise ValueError('表格样式无效')
     for name,valid in (
             ('weights',lambda x:type(x) is int and 1<=x<=100000),
@@ -63,6 +63,8 @@ def table_style(value, columns):
         raise ValueError('表头设置无效')
     if 'tag_border' in value and type(value['tag_border']) is not bool:
         raise ValueError('标签描边设置无效')
+    if 'wrap' in value and type(value['wrap']) is not bool:
+        raise ValueError('表格自动换行设置无效')
     if (value.get('border_style','grid') not in TABLE_BORDER_STYLES or
             'border_width' in value and (type(value['border_width']) not in (int,float) or not .5<=value['border_width']<=12)):
         raise ValueError('表格边框样式或粗细无效')

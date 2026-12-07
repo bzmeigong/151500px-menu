@@ -107,6 +107,7 @@ inline void MenuToolsPanel::loadTableStyle(const Json& style){
         tableAlternate[i]=tableAlternateEnabled?alternate.at(i).get<float>()/255.f:(i==2?.97f:.94f);
         tableTextColor[i]=tableTextColorEnabled?textColor.at(i).get<float>()/255.f:.125f;
     }
+    tableWrap=style.value("wrap",false);
     tableHeader=style.value("header",false);
     tableHeaderBold=style.value("header_bold",false);
     tableHeaderRule=style.value("header_rule",false);
@@ -156,6 +157,7 @@ inline Json MenuToolsPanel::tableStyle()const{
     if(tableFontSize)style["font_size"]=tableFontSize;
     if(tableVertical>=0)style["vertical_align"]=tableVerticalKeys[tableVertical];
     if(tableTextColorEnabled)style["text_color"]=rgb(tableTextColor.data(),true);
+    if(tableWrap)style["wrap"]=true;
     if(tableHeader)style["header"]=true;
     if(tableHeaderBold)style["header_bold"]=true;
     if(tableHeaderRule)style["header_rule"]=true;
@@ -171,6 +173,7 @@ inline Json MenuToolsPanel::tableStyle()const{
 inline int MenuToolsPanel::tableVerticalAlign()const{return tableVertical>=0?tableVertical:tablePaddingPerSide?0:1;}
 
 inline void MenuToolsPanel::drawTableTypography(float scale){
+    if(tableWrap)return;
     MenuControls::sectionHeading("文本样式",scale,false);
     const char* families[]={"默认字体","微软雅黑","宋体","黑体","Arial","Calibri","Times New Roman"};
     size_t selected=tableFontFamily;
@@ -372,6 +375,7 @@ inline bool MenuToolsPanel::tableReadPending()const{
 }
 
 inline void MenuToolsPanel::drawTableInsertion(float scale){
+    if(tableWrap)return;
     ImGui::BeginDisabled(tableCanvas[0]<=0 || tableCanvas[1]<=0 || (pending && !tableReadPending()));
     const char* label=tablePlaced?"拖动表格":"新建表格";
     if(MenuControls::button(label,scale) && !tablePlaced){
@@ -469,6 +473,10 @@ inline void MenuToolsPanel::setTableSize(float width,float height){
 }
 
 inline void MenuToolsPanel::drawTable(float scale){
+    if(tableWrap){
+        ImGui::TextUnformatted("当前画布不支持核对自动换行表格，现有内容已保留");
+        return;
+    }
     if(cells.empty() || cells.front().empty())return;
     const int cols=int(cells.front().size());
     const int rows=int(cells.size());
@@ -587,6 +595,7 @@ inline ImRect MenuToolsPanel::tableBackgroundBounds(ImVec2 top,ImVec2 localEnd,f
 }
 
 inline void MenuToolsPanel::drawTableCanvas(float scale,ImU32 pasteboard,bool available){
+    if(tableWrap)return;
     if(cells.empty() || cells.front().empty() || tableCanvas[0]<=0 || tableCanvas[1]<=0)return;
     const auto p=ImGui::GetCursorScreenPos(),extent=ImGui::GetContentRegionAvail();
     const float header=menuControlHeight*scale;
@@ -660,6 +669,7 @@ inline ImRect MenuToolsPanel::resizedTable(ImRect start,int grip,ImVec2 delta,Im
 }
 
 inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p,ImVec2 end,ImVec2 top,ImVec2 document,float fit,const CanvasViewTransform& view){
+    if(tableWrap)return;
     if(cells.empty() || cells.front().empty() || fit<=0 || document.x<=0 || document.y<=0)return;
     const auto& io=ImGui::GetIO();
     const auto mouse=view.unapply(io.MousePos);
@@ -1116,7 +1126,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
 }
 
 inline bool MenuToolsPanel::canWriteTable(bool available)const{
-    if(!available || canvasState==CanvasState::stale || !tablePlaced || cells.empty() || cells.front().empty() ||
+    if(!available || tableWrap || canvasState==CanvasState::stale || !tablePlaced || cells.empty() || cells.front().empty() ||
        tableCanvas[0]<=0 || tableCanvas[1]<=0)return false;
     if(tableMode && std::none_of(cells.begin(),cells.end(),[](const auto& row){
         return std::any_of(row.begin(),row.end(),[](const auto& value){return tableCellHasInk(value);});

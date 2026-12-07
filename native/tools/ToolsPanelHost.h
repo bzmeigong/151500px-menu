@@ -102,7 +102,7 @@ struct MenuToolsPanel {
     bool tablePaddingPerSide=false,tableMarginPerSide=false,tableTextColorEnabled=false;
     std::array<int,4> tablePaddingSides{},tableMarginSides{};
     std::array<float,3> tableTextColor{.125f,.125f,.125f};
-    bool tableHeader=false,tableHeaderBold=false,tableHeaderRule=false;
+    bool tableHeader=false,tableHeaderBold=false,tableHeaderRule=false,tableWrap=false;
     bool tableHeaderFillEnabled=false,tableHeaderTextEnabled=false,tableBorderColorEnabled=false;
     std::array<float,3> tableHeaderFill{.88f,.92f,.98f},tableHeaderText{.125f,.125f,.125f},tableBorderColor{.125f,.125f,.125f};
     enum TableBorder{GridBorder,HorizontalBorder,ThreeLineBorder,OuterBorder,NoBorder};
@@ -1003,6 +1003,7 @@ struct MenuToolsPanel {
             !table && !draft[0]?"正文不能为空":table && !tablePlaced?"请先将表格放入画布":
             table && tableMode && std::none_of(cells.begin(),cells.end(),[](const auto& row){
                 return std::any_of(row.begin(),row.end(),tableCellHasInk);})?"请先输入至少一个标签":
+            table && tableWrap?"当前画布无法核对自动换行表格的预览":
             table && !canWriteTable(available)?"请检查表格尺寸并输入有效内容":
             split && vectorObject && !objectSplitSupported?"此文字对象需要核对可拆分的文字源":splitBlock?splitBlock:planId.empty()?"等待预览结果计算完成":
             "请检查当前草稿和预览结果";
