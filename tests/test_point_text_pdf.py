@@ -145,3 +145,24 @@ class PointTextPdfTests(unittest.TestCase):
         raw['textStyleRange'] = [{**style,'to':2},{**style,'from':2,'to':5}]
         raw['paragraphStyleRange'][0]['to'] = 5
         self.assertIsNone(point_text_pdf.layout(model,extended=True))
+
+    def test_trial_cjk_private_face_with_tracking_and_manual_pair_at_both_resolutions(self):
+        for dpi in (72,300):
+            with self.subTest(dpi=dpi):
+                model = point_source()
+                model['canvas']['resolution'] = dpi
+                raw = model['layer']['text']
+                raw['textKey'] = '中文'
+                raw['textStyleRange'][0]['to'] = raw['paragraphStyleRange'][0]['to'] = 3
+                raw['textStyleRange'][0]['textStyle'].update({
+                    'fontPostScriptName':'AdobeSongStd-Light','fontName':'Adobe Song Std',
+                    'tracking':31,'autoKern':'manual','textLanguage':{'_value':'chineseLanguage'}})
+                raw['kerningRange'] = [{'_obj':'kerningRange','from':1,'to':2,'kerning':-120}]
+                plan = point_text_pdf.layout(model,extended=True)
+                shape = plan.lines[0].shape
+                self.assertEqual(shape['text'],'中文')
+                self.assertEqual(shape['kerns'],[[0,-120]])
+                self.assertEqual(shape['runs'],[
+                    {'from':0,'to':2,'font':'AdobeSongStd-Light','size':12*dpi/72,
+                     'tracking':31,'locale':'zh-CN'}])
+                self.assertIsNone(point_text_pdf.layout(model,extended=False))
