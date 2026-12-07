@@ -1,4 +1,5 @@
 import io
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -21,7 +22,6 @@ class HistoricalMixedListTests(TestCase):
 
     def test_point_text_nonlist_whitespace_and_tracking_keep_authored_content(self):
         import json
-        from pathlib import Path
         model=json.loads((Path(__file__).resolve().parents[1]/'tools/fixtures/list-v1-mixed/72/source.json').read_bytes())
         model['layer']['xmp']=''
         raw=model['layer']['text'];raw['textShape'][0]['char']['_value']='paint'
@@ -84,6 +84,27 @@ class HistoricalMixedListTests(TestCase):
         self.assertEqual(mixed.read_page(data)[1][0][-1],.25)
         with self.assertRaises(ValueError):
             mixed.write_page(page,[('Z',style,10,20)],faces,{('Test',True):font_key})
+
+    def test_reflow_preserves_the_published_page_clip_and_font_stem_width(self):
+        path = Path(__file__).resolve().parents[1] / 'tools/fixtures/list-v1-mixed/72/embedded.pdf'
+        page = PdfReader(path).pages[0]
+        fonts = page['/Resources']['/Font']
+        font_key = next(key for key in fonts if fonts[key]['/Subtype'] == '/Type0')
+        descriptor = fonts[font_key]['/DescendantFonts'][0].get_object()['/FontDescriptor']
+        style = mixed.Style('MicrosoftYaHei', 20, 24, (0, 0, 0))
+        face = {'truetype': True, 'font': style.font, 'glyphs': {str(ord('文')): {'width': 1000}},
+                'verified_subset': descriptor['/FontFile2'].get_data(), 'em': 2048,
+                'ascent': 2167, 'descent': 536, 'cap_height': 1549}
+        data = mixed.write_page(page, [('文', style, 10, 20)], {style.font: face}, {(style.font, False): font_key})
+        output, glyphs = mixed.read_page(data)
+        font = output['/Resources']['/Font']['/L0']['/DescendantFonts'][0].get_object()['/FontDescriptor']
+        self.assertEqual(font['/StemV'], descriptor['/StemV'])
+        ops = output.get_contents().operations
+        self.assertEqual([op for _, op in ops[:6]], [b'q', b'cm', b're', b'W*', b'n', b'cm'])
+        _, _, clip_width, clip_height = ops[2][0]
+        self.assertAlmostEqual(float(clip_width) * float(ops[1][0][0]), float(page.mediabox.width))
+        self.assertAlmostEqual(float(clip_height) * float(ops[1][0][0]), float(page.mediabox.height))
+        self.assertEqual([glyph[0] for glyph in glyphs], ['文'])
 
     def test_authored_latin_clusters_are_line_break_units(self):
         self.assertEqual(mixed.latin_clusters('Cafe\u0301 a\u0300'),['C','a','f','e\u0301',' ','a\u0300'])

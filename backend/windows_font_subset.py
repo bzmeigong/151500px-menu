@@ -1,6 +1,7 @@
 """Embed the exact local TrueType face and its original hints through Windows FontSub."""
 import ctypes
 from ctypes import c_ushort, c_ulong, c_void_p, POINTER
+import math
 from pathlib import Path
 import struct
 
@@ -133,7 +134,7 @@ def verify_embedded_font(font, face, codes):
     face['verified_subset'] = physical
 
 
-def embed_truetype(writer, face):
+def embed_truetype(writer, face, original_font):
     chars = sorted(chr(int(code)) for code in face['glyphs'])
     binary = face['verified_subset']
     glyphs = unicode_glyphs(binary, map(ord, chars))
@@ -147,10 +148,15 @@ def embed_truetype(writer, face):
     h = face['em']
     header = sfnt_tables(binary)[b'head']
     box = [value * 1000 / h for value in struct.unpack_from('>hhhh', header, 36)]
+    original_descriptor = original_font['/DescendantFonts'][0].get_object()['/FontDescriptor']
+    # Adobe PDF Library uses the original stem weight for glyph antialiasing.
+    stem_width = float(original_descriptor.get('/StemV', 80))
+    if not math.isfinite(stem_width) or stem_width < 0:
+        raise ValueError('历史 TrueType 字体的字干宽度无效')
     descriptor = pdf_dictionary(Type=NameObject('/FontDescriptor'), FontName=base, Flags=NumberObject(4),
         FontBBox=ArrayObject(map(FloatObject, box)), ItalicAngle=NumberObject(0), Ascent=FloatObject(1000 * face['ascent'] / h),
         Descent=FloatObject(-1000 * face['descent'] / h), CapHeight=FloatObject(1000 * face['cap_height'] / h),
-        StemV=NumberObject(80), FontFile2=pdf_stream(writer, binary, Length1=NumberObject(len(binary))))
+        StemV=FloatObject(stem_width), FontFile2=pdf_stream(writer, binary, Length1=NumberObject(len(binary))))
     child = pdf_dictionary(Type=NameObject('/Font'), Subtype=NameObject('/CIDFontType2'), BaseFont=base,
         CIDSystemInfo=pdf_dictionary(Registry=TextStringObject('Adobe'), Ordering=TextStringObject('Identity'), Supplement=NumberObject(0)),
         FontDescriptor=writer._add_object(descriptor), W=widths, CIDToGIDMap=pdf_stream(writer, bytes(cids)))

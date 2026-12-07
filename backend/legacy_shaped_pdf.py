@@ -85,7 +85,7 @@ def substitute(data,previous,changed,directory,exe):
         cp=ord(after[at]);require(abs(widths.get(original,default)-face['glyphs'][str(cp)]['width'])<.001)
         output_fonts=output['/Resources']['/Font']
         resource=next(NameObject('/LegacyEdit'+str(i)) for i in range(64) if '/LegacyEdit'+str(i) not in output_fonts)
-        output_fonts[resource]=embed_truetype(writer,face)
+        output_fonts[resource]=embed_truetype(writer,face,font)
         prefix=list(chunks[:j]);suffix=list(chunks[j+1:])
         if byte:prefix.append(ByteStringObject(raw[:byte]))
         if byte+size<len(raw):suffix.insert(0,ByteStringObject(raw[byte+size:]))

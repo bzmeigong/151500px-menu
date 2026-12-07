@@ -429,7 +429,8 @@ def source_faces(positions,observed,page,faces):
 def write_page(page,positions,faces,mapping):
     from .legacy_list_pdf import _extend_font
     writer=PdfWriter()
-    p=writer.add_blank_page(float(page.mediabox.width),float(page.mediabox.height))
+    width, height = float(page.mediabox.width), float(page.mediabox.height)
+    p=writer.add_blank_page(width, height)
     resources=DictionaryObject();fonts=DictionaryObject();resources[NameObject('/Font')]=fonts
     p[NameObject('/Resources')]=resources
     symbols={}
@@ -437,7 +438,7 @@ def write_page(page,positions,faces,mapping):
         font=page['/Resources']['/Font'][key];face=faces[name];resource=NameObject('/L'+str(font_index))
         characters={display(ch) for ch,s,_,_ in positions if (s.font,s.bold)==(name,bold)}
         if face['truetype'] and not bold:
-            fonts[resource]=embed_truetype(writer,face)
+            fonts[resource]=embed_truetype(writer,face,font)
             symbols[name,bold]=(resource,{ch:f'{ord(ch):04X}' for ch in characters})
         else:
             f=font.clone(writer);_,codes,_,_=font_codes(font)
@@ -452,7 +453,12 @@ def write_page(page,positions,faces,mapping):
             symbols[name,bold]=(resource,{ch:f'{code:02X}' for ch,code in existing.items()})
     # Skia expresses the PDF scale as these two matrices. Combining them
     # changes hinting at exact pixel boundaries in a TrueType text run.
-    ops=[f'q .23999999 0 0 -.23999999 0 {float(page.mediabox.height):.7f} cm 3.125 0 0 3.125 0 0 cm']
+    # The published renderer clips to the whole page before scaling text.
+    # Preserve that clip so PDFL uses the same rasterization at glyph edges.
+    scale = .23999999
+    ops = [f'q {scale} 0 0 {-scale} 0 {height:.7f} cm',
+           f'0 0 {width / scale:.7f} {height / scale:.7f} re W* n',
+           '3.125 0 0 3.125 0 0 cm']
     for ch,sty,x,y in positions:
         font,cmap=symbols[sty.font,sty.bold];r,g,b=sty.rgb
         skew='.25' if sty.italic else '0'
