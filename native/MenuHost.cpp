@@ -6058,10 +6058,13 @@ int main() {
                         if(ring.count!=6 || ring.items[0].right>=center.x || ring.items[1].left<=center.x ||
                            ring.items[2].bottom>=center.y || ring.items[4].top<=center.y ||
                            ring.hit({760,450},dpi)!=-1)throw std::runtime_error("Clipboard radial groups overlap the center");
+                        // High DPI labels can increase the radius beyond the default.
+                        if(ring.radius<menuRadialRadius*dpi)
+                            throw std::runtime_error("Clipboard ring shrank in an unconstrained work area");
                         for(int i=0;i<ring.count;++i){
                             const RECT r=ring.items[i];
                             if(std::abs(std::hypot((r.left+r.right)*.5f-ring.center.x,
-                                (r.top+r.bottom)*.5f-ring.center.y)-menuRadialRadius*dpi)>1.f)
+                                (r.top+r.bottom)*.5f-ring.center.y)-ring.radius)>1.f)
                                 throw std::runtime_error("Clipboard segment centres have unequal radii");
                             if(ring.hit({(r.left+r.right)/2,(r.top+r.bottom)/2},dpi)!=i)
                                 throw std::runtime_error("Clipboard hover did not match the visible item");

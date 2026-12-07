@@ -40,6 +40,7 @@ struct ClipboardChoicePanel {
         std::array<Group,6> group{};
         int count=0;
         ImVec2 center{};
+        float radius=0;
         int hit(POINT cursor,float scale) const {
             const int divider=std::max(1,int(std::ceil(scale)));
             for(int i=0;i<count;++i){
@@ -76,6 +77,7 @@ struct ClipboardChoicePanel {
             const float offset=(counts[g]-1)*widths[g]*.5f;
             if(counts[g])radius=std::max(radius,std::hypot(offset,50*scale+height*.5f));
         }
+        out.radius=radius;
         std::array<ImVec2,GroupCount> positions{};
         float left=-19*scale,right=19*scale,top=-42*scale,bottom=19*scale;
         for(int g=0;g<GroupCount;++g){
