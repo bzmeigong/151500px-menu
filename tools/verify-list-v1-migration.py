@@ -79,19 +79,55 @@ def resource_profile(mode,baseline,path,call=outer):
         if final!=baseline:raise RuntimeError('Original resources could not be verified')
 
 
-def verify_visual(directory,detail):
-    info=detail['legacy_layout'];dpi=info['dpi']
-    for key in ('before','after'):
-        src=Path(info[key+'_png']).resolve(strict=True)
-        if src.parent!=Path(detail['native_test_files']).resolve(strict=True) or src.name!=key+'.png':
-            raise RuntimeError('Appearance artifact does not belong to the completed profile')
-        shutil.copyfile(src,directory/(key+'.png'))
-    before,after=(line_boxes(directory/(label+'.png')) for label in ('before','after'))
+def visible_differences(first,second):
+    from PIL import Image,ImageChops
+    with Image.open(first) as left,Image.open(second) as right:
+        if left.size!=right.size or 'A' not in left.getbands() or 'A' not in right.getbands():
+            raise ValueError('PNG dimensions or alpha channels differ')
+        left,right=left.convert('RGBA'),right.convert('RGBA')
+        def changed(a,b):
+            diff=ImageChops.difference(a,b)
+            mask=diff.getchannel(0)
+            for channel in diff.split()[1:]:
+                mask=ImageChops.lighter(mask,channel)
+            return mask.width*mask.height-mask.histogram()[0]
+        counts={'alpha':changed(left.getchannel('A'),right.getchannel('A'))}
+        for label,color in (('black',0),('white',255)):
+            background=Image.new('RGBA',left.size,(color,color,color,255))
+            counts[label]=changed(Image.alpha_composite(background,left).convert('RGB'),
+                                  Image.alpha_composite(background,right).convert('RGB'))
+        return counts
+
+
+def collect_visual(directory,detail,dpi):
+    info=detail.get('legacy_layout') or {}
+    owner=detail.get('native_test_files')
+    if not owner:return None
+    work=Path(owner).resolve(strict=True)
+    for label in ('before','after'):
+        path=work/(label+'.png')
+        if label+'_png' in info and Path(info[label+'_png']).resolve()!=path:
+            raise RuntimeError('Appearance artifact belongs to another profile')
+        if path.is_file():
+            if path.resolve(strict=True).parent!=work:
+                raise RuntimeError('Appearance artifact points outside the fixture')
+            shutil.copyfile(path,directory/path.name)
+    paths=[directory/(label+'.png') for label in ('before','after')]
+    if not all(path.exists() for path in paths):return None
+    before,after=map(line_boxes,paths)
     max_error=max(abs(a-b) for one,two in zip(before,after) for a,b in zip(one,two))
+    counts=visible_differences(*paths)
     result={'before':before,'after':after,'dpi':dpi,'max_pixel_delta':max_error,
-            'pass':len(before)==len(after) and max_error<=max(1,round(dpi/72))}
+            'same_line_geometry':len(before)==len(after) and max_error<=max(1,round(dpi/72)),
+            'different_pixels':counts,'visible_identical':not any(counts.values())}
+    result['pass']=result['same_line_geometry'] and result['visible_identical']
     atomic_json(directory/'pixel-compare.json',result)
-    if not result['pass']:raise RuntimeError('Migrated line count or ink bounds differ; review both PNGs')
+    return result
+
+
+def evidence_root(output,published_control):
+    path=output.resolve()
+    return path.with_name(path.name+'-published-control') if published_control else path
 
 
 def require_completed(detail):
@@ -122,7 +158,7 @@ async def live(args,fixtures):
     guard()
     from PIL import Image
     Image.init()  # Require the offline comparator before requesting Photoshop work.
-    root=args.output.resolve()
+    root=evidence_root(args.output,args.published_control)
     root.mkdir(parents=True,exist_ok=False)
     staged=data/'acceptance-fixtures'/'list-v1'
     staged.mkdir(parents=True,exist_ok=True)
@@ -141,7 +177,7 @@ async def live(args,fixtures):
             try:
                 guard();verify_resources()
                 started=time.monotonic()
-                profile='text-object-list-v1-'+str(dpi)
+                profile=('text-object-list-v1-control-' if args.published_control else 'text-object-list-v1-')+str(dpi)
                 state={'phase':'start-submitted','request_id':uuid.uuid4().hex,'session':hello['session'],'pid':pid,'service':service,'profile':profile,'resources':mode,'dpi':dpi,'resend':False}
                 atomic_json(directory/'driver.json',state)
                 reply=await asyncio.wait_for(api['request'](ws,'stability.start',_request_id=state['request_id'],profile=profile),20)
@@ -155,11 +191,20 @@ async def live(args,fixtures):
                 detail=await asyncio.wait_for(api['request'](ws,'stability.export'),15)
                 if detail['run_id']!=state['run_id']:raise RuntimeError('Unexpected exported report')
                 atomic_json(directory/'maintenance.json',detail)
-                require_completed(detail)
-                if detail['legacy_layout']['dpi']!=dpi:raise RuntimeError('Migration report belongs to a different fixture')
                 elapsed=round((time.monotonic()-started)*1000)
+                state.update(phase='report-received',reported_phase=detail.get('phase'),elapsed_ms=elapsed)
+                atomic_json(directory/'driver.json',state)
+                if detail.get('profile')!=profile:raise RuntimeError('Unexpected exported profile')
+                trace={key:value for key,value in detail.items() if key.startswith('legacy_') or
+                       key in ('run_id','profile','phase','error','native_request','original_request_pending')}
+                atomic_json(directory/'undo-trace.json',trace)
             finally:ws.close()
-        guard();verify_visual(directory,detail)
+        comparison=collect_visual(directory,detail,dpi)
+        require_completed(detail)
+        if detail['legacy_layout']['dpi']!=dpi:raise RuntimeError('Migration report belongs to a different fixture')
+        if comparison is None or not comparison['pass']:
+            raise RuntimeError('Source and updated appearance differ or are missing; review the two PNGs')
+        guard()
         state.update(phase='verified',elapsed_ms=elapsed);atomic_json(directory/'driver.json',state)
         timings.append({'profile':mode,'dpi':dpi,'elapsed_ms':elapsed,'directory':str(directory)})
         atomic_json(root/'timings.json',timings)
@@ -169,6 +214,8 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--fixture-72',required=True,type=Path);p.add_argument('--fixture-300',required=True,type=Path)
     p.add_argument('--live',action='store_true')
+    p.add_argument('--published-control',action='store_true',
+                   help='Use the published schema 2 update and save evidence in OUTPUT-published-control')
     p.add_argument('--version');p.add_argument('--uxp');p.add_argument('--backup-receipt',type=Path);p.add_argument('--output',type=Path)
     args=p.parse_args()
     fixtures={72:args.fixture_72,300:args.fixture_300}
