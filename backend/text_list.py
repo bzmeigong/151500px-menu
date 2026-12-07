@@ -149,6 +149,7 @@ def legacy_vector(model):
 
 
 def mark_vector(xml):
+    if legacy_vector({'schema':1,'layer':{'xmp':xml}}):return xml
     return _write(xml,'vectorLayout','list-v1')
 
 

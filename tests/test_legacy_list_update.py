@@ -79,5 +79,7 @@ class HistoricalPublicUpdateTests(unittest.TestCase):
         source=deepcopy(before)
         source.update(schema=1);source.pop('renderer');source['layer']['name']='Original copy'
         source['layer']['xmp']=text_list.mark_vector(before['layer']['xmp'])
+        self.assertEqual(text_list.mark_vector(source['layer']['xmp']),source['layer']['xmp'])
         data=self.assets['source.pdf']
+        self.assertEqual(render_verified(data,source,source,hashlib.sha256(data).hexdigest()),data)
         self.assertEqual(render_verified(data,before,source,hashlib.sha256(data).hexdigest()),data)
