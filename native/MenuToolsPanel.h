@@ -224,6 +224,40 @@ struct MenuToolsPanel {
     bool groupFieldActive=false,sideTextActive=false,tableMoving=false,tableColumnChanged=false;
     ImVec2 tableGrab{};
     std::vector<char> groupBuffer;
+    struct GroupLayout {
+        std::vector<FontSampleRaster::DraftLayout> rows;
+        int generation=-1,first=-1,last=-1;
+        uint64_t deviceGeneration=0;
+        float width=0,em=0;
+        bool ready=false;
+    };
+    // The deferred renderer retains the address of each group's rows for one frame.
+    std::map<size_t,GroupLayout> groupLayouts;
+    int pickingGroup=-1,groupAnchor=0;
+    struct GroupCursor {
+        int start,end,cursor;
+        int anchor,hit;
+        std::string_view text;
+    };
+    static int groupCallback(ImGuiInputTextCallbackData* data){
+        if(data->EventFlag==ImGuiInputTextFlags_CallbackCharFilter)return 0;
+        auto& cursor=*static_cast<GroupCursor*>(data->UserData);
+        if(cursor.hit>=0 && cursor.text==std::string_view(data->Buf,data->BufTextLen)){
+            data->SelectionStart=cursor.anchor;data->CursorPos=data->SelectionEnd=cursor.hit;
+        }
+        cursor.start=data->SelectionStart;cursor.end=data->SelectionEnd;cursor.cursor=data->CursorPos;
+        return 0;
+    }
+    bool shapeGroup(GroupLayout& layout,std::array<int,2> range,float width,float em){
+        auto* painter=scopedStyles?canvasGlyphTarget.prepare(device):nullptr;
+        if(!painter)return false;
+        if(layout.generation==draftGeneration && layout.deviceGeneration==canvasGlyphTarget.generation() &&
+           layout.first==range[0] && layout.last==range[1] && layout.width==width && layout.em==em)return layout.ready;
+        layout.generation=draftGeneration;layout.deviceGeneration=canvasGlyphTarget.generation();
+        layout.first=range[0];layout.last=range[1];layout.width=width;layout.em=em;
+        return layout.ready=shapeDraftRange(std::string_view(draft+range[0],range[1]-range[0]),range[0],styleDraft,false,
+            width,1048576.f,em,0,true,*painter,layout.rows);
+    }
     std::string splitRule()const{return std::to_string(splitMode)+"|"+std::to_string(splitLayout)+"|"+grouping+"|"+separator;}
     ImRect splitCanvasBounds{};
     bool hasSplitFields()const{
@@ -255,6 +289,8 @@ struct MenuToolsPanel {
         const float inner=std::max(1.f,width-2*inset);
         auto* draw=ImGui::GetWindowDrawList();
         auto* font=menuFont(MenuTextRole::Body);
+        const auto& io=ImGui::GetIO();
+        if(!io.MouseDown[0] || composingText())pickingGroup=-1;
         for(size_t i=0;i<groupFields.size();++i){
             auto& range=groupFields[i];
             const int bytes=range[1]-range[0];
@@ -264,13 +300,53 @@ struct MenuToolsPanel {
             if(groupBuffer.size()<size_t(room))groupBuffer.resize(room);
             std::memcpy(groupBuffer.data(),draft+range[0],bytes);groupBuffer[bytes]=0;
             const char* content=groupBuffer.data();
-            float height=std::max(em,font->CalcTextSizeA(em,FLT_MAX,inner,content,content+bytes).y);
-            if(bytes && content[bytes-1]=='\n')height+=em;
+            auto& layout=groupLayouts[i];
+            const bool styled=shapeGroup(layout,range,inner,em);
+            float height=styled?layout.rows.back().bottom:font->CalcTextSizeA(em,FLT_MAX,inner,content,content+bytes).y;
+            if(!styled && bytes && content[bytes-1]=='\n')height+=em;
+            height=std::max(em,height);
             height=std::ceil(height)+2*inset;
             const ImVec2 end={at.x+width,at.y+height};
             if(reference)draw->AddRectFilled(at,end,ImGui::GetColorU32(ImGuiCol_FrameBg));
-            ImGui::SetCursorScreenPos({at.x+inset,at.y+inset});
-            if(MenuControls::canvasText("##group-text",groupBuffer.data(),room,{inner,height-inset},em,ink,true,true,nullptr,nullptr,true)){
+            const ImVec2 origin={at.x+inset,at.y+inset};
+            GroupCursor cursor{std::clamp(selectionStart-range[0],0,bytes),std::clamp(selectionEnd-range[0],0,bytes),
+                std::clamp(cursorPos-range[0],0,bytes),0,-1,std::string_view(draft+range[0],bytes)};
+            if(styled && !composingText()){
+                const bool click=ImGui::IsMouseHoveringRect(origin,{origin.x+inner,end.y}) && ImGui::IsMouseClicked(0);
+                if(click || pickingGroup==int(i)){
+                    const int hit=layoutByteAt(layout.rows,{io.MousePos.x-origin.x,io.MousePos.y-origin.y},cursor.text,cursor.cursor);
+                    if(click){
+                        pickingGroup=int(i);
+                        groupAnchor=io.KeyShift?(cursor.cursor==cursor.start?cursor.end:cursor.start):hit;
+                    }
+                    cursor.hit=hit;cursor.anchor=groupAnchor;
+                    if(click && ImGui::GetMouseClickedCount(0)>1 && bytes){
+                        pickingGroup=-1;
+                        if(ImGui::GetMouseClickedCount(0)%2){
+                            const auto left=hit?cursor.text.rfind('\n',hit-1):std::string_view::npos;
+                            const auto right=cursor.text.find('\n',hit);
+                            cursor.anchor=left==std::string_view::npos?0:int(left+1);
+                            cursor.hit=right==std::string_view::npos?bytes:int(right+1);
+                        }else{
+                            const auto wide=wideText(cursor.text);
+                            const auto positions=textUnitPositions(cursor.text);
+                            const int unit=std::min(int(wide.size())-1,int(std::lower_bound(positions.begin(),positions.end(),hit)-positions.begin()));
+                            std::vector<WORD> types(wide.size());
+                            if(unit>=0 && GetStringTypeW(CT_CTYPE1,wide.data(),int(wide.size()),types.data())){
+                                const auto kind=[](WORD type){return type&C1_SPACE?0:type&(C1_ALPHA|C1_DIGIT)?1:2;};
+                                int first=unit,last=unit+1;
+                                while(first>0 && kind(types[first-1])==kind(types[unit]))--first;
+                                while(last<int(wide.size()) && kind(types[last])==kind(types[unit]))++last;
+                                cursor.anchor=positions[first];cursor.hit=positions[last];
+                            }
+                        }
+                    }
+                }
+            }
+            ImGui::SetCursorScreenPos(origin);
+            const bool changed=MenuControls::canvasText("##group-text",groupBuffer.data(),room,{inner,height-inset},em,ink,
+                true,!styled,groupCallback,&cursor,true);
+            if(changed){
                 checkpointDraft();
                 const int length=int(std::strlen(groupBuffer.data())),delta=length-bytes;
                 groupDraft.replace(range[0],bytes,groupBuffer.data(),length);
@@ -280,6 +356,20 @@ struct MenuToolsPanel {
             }
             const bool active=ImGui::IsItemActive();
             groupFieldActive|=active;
+            if(active){
+                selectionStart=range[0]+cursor.start;selectionEnd=range[0]+cursor.end;cursorPos=range[0]+cursor.cursor;
+                if(cursor.start!=cursor.end){
+                    lastSelectionStart=std::min(selectionStart,selectionEnd);lastSelectionEnd=std::max(selectionStart,selectionEnd);
+                }
+            }
+            if(styled && (!changed || shapeGroup(layout,range,inner,em))){
+                const auto units=[&](int byte){return byte>0?MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,
+                    draft+range[0],std::min(byte,range[1]-range[0]),nullptr,0):0;};
+                draw->PushClipRect(origin,end,true);
+                drawLayoutSelection(*draw,CanvasViewTransform({},0),origin,{1,1},ink,active,false,layout.rows,
+                    inner,height-inset,units(cursor.start),units(cursor.end),units(cursor.cursor));
+                draw->PopClipRect();
+            }
             draw->AddRect(at,end,ImGui::GetColorU32(active?ImGuiCol_NavCursor:ImGuiCol_Border),0,0,menuControlBorder*scale);
             splitCanvasBounds.Max=end;at.y=end.y+inset;
             ImGui::PopID();
@@ -852,16 +942,23 @@ struct MenuToolsPanel {
         localDraftGeneration=draftGeneration;localDraftWidth=width;localDraftHeight=height;localDraftEm=em;
         localLayoutPlan=plan;localDraftInk=bodyInk;
         const std::string_view text=processed?std::string_view(resultValue):std::string_view(draft);
-        const auto positions=textUnitPositions(text);
-        const auto unitsAt=[&](int byte){return int(std::lower_bound(positions.begin(),positions.end(),byte)-positions.begin());};
         TextStyleDraft resultStyles;
         const auto* styles=&styleDraft;
         if(processed && !resultDraftOrigins.empty()){
             const auto before=textUnitPositions(draft);
             resultStyles=styleDraft;
-            resultStyles.remap([&](int byte,bool){return mapResultByte(byte,before,positions);});
+            const auto after=textUnitPositions(text);
+            resultStyles.remap([&](int byte,bool){return mapResultByte(byte,before,after);});
             styles=&resultStyles;
         }
+        return localDraftReady=shapeDraftRange(text,0,*styles,processed,width,height,em,bodyInk,
+            hasParagraphMetrics() || canvasWrap,*painter,localLayout);
+    }
+    using DraftRows=std::vector<FontSampleRaster::DraftLayout>;
+    bool shapeDraftRange(std::string_view text,int start,const TextStyleDraft& styles,bool processed,
+                         float width,float height,float em,ImU32 bodyInk,bool wrap,ID2D1RenderTarget& painter,DraftRows& rows){
+        const auto positions=textUnitPositions(text);
+        const auto unitsAt=[&](int byte){return int(std::lower_bound(positions.begin(),positions.end(),byte)-positions.begin());};
         const bool listed=processed && textTab==4?listMode!=2:listParagraphsManaged();
         std::vector<FontSampleRaster::DraftParagraph> paragraphs;
         const int length=int(text.size());
@@ -870,16 +967,20 @@ struct MenuToolsPanel {
             return end==text.c_str() || *end || !std::isfinite(n)?fallback:n;
         };
         const auto at=[&](const char* key,int byte,bool edited=true){
-            return styles->current(key,{byte,byte},displayStyle,edited);
+            return styles.current(key,{start+byte,start+byte},displayStyle,edited);
         };
         const auto referenceSize=sourceStyles.is_object() && sourceStyles.contains("size") && sourceStyles.at("size").is_string()?
             sourceStyles.at("size").get<std::string>():styleDraft.current("size",{0,0},displayStyle,false);
         const float point=em/std::max(1.f,number(referenceSize,number(styleDraft.current("size",{0,0},displayStyle,false),12.f)));
-        const auto hover=activeStyleRange(false);
+        auto hover=activeStyleRange(false);
+        for(auto& pos:hover)pos=std::clamp(pos-start,0,length);
         std::vector<int> breaks{0,length};
-        for(const auto* map:{&styles->source,&styles->edits})for(const auto& [key,runs]:*map){
+        for(const auto* map:{&styles.source,&styles.edits})for(const auto& [key,runs]:*map){
             if(paragraphProperty(key))continue;
-            for(const auto& run:runs){breaks.push_back(std::min(length,run.first));breaks.push_back(std::min(length,run.last));}
+            for(const auto& run:runs){
+                if(run.first>start && run.first<start+length)breaks.push_back(run.first-start);
+                if(run.last>start && run.last<start+length)breaks.push_back(run.last-start);
+            }
         }
         if(!processed && !fontPreview.empty()){breaks.push_back(hover[0]);breaks.push_back(std::min(length,hover[1]));}
         std::sort(breaks.begin(),breaks.end());breaks.erase(std::unique(breaks.begin(),breaks.end()),breaks.end());
@@ -948,16 +1049,16 @@ struct MenuToolsPanel {
             if(last==length)break;
             first=last+1;
         }
-        return localDraftReady=fontRaster.layoutDraft(paragraphs,width,height,em,hasParagraphMetrics() || canvasWrap,*painter,localLayout);
+        return fontRaster.layoutDraft(paragraphs,width,height,em,wrap,painter,rows);
     }
-    int canvasByteAt(ImVec2 point,std::string_view text)const{
-        const auto row=std::lower_bound(localLayout.begin(),localLayout.end(),point.y,
+    static int layoutByteAt(const DraftRows& rows,ImVec2 point,std::string_view text,int fallback){
+        const auto row=std::lower_bound(rows.begin(),rows.end(),point.y,
             [](const auto& para,float y){return para.bottom<y;});
-        if(row==localLayout.end())return int(text.size());
+        if(row==rows.end())return int(text.size());
         const auto& span=row->marker.text && point.y<=row->firstLineBottom && point.x<row->x?
             row->marker:static_cast<const FontSampleRaster::DraftFragment&>(*row);
         DWRITE_HIT_TEST_METRICS hit{};BOOL trailing=FALSE,inside=FALSE;
-        if(FAILED(span.text->HitTestPoint(point.x-span.x,point.y-span.y,&trailing,&inside,&hit)))return cursorPos;
+        if(FAILED(span.text->HitTestPoint(point.x-span.x,point.y-span.y,&trailing,&inside,&hit)))return fallback;
         const auto unit=span.start+std::min(span.length,hit.textPosition+(trailing?hit.length:0));
         const char* const end=text.data()+text.size();
         const char* byte=text.data();
@@ -970,6 +1071,7 @@ struct MenuToolsPanel {
         }
         return int(byte-text.data());
     }
+    int canvasByteAt(ImVec2 point,std::string_view text)const{return layoutByteAt(localLayout,point,text,cursorPos);}
     int canvasByteAt(ImVec2 point)const{return canvasByteAt(point,draft);}
     static void drawGlyphs(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,
                            float width,float height,const std::vector<FontSampleRaster::DraftLayout>& layout,int skip=-1){
@@ -1031,11 +1133,17 @@ struct MenuToolsPanel {
     }
     void drawCanvasSelection(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,ImU32 ink,bool focus,bool followCaret=false){
         const float clipHeight=localDraftInk && !localLayout.empty()?std::max(localDraftHeight,localLayout.back().bottom):localDraftHeight;
-        const UINT32 lo=draftUnits(std::min(selectionStart,selectionEnd)),hi=draftUnits(std::max(selectionStart,selectionEnd));
+        drawLayoutSelection(draw,view,at,factor,ink,focus,followCaret,localLayout,localDraftWidth,clipHeight,
+            draftUnits(selectionStart),draftUnits(selectionEnd),draftUnits(cursorPos));
+    }
+    static void drawLayoutSelection(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,ImU32 ink,
+                                    bool focus,bool followCaret,const DraftRows& rows,float width,float clipHeight,
+                                    UINT32 firstUnit,UINT32 lastUnit,UINT32 cursorUnit){
+        const UINT32 lo=std::min(firstUnit,lastUnit),hi=std::max(firstUnit,lastUnit);
         const auto transform=[&](float x,float y){return ImVec2{at.x+x*factor.x,at.y+y*factor.y};};
         if(focus && hi>lo){
             const auto background=ImGui::GetColorU32(ImGuiCol_TextSelectedBg);
-            for(const auto& para:localLayout)for(const auto* fragment:{
+            for(const auto& para:rows)for(const auto* fragment:{
                 static_cast<const FontSampleRaster::DraftFragment*>(&para),&para.marker}){
                 const auto& span=*fragment;
                 const UINT32 first=std::max(lo,span.start),last=std::min(hi,span.start+span.length);
@@ -1046,19 +1154,19 @@ struct MenuToolsPanel {
                 if(SUCCEEDED(span.text->HitTestTextRange(first-span.start,last-first,span.x,span.y,boxes.data(),count,&count)))
                     for(const auto& box:boxes){
                         const ImRect clipped({std::max(0.f,box.left),std::max(0.f,box.top)},
-                            {std::min(localDraftWidth,box.left+box.width),std::min(clipHeight,box.top+box.height)});
+                            {std::min(width,box.left+box.width),std::min(clipHeight,box.top+box.height)});
                         if(clipped.Min.x>=clipped.Max.x || clipped.Min.y>=clipped.Max.y)continue;
                         const auto points=view.quad(transform(clipped.Min.x,clipped.Min.y),transform(clipped.Max.x,clipped.Max.y));
                         draw.AddQuadFilled(points[0],points[1],points[2],points[3],background);
                     }
             }
         }
-        drawGlyphs(draw,view,at,factor,localDraftWidth,clipHeight,localLayout);
+        drawGlyphs(draw,view,at,factor,width,clipHeight,rows);
         if(!focus)return;
-        const UINT32 unit=draftUnits(cursorPos);
-        const auto row=std::lower_bound(localLayout.begin(),localLayout.end(),unit,
+        const UINT32 unit=cursorUnit;
+        const auto row=std::lower_bound(rows.begin(),rows.end(),unit,
             [](const auto& para,UINT32 at){return para.start+para.length<at;});
-        if(row==localLayout.end())return;
+        if(row==rows.end())return;
         const auto& span=row->marker.text && unit<row->start?row->marker:static_cast<const FontSampleRaster::DraftFragment&>(*row);
         const auto pos=unit-span.start;
         const bool trailing=pos && pos==span.length;
