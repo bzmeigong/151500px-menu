@@ -48,6 +48,54 @@ const name = '151500px text acceptance ' + 'a'.repeat(32) + ' 72';
     assert.equal(geometry([32,72,385,72,385,278,32,278],intended),false);
 }
 
+// Exercise the same per-range descriptor comparison used before PDF placement.
+{
+    const encoder = source.slice(source.indexOf('    function encode(v)'), source.indexOf('    function name(id)'));
+    const check = source.slice(source.indexOf('    function signature(style)'), source.indexOf('    function checkSourceFonts('));
+    const near = source.slice(source.indexOf('    function near('), source.indexOf('    function embeddedId('));
+    for (const dpi of [72, 300]) {
+        const model = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/list-v1-mixed', String(dpi), 'expected.json')));
+        const expected = model.layer.text;
+        function verify(actual, wanted = expected) {
+            const context = {source: {canvas: {resolution: dpi}}};
+            return vm.runInNewContext(encoder + near + check + ';checkText(' +
+                JSON.stringify(actual) + ',' + JSON.stringify(wanted) + ')', context);
+        }
+        const actual = structuredClone(expected);
+        function convert(style) {
+            for (const key of ['size','leading']) {
+                const dim = style[key];
+                if (dim?._unit === 'pointsUnit')
+                    style[key] = {_unit:'pixelsUnit',_value:Math.fround(dim._value * dpi / 72)};
+            }
+            if (style.baseParentStyle) convert(style.baseParentStyle);
+        }
+        for (const range of actual.textStyleRange) convert(range.textStyle);
+        assert.equal(expected.textStyleRange[1].textStyle.size._value,23);
+        assert.doesNotThrow(() => verify(actual));
+        assert.doesNotThrow(() => verify(expected,actual));
+        const altered = structuredClone(actual);
+        altered.textStyleRange[1].textStyle.size._value += .001;
+        assert.throws(() => verify(altered), /at 15 size actual=.*pixelsUnit.*expected=.*pointsUnit/);
+        const manual = structuredClone(actual);
+        manual.textStyleRange[1].textStyle.leading._value += 1;
+        assert.throws(() => verify(manual), /at 15 leading actual=/);
+        const absent = structuredClone(actual);
+        delete absent.textStyleRange[0].textStyle.size;
+        delete absent.textStyleRange[0].textStyle.baseParentStyle.size;
+        assert.throws(() => verify(absent), /at 0 size actual=missing/);
+        const unknown = structuredClone(actual);
+        unknown.textStyleRange[0].textStyle.size._unit = 'percentUnit';
+        assert.throws(() => verify(unknown,unknown), /at 0 size actual=.*percentUnit/);
+        const sameUnit = structuredClone(expected);
+        sameUnit.textStyleRange[0].textStyle.size._value += 1e-10;
+        assert.throws(() => verify(sameUnit), /at 0 size/);
+        const wrongFont = structuredClone(actual);
+        wrongFont.textStyleRange[0].textStyle.fontPostScriptName = 'UnexpectedFont';
+        assert.throws(() => verify(wrongFont), /fontPostScriptName/);
+    }
+}
+
 const saveSourcePdf = source.slice(source.indexOf('    function saveSourcePdf('), source.indexOf('    function renderSource('));
 for (const failSave of [false, true]) {
     const layers = [{visible: true}, {visible: true}];
@@ -219,7 +267,7 @@ assert.equal(transforms.length, 1);
 const restorePlacement = source.slice(source.indexOf('    function restorePlacement('), source.indexOf('    function proofStep('));
 function failedPlacement({title = 'Vector text object', history = [41, 42, 43], restoreSaved = true,
     restoreLayer = true, otherDocument = false} = {}) {
-    const ctx = fixture();
+    const ctx = fixture();ctx.splitSources=null;
     const doc = ctx.doc;
     doc.historyStates = history.slice();
     doc.activeHistoryState = {name: title};
