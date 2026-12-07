@@ -757,7 +757,7 @@ class Desktop:
                 return current
             if (isinstance(choice,dict) and all(type(choice.get(k)) is int and choice[k]>0 for k in
                     ('hwnd','pressed','released')) and self.layer_move_choice_window(choice['hwnd'],owner)):
-                masked=focus.layer_move_mouse_focus(native,scope[1],choice['pressed'],choice['released'])
+                masked=focus.layer_move_mouse_focus(native,scope[1],choice['hwnd'],choice['pressed'],choice['released'])
                 if masked=={'state':'non-input',**identity} and sample()[:2]==current:
                     self.require_layer_frame(identity,accepted=masked)
                     return current

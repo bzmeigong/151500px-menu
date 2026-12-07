@@ -225,9 +225,11 @@ class InputLanguage:
                     self.publish_accessibility(key,row,serial)
             except Exception as error:self.report['uia_error_type']=type(error).__name__
         if gui.GetForegroundWindow()!=foreground:return {'state':'outside'}
+        other_blocked=bool(info.menu or info.move or info.flags&30)
         return {'root':root,'identity':[root,pid,created,thread],'focus':focus,'layout':layout,'state':state,
                 'pid':pid,'workspace':bool(workspace),'accessibility':row,
-                'blocked':bool(info.capture or info.menu or info.move or info.flags&30),'class':name}
+                'capture':info.capture or 0,'other_blocked':other_blocked,
+                'blocked':bool(info.capture or other_blocked),'class':name}
 
     def run(self):
         import pythoncom,win32com.client,json

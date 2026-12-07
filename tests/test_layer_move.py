@@ -459,7 +459,7 @@ class CutMoveClickFocusTests(unittest.TestCase):
         ticket=self.check(choice=choice)
         self.assertEqual(self.check(ticket),ticket)
         self.desk.layer_move_choice_window.assert_called_once_with(567,120)
-        self.focus.layer_move_mouse_focus.assert_called_once_with(self.native,(33,11),1000,1062)
+        self.focus.layer_move_mouse_focus.assert_called_once_with(self.native,(33,11),567,1000,1062)
         self.focus.verify_mark_focus.assert_not_called()
 
     def test_invalid_choice_and_missing_masked_verdict_keep_read_only_fallback(self):

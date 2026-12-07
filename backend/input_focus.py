@@ -1,5 +1,6 @@
 """Read-only text-input guard, independent of IME ownership and recovery."""
 import ctypes
+import os
 import time
 from .input_language import InputLanguage
 from .input_accessibility import FocusAccessibility,control_state,CONTAINERS
@@ -14,6 +15,7 @@ class InputFocus(InputLanguage):
         self.thread.name='photoshop-input-focus'
         self.refresh_serial=0
         self.menu_origin=None
+        self.layer_move_origin=None
         self.mouse_focus=None
         self.mark_probe=None
         self.verification=None
@@ -32,20 +34,68 @@ class InputFocus(InputLanguage):
     def shortcut_context(self):
         with self.lock:return dict(self.current)
 
-    def layer_move_mouse_focus(self, native, generation, pressed, released):
-        # The caller has already verified the native choice HWND and owner.
-        # Only reuse a real UIA verdict sampled inside this exact capture interval.
+    @staticmethod
+    def layer_move_scope(native):
+        return tuple(native.get('identity',[])),native.get('focus'),native.get('layout')
+
+    def layer_move_ime_stamp(self,native):
+        """Read an existing IME identity without attaching or messaging its thread."""
+        ime=getattr(self.desktop,'input_language',None)
+        if ime is None:return None
+        serial=ime.snapshot()[0]
+        report=dict(ime.report)
+        if (ime.policy.pending or ime.legacy or any(report.get(key) for key in
+                ('pending','canvas_text_editing','canvas_entry_pending','policy_residual'))):
+            return None
+        if not ime.enabled():return serial,False
+        import win32process
+        get=self.user.GetPropW
+        hwnd=get(native['root'],'PhotoshopMenu.InputContext.Window.v1')
+        if (not hwnd or tuple(win32process.GetWindowThreadProcessId(hwnd))!=(native['identity'][3],native['pid']) or
+                get(hwnd,'PhotoshopMenu.InputContext.Owner.v1')!=os.getpid()):return None
+        nonce=get(hwnd,'PhotoshopMenu.InputContext.Nonce.v1')
+        revision=get(hwnd,'PhotoshopMenu.InputContext.Revision.v1')
+        canvas=get(hwnd,'PhotoshopMenu.InputContext.Canvas.Epoch.v1') or 0
+        if (not nonce or not revision or serial!=ime.snapshot()[0] or
+                nonce!=get(hwnd,'PhotoshopMenu.InputContext.Nonce.v1') or
+                revision!=get(hwnd,'PhotoshopMenu.InputContext.Revision.v1') or
+                canvas!=(get(hwnd,'PhotoshopMenu.InputContext.Canvas.Epoch.v1') or 0) or
+                not ime.enabled() or ime.policy.pending):return None
+        return (serial,hwnd,nonce,revision,canvas,report.get('ime_open'),report.get('tsf_disabled'),
+                report.get('disable_requests'),report.get('restore_requests'))
+
+    def layer_move_observation(self,sample,fresh,held):
+        capture=sample.get('capture',0)
+        for row in (sample,fresh):
+            if (not row.get('workspace') or row.get('state')=='input' or row.get('other_blocked',True) or
+                    row.get('capture',0)!=capture or bool(row.get('blocked'))!=bool(capture)):return None
+        if held:
+            if (not capture or not self.desktop.layer_move_choice_window(capture,sample['root']) or
+                    not self.user.GetAsyncKeyState(1)&0x8000):return None
+        elif capture:return None
+        tick=self.tick()
+        stamp=self.layer_move_ime_stamp(sample)
+        return (capture,tick,stamp) if stamp is not None else None
+
+    def layer_move_mouse_focus(self, native, generation, hwnd, pressed, released):
+        # A masked result is valid only for the actual native choice whose
+        # capture Photoshop independently reported during this press.
+        try:stamp=self.layer_move_ime_stamp(native)
+        except Exception:return None
         with self.lock:
             proof=self.mouse_focus
             if (not proof or generation!=(self.native_epoch,self.serial) or
-                    proof[:3]!=(tuple(native.get('identity',[])),native.get('focus'),native.get('layout')) or
-                    proof[3]!=generation or self.current['state']!='unknown'):
+                    proof[:4]!=(self.layer_move_scope(native),generation,hwnd,stamp) or
+                    self.current['state']!='unknown'):
                 return None
+            prior,observed=proof[4:]
             now=self.tick()
-            if (self.user.GetAsyncKeyState(1)&0x8000 or not 0<pressed<=proof[4]<=released<=now or
-                    pressed==released or now-proof[4]>200):return None
+            if (self.user.GetAsyncKeyState(1)&0x8000 or not 0<prior<pressed<=observed<=released<=now or
+                    pressed==released or now-prior>200):return None
             self.mouse_focus=None
-            self.report['last_layer_move_focus']={'epoch':self.native_epoch,'age_ms':now-proof[4]}
+            self.layer_move_origin=None
+            self.report['last_layer_move_focus']={'epoch':self.native_epoch,'capture':hwnd,'age_ms':now-observed,
+                                                 'prior_age_ms':now-prior}
             return {'state':'non-input','root':native['root'],'focus':native['focus'],'epoch':self.native_epoch}
 
     def verify_mark_focus(self,root,focus,epoch,*,timeout=2.5):
@@ -110,6 +160,7 @@ class InputFocus(InputLanguage):
         with self.lock:
             self.refresh_serial+=1
             self.verification=(dict(request),reply,self.refresh_serial)
+            self.layer_move_origin=None
             self.mouse_focus=None
             self.current={'state':'unknown','root':0,'focus':0,'epoch':self.native_epoch}
             self.report.update(self.current)
@@ -144,6 +195,7 @@ class InputFocus(InputLanguage):
             self.serial+=1
             self.intent=None
             self.menu_origin=None
+            self.layer_move_origin=None
             self.mouse_focus=None
             self.current={'state':'unknown','root':0,'focus':0,'epoch':self.native_epoch}
             self.report.update(self.current)
@@ -161,6 +213,7 @@ class InputFocus(InputLanguage):
         with self.lock:
             if type(epoch) is int:self.native_epoch=epoch
             self.menu_origin=None
+            self.layer_move_origin=None
             self.mouse_focus=None
             self.current={'state':'unknown','root':0,'focus':0,'epoch':self.native_epoch}
         self.native_sync()
@@ -199,11 +252,20 @@ class InputFocus(InputLanguage):
             except Exception:pass  # A failed native sample leaves the normal worker to recheck.
             self.refresh()
 
-    def publish(self,state,sample,serial,mouse_tick=None):
+    def publish(self,state,sample,serial,move_focus=None):
         with self.lock:
             if serial!=self.serial:return
-            self.mouse_focus=None if mouse_tick is None else (
-                tuple(sample['identity']),sample['focus'],sample['layout'],(self.native_epoch,serial),mouse_tick)
+            self.mouse_focus=None
+            if move_focus is None:self.layer_move_origin=None
+            else:
+                capture,tick,stamp=move_focus
+                scope=self.layer_move_scope(sample),(self.native_epoch,serial),stamp
+                if not capture and state=='non-input':self.layer_move_origin=(*scope,tick)
+                elif state=='unknown':
+                    prior=self.layer_move_origin
+                    if prior and prior[:3]==scope and 0<tick-prior[3]<=200:
+                        self.mouse_focus=(*scope[:2],capture,stamp,prior[3],tick)
+                    else:self.layer_move_origin=None
             value={'state':state,'root':sample.get('root',0),'focus':sample.get('focus',0),'epoch':self.native_epoch}
             changed=self.current!=value
             self.current=value
@@ -216,6 +278,7 @@ class InputFocus(InputLanguage):
         pythoncom.CoInitializeEx(pythoncom.COINIT_MULTITHREADED)
         self.user=ctypes.WinDLL('user32',use_last_error=True)
         self.user.GetKeyboardLayout.argtypes=[W.DWORD];self.user.GetKeyboardLayout.restype=W.HANDLE
+        self.user.GetPropW.argtypes=[W.HWND,W.LPCWSTR];self.user.GetPropW.restype=W.HANDLE
         self.tick=ctypes.WinDLL('kernel32',use_last_error=True).GetTickCount64
         self.tick.restype=ctypes.c_ulonglong
         context=None;tool=None;examined=None;refreshed=-1;tool_event=None;tool_observed_at=0
@@ -238,7 +301,7 @@ class InputFocus(InputLanguage):
                         continue
                     # The menu has its own input context; retain the PS guard for return.
                     if self.desktop._is_menu_window(win32gui.GetForegroundWindow()):
-                        with self.lock:self.mouse_focus=None
+                        with self.lock:self.layer_move_origin=self.mouse_focus=None
                         continue
                     with self.lock:serial=self.serial;refresh=self.refresh_serial
                     if 'uia_error_type' in self.report and (refresh!=client_refresh or time.monotonic()>=next_uia_check):
@@ -249,12 +312,12 @@ class InputFocus(InputLanguage):
                             self.report.pop('uia_error_type',None)
                         except Exception as error:self.report['uia_error_type']=type(error).__name__
                     sample=self.sample()
-                    self.report['observation']={**{k:sample[k] for k in ('state','root','focus','pid','class','layout','workspace','blocked','foreign_focus') if k in sample},
+                    self.report['observation']={**{k:sample[k] for k in ('state','root','focus','pid','class','layout','workspace','blocked','capture','other_blocked','foreign_focus') if k in sample},
                                                 'accessibility':dict(sample.get('accessibility',{})),
                                                 'observed_at_ms':round(time.time()*1000)}
                     self.report['uia_available']=self.accessibility is not None
                     if sample.get('foreign_focus') and self.desktop._is_menu_window(sample['foreign_focus']):
-                        with self.lock:self.mouse_focus=None
+                        with self.lock:self.layer_move_origin=self.mouse_focus=None
                         continue
                     event_reader=getattr(self.desktop,'input_tool_event',None)
                     event=event_reader() if sample.get('root') and event_reader else None
@@ -282,32 +345,33 @@ class InputFocus(InputLanguage):
                         except (RuntimeError,OSError,ValueError) as error:
                             tool=None;self.report['tool_error_type']=type(error).__name__
                         sample=self.sample()
-                        if (tuple(sample.get('identity',[])),sample.get('focus'),sample.get('layout'),self.snapshot()[0])!=key:continue
+                        if (tuple(sample.get('identity',[])),sample.get('focus'),sample.get('layout'),self.snapshot()[0])!=key:
+                            with self.lock:self.layer_move_origin=self.mouse_focus=None
+                            continue
                     if not need_tool:tool=None;examined=None
                     state=self.focus_state(sample,tool) if sample.get('root') else 'unknown'
                     held=bool(self.user.GetAsyncKeyState(1)&0x8000)
-                    mouse_tick=None
-                    if (held and state=='non-input' and sample.get('workspace') and not sample.get('blocked') and
-                            getattr(self.desktop,'layer_move_active',False)):
+                    fresh=self.native_sample()
+                    if self.layer_move_scope(fresh)!=key[:3]:
+                        with self.lock:self.layer_move_origin=self.mouse_focus=None
+                        continue
+                    move_focus=None
+                    if state=='non-input' and getattr(self.desktop,'layer_move_active',False):
                         row=sample.get('accessibility',{})
                         tool_current=isinstance(tool,dict) and tool.get('isModal') is False and time.monotonic()-tool_observed_at<=2.5
                         if tool_current and 'created_at_ms' in tool:
                             tool_current=0<=time.time()*1000-tool['created_at_ms']<=2500
                         if ((row.get(30003) not in CONTAINERS or tool_current) and
                                 control_state(row,sample.get('pid'),True,tool)=='non-input'):
-                            mouse_tick=self.tick()
+                            try:move_focus=self.layer_move_observation(sample,fresh,held)
+                            except Exception:pass  # This optional proof must never change the general guard.
                     if sample.get('blocked') or held:state='unknown'
-                    fresh=self.native_sample()
-                    if (tuple(fresh.get('identity',[])),fresh.get('focus'),fresh.get('layout'))!=key[:3]:
-                        with self.lock:self.mouse_focus=None
-                        continue
-                    if fresh.get('blocked') or fresh.get('state')=='input':mouse_tick=None
                     if state=='input':
                         with self.lock:self.menu_origin=None
                     elif state=='unknown' and self.menu_return(fresh,serial):state='non-input'
                     with self.lock:
                         if self.verification and refresh<self.verification[2]:continue
-                    self.publish(state,sample,serial,mouse_tick if state=='unknown' else None)
+                    self.publish(state,sample,serial,move_focus)
                     self.complete_verification(state,sample,serial,refresh)
                     if sample.get('state')=='outside' and fresh.get('state')=='outside':
                         delay=2  # The native foreground event wakes the worker immediately on return.

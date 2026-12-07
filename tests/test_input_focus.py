@@ -26,10 +26,15 @@ class InputFocusTests(unittest.TestCase):
             input_language_tool=Mock(return_value={'classID':'moveTool','isModal':False}),
             input_language_busy=lambda:False,_is_menu_window=lambda _:self.menu,
             _is_photoshop=lambda _:not self.foreign,input_language=Mock())
-        self.menu=False;self.foreign=False;self.kind=50033
+        ime=self.desktop.input_language
+        ime.snapshot.return_value=(0,0,False,None);ime.report={};ime.policy.pending=None;ime.legacy=None
+        ime.enabled.return_value=False
+        self.menu=False;self.foreign=False;self.kind=50033;self.capture=0;self.other_blocked=False
+        self.desktop.layer_move_choice_window=lambda hwnd,root:(hwnd,root)==(22,10)
         self.guard=InputFocus(self.desktop)
         self.guard.sample=lambda:{'root':10,'identity':[10,20,'created',30],'focus':11,'layout':1,
             'state':'unknown','workspace':True,'pid':20,'class':'PSViewC',
+            'capture':self.capture,'other_blocked':self.other_blocked,'blocked':bool(self.capture or self.other_blocked),
             'accessibility':fixtures.FocusAccessibilityTests().row(self.kind,**{'30002':20,'30020':11})}
         self.guard.native_sample=lambda:self.guard.sample()
         user=Mock();user.GetAsyncKeyState.return_value=0;user.GetTickCount64.side_effect=lambda:int(time.monotonic()*1000)
@@ -83,10 +88,13 @@ class InputFocusTests(unittest.TestCase):
         guard.protect();guard.publish('non-input',{'root':10,'focus':11},0)
         self.assertEqual(guard.shortcut_context()['state'],'unknown')
 
-    def test_held_mouse_masks_shortcuts_but_records_live_uia_for_layer_move(self):
+    def test_photoshop_reports_own_choice_capture_but_shortcut_guard_stays_unknown(self):
+        from itertools import count
         self.start()
+        self.dll.return_value.GetTickCount64.side_effect=count(1000,20).__next__
         self.desktop.layer_move_active=True
-        self.wait(lambda:self.guard.shortcut_context()['state']=='non-input')
+        self.wait(lambda:self.guard.layer_move_origin is not None)
+        self.capture=22
         self.dll.return_value.GetAsyncKeyState.return_value=0x8000
         self.guard.wake.set()
         self.wait(lambda:self.guard.mouse_focus is not None)
@@ -96,15 +104,30 @@ class InputFocusTests(unittest.TestCase):
         self.wait(lambda:self.guard.mouse_focus is None)
         self.assertEqual(self.guard.shortcut_context()['state'],'unknown')
 
+    def test_foreign_capture_or_other_ps_gui_block_cannot_supply_move_focus(self):
+        self.start();self.desktop.layer_move_active=True
+        self.wait(lambda:self.guard.layer_move_origin is not None)
+        self.capture=23
+        self.dll.return_value.GetAsyncKeyState.return_value=0x8000
+        self.guard.wake.set();self.wait(lambda:self.guard.shortcut_context()['state']=='unknown')
+        self.assertIsNone(self.guard.mouse_focus)
+        self.capture=0;self.dll.return_value.GetAsyncKeyState.return_value=0
+        self.guard.wake.set();self.wait(lambda:self.guard.layer_move_origin is not None)
+        self.capture=22;self.other_blocked=True
+        self.dll.return_value.GetAsyncKeyState.return_value=0x8000
+        self.guard.wake.set();self.wait(lambda:self.guard.shortcut_context()['state']=='unknown')
+        self.assertIsNone(self.guard.mouse_focus)
+
     def test_reused_tool_older_than_its_authenticated_limit_does_not_back_a_click(self):
         self.start()
         self.desktop.layer_move_active=True
         tool={'classID':'moveTool','isModal':False,'created_at_ms':time.time()*1000}
         self.desktop.input_language_tool.return_value=tool
-        self.wait(lambda:self.guard.shortcut_context()['state']=='non-input')
+        self.wait(lambda:self.guard.layer_move_origin is not None)
         self.guard.refresh()
         self.wait(lambda:self.desktop.input_language_tool.call_count>=2)
         tool['created_at_ms']-=5000
+        self.capture=22
         self.dll.return_value.GetAsyncKeyState.return_value=0x8000
         self.guard.wake.set()
         self.wait(lambda:self.guard.shortcut_context()['state']=='unknown')
@@ -114,27 +137,59 @@ class InputFocusTests(unittest.TestCase):
         guard=InputFocus(SimpleNamespace())
         guard.user=Mock();guard.user.GetAsyncKeyState.return_value=0
         guard.tick=lambda:1062
+        stamp=(9,31,4,2)
+        guard.layer_move_ime_stamp=Mock(return_value=stamp)
         native={'root':10,'identity':[10,20,'started',30],'focus':11,'layout':1}
-        verify=guard.layer_move_mouse_focus
+        verify=lambda sample,generation,pressed,released,hwnd=22:guard.layer_move_mouse_focus(sample,generation,hwnd,pressed,released)
+        def observed_press():
+            guard.publish('non-input',native,0,move_focus=(0,990,stamp))
+            guard.publish('unknown',native,0,move_focus=(22,1042,stamp))
         self.assertIsNone(verify(native,(0,0),1000,1060))
-        guard.publish('unknown',native,0,mouse_tick=1042)
+        guard.publish('unknown',native,0,move_focus=(22,1042,stamp))
+        self.assertIsNone(verify(native,(0,0),1000,1060),'A held observation alone is insufficient')
+        observed_press()
+        self.assertIsNone(verify(native,(0,0),1000,1060,hwnd=23))
         for other in ({**native,'focus':12},{**native,'layout':2},{**native,'identity':[10,20,'recycled',30]}):
             self.assertIsNone(verify(other,(0,0),1000,1060))
         for epoch,serial in ((1,0),(0,1)):
             self.assertIsNone(verify(native,(epoch,serial),1000,1060))
-        for pressed,released in ((1043,1060),(1000,1041),(1000,1063),(1042,1042)):
+        for pressed,released in ((1043,1060),(1000,1041),(1000,1063),(1042,1042),(989,1060)):
             self.assertIsNone(verify(native,(0,0),pressed,released))
+        guard.layer_move_ime_stamp.return_value=(9,31,5,2)
+        self.assertIsNone(verify(native,(0,0),1000,1060))
+        guard.layer_move_ime_stamp.return_value=stamp
         guard.user.GetAsyncKeyState.return_value=0x8000
         self.assertIsNone(verify(native,(0,0),1000,1060))
         guard.user.GetAsyncKeyState.return_value=0
         self.assertEqual(verify(native,(0,0),1000,1060),{'state':'non-input','root':10,'focus':11,'epoch':0})
         self.assertIsNone(verify(native,(0,0),1000,1060))
-        guard.publish('unknown',native,0,mouse_tick=1042)
+        observed_press()
         guard.tick=lambda:1243
         self.assertIsNone(verify(native,(0,0),1000,1060))
         guard.tick=lambda:1062
         guard.click(100,10,1)
         self.assertIsNone(verify(native,(1,1),1000,1060))
+
+    def test_move_ime_stamp_checks_native_owner_and_canvas_revision_without_messages(self):
+        import os
+        ime=Mock();ime.snapshot.return_value=(7,0,False,None);ime.report={}
+        ime.policy.pending=None;ime.legacy=None;ime.enabled.return_value=True
+        guard=InputFocus(SimpleNamespace(input_language=ime));guard.user=Mock()
+        native={'root':10,'pid':20,'identity':[10,20,'started',30]}
+        prefix='PhotoshopMenu.InputContext.'
+        props={(10,prefix+'Window.v1'):22,(22,prefix+'Owner.v1'):os.getpid(),
+               (22,prefix+'Nonce.v1'):23,(22,prefix+'Revision.v1'):2,(22,prefix+'Canvas.Epoch.v1'):1}
+        guard.user.GetPropW.side_effect=lambda hwnd,key:props.get((hwnd,key))
+        with patch('win32process.GetWindowThreadProcessId',return_value=(30,20)):
+            initial=guard.layer_move_ime_stamp(native)
+            self.assertIsNotNone(initial)
+            props[22,prefix+'Canvas.Epoch.v1']=2
+            self.assertNotEqual(guard.layer_move_ime_stamp(native),initial)
+            ime.report['canvas_text_editing']=True
+            self.assertIsNone(guard.layer_move_ime_stamp(native))
+            ime.report={};props[22,prefix+'Owner.v1']=os.getpid()+1
+            self.assertIsNone(guard.layer_move_ime_stamp(native))
+        self.assertTrue(all(call[0]=='GetPropW' for call in guard.user.mock_calls))
 
     def request(self,need_ime=False,**changes):
         return {'verify_id':1,'root':10,'hwnd':11,'input_epoch':self.guard.native_epoch,
