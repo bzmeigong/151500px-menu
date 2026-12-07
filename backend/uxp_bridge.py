@@ -483,7 +483,10 @@ class UxpTransport:
 
 class UxpBridge(PhotoshopBridge):
     def _observe_transport(self):
-        if isinstance(self.transport,UxpTransport):return self.transport.observe()
+        if isinstance(self.transport,UxpTransport):
+            folder,heartbeat=self.transport.observe()
+            self._clipboard_protocol_hint=(time.monotonic(),version(heartbeat['probe_version']),heartbeat.get('session'))
+            return folder,heartbeat
         folder=self.transport.folder
         return folder,read_heartbeat(folder)
 
@@ -792,12 +795,15 @@ class UxpBridge(PhotoshopBridge):
 
     def _prepare_direct_caps(self, *, clipboard_session=None):
         if self.focus_guard:self.focus_guard()
-        heartbeat=read_heartbeat(self.transport.folder)
-        installed=version(heartbeat.get('probe_version'))
-        session=heartbeat.get('session')
-        if clipboard_session is not None and (clipboard_session!=session or installed<SMART_CLIPBOARD_VERSION):
-            raise TaskCancelled('剪贴板会话已改变，未提交粘贴')
-        if installed<(0,3,34):return self._capture_target()
+        # Smart paste already has its routing session. The transport checks
+        # the current host, session and minimum protocol under its lease before
+        # creating PendingUxp; capture only supplies a placeholder for that bind.
+        if clipboard_session is not None:
+            session=clipboard_session
+        else:
+            _,heartbeat=self.transport.menu_binding() if isinstance(self.transport,UxpTransport) else self._observe_transport()
+            if version(heartbeat.get('probe_version'))<(0,3,34):return self._capture_target()
+            session=heartbeat.get('session')
         if not isinstance(session,str) or not session:raise RuntimeError('UXP 会话不可用，未提交操作')
         # No cached layer is treated as a target. The same UXP request will
         # capture, durably record, then revalidate the fresh selection in PS.
@@ -872,6 +878,11 @@ class UxpBridge(PhotoshopBridge):
             else:release()
 
     def clipboard_protocol(self):
+        # This hint chooses a route only. The live transport still checks the
+        # matching session and protocol immediately before publishing anything.
+        hint=getattr(self,'_clipboard_protocol_hint',None)
+        if hint and 0<=time.monotonic()-hint[0]<.4 and hint[2]:
+            return hint[1],hint[2]
         try:
             _, heartbeat = self._observe_transport()
             return version(heartbeat.get('probe_version')), heartbeat.get('session')
