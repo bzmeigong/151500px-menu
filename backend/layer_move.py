@@ -34,6 +34,7 @@ class LayerMoveManager:
         self.sources = []
         self.original = self.target = self.view = None
         self.monitor = None
+        self.observation_lock = asyncio.Lock()
 
     def emit(self, phase, **values):
         self.app.desktop._send_menu_event({'type': 'layer.move.state', 'phase': phase, 'epoch': self.epoch,
@@ -71,40 +72,44 @@ class LayerMoveManager:
             return response['layer_move']
 
     async def mark(self):
-        self.ensure_idle()
         snapshot = self.app.desktop.layer_context
         expected = None
         if isinstance(snapshot, dict) and fresh(snapshot) and snapshot.get('layer_ids'):
             expected = (snapshot.get('session'), snapshot.get('document_id'), tuple(snapshot['layer_ids']))
+        # A new shortcut supersedes the old marker even when its target is
+        # being inspected. Let that read exit before binding the new selection.
         self.clear()
         epoch = self.epoch
-        # The prefix may have queued a menu open/pin on another executor thread.
-        # Finish that transition before taking the focus ticket. Host reads do
-        # not hold the panel lock.
-        async with self.app.panel_lock:
+        async with self.observation_lock:
             if epoch != self.epoch:return
-            ticket = await asyncio.to_thread(self.app.desktop.layer_move_mark_workspace)
-        if epoch != self.epoch:return
-        if expected is None:
-            first = (await self.inspect({'mode':'mark'}))['target']
+            self.ensure_idle()
+            # The prefix may have queued a menu open/pin on another executor thread.
+            # Finish that transition before taking the focus ticket. Host reads do
+            # not hold the panel lock.
+            async with self.app.panel_lock:
+                if epoch != self.epoch:return
+                ticket = await asyncio.to_thread(self.app.desktop.layer_move_mark_workspace)
             if epoch != self.epoch:return
-            validate_target(first)
-            expected = (first['session'],first['document_id'],tuple(first['layer_ids']))
-        view = await self.inspect({'mode': 'mark'})
-        if epoch != self.epoch:return
-        await asyncio.to_thread(self.app.desktop.layer_move_mark_workspace, ticket)
-        if epoch != self.epoch:return
-        self.ensure_idle()
-        target = view['target']
-        validate_target(target)
-        if expected != (target['session'], target['document_id'], tuple(target['layer_ids'])):
-            raise RuntimeError('标记期间选区已改变，请重新按快捷键')
-        self.sources = ids(view['source_ids'])
-        self.owner, self.original = ticket[0], target
-        self.emit('waiting')
-        self.app.desktop.layer_move_active = True
-        self.app.desktop._native_config()
-        self.monitor = asyncio.create_task(self.watch(epoch))
+            if expected is None:
+                first = (await self.inspect({'mode':'mark'}))['target']
+                if epoch != self.epoch:return
+                validate_target(first)
+                expected = (first['session'],first['document_id'],tuple(first['layer_ids']))
+            view = await self.inspect({'mode': 'mark'})
+            if epoch != self.epoch:return
+            await asyncio.to_thread(self.app.desktop.layer_move_mark_workspace, ticket)
+            if epoch != self.epoch:return
+            self.ensure_idle()
+            target = view['target']
+            validate_target(target)
+            if expected != (target['session'], target['document_id'], tuple(target['layer_ids'])):
+                raise RuntimeError('标记期间选区已改变，请重新按快捷键')
+            self.sources = ids(view['source_ids'])
+            self.owner, self.original = ticket[0], target
+            self.emit('waiting')
+            self.app.desktop.layer_move_active = True
+            self.app.desktop._native_config()
+            self.monitor = asyncio.create_task(self.watch(epoch))
 
     def publish_target(self, view):
         target = view['target']
@@ -183,8 +188,10 @@ class LayerMoveManager:
             if raced_snapshot==(key,snapshot['plugin_time_ms']):continue
             if self.app.operation_lock.locked() or self.app.bridge.busy:continue
             try:
-                view = await self.inspect({'mode': 'target', 'session': self.original['session'],
-                    'document_id': self.original['document_id'], 'source_ids': self.sources})
+                async with self.observation_lock:
+                    if self.epoch != epoch:return
+                    view = await self.inspect({'mode': 'target', 'session': self.original['session'],
+                        'document_id': self.original['document_id'], 'source_ids': self.sources})
                 if self.epoch != epoch:return
                 if view.get('changed_document'):
                     self.clear()

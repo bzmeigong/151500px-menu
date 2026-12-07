@@ -91,6 +91,35 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         self.app.bridge.execute_layer_move.assert_awaited_once()
         self.assertFalse(self.desktop.layer_move_active)
 
+    async def test_remark_invalidates_an_old_click_while_previous_target_is_reading(self):
+        await self.mark()
+        self.manager.publish_target(self.targetView)
+        old_click=dict(epoch=self.manager.epoch,target_ids=[4],placement='before')
+        new_source=view(selection(7,9),[9])
+        self.desktop.layer_context={**new_source['target'],'plugin_time_ms':time.time()*1000}
+        self.app.bridge.transport.call.return_value={'layer_move':new_source}
+        async with self.manager.observation_lock,self.app.operation_lock:
+            marking=asyncio.create_task(self.manager.mark())
+            await asyncio.sleep(0)
+            self.assertFalse(marking.done())
+            self.assertEqual(self.manager.sources,[])
+            await self.manager.execute(old_click)
+            self.app.bridge.execute_layer_move.assert_not_awaited()
+        await marking
+        self.assertEqual(self.manager.sources,[9])
+        self.assertTrue(self.desktop.layer_move_active)
+
+    async def test_remark_refused_during_an_unrelated_write_retires_the_old_marker(self):
+        await self.mark()
+        self.manager.publish_target(self.targetView)
+        old_click=dict(epoch=self.manager.epoch,target_ids=[4],placement='before')
+        async with self.app.operation_lock:
+            with self.assertRaisesRegex(RuntimeError,'正在执行其他操作'):
+                await self.manager.mark()
+        await self.manager.execute(old_click)
+        self.app.bridge.execute_layer_move.assert_not_awaited()
+        self.assertFalse(self.desktop.layer_move_active)
+
     async def test_mark_refuses_selection_changed_since_shortcut(self):
         self.desktop.layer_context={**selection(7,12),'plugin_time_ms':time.time()*1000}
         with self.assertRaisesRegex(RuntimeError,'选区已改变'):
