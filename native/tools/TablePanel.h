@@ -120,6 +120,7 @@ inline void MenuToolsPanel::loadTableStyle(const Json& style){
     tableHeaderTextEnabled=readColor("header_text_color",tableHeaderText,{.125f,.125f,.125f});
     tableBorderColorEnabled=readColor("border_color",tableBorderColor,{.125f,.125f,.125f});
     tableBorderWidth=style.value("border_width",0.);
+    tableTagBorder=style.value("tag_border",true);
     tableBorderStyle=0;
     const auto border=style.value("border_style",std::string());
     for(int i=1;i<IM_ARRAYSIZE(tableBorderKeys);++i)if(border==tableBorderKeys[i])tableBorderStyle=i;
@@ -162,6 +163,7 @@ inline Json MenuToolsPanel::tableStyle()const{
     if(tableBorderStyle)style["border_style"]=tableBorderKeys[tableBorderStyle];
     if(tableBorderColorEnabled)style["border_color"]=rgb(tableBorderColor.data(),true);
     if(tableBorderWidth>0)style["border_width"]=tableBorderWidth;
+    if(!tableTagBorder)style["tag_border"]=false;
     return style;
 }
 
@@ -222,8 +224,9 @@ inline void MenuToolsPanel::drawTableAppearance(float scale){
         size_t border=tableBorderStyle;
         ImGui::SetNextItemWidth(-1);
         if(MenuControls::choice("##table-border-style",labels,border)){tableBorderStyle=int(border);tableChanged();}
-    }
-    ImGui::BeginDisabled(!tableMode && tableBorderStyle==NoBorder && !(tableHeader && tableHeaderRule));
+    }else if(MenuControls::check("标签描边",tableTagBorder))tableChanged();
+    const bool borderVisible=tableMode?tableTagBorder:tableBorderStyle!=NoBorder;
+    ImGui::BeginDisabled(!borderVisible && !(tableHeader && tableHeaderRule));
     drawTableColorOption("自定边框颜色","##table-border-color",tableBorderColorEnabled,tableBorderColor.data());
     bool customWidth=tableBorderWidth>0;
     if(MenuControls::check("自定边框粗细",customWidth)){
@@ -812,6 +815,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
         std::any_of(tableMarginSides.begin(),tableMarginSides.end(),[](int value){return value>0;}):tableMargin>0);
     const int borderStyle=tableMode?GridBorder:tableBorderStyle;
     const bool headerRule=tableHeader && tableHeaderRule && rows>1;
+    const bool cellOutline=borderStyle==GridBorder && (!tableMode || tableTagBorder);
     const float radius=std::min({float(tableRadius),smallest*.5f,rowHeight*.5f});
     const auto cellBox=[&](int row,int col,bool insetTag){
         const float width=edges[col+1]-edges[col];
@@ -841,7 +845,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
     if(separated){
         for(int row=0;row<rows;++row)for(int col=0;col<columns;++col)
             if(!tableMode || tableCellHasInk(cells[row][col]) || (tableEditing && tableCell==row*8+col))
-                shape(cellBox(row,col,true),float(tableRadius),rowFill(row),borderStyle==GridBorder);
+                shape(cellBox(row,col,true),float(tableRadius),rowFill(row),cellOutline);
             else{
                 const auto box=cellBox(row,col,true);
                 const auto a=screen(box.Min.x,box.Min.y),b=screen(box.Max.x,box.Max.y);
@@ -945,7 +949,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
     const bool inlineEdit=!draggingTable && tableEditing && tableCell>=0 && edited.GetWidth()*fit>8 && edited.GetHeight()*fit>5;
     const int vertical=tableVerticalAlign();
     const auto cellPadding=[&](float w,float h){
-        const float border=borderStyle!=NoBorder || headerRule?cellRule(w,h):0.f;
+        const float border=cellOutline || (!tableMode && borderStyle!=NoBorder) || headerRule?cellRule(w,h):0.f;
         if(tablePaddingPerSide){
             auto sides=fittedTableSides(tablePaddingSides,w,h,2.f/3);
             for(auto& side:sides)side=std::max(border,side);

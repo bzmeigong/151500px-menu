@@ -394,6 +394,8 @@ def render(model, path, progress=None):
     header_text_color = style.get('header_text_color') if header else None
     header_rule = header and style.get('header_rule',False)
     border_kind = style.get('border_style','grid') if not tags else 'grid'
+    cell_outline = border_kind=='grid' and (not tags or style.get('tag_border',True))
+    content_rule = rule if cell_outline or (not tags and border_kind!='none') or header_rule else 0
     border_color = style.get('border_color')
     stroke_ink = _op(*(v / 255 for v in border_color), 'RG') if border_color else _op(.125, 'G')
     ops = [_op(1/density,0,0,-1/density,0,height/density,'cm')]
@@ -421,8 +423,7 @@ def render(model, path, progress=None):
             bold = r==0 and bold_header
             key = value,bold
             span = edges[c+1]-edges[c]
-            margin, padding, cell_rule = _cell_insets(style, span, row_h, density,
-                rule if border_kind!='none' or header_rule else 0,tags)
+            margin, padding, cell_rule = _cell_insets(style, span, row_h, density, content_rule, tags)
             mt, mr, mb, ml = margin
             x,y,w,h = edges[c]+ml,r*row_h+mt,span-mr-ml,row_h-mt-mb
             pt, pr, pb, pl = padding
@@ -430,7 +431,7 @@ def render(model, path, progress=None):
             if separated and (not tags or key in forms):
                 if bg:
                     ops.extend([_color(bg),_rect(x,y,w,h,radius)+' f'])
-                if border_kind=='grid':
+                if cell_outline:
                     ops.extend([_op(stroke_ink,cell_rule,'w'),
                         _rect(x+cell_rule/2,y+cell_rule/2,w-cell_rule,h-cell_rule,radius-cell_rule/2)+' S'])
             if key not in forms:

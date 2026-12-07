@@ -107,6 +107,7 @@ struct MenuToolsPanel {
     enum TableBorder{GridBorder,HorizontalBorder,ThreeLineBorder,OuterBorder,NoBorder};
     int tableBorderStyle=0;
     double tableBorderWidth=0.;
+    bool tableTagBorder=true;
     inline static constexpr const char* tableBorderKeys[]={"grid","horizontal","three-line","outer","none"};
     inline static constexpr const char* tableFontFamilies[]={"","Microsoft YaHei","SimSun","SimHei","Arial","Calibri","Times New Roman"};
     inline static constexpr const wchar_t* tablePostScriptFaces[]={L"MicrosoftYaHei",L"MicrosoftYaHei",L"SimSun",L"SimHei",L"ArialMT",L"Calibri",L"TimesNewRomanPSMT"};

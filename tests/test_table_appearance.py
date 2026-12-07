@@ -82,6 +82,24 @@ class TableAppearanceTests(unittest.TestCase):
         content = self.draw({'header': True, 'header_rule': True, 'border_style': 'three-line'}, [['', '']])
         self.assertEqual([line for line in content if line.endswith(' re f')], ['0 0 124 1 re f', '0 95 124 1 re f'])
 
+    def test_borderless_tags_keep_round_fills_text_and_empty_cells_transparent(self):
+        style = {'mode': 'tags', 'fill': [100, 120, 140], 'radius': 9}
+        rows = [['Tag', '']]
+        glyph = {'bounds': [0, 0, 12, 10], 'baseline': 8, 'path': '0 0 12 10 re f'}
+        with patch.object(table_pdf, '_glyphs', return_value=[glyph]):
+            legacy = self.draw(style, rows)
+            strokeless = self.draw({**style, 'tag_border': False}, rows)
+        color = '0.392157 0.470588 0.54902 rg'
+        self.assertEqual(strokeless.count(color), 1)
+        self.assertTrue(any(line.endswith('c h f') for line in strokeless))
+        self.assertTrue(any(line.endswith('/C0 Do Q') for line in strokeless))
+        self.assertTrue(any(line.endswith('c h S') for line in legacy))
+        self.assertFalse(any(line.endswith(' S') for line in strokeless))
+        model = self.model({**style, 'tag_border': False}, rows)
+        self.assertEqual(text_object.read(text_object.write('',model)),model)
+        with self.assertRaises(ValueError):
+            text_object.source(self.model({**style, 'tag_border': 0}, rows))
+
     def test_style_defaults_and_new_fields_validation(self):
         old = self.model()
         self.assertEqual(text_object.read(text_object.write('',old)),old)
