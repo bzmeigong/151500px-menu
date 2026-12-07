@@ -102,6 +102,19 @@ class UxpManager:
     @property
     def enabled(self):return self.state().get('enabled',False) is True
 
+    def matches_installer_receipt(self, manifest, file_hash):
+        # The standalone installer writes its own ownership receipt. Accept
+        # that generation only when it describes the entire installed plugin
+        # and current credentials. Partial and stale receipts cannot adopt it.
+        try:
+            receipt=json.loads((self.runtime/'offline-install.json').read_text('utf-8'))
+            if receipt['plugin_version']!=manifest['version']:
+                return False
+            files=[*(self.plugin/name for name in OWNED),self.config]
+            return all(receipt['owned'][str(path)]==file_hash(path) for path in files)
+        except (OSError,ValueError,KeyError,TypeError):
+            return False
+
     def status(self):
         language=read_language(self.runtime)
         builtin=status_manifest(self.builtin)
@@ -130,7 +143,8 @@ class UxpManager:
                 else:
                     tracked=state.get('owned',{})
                     changed=[n for n,wanted in tracked.items() if n in OWNED and observed_digest(self.plugin/n)!=wanted]
-                    if changed:result['error']='插件文件被外部修改：'+', '.join(changed)
+                    if changed and not (result['matches_builtin'] and self.matches_installer_receipt(data,observed_digest)):
+                        result['error']='插件文件被外部修改：'+', '.join(changed)
                     else:result['installation']='installed'
         except (OSError,ValueError,KeyError) as error:result['error']=str(error)
         result['registration']=self.registration.status(data if result['installed'] else None)
@@ -211,7 +225,9 @@ class UxpManager:
         if not self.plugin.exists():return
         extras=[p.name for p in self.plugin.iterdir() if p.name not in OWNED]
         if extras:raise RuntimeError('插件目录含非管理文件，已保留：'+', '.join(extras))
-        if (self.plugin/'manifest.json').exists() and json.loads((self.plugin/'manifest.json').read_text('utf-8-sig')).get('id')!=PLUGIN_ID:
+        manifest_path=self.plugin/'manifest.json'
+        manifest=json.loads(manifest_path.read_text('utf-8-sig')) if manifest_path.exists() else {}
+        if manifest and manifest.get('id')!=PLUGIN_ID:
             raise RuntimeError('插件目录属于其他插件，已保留')
         tracked=self.state().get('owned',{})
         receipt=self.runtime/'offline-install.json'
@@ -222,7 +238,8 @@ class UxpManager:
             # Adopt only an identical built-in installation with our credentials.
             current=self.status()
             if not current['matches_builtin'] or current['error']:raise RuntimeError('无法确认插件文件归属，请保留并手动检查')
-        if any((self.plugin/n).exists() and digest(self.plugin/n)!=wanted for n,wanted in tracked.items()):
+        changed=any((self.plugin/n).exists() and digest(self.plugin/n)!=wanted for n,wanted in tracked.items())
+        if changed and not self.matches_installer_receipt(manifest,digest):
             raise RuntimeError('插件文件被外部修改，已保留；请检查后再更新')
 
     def snapshot(self):

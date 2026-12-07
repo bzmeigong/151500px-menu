@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from tornado.testing import AsyncHTTPTestCase, gen_test
 from tornado.websocket import websocket_connect
 from tornado.httpclient import HTTPRequest
 from backend.paths import ROOT
-from backend.uxp_management import UxpManager, FILES
+from backend.uxp_management import UxpManager, FILES, OWNED, digest
 from backend.uxp_bridge import UxpBridge, compatible
 from backend.main import Application
 
@@ -90,6 +91,27 @@ class UxpManagementTests(unittest.TestCase):
         receipt.write_text(json.dumps({'owned':{str(self.manager.plugin/n):'wrong' for n in (*FILES,'probe-config.js')}}))
         self.manager.state_path.unlink()
         with self.assertRaisesRegex(RuntimeError,'外部修改'):self.manager.install()
+    def test_complete_offline_receipt_reconciles_an_older_management_record(self):
+        self.manager.builtin=Path(shutil.copytree(self.manager.builtin,self.base/'bundle'))
+        self.manager.install()
+        original_state=self.manager.state_path.read_bytes()
+        for root in (self.manager.builtin,self.manager.plugin):
+            with (root/'main.js').open('ab') as script:
+                script.write(b'\n// new offline build\n')
+        manifest=json.loads((self.manager.plugin/'manifest.json').read_text('utf-8'))
+        files=[*(self.manager.plugin/name for name in OWNED),self.manager.config]
+        receipt=self.manager.runtime/'offline-install.json'
+        owned={str(path):digest(path) for path in files}
+        receipt.write_text(json.dumps({'plugin_version':manifest['version'],'owned':owned}),encoding='utf-8')
+        self.assertEqual(self.manager.status()['installation'],'installed')
+        self.manager.assert_owned()
+        self.assertEqual(self.manager.state_path.read_bytes(),original_state)
+        owned.pop(str(self.manager.config))
+        receipt.write_text(json.dumps({'plugin_version':manifest['version'],'owned':owned}),encoding='utf-8')
+        self.assertEqual(self.manager.status()['installation'],'invalid')
+        with self.assertRaisesRegex(RuntimeError,'外部修改'):
+            self.manager.assert_owned()
+
     def test_transport_patch_versions_compatible_but_major_changes_rejected(self):
         self.assertTrue(compatible('0.3.1'));self.assertFalse(compatible('0.4.0'));self.assertFalse(compatible(None))
     def test_plugin_rollback_preserves_current_application_receipt(self):
