@@ -53,7 +53,7 @@ static ULONGLONG toolIntentWallMs=0;
 static bool canvasTextEditing=false,typeToolActive=false,typeToolKnown=false;
 static bool compositionActive=false,entryPending=false;
 static ULONGLONG compositionTick=0;
-static HWND canvasEditChild=nullptr;
+static HWND canvasEditChild=nullptr,canvasEntryWindow=nullptr;
 static DWORD candidateLists=0;
 static bool traceFirstToolKey=false;
 static ULONGLONG canvasEntryTick=0,canvasEntryWallMs=0,canvasExitTick=0,canvasExitWallMs=0;
@@ -223,7 +223,7 @@ static bool compositionBusy(HWND window) {
         (canvasTextEditing && status==Composition::Unavailable && (!context || length==IMM_ERROR_GENERAL));
 }
 static void clearCanvasState(DWORD exitReason) {
-    canvasEditChild=nullptr;
+    canvasEditChild=nullptr;canvasEntryWindow=nullptr;
     if(canvasTextEditing || entryPending) {
         canvasTextEditing=false;entryPending=false;
         canvasExitTick=GetTickCount64();canvasExitWallMs=wallMilliseconds();
@@ -378,7 +378,9 @@ static bool canvasEntry(HWND target,DWORD trigger) {
     if(!focusPolicy || !policyTsfForeground() || !canvasTarget(target) || !focusCount)return false;
     if(canvasTextEditing)return true;
     restoreFocus(PolicyRestoreCanvasText);
-    canvasTextEditing=true;entryPending=true;
+    // Keep the IME open before Photoshop handles the click, even when the host
+    // has not yet confirmed that it entered a modal text edit.
+    canvasTextEditing=true;entryPending=true;canvasEntryWindow=target;
     canvasEntryTick=GetTickCount64();canvasEntryWallMs=wallMilliseconds();
     canvasEntryTrigger=trigger;compositionActive=false;candidateLists=0;traceFirstToolKey=false;
     canvasEpoch=canvasEpoch==0xffffffff?1:canvasEpoch+1;
@@ -406,15 +408,25 @@ static void canvasExitApply(ULONGLONG epoch,DWORD trigger) {
     traceFirstToolKey=true;disableFocus(focus,PolicyDisableCanvasExit);
     contextChanged();recordPolicyTrace(TraceCanvasExit,trigger,focus);
 }
+static void confirmCanvasEntry(HWND focus,ULONGLONG stamp) {
+    if(!entryPending || stamp<canvasEntryWallMs || !IsWindow(canvasEntryWindow) ||
+       (focus!=canvasEntryWindow && (!canvasEditChild || focus!=canvasEditChild)))return;
+    entryPending=false;
+    publishCanvas();recordPolicyTrace(TraceCorrection,PolicyCorrectionEnter,focus);
+}
 // Background UXP correction, timestamped in Unix milliseconds so a late event
 // from an earlier round cannot affect the current one.
 static void canvasCorrect(bool enter,ULONGLONG stamp) {
     if(!focusPolicy)return;
     ++canvasCorrections;publishCanvas();
     if(enter) {
-        if(canvasTextEditing || stamp<=canvasExitWallMs || stamp<toolIntentWallMs)return;
+        if(stamp<=canvasExitWallMs || stamp<toolIntentWallMs || !policyTsfForeground())return;
         const auto focus=GetFocus();
-        if(!canvasTarget(focus) || !policyTsfForeground())return;
+        if(canvasTextEditing) {
+            confirmCanvasEntry(focus,stamp);
+            return;
+        }
+        if(!canvasTarget(focus))return;
         restoreFocus(PolicyCorrectionEnter);
         canvasTextEditing=true;entryPending=false;compositionActive=false;
         canvasEntryTick=GetTickCount64();canvasEntryWallMs=stamp;
@@ -536,7 +548,7 @@ static LRESULT state(HWND focus,bool inspectComposition=false) {
         (focusIndex(focus)<0 || (focus==GetFocus() && policyTsfForeground() && tsf.state()==InputContextTsf::State::NotDisabled))))value|=0x200;
     value|=LRESULT(focusCount&0xff)<<16;
     value|=LRESULT(policyReason&0xff)<<24;
-    value|=LRESULT(canvasTextEditing?1:0)<<32;
+    value|=LRESULT(canvasTextEditing && !entryPending?1:0)<<32;
     value|=LRESULT(typeToolActive?1:0)<<33;
     value|=LRESULT(typeToolKnown?1:0)<<34;
     const bool composing=compositionActive || candidateLists ||
@@ -880,7 +892,7 @@ static bool attach(HWND rootWindow,DWORD ownerProcess,ULONG_PTR nonceValue) {
     restored=false;restoreFailed=false;menuHandoff=false;frameHost=nullptr;frameLayerClick=nullptr;frameInputEpoch=1;
     frameKeyOwned=false;frameDrainUp=false;framePressId=framePressTick=0;
     focusCount=0;focusPolicy=false;policyRestoreFailed=false;contextChangeQueued=false;policyReason=0;policyTick=0;
-    canvasTextEditing=false;entryPending=false;compositionActive=false;candidateLists=0;traceFirstToolKey=false;
+    canvasTextEditing=false;entryPending=false;canvasEntryWindow=nullptr;compositionActive=false;candidateLists=0;traceFirstToolKey=false;
     typeToolActive=false;typeToolKnown=false;frameTypeUntil=toolIntentWallMs=0;
     canvasEntryTick=canvasExitTick=0;canvasEntryTrigger=canvasExitTrigger=CanvasNone;
     canvasEntryWallMs=canvasExitWallMs=0;canvasEpoch=1;canvasCorrections=0;

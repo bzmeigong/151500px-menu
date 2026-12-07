@@ -314,10 +314,11 @@ class InputMethod(InputLanguage):
         """Restore shortcut protection from fresh tool evidence after editing."""
         if not self.focus_policy or not self.policy_window:return sample
         editing=bool(sample.get('canvas_text_editing'))
-        if editing:
-            if self.canvas_state is not True:
+        pending=bool(sample.get('canvas_entry_pending'))
+        if editing or pending:
+            native_entry=sample.get('canvas_entry_wall_ms')
+            if self.canvas_state is not True or native_entry and native_entry!=self.canvas_entry_wall_ms:
                 self.canvas_state=True;self.canvas_entry_at=time.monotonic()
-                native_entry=sample.get('canvas_entry_wall_ms')
                 self.canvas_entry_wall_ms=native_entry or time.time()*1000
                 self.canvas_modal_seen=self.canvas_modal_state and self.canvas_modal_stamp>=self.canvas_entry_wall_ms
                 # The first poll can already contain the post-edit tool change.
@@ -325,7 +326,7 @@ class InputMethod(InputLanguage):
                     (not native_entry or tool_state.get('created_at_ms',0)<=native_entry) else 0)
             stamp=tool_state.get('created_at_ms',0) if tool_state else 0
             newer=tool_state and tool_state.get('sequence',0)>self.canvas_entry_tool_seq
-            expired=bool(sample.get('canvas_entry_pending') and self.canvas_entry_at is not None and
+            expired=bool(pending and self.canvas_entry_at is not None and
                          time.monotonic()-self.canvas_entry_at>=.8)
             if (tool_state and (newer or expired and stamp>=self.canvas_entry_wall_ms+400) and
                     stamp>max(self.canvas_entry_wall_ms,self.canvas_modal_stamp) and
@@ -345,6 +346,7 @@ class InputMethod(InputLanguage):
             self.canvas_state=False;self.canvas_entry_at=None;self.canvas_modal_seen=False
         # A modal text edit with the canvas still disabled is a missed entry.
         if (tool_state and tool_state.get('isModal') is True and not editing and
+                (not pending or tool_state.get('created_at_ms',0)>=self.canvas_entry_wall_ms) and
                 tool_state.get('created_at_ms',0)>self.canvas_modal_stamp and
                 type_tool(tool_state.get('classID')) and
                 self.canvas_last_correct_enter!=tool_state.get('sequence')):
@@ -352,7 +354,7 @@ class InputMethod(InputLanguage):
             try:
                 self.ime.canvas_correct(self.policy_window,True,tool_state['created_at_ms'])
             except Exception as error:self.report['canvas_correction_error']=type(error).__name__
-        self.report.update(canvas_text_editing=editing,canvas_entry_pending=bool(sample.get('canvas_entry_pending')),
+        self.report.update(canvas_text_editing=editing,canvas_entry_pending=pending,
                            type_tool_active=bool(sample.get('type_tool_active')),type_tool_known=bool(sample.get('type_tool_known')),
                            modal_events=self.modal_events_seen,canvas_timeouts=self.canvas_timeouts)
         return sample
