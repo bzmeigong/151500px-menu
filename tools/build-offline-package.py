@@ -6,7 +6,9 @@ sys.path.insert(0,str(ROOT))
 from backend.version import APP_VERSION
 parser=argparse.ArgumentParser()
 parser.add_argument('--exe',type=Path,default=ROOT/'dist/151500px-menu.exe')
+parser.add_argument('--output-dir',type=Path,default=ROOT/'dist')
 args=parser.parse_args()
+output_directory=args.output_dir.resolve()
 import win32api
 info=win32api.GetFileVersionInfo(str(args.exe),'\\')
 parts=[int(p) for p in APP_VERSION.split('.')]
@@ -26,14 +28,14 @@ version.write_text((ROOT/'tools/windows-version.txt').read_text('utf-8-sig').rep
     '151500px-menu desktop application','151500px-menu offline installer').replace(
     "'OriginalFilename', '151500px-menu.exe'","'OriginalFilename', 'OfflineSetup.exe'"),'utf-8')
 subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--onefile','--windowed',
-    '--name','151500px-menu-OfflineSetup-'+APP_VERSION,'--distpath',str(ROOT/'dist'),
+    '--name','151500px-menu-OfflineSetup-'+APP_VERSION,'--distpath',str(output_directory),
     '--workpath',str(ROOT/'build/offline-setup'),'--specpath',str(ROOT/'.runtime'),
     '--paths',str(ROOT/'tools'),'--paths',str(ROOT),'--hidden-import','win32timezone',
     '--icon',str(ROOT/'frontend/public/icon.ico'),'--version-file',str(version),'--add-data',str(stage)+';payload',
     str(ROOT/'tools/offline_setup.py')],check=True)
-output=ROOT/('dist/151500px-menu-OfflineSetup-'+APP_VERSION+'.exe')
+output=output_directory/('151500px-menu-OfflineSetup-'+APP_VERSION+'.exe')
 output.with_suffix('.exe.sha256').write_text(hashlib.sha256(output.read_bytes()).hexdigest()+'  '+output.name+'\n','ascii')
-archive=ROOT/('dist/151500px-menu-Offline-'+APP_VERSION+'.zip')
+archive=output_directory/('151500px-menu-Offline-'+APP_VERSION+'.zip')
 with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as bundle:
     for file in (output,output.with_suffix('.exe.sha256'),ROOT/'OFFLINE-INSTALL.md',ROOT/'PERFORMANCE.md'):
         bundle.write(file,file.name)

@@ -12,14 +12,13 @@ try {
     & (Join-Path $PSScriptRoot 'tools\build-hotkey-host.ps1')
     & (Join-Path $PSScriptRoot 'tools\build-menu-host.ps1')
     & (Join-Path $PSScriptRoot 'tools\build-input-context.ps1')
-    & (Join-Path $PSScriptRoot 'tools\build-input-service.ps1')
     & (Join-Path $PSScriptRoot 'tools\build-control-host.ps1')
     if (-not $SkipFrontend) {
         Push-Location (Join-Path $PSScriptRoot 'frontend')
         try {
-            & npm ci
+            & npm.cmd ci
             if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
-            & npm run build
+            & npm.cmd run build
             if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
         } finally { Pop-Location }
     }
