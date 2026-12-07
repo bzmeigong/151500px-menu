@@ -33,7 +33,13 @@ async function run(mode,{shape=true,effects=false,shapeSaved=false,styleSaved=fa
 
 function smartFixture({shape=true,mask=true,style=false,history=true,nested=false}={}){
   const stats={reads:0,modal:0,effectCopies:0},lock={protectAll:false,protectComposite:false,protectPosition:false,protectTransparency:false};
+  const dom={kind:0,parent:0,lock:0,ancestorLock:0,history:0,selection:0};
+  const count=(object,key,counter)=>{
+    let value=object[key];
+    Object.defineProperty(object,key,{get(){dom[counter]++;return value;},set(next){value=next;}});
+  };
   const group={id:9,kind:'GROUP',parent:null},layer={id:1,kind:shape?'SOLIDFILL':'PIXEL',parent:nested?group:null};
+  count(layer,'kind','kind');count(layer,'parent','parent');count(layer,'allLocked','lock');count(group,'allLocked','ancestorLock');
   group.layers=[layer];
   const row={layerID:1,parentLayerID:nested?9:-1,hasVectorMask:mask,layerLocking:lock,
     ...(shape?{adjustment:[{_obj:'solidColorLayer',color:{_obj:'RGBColor',red:15,grain:16,blue:17}}]}:{}),
@@ -42,12 +48,13 @@ function smartFixture({shape=true,mask=true,style=false,history=true,nested=fals
   const other={id:2,kind:'PIXEL',parent:null};
   const doc={id:11,mode:'RGB',bitsPerChannel:8,layers:[nested?group:layer,other],activeLayers:[layer],
     activeHistoryState:history?{id:81}:null};
-  let afterRead;
+  count(doc,'activeHistoryState','history');count(doc,'activeLayers','selection');
+  let afterRead,beforeModal,afterEffects;
   const ps={app:{documents:[doc],activeDocument:doc},constants:{LayerKind:{NORMAL:'PIXEL',GROUP:'GROUP',SOLIDFILL:'SOLIDFILL',GRADIENTFILL:'GRADIENTFILL',PATTERNFILL:'PATTERNFILL'},
     DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16}},
-    core:{executeAsModal:async fn=>{stats.modal++;return fn({isCancelled:false,hostControl:{suspendHistory(){throw Error('Copy must not open history');}}});}},
+    core:{executeAsModal:async fn=>{stats.modal++;beforeModal?.();return fn({isCancelled:false,hostControl:{suspendHistory(){throw Error('Copy must not open history');}}});}},
     action:{batchPlay:async commands=>commands.map(d=>{
-      if(d._obj==='copyEffects'){stats.effectCopies++;return {};}
+      if(d._obj==='copyEffects'){stats.effectCopies++;afterEffects?.();return {};}
       assert.equal(d._obj,'multiGet');assert.equal(d._target._ref[0]._id,1);
       stats.reads++;
       const value=Object.fromEntries(d.extendedReference[0].filter(k=>k in row).map(k=>[k,structuredClone(row[k])]));
@@ -57,7 +64,8 @@ function smartFixture({shape=true,mask=true,style=false,history=true,nested=fals
   const request=()=>({expires_at_ms:Date.now()+3000});
   const smart=payload=>api.clipboardSmartCopy(payload,request());
   const choose=(view,command)=>smart({cache_token:view.cache_token,target:view.target,command});
-  return {api,doc,layer,other,group,stats,row,smart,choose,afterRead:fn=>{afterRead=fn;}};
+  return {api,doc,layer,other,group,stats,row,smart,choose,dom,
+    afterRead:fn=>{afterRead=fn;},beforeModal:fn=>{beforeModal=fn;},afterEffects:fn=>{afterEffects=fn;}};
 }
 
 async function testSmartCopy(){
@@ -87,24 +95,63 @@ async function testSmartCopy(){
     const f=smartFixture({style:true,nested:true}),view=await f.smart({});
     assert.equal(view.executed,undefined);assert.ok(view.cache_token);assert.ok(view.commands.includes(command));
     assert.deepEqual(f.stats,{reads:1,modal:0,effectCopies:0});
-    const chosen=await f.choose(view,command);
+    const before={...f.dom},chosen=await f.choose(view,command);
     assert.equal(chosen.command,command);assert.equal(chosen.executed,true);assert.equal(chosen.verified,true);
     const native=command==='copyStyle'||command==='shape.copyFillStyle'?1:0;
     assert.deepEqual(f.stats,{reads:1,modal:native,effectCopies:native},'A cached choice never repeats the source descriptor read');
+    if(command.startsWith('shape.copy')){
+      const guards=command==='shape.copyFillStyle'?3:1;
+      for(const field of Object.keys(before))
+        assert.equal(f.dom[field]-before[field],guards,'Unexpected host reads of '+field+' for '+command);
+      assert.equal(chosen.copy_timing.route,'cached');assert.equal(chosen.copy_timing.checks,guards);
+      assert.ok(chosen.copy_timing.total_ms>=chosen.copy_timing.guard_ms);
+    }
     await assert.rejects(f.choose(view,command),/过期/);
   }
-  for(const change of ['history','document','layer','ancestor','requested-target','offered-command','ttl']){
+  for(const change of ['history','document','layer','kind','lock','ancestor','parent','requested-target','offered-command','ttl']){
     const f=smartFixture({nested:true}),view=await f.smart({}),now=Date.now;
     if(change==='history')f.doc.activeHistoryState={id:82};
     if(change==='document')f.doc.id=12;
     if(change==='layer')f.doc.activeLayers=[f.other];
+    if(change==='kind')f.layer.kind='GRADIENTFILL';
+    if(change==='lock')f.layer.allLocked=true;
     if(change==='ancestor')f.group.allLocked=true;
+    if(change==='parent')f.layer.parent={id:15,parent:null};
     if(change==='requested-target')view.target={...view.target,session:'old'};
     if(change==='ttl'){const future=now()+10001;Date.now=()=>future;}
     try {
       await assert.rejects(f.choose(view,change==='offered-command'?'shape.copyFillStyle':'shape.copyPaint'),/改变|已锁定|过期/);
     }finally{Date.now=now;}
     assert.deepEqual(f.stats,{reads:1,modal:0,effectCopies:0});
+  }
+  for(const moved of [false,true]){
+    const f=smartFixture({nested:true});delete f.row.parentLayerID;
+    const view=await f.smart({});
+    if(moved){
+      f.layer.parent={id:15,parent:null};
+      await assert.rejects(f.choose(view,'shape.copyFill'),/父组已改变/);
+    }else{
+      const chosen=await f.choose(view,'shape.copyFill');
+      assert.equal(chosen.verified,true);assert.equal(chosen.copy_timing.route,'cached');
+      assert.equal(chosen.copy_timing.checks,1);
+    }
+    assert.deepEqual(f.stats,{reads:1,modal:0,effectCopies:0});
+  }
+  for(const moment of ['beforeModal','afterEffects']){
+    const f=smartFixture({style:true,nested:true}),view=await f.smart({});
+    f[moment](()=>{f.group.allLocked=true;});
+    await assert.rejects(f.choose(view,'shape.copyFillStyle'),/已锁定/);
+    assert.equal(f.api.paintClipboardAvailable(),false);
+    assert.deepEqual(f.stats,{reads:1,modal:1,effectCopies:moment==='afterEffects'?1:0});
+  }
+  for(const field of ['adjustment','layerLocking']){
+    const f=smartFixture({style:true}),full=structuredClone(f.row[field]);
+    delete f.row[field];
+    const view=await f.smart({});
+    f.row[field]=full;
+    const chosen=await f.choose(view,'shape.copyFill');
+    assert.equal(chosen.verified,true);assert.equal(chosen.copy_timing.route,'fixed-read');
+    assert.deepEqual(f.stats,{reads:2,modal:0,effectCopies:0});
   }
   const changed=smartFixture();changed.afterRead(()=>{changed.doc.activeHistoryState={id:82};});
   await assert.rejects(changed.smart({}),/历史已改变/);
