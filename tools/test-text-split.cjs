@@ -86,6 +86,16 @@ assert(!reconstructedEqual({position:[14.777]},{position:[14.778]}));
  await assert.rejects(tools.split(await request([5,10])),/溢出文本框/);assert.deepEqual(layers[1],overflow);assert.deepEqual(layers.map(l=>l.layerID),[10,11,12]);wrapWidth=0;
  reset();layers[1].textKey.textKey='AA,BB';layers[1].textKey.textStyleRange[0].to=6;layers[1].textKey.paragraphStyleRange[0].to=6;layers[1].textKey.boundingBox=ink('AA,BB');
  let prepared=await request([4,6]);prepared.text={...prepared.text,value:'AA,\rBB',origins:[0,1,2,3,3,4,4],count:2,layout:'lines'};const preparedHistory=history;result=await tools.split(prepared);assert.equal(history,preparedHistory+1);assert.deepEqual(layers.slice(1,-1).map(l=>l.textKey.textKey),['AA,','BB']);
+ reset();
+ const styled=await request(),originalText=original.textKey.textKey;
+ styled.text={...styled.text,value:originalText,origins:Array.from({length:originalText.length+1},(_,i)=>i),
+   count:3,layout:'lines',typography_runs:[{range:[3,4],syntheticBold:true}]};
+ const styledHistory=history;
+ result=await tools.split(styled);
+ assert.equal(history,styledHistory+1);assert.equal(result.count,3);
+ const styledGroup=layers.find(row=>row.textKey?.textKey==='BB').textKey;
+ const styleAt=i=>styledGroup.textStyleRange.find(run=>run.from<=i&&i<run.to).textStyle;
+ assert.equal(styleAt(0).syntheticBold,true);assert.notEqual(styleAt(1).syntheticBold,true);
  reset();blankPrefixBounds=true;const preserved=clone(layers);
  await assert.rejects(tools.split(await request()),/字形排版|保留位置.*逐行排列/);assert.deepEqual(layers,preserved);
  reset();let flow=await request();flow.text={...flow.text,value:'AA\rBB\rCC',origins:Array.from({length:9},(_,i)=>i),count:3,layout:'lines'};

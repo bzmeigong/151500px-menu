@@ -247,11 +247,15 @@ def compute(source,params):
         if params['layout']=='lines':
             offsets=[0]
             for char in text:offsets.append(offsets[-1]+units(char))
-            mapped=[];ends=[];end=0
+            mapped=[];draft_origins=[];ends=[];end=0
             for index,(group,(start,stop)) in enumerate(zip(groups,spans)):
                 mapped.extend(origins[offsets[start]:offsets[stop]])
-                if index<len(groups)-1:mapped.append(origins[offsets[stop]])
+                draft_origins.extend(range(offsets[start],offsets[stop]))
+                if index<len(groups)-1:
+                    mapped.append(origins[offsets[stop]])
+                    draft_origins.append(offsets[stop])
                 end+=len(group)+(index<len(groups)-1);ends.append(end)
+            draft_origins.append(offsets[spans[-1][1]])
             mapped.append(mapped[-1]);origins=mapped;text='\n'.join(groups)
         elif any(end<len(text) and text[end-1]!='\n' for end in ends):
             raise ValueError('保留位置仅支持原有换行边界；不换行拆分请选择“逐行排列”')

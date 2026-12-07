@@ -13,7 +13,7 @@
 #include <unordered_map>
 
 struct MenuToolsPanel {
-    bool active=false,opening=false,ready=false,pending=false,focus=false,vectorObject=false,objectSplitSupported=false;
+    bool active=false,opening=false,ready=false,pending=false,focus=false,vectorObject=false,objectSplitSupported=false,splitTypographySupported=false;
     std::string mode,error,source,sourceDisplay,revision,layerName;
     char name[801]{},grouping[4001]{};
     char draft[80001]{},find[801]{},replacement[2001]{},separator[801]{},joiner[801]=" ";
@@ -876,7 +876,7 @@ struct MenuToolsPanel {
         if(textTab==3){const char* modes[]={"lines","literal","regex"};args["operation"]="split";args["mode"]=modes[splitMode];args["groups"]=grouping[0]?std::string(grouping):menuDefaultGroups(draft);args["separator"]=separator;args["layout"]=splitLayout==0?"original":"lines";}
         if(textTab==4){args["operation"]="list";args["kind"]=listKinds[listMode];args["marker"]=listMarkers[listMarker];args["custom_marker"]=listMarker==6?listCustom:"";args["numbering"]=listStyles[listNumbering];args["start"]=listMode==1?listStart:"1";}
         else if(textTab!=3 && draftListChanged)args["list_options"]=draftList;
-        if(textTab!=3){
+        if(textTab!=3 || splitTypographySupported){
             if(scopedStyles){
                 auto styles=styleDraft.serialize(int(std::strlen(draft)),[&](int at){return draftUnits(at);});
                 if(!styles.empty())args["typography_runs"]=std::move(styles);
@@ -1515,6 +1515,7 @@ struct MenuToolsPanel {
             canvasSourceWidth=canvasSourceHeight=0;
             fontRaster.setPhotoshopOwner(GetWindow(window,GW_OWNER));
             vectorObject=result.value("vector_object",false);
+            splitTypographySupported=result.value("split_typography_supported",false);
             objectSplitSupported=vectorObject && result.value("object_split_supported",false);
             clearProof();proofAvailable=result.value("proof_available",false);
             objectProofAvailable=result.value("object_proof",false);proofAttempt.clear();
@@ -3148,6 +3149,10 @@ struct MenuToolsPanel {
         return mode=="typeset" && !newText && !vectorObject && !tablePlaced && textTab!=3 && textTab!=6 &&
             !draftListChanged && !listParagraphsManaged();
     }
+    bool splitDraftSupported()const{
+        return kerningEdits.empty() && !draftListChanged && sourceBoxSize==draftBoxSize && draftBoxOffset==0 &&
+            fontCandidate.empty() && fontPreview.empty() && (splitTypographySupported || !hasStyles());
+    }
     void drawTypesetAction(float scale,bool available,bool alignRight=false){
         if(revision.empty())return;
         const bool table=textTab==6 || (mode=="typeset" && tablePlaced),split=textTab==3 && !table;
@@ -3158,14 +3163,14 @@ struct MenuToolsPanel {
             split?(vectorObject?"拆成多个智能对象":"拆成多个文字层"):original?"写回原文字层":vectorObject?"更新矢量智能对象":"生成矢量智能对象";
         const bool toolPreviewReady=!table || !usesCanvasResult() || (!textDirty && !planId.empty());
         const bool eligible=available && !pending && directTextTool<0 && toolPreviewReady && !splitWithTable && (table?(canWriteTable(available) && (!combined || (!vectorObject && !planId.empty() && resultKind=="replace"))):
-            split?(!vectorObject || objectSplitSupported) && !hasStyles() && !planId.empty() && resultKind=="split":
+            split?(!vectorObject || objectSplitSupported) && splitDraftSupported() && !planId.empty() && resultKind=="split":
             fontCandidate.empty() && fontPreview.empty() && canWriteText() && !planId.empty() && resultKind=="replace" &&
                 (kerningEdits.empty() || textTab==0));
         const char* reason=!available?"当前 Photoshop 目标不可用":pending?"正在处理上一项请求":
             splitWithTable?"请返回编辑文字模式，或撤下待创建的表格":!fontCandidate.empty() || !fontPreview.empty()?"请先确认或移开字体试用":
             !table && !draft[0]?"正文不能为空":table && !tablePlaced?"请先将表格放入画布":
             table && !canWriteTable(available)?"请检查表格尺寸并输入有效内容":
-            split && vectorObject && !objectSplitSupported?"此文字对象需要核对可拆分的文字源":split && hasStyles()?"当前排版改动尚未写入图层":planId.empty()?"等待预览结果计算完成":
+            split && vectorObject && !objectSplitSupported?"此文字对象需要核对可拆分的文字源":split && !splitDraftSupported()?"请先确认字体试用，或写回字偶、列表及文字框改动":planId.empty()?"等待预览结果计算完成":
             "请检查当前草稿和预览结果";
         if(original){
             ImGui::BeginDisabled(!eligible);
@@ -3409,7 +3414,7 @@ struct MenuToolsPanel {
         }
         ImGui::EndDisabled();
         if(textTab==3) {
-            ImGui::BeginDisabled((vectorObject && !objectSplitSupported) || hasStyles() || planId.empty() || resultKind!="split" || pending);
+            ImGui::BeginDisabled((vectorObject && !objectSplitSupported) || !splitDraftSupported() || planId.empty() || resultKind!="split" || pending);
             if(MenuControls::button("拆成多个图层",scale))submit("text.apply",Json{{"revision",revision},{"plan_id",planId}});
             ImGui::EndDisabled();
         }
