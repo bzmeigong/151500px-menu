@@ -1,0 +1,101 @@
+import json
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, Mock
+
+from tornado.testing import AsyncHTTPTestCase
+
+from backend.capabilities import UxpCapabilities
+from backend.main import Application
+from backend.tasks import TaskStore
+from backend.uxp_bridge import UxpBridge
+
+
+def heartbeat(host, executor='0.3.174', **signals):
+    return {'photoshop_version': host, 'probe_version': executor, **signals}
+
+
+class UxpCapabilityTests(unittest.TestCase):
+    def test_install_eligibility_is_independent_of_preview_and_color_tools(self):
+        cases = [('23.2.99', False), ('23.3.0', True), ('24.0.1', True), ('25.2', True)]
+        for host, admitted in cases:
+            with self.subTest(host=host):
+                observed = UxpCapabilities.from_heartbeat(heartbeat(host))
+                self.assertIs(observed.host_supported, admitted)
+                self.assertFalse(observed.redraw_document)
+                self.assertFalse(observed.legacy_preview)
+                self.assertFalse(observed.extended_label_colors)
+
+    def test_document_redraw_requires_the_host_floor_and_reported_api(self):
+        for host, flag, expected in (('23.3.0', True, False), ('24.0.1', True, False),
+                                     ('24.1', True, True), ('25.0.0', False, False),
+                                     ('25.2.0', None, False), ('26.1', 'true', False)):
+            with self.subTest(host=host, flag=flag):
+                observed = UxpCapabilities.from_heartbeat(heartbeat(host, document_redraw_available=flag))
+                self.assertIs(observed.redraw_document, expected)
+
+    def test_standalone_preview_keeps_the_two_24_0_executor_floors(self):
+        cases = [('23.3.0', '0.3.174', False), ('24.0.0', '0.3.43', False), ('24.0.0', '0.3.44', True),
+                 ('24.0.1', '0.3.31', False), ('24.0.1', '0.3.32', True), ('24.1.0', '0.3.174', False)]
+        for host, executor, expected in cases:
+            with self.subTest(host=host, executor=executor):
+                state = heartbeat(host, executor, legacy_preview_available=True, document_redraw_available=False)
+                self.assertIs(UxpCapabilities.from_heartbeat(state).legacy_preview, expected)
+                state['document_redraw_available'] = None
+                self.assertFalse(UxpCapabilities.from_heartbeat(state).legacy_preview)
+
+    def test_label_gate_uses_host_executor_and_advertisement(self):
+        cases = [('25.1.0', '0.3.174', True, False), ('25.2.0', '0.3.78', True, False),
+                 ('25.2.0', '0.3.79', True, True), ('26.0', '0.3.174', False, False),
+                 ('26.0', '0.3.174', 1, False), ('garbage', '0.3.174', True, False)]
+        for host, executor, flag, expected in cases:
+            with self.subTest(host=host, executor=executor, flag=flag):
+                observed = UxpCapabilities.from_heartbeat(heartbeat(host, executor, extended_label_colors=flag))
+                self.assertIs(observed.extended_label_colors, expected)
+
+    def test_imaging_api_and_layer_preview_protocol_are_independent(self):
+        for version, expected in [('0.3.69', False), ('0.3.70', True)]:
+            observed = UxpCapabilities.from_heartbeat(heartbeat('25.0.0', version, layer_preview_available=True))
+            public = observed.public_status(ready=True)
+            self.assertTrue(public['imaging_get_pixels'])
+            self.assertIs(public['layer_pixel_preview'], expected)
+        unsupported = UxpCapabilities.from_heartbeat(heartbeat('25.2', '0.4.0', layer_preview_available=True))
+        self.assertFalse(unsupported.public_status(ready=True)['imaging_get_pixels'])
+
+
+class UxpCapabilityApiTests(AsyncHTTPTestCase):
+    def get_app(self):
+        runtime = self.enterContext(tempfile.TemporaryDirectory())
+        bridge = Mock(spec=UxpBridge)
+        bridge.tasks = TaskStore()
+        bridge.status = AsyncMock()
+        self.app = Application(self.get_http_port(), bridge=bridge, runtime=runtime)
+        self.app.uxp.status = Mock(return_value={'enabled': True})
+        return self.app
+
+    def test_api_preserves_advertisement_and_reports_current_verified_gates(self):
+        status = {'uxp_ready': True, 'uxp_version': '0.3.109', 'photoshop_version': '25.1.0',
+                  'document_redraw_available': True, 'extended_label_colors': True, 'layer_preview_available': True}
+        self.app.bridge.status.return_value = status
+        response = self.fetch('/api/status')
+        self.assertEqual(response.code, 200)
+        value = json.loads(response.body)['photoshop']
+        self.assertTrue(value['extended_label_colors'])
+        self.assertFalse(value['capabilities']['extended_label_colors'])
+        self.assertTrue(value['capabilities']['redraw_document'])
+        self.assertTrue(value['capabilities']['layer_pixel_preview'])
+        self.assertFalse(value['capabilities']['gradient_view'])
+        self.assertNotIn('capabilities', status)
+
+    def test_api_suppresses_actionable_capabilities_when_uxp_execution_is_disabled(self):
+        self.app.bridge.status.return_value = {
+            'uxp_ready': True, 'uxp_version': '0.3.174', 'photoshop_version': '25.2.0',
+            'document_redraw_available': True, 'extended_label_colors': True, 'layer_preview_available': True,
+        }
+        self.app.uxp.status.return_value = {'enabled': False}
+        response = self.fetch('/api/status')
+        self.assertEqual(response.code, 200)
+        value = json.loads(response.body)['photoshop']
+        self.assertFalse(value['uxp_ready'])
+        self.assertTrue(value['capabilities']['host_supported'])
+        self.assertFalse(any(flag for key, flag in value['capabilities'].items() if key != 'host_supported'))

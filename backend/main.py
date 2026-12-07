@@ -37,6 +37,7 @@ from .filter_install import FilterInstall, PLUGIN_ID as FILTER_ID
 from .diagnostics import Diagnostics,input_report
 from .version_health import VersionHealth
 from .stability import StabilityTest
+from .capabilities import UxpCapabilities
 from . import input_service
 
 APP_ID = "photoshop-menu"
@@ -658,6 +659,8 @@ class Application(web.Application):
             label_colors=await asyncio.to_thread(self.label_palette.refresh,status)
             if isinstance(self.bridge,UxpBridge) and not uxp['enabled']:
                 status={**status,'uxp_ready':False,'message':'UXP 执行已禁用'}
+            capabilities=UxpCapabilities.from_status(status).public_status(ready=status.get('uxp_ready') is True)
+            status={**status,'capabilities':capabilities}
             gradient = getattr(self,'gradient_editor',None)
             value = {"photoshop": status, "actions": ACTIONS, 'recent_documents':recent,
                      'gradient_clipboard':bool(gradient and gradient.clipboard),

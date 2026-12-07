@@ -9,8 +9,8 @@ import time
 import uuid
 from pathlib import Path
 
+from .capabilities import UxpCapabilities
 from .diagnostics import runtime_report
-from .photoshop_version import MIN_PHOTOSHOP, version_tuple
 from .settings import atomic_json
 from .version import APP_VERSION
 
@@ -52,8 +52,8 @@ def assessment(value, system):
                 'installed_uxp':version(uxp.get('version')), 'loaded_uxp':version(ps.get('uxp_version')),
                 'bundled_uxp':version(uxp.get('bundled_version')), 'windows':system}
     ready = ps.get('uxp_ready') is True
-    capability = ps.get('document_redraw_available')
-    capability = capability if type(capability) is bool and ready else None
+    host = UxpCapabilities.from_status(ps)
+    capability = host.redraw_reported if ready else None
     findings = []
     def add(code, severity='warning'):
         findings.append({'code':code, 'severity':severity})
@@ -86,19 +86,19 @@ def assessment(value, system):
     if ready:
         if not versions['photoshop']:
             add('host_version_unrecognized')
-        elif version_tuple(versions['photoshop']) < MIN_PHOTOSHOP:
+        elif not host.host_supported:
             add('host_version_unsupported')
         if not versions['loaded_uxp']:
             add('plugin_version_unrecognized')
         if versions['loaded_uxp'] != versions['installed_uxp']:
             add('plugin_reload_required')
-        if versions['photoshop'] and version_tuple(versions['photoshop']) >= (24, 1, 0):
+        if host.redraw_expected:
             if capability is False:
                 add('redraw_api_missing')
             elif capability is None:
                 add('redraw_capability_unreported')
         elif versions['photoshop']:
-            add('legacy_preview_available' if ps.get('legacy_preview_available') is True else 'legacy_preview_pending', 'info')
+            add('legacy_preview_available' if host.legacy_preview_reported else 'legacy_preview_pending', 'info')
     return versions, capability, findings, ready or host_expected or bool(findings)
 
 

@@ -8,13 +8,13 @@ import ntpath
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from .capabilities import UxpCapabilities
 from .layer_search import require_available
 from .layer_context import fresh
 from .mask_preview import MaskPreview, dispatch_preview, run_preview
 from .operation_target import guarded_script, validate_target
 from .paths import overlay_command
 from .photoshop_com_default import PhotoshopComUnavailable, running_application
-from .plugins import version
 from .settings import atomic_json
 from .shape_paint import metadata, parameters
 from .uxp_management import photoshop_process_ids
@@ -228,7 +228,7 @@ class GradientEditor:
                     raise RuntimeError('Photoshop 临时导航工具尚未恢复')
                 return view
             # COM can repeatedly raise the workspace in front of the dock during focus return.
-            if focus_return and version(heartbeat.get('probe_version','0.0.0')) >= (0,3,110):
+            if focus_return and UxpCapabilities.from_heartbeat(heartbeat).gradient_view:
                 return inspect_view()
             try:
                 application = running_application(bridge._application, owner_pid)
