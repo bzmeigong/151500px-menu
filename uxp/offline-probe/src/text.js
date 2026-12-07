@@ -728,6 +728,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           canvas_reference_available:typeof ps.imaging?.getPixels==='function'||canProof(doc)};
       }
       return {target,revision,name:doc.title||doc.name||'表格',text:'',table_only:true,table_document:row.document,
+        table_color_profile:doc.colorProfileName,
         canvas_history:row.history,canvas_reference_available:typeof ps.imaging?.getPixels==='function'||canProof(doc)};
     }
     const stamp=fast?{}:null;
@@ -742,7 +743,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     const capabilities={split_typography_supported:true,canvas_reference_available:typeof ps.imaging?.getPixels==='function'||supportsProof,advanced_typography:true,typography_runs_supported:true,opentype_supported:true,kerning_supported:row.layerKind===5||canKern(row.textKey),
       east_asian_paragraph_supported:supportsEastAsianParagraph(row.textKey),
       ...(doc.mode===ps.constants.DocumentMode.RGB && doc.bitsPerChannel===ps.constants.BitsPerChannelType.EIGHT
-        ?{table_document:[doc.width,doc.height,doc.resolution]}:{}),
+        ?{table_document:[doc.width,doc.height,doc.resolution],table_color_profile:doc.colorProfileName}:{}),
       box_shift_supported:row.layerKind===5||row.textKey.textClickPoint?.horizontal?._unit==='percentUnit',text_rgb:doc.mode===ps.constants.DocumentMode.RGB &&
       doc.bitsPerChannel===ps.constants.BitsPerChannelType.EIGHT && doc.colorProfileName==='sRGB IEC61966-2.1',
       ...(fast?{canvas_history:stamp.history,fonts_available:true,...(fontCatalog?{fonts:fontCatalog}:{})}:

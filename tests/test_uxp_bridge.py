@@ -535,6 +535,47 @@ class UxpDiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'23.3.0'):_ = self.transport.folder
 
 class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cached_table_layout_rejects_host_source_drift_before_native_write(self):
+        from backend import table_pdf
+        model={'schema':3,'canvas':{'width':100,'height':100,'resolution':72,'mode':'RGB','depth':8,
+                                   'profile':'sRGB IEC61966-2.1'},
+               'table':[['甲\n乙']],'style':{'wrap':True,'font_size':10}}
+        shape={'bounds':[0,0,25,240],'path':'0 0 m\n25 0 l\n25 10 l\nh\nf\n',
+               'height':240,'line_count':2,'advance':25,'baseline':85}
+        with patch.object(table_pdf,'_wrapped_outlines',return_value=[shape]):
+            compiled=table_pdf.prepare_wrap(model)
+        folder=Path(self.temp.name)
+        payload={'revision':'r','cells':model['table'],'layout':{'width':100,'height':100},'style':model['style']}
+        identity={'id':'stable-layout','session':'test','operation':'set_label','token':'fixture',
+                  'expires_at_ms':int(time.time()*1000)+10000}
+        canvas=dict(model['canvas'])
+        def dispatch(op,**kwargs):
+            if op=='capture':return {'target':self.target}
+            self.assertEqual(kwargs['target'],self.target)
+            self.assertNotIn('table_layout',kwargs['text'])
+            result=kwargs['native_preview'](folder,identity,{'prepared':{
+                'kind':'new-table','before_xmp':'','source':{'schema':3,'canvas':canvas,'table':model['table']}}})
+            if identity['id']=='stable-layout':
+                self.assertEqual(result,'verified')
+            else:
+                rejected=json.loads(result)
+                self.assertTrue(rejected['not_executed'])
+                self.assertFalse(rejected['result_unknown'])
+                self.assertIn('预览不一致',rejected['error'])
+            return {'result':{'verified':True}}
+        self.bridge.transport.call.side_effect=dispatch
+        with patch('backend.uxp_bridge.running_application',return_value=Mock()), \
+             patch.object(table_pdf,'_wrapped_outlines',side_effect=AssertionError('geometry was remeasured')), \
+             patch('backend.text_object_native.invoke',return_value='verified') as invoke:
+            await self.bridge.execute_text_object(self.target,payload,table_layout=compiled)
+            invoke.assert_called_once()
+            self.assertTrue((folder/'text-object-stable-layout.pdf').exists())
+            identity['id']='drifted-layout'
+            canvas['profile']='Adobe RGB (1998)'
+            await self.bridge.execute_text_object(self.target,payload,table_layout=compiled)
+            self.assertEqual(invoke.call_count,1)
+            self.assertFalse((folder/'text-object-drifted-layout.pdf').exists())
+
     async def test_legacy_list_updates_use_original_renderer_under_the_same_reservation(self):
         from copy import deepcopy
         from backend import text_list,text_object

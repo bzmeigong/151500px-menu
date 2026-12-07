@@ -155,7 +155,7 @@ class MenuTools:
         epoch=args.get('menu_epoch');value=args.get('params',{})
         if (type(epoch) is not int or epoch<=0 or not isinstance(value,dict) or set(value)!={'request','action','args'} or
                 type(value['request']) is not int or not 1<=value['request']<=2147483647 or
-                value['action'] not in ('layers.search','layers.focus','layers.edit-text','text.read','text.fonts','text.canvas','text.split','text.find','text.preview','text.proof','text.apply','text.write','text.vector','text.table') or not isinstance(value['args'],dict)):
+                value['action'] not in ('layers.search','layers.focus','layers.edit-text','text.read','text.fonts','text.canvas','text.split','text.find','text.preview','text.proof','text.apply','text.write','text.vector','text.table','text.table.layout') or not isinstance(value['args'],dict)):
             raise ValueError('无效的Caps工具请求')
         async def guard(_target=None):
             if epoch != self.epoch:raise RuntimeError('工具会话已改变，本次未执行')
@@ -183,7 +183,7 @@ class MenuTools:
                 self.text.progress=progress
                 progress('正在核对文档和图层')
             stage='read'
-            if getattr(self,'table_only',False) and action not in ('text.read','text.canvas','text.table'):raise ValueError('独立表格不支持此操作')
+            if getattr(self,'table_only',False) and action not in ('text.read','text.canvas','text.table','text.table.layout'):raise ValueError('独立表格不支持此操作')
             if action=='layers.search':
                 result=await self.search.search(params)
                 await guard()
@@ -291,6 +291,9 @@ class MenuTools:
                 asyncio.get_running_loop().call_later(20,memory.close)
             elif action=='text.apply':result=await self.text.apply(params,menu_guard=guard)
             elif action=='text.write':result=await self.text.write(params,menu_guard=guard)
+            elif action=='text.table.layout':
+                result=await self.text.table_layout(params)
+                await guard()
             elif action=='text.table':result=await self.text.table(params,menu_guard=guard)
             elif action=='text.vector':result=await self.text.vector(params,menu_guard=guard)
             else:result=await self.text.split(params,menu_guard=guard)

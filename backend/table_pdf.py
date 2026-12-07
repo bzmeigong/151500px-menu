@@ -2,6 +2,7 @@
 import atexit
 from collections import OrderedDict
 from dataclasses import dataclass
+import hashlib
 import json
 import logging
 import math
@@ -26,6 +27,7 @@ log = logging.getLogger(__name__)
 _CELL_LINE_HEIGHT = 1.2
 _CELL_BASELINE = .85
 _MAX_GLYPH_RESPONSE = 32 * 1024 * 1024
+_MAX_TABLE_PREVIEW_BYTES = 1024 * 1024
 _PDF_COORDINATE = re.compile(r'-?\d+(?:\.\d+)?')
 _PATH_OPERANDS = {'m': 2, 'l': 2, 'c': 6, 'h': 0, 'f': 0, 'f*': 0}
 _glyph_lock = Lock()
@@ -471,17 +473,59 @@ def _table_rules(ops, width, height, edges, row_edges, radius, rule, kind, color
     ops.append('Q')
 
 
-def render(model, path, progress=None):
-    source(model)
+@dataclass(frozen=True)
+class _TableForm:
+    name: str
+    bounds: tuple
+    path: str
+
+
+@dataclass(frozen=True)
+class _TableCellFrame:
+    outer: tuple
+    content: tuple
+    lines: int
+
+
+@dataclass(frozen=True)
+class TableLayout:
+    source_sha256: str
+    width: float
+    height: float
+    density: float
+    rows: tuple
+    columns: tuple
+    cells: tuple
+    forms: tuple[_TableForm, ...]
+    commands: tuple[str, ...]
+
+    def preview(self):
+        # The PDF page changes from document pixels to points and flips Y.
+        # The preview starts in top-left document pixels and uses the same paint operators.
+        value = {'schema': 1, 'size': [self.width,self.height], 'density': self.density,
+                 'row_edges': self.rows, 'column_edges': self.columns,
+                 'cells': [[{'outer': cell.outer, 'content': cell.content, 'lines': cell.lines}
+                            for cell in row] for row in self.cells],
+                 'forms': [{'name': form.name, 'bounds': form.bounds, 'path': form.path} for form in self.forms],
+                 'commands': self.commands[1:]}
+        if len(json.dumps(value,separators=(',',':'),allow_nan=False).encode('ascii'))>_MAX_TABLE_PREVIEW_BYTES:
+            raise ValueError('表格矢量预览超出大小限制')
+        return value
+
+
+def prepare_wrap(model):
+    if not model.get('style',{}).get('wrap'):
+        raise ValueError('当前表格未启用自动换行')
+    return _compose(model)
+
+
+def _compose(model, progress=None):
+    digest = hashlib.sha256(source(model)).hexdigest()
     rows, canvas = model['table'], model['canvas']
     style = model.get('style', {})
     width, height = canvas['width'], canvas['height']
     density = canvas['resolution'] / 72
-    writer = PdfWriter()
-    page = writer.add_blank_page(width/density, height/density)
-    resources = DictionaryObject()
-    page[NameObject('/Resources')] = DictionaryObject({NameObject('/XObject'): resources})
-    forms = {}
+    forms, resources = {}, []
     if progress:
         progress('正在生成表格字形')
     weights = style.get('weights', [1]*len(rows[0]))
@@ -523,14 +567,8 @@ def render(model, path, progress=None):
         x, y, w, h = outline['bounds']
         if not all(math.isfinite(v) for v in (x,y,w,h)) or min(w,h)<=0:
             raise ValueError('单元格没有可见的矢量轮廓')
-        glyph = DecodedStreamObject()
-        glyph.set_data(outline['path'].encode('ascii'))
-        glyph = glyph.flate_encode()
-        glyph.update({NameObject('/Type'):NameObject('/XObject'),NameObject('/Subtype'):NameObject('/Form'),
-                      NameObject('/BBox'):RectangleObject((x-.02,y-.02,x+w+.02,y+h+.02)),
-                      NameObject('/Resources'):DictionaryObject()})
-        name = NameObject(f'/C{i}')
-        resources[name] = writer._add_object(glyph)
+        name = f'/C{i}'
+        resources.append(_TableForm(name,(x-.02,y-.02,x+w+.02,y+h+.02),outline['path']))
         forms[key] = name, x, y, w, h, outline.get('baseline', y+h), outline.get('advance',w)
 
     border_color = style.get('border_color')
@@ -555,7 +593,10 @@ def render(model, path, progress=None):
         above = max((b-y for _,_,y,_,_,b,_ in outlines), default=0)
         below = max((y+h-b for _,_,y,_,h,b,_ in outlines), default=0)
         baseline_offsets[bold] = (above-below)*nominal_scale/2
+    frames = []
     for r,row in enumerate(rows):
+        if wrap:
+            frames.append([])
         for c,value in enumerate(row):
             bold = r==0 and bold_header
             key = value,bold
@@ -568,6 +609,9 @@ def render(model, path, progress=None):
             pt, pr, pb, pl = padding
             bg = header_fill if r==0 and header_fill else alternate if r%2 and alternate else fill
             has_ink = _visible_cell(value)
+            if wrap:
+                line_count = wrap.outlines[wrap.cells[r,c]]['line_count'] if has_ink else value.count('\n')+1
+                frames[-1].append(_TableCellFrame((x,y,w,h),(x+pl,y+pt,w-pl-pr,h-pt-pb),line_count))
             if separated and (not tags or has_ink):
                 if bg:
                     ops.extend([_color(bg),_rect(x,y,w,h,radius)+' f'])
@@ -613,8 +657,29 @@ def render(model, path, progress=None):
             _table_rules(ops,width,height,edges,row_edges,outer,rule,border_kind,border_color,header_rule)
         elif header_rule:
             _table_rules(ops,width,height,edges,row_edges,outer,rule,'none',border_color,True)
+    return TableLayout(digest,width,height,density,tuple(row_edges),tuple(edges),
+                       tuple(tuple(row) for row in frames),tuple(resources),tuple(ops))
+
+
+def render(model, path, progress=None, *, table_layout=None):
+    if table_layout is None:
+        table_layout = _compose(model,progress)
+    elif (type(table_layout) is not TableLayout or not model.get('style',{}).get('wrap') or
+            table_layout.source_sha256!=hashlib.sha256(source(model)).hexdigest()):
+        raise ValueError('表格来源与已核对的矢量预览不一致')
+    writer = PdfWriter()
+    page = writer.add_blank_page(table_layout.width/table_layout.density,table_layout.height/table_layout.density)
+    resources = DictionaryObject()
+    page[NameObject('/Resources')] = DictionaryObject({NameObject('/XObject'):resources})
+    for form in table_layout.forms:
+        glyph = DecodedStreamObject()
+        glyph.set_data(form.path.encode('ascii'))
+        glyph = glyph.flate_encode()
+        glyph.update({NameObject('/Type'):NameObject('/XObject'),NameObject('/Subtype'):NameObject('/Form'),
+                      NameObject('/BBox'):RectangleObject(form.bounds),NameObject('/Resources'):DictionaryObject()})
+        resources[NameObject(form.name)] = writer._add_object(glyph)
     content = DecodedStreamObject()
-    content.set_data(('\n'.join(ops)+'\n').encode('ascii'))
+    content.set_data(('\n'.join(table_layout.commands)+'\n').encode('ascii'))
     page[NameObject('/Contents')] = writer._add_object(content.flate_encode())
     buffer = BytesIO()
     writer.write(buffer)

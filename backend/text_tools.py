@@ -430,6 +430,7 @@ class TextTools:
         self.plan=None
         self.transient_plan=None
         self.proved=None
+        self.table_layout_plan=self.table_layout_request=None
         self.progress=None
 
     def available(self):
@@ -439,6 +440,7 @@ class TextTools:
         self.available()
         if self.reading:raise RuntimeError('文字读取进行中，请等待结果')
         self.reading=True;self.snapshot=None;self.plan=None;self.proved=None
+        self.table_layout_plan=self.table_layout_request=None
         try:
             defaults=typeset_settings.new_text_style(new_text_style) if new_text and new_text_style is not None else {}
             result=await asyncio.to_thread(self.app.bridge.transport.call,'inspect',text_inspect=True,
@@ -561,14 +563,75 @@ class TextTools:
         result=await self.preview({**args,'operation':'edit'})
         return await self.apply({'revision':args['revision'],'plan_id':result['plan_id']},menu_guard)
 
-    async def table(self,args,menu_guard=None):
-        if not isinstance(args,dict) or not {'revision','cells'}<=set(args)<={'revision','cells','position','layout','style','plan_id'}:raise ValueError('表格参数无效')
+    def _table_parameters(self,args, *, extra=()):
+        allowed={'revision','cells','position','layout','style',*extra}
+        if not isinstance(args,dict) or not {'revision','cells'}<=set(args)<=allowed:
+            raise ValueError('表格参数无效')
         params={'revision':args['revision'],'cells':text_object.table_cells(args['cells'])}
         if 'position' in args:
             if self.snapshot and 'table' in self.snapshot:raise ValueError('已有表格的位置由 Photoshop 图层控制')
             params['position']=text_object.table_position(args['position'])
         if 'layout' in args:params['layout']=text_object.table_layout(args['layout'])
         if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]))
+        return params
+
+    @staticmethod
+    def _table_layout_model(snapshot,params):
+        layout=params.get('layout',{})
+        if not {'width','height'}<=layout.keys() or params.get('style',{}).get('wrap') is not True:
+            raise ValueError('自动换行预览需要明确的表格宽高')
+        existing=snapshot.get('object_source')
+        if existing and existing.get('schema')==3:
+            canvas=existing['canvas'].copy()
+            align=layout.get('align',existing.get('align','left'))
+        else:
+            document=snapshot.get('table_document')
+            profile=snapshot.get('table_color_profile')
+            if (snapshot.get('new_text') or snapshot.get('vector_object') or not isinstance(document,list) or
+                    len(document)!=3 or any(type(value) not in (int,float) or not 0<value<=30000 for value in document) or
+                    not isinstance(profile,str)):
+                raise ValueError('当前画布缺少已核对的表格信息')
+            width,height,resolution=document
+            if layout['width']>width or layout['height']>height:
+                raise ValueError('表格宽高超过 Photoshop 画布')
+            canvas={'resolution':resolution,'mode':'RGB','depth':8,'profile':profile}
+            align=layout.get('align','left')
+        canvas.update(width=layout['width'],height=layout['height'])
+        model={'schema':3,'canvas':canvas,'table':params['cells'],'style':params['style']}
+        if align!='left':model['align']=align
+        return model
+
+    async def table_layout(self,args):
+        from .table_pdf import prepare_wrap
+        self.available()
+        ticket=object()
+        self.table_layout_request=ticket
+        self.table_layout_plan=None
+        params=self._table_parameters(args)
+        snapshot=self.snapshot
+        if not snapshot or params['revision']!=snapshot['revision']:
+            raise ValueError('表格读取已过期，请重新读取')
+        model=self._table_layout_model(snapshot,params)
+        compiled=await asyncio.to_thread(prepare_wrap,model)
+        if self.snapshot is not snapshot or self.table_layout_request is not ticket:
+            raise ValueError('表格读取已改变，请重新预览')
+        value=compiled.preview()
+        identity=secrets.token_hex(16)
+        self.table_layout_plan=(identity,snapshot,self.table_proof_key(params),compiled)
+        return {'layout_id':identity,'revision':params['revision'],'layout':value}
+
+    async def table(self,args,menu_guard=None):
+        params=self._table_parameters(args,extra=('plan_id','layout_id'))
+        style=params.get('style',(self.snapshot or {}).get('table_style',{}))
+        compiled=None
+        if 'layout_id' in args or style.get('wrap') is True:
+            preview=self.table_layout_plan
+            if ('plan_id' in args or style.get('wrap') is not True or not preview or
+                    args.get('layout_id')!=preview[0] or self.snapshot is not preview[1] or
+                    self.table_proof_key(params)!=preview[2]):
+                raise ValueError('表格自动换行草稿已改变，请先确认最新预览')
+            compiled=preview[3]
+            self.table_layout_plan=None
         if 'plan_id' in args:
             if (not self.plan or self.plan[2]!='text.replace' or self.plan[0]==self.transient_plan or
                     (self.plan[0],self.plan[1]['revision'])!=(args['plan_id'],args['revision'])):
@@ -576,7 +639,9 @@ class TextTools:
             if not self.snapshot or self.snapshot.get('vector_object'):raise ValueError('文字和表格一起应用需要普通可编辑文字层')
             params.update(self.plan[1]);self.plan=None
         key=self.table_proof_key(params)
-        return await self._apply(params,'text.object',menu_guard,proof_history=self.proved[1] if self.proved and self.proved[0]==key else None)
+        return await self._apply(params,'text.object',menu_guard,
+                                 proof_history=self.proved[1] if self.proved and self.proved[0]==key else None,
+                                 **({'table_layout':compiled} if compiled is not None else {}))
 
     @staticmethod
     def table_proof_key(params):
@@ -782,13 +847,14 @@ class TextTools:
         proof=self.proved;self.proved=None
         return await self._apply(params,command,menu_guard,proof[1] if proof and proof[0]==identity else None)
 
-    async def _apply(self,params,command,menu_guard=None,proof_history=None,proof_scale=1,proof_isolated=False,vector_proof=False):
+    async def _apply(self,params,command,menu_guard=None,proof_history=None,proof_scale=1,proof_isolated=False,vector_proof=False,table_layout=None):
         self.available()
         snapshot=self.snapshot
         if not snapshot or params['revision']!=snapshot['revision']:raise ValueError('文本预览已过期，请重新读取')
         if snapshot.get('table_only') and (command!='text.object' or 'cells' not in params or 'origins' in params):raise ValueError('独立表格只支持创建智能对象')
         if 'table' in snapshot and 'cells' not in params:raise ValueError('请在表格页修改单元格')
         proof=command=='text.proof'
+        if not proof:self.table_layout_plan=self.table_layout_request=None
         object_operation=command=='text.object' or vector_proof or snapshot.get('vector_object') or 'cells' in params
         local=params.get('_scoped_list')
         xml=snapshot.get('list_xmp','')
@@ -822,6 +888,7 @@ class TextTools:
                 else:await asyncio.to_thread(app.desktop.focus_search_result)
                 if object_operation:result=await app.bridge.execute_text_object(snapshot['target'],params,
                     **({'progress':self.progress} if self.progress and not proof else {}),
+                    **({'table_layout':table_layout} if table_layout is not None else {}),
                     **({'before_dispatch':menu_guard} if menu_guard else {}),
                     **({'proof_scale':proof_scale} if proof else {}),
                     **({'proof_isolated':True} if proof_isolated else {}),
@@ -831,7 +898,8 @@ class TextTools:
                     **({'proof_history':proof_history} if proof_history is not None else {}),
                     **({'proof_isolated':True} if proof_isolated else {}),
                     **({'proof_scale':proof_scale} if proof_scale>1 else {}))
-                if command!='text.proof':self.snapshot=None;self.plan=None
+                if command!='text.proof':
+                    self.snapshot=None;self.plan=None;self.table_layout_plan=self.table_layout_request=None
                 app.desktop.layer_context=dict(app.bridge.layer_context)
                 return result
             finally:await app.broadcast({'type':'operation','busy':app.bridge.busy})

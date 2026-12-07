@@ -1035,7 +1035,7 @@ class UxpBridge(PhotoshopBridge):
             if proof_frame:proof_frame[0].close()
             raise
 
-    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,_published_list_control=None,_require_native_list=False,progress=None):
+    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,_published_list_control=None,_require_native_list=False,progress=None,table_layout=None):
         from .text_tools import replace_parameters,split_parameters
         from . import text_list,text_object
         params=dict(params);existing=params.pop('object_source',None);render=params.pop('object_render',None)
@@ -1050,6 +1050,11 @@ class UxpBridge(PhotoshopBridge):
             if 'layout' in params:text_object.table_layout(params['layout'])
             appearance=params.pop('style',existing.get('style') if isinstance(existing,dict) else None)
             if appearance is not None:text_object.table_style(appearance,len(params['cells'][0]))
+            if table_layout is not None:
+                from .table_pdf import TableLayout
+                if (type(table_layout) is not TableLayout or not appearance or appearance.get('wrap') is not True or
+                        'text_edit' in params or proof_scale is not None):
+                    raise ValueError('自动换行预览与表格写回请求不匹配')
         elif params.get('new_text') is True and existing is None and proof_scale is None:
             params.pop('new_text')
             position=text_object.table_position(params.pop('position',[.1,.1]))
@@ -1059,6 +1064,8 @@ class UxpBridge(PhotoshopBridge):
                 raise ValueError('当前目标无法拆成独立文字对象')
             params=split_parameters(params)
         else:params=replace_parameters(params,allow_xmp=True)
+        if table_layout is not None and 'cells' not in params:
+            raise ValueError('表格预览只能用于表格写回')
         if existing is not None:
             import re
             text_object.source(existing)
@@ -1122,6 +1129,9 @@ class UxpBridge(PhotoshopBridge):
                     return invoke(application,folder,{**request,'split_sources':groups},ready,existing,prepared['before_xmp'],progress=progress)
                 try:
                     prepared=ready['prepared'];model=prepared['source'];native_list=None;public_started=None
+                    if table_layout is not None and (model.get('schema')!=3 or
+                            prepared.get('kind')!=('smart-object' if existing else 'new-table')):
+                        raise ValueError('执行插件未确认与预览一致的表格写回类型')
                     if 'text_edit' in params and (prepared.get('kind')!='new-table' or
                             prepared.get('text_update',{}).get('text',{}).get('textKey')!=params['text_edit'].get('value')):
                         raise ValueError('执行插件未确认文字和表格的合并写入，请更新插件')
@@ -1192,7 +1202,7 @@ class UxpBridge(PhotoshopBridge):
                         pdf=folder/('text-object-'+request['id']+'.pdf')
                         if model['schema']==3:
                             from .table_pdf import render as render_table
-                            render_table(model,pdf,progress)
+                            render_table(model,pdf,progress,**({'table_layout':table_layout} if table_layout is not None else {}))
                             prepared['external_table']=True
                         elif _published_list_control is not None:
                             prepared['vector_pdf_sha256']=_published_list_control.write(pdf,model,prepared['before_render'])

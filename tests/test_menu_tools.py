@@ -50,6 +50,19 @@ class CanvasGeometryTests(unittest.TestCase):
 
 
 class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wrapped_table_layout_uses_read_only_menu_route(self):
+        reply={'layout_id':'stamp','revision':'r','layout':{'schema':1}}
+        self.tools.table_only=True
+        self.tools.text.table_layout=AsyncMock(return_value=reply)
+        self.tools.text.table=AsyncMock(side_effect=AssertionError('unexpected write'))
+        request={'revision':'r','cells':[['A']]}
+        result=await self.tools.request(self.request('text.table.layout',args=request))
+        self.assertEqual(result,reply)
+        self.tools.text.table_layout.assert_awaited_once_with(request)
+        self.tools.text.table.assert_not_called()
+        self.assertEqual(self.app.desktop.require_menu_tools.call_count,2)
+        self.assertEqual(self.app.desktop.event.call_args.args[0]['result'],reply)
+
     async def test_saved_table_reads_background_without_its_selected_layer(self):
         self.app.runtime='test';self.app.desktop.target=1
         self.app.bridge=Mock()
