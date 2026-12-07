@@ -1,12 +1,14 @@
 import asyncio
 import copy
 import json
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from backend.commands import validate_command
 from backend.layer_move import LayerMoveManager
@@ -51,6 +53,7 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         self.desktop=Mock(visible=False,layer_move_active=False,photoshop_foreground=True,photoshop_absent=False,
                           settings={'enabled':True})
         self.desktop.clipboard_workspace.return_value=123
+        self.desktop.layer_move_mark_workspace.return_value=(123,101,2,130,8)
         self.app=SimpleNamespace(bridge=bridge,desktop=self.desktop,require_uxp_enabled=lambda:None,
             updating=False,closing=False,photoshop_launcher=Mock(active=False),stability=Mock(active=False),operation_lock=asyncio.Lock())
         self.manager=LayerMoveManager(self.app)
@@ -91,6 +94,13 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
             await self.mark()
         self.assertFalse(self.desktop.layer_move_active)
 
+    async def test_focus_changed_during_read_cannot_arm(self):
+        self.desktop.layer_move_mark_workspace.side_effect=[(123,101,2,130,8),RuntimeError('focus changed')]
+        with self.assertRaisesRegex(RuntimeError,'focus changed'):await self.mark()
+        self.assertFalse(self.desktop.layer_move_active)
+        self.app.bridge.transport.call.assert_called_once_with('inspect',layer_move={'mode':'mark'})
+        self.app.bridge.execute_layer_move.assert_not_awaited()
+
     async def test_changed_document_and_stale_session_clear_mark(self):
         await self.mark()
         self.manager.publish_target(view(selection(8,4),[1]))
@@ -112,3 +122,43 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.execute(click)
         self.app.bridge.execute_layer_move.assert_awaited_once()
         self.assertFalse(self.desktop.layer_move_active)
+
+
+class CutMoveFocusTests(unittest.TestCase):
+    def setUp(self):
+        from backend.desktop import Desktop
+        self.enterContext(patch.dict(sys.modules, {'win32api':Mock(GetTickCount=Mock(return_value=1000))}))
+        self.desk=Mock(window_lock=threading.RLock(),hwnd=311,menu_epoch=9,target=120,restore_pending=True,
+                       menu_tools_active=False,color_editor_active=False,visible=False)
+        self.desk.clipboard_workspace.return_value=120
+        self.desk._workspace_root.side_effect=lambda h:120 if h==120 else None
+        self.desk.gui.GetWindow.return_value=120
+        self.fg=311
+        self.desk.gui.GetForegroundWindow.side_effect=lambda:self.fg
+        self.desk.gui.PostMessage.side_effect=lambda *args:setattr(self,'fg',120)
+        self.desk.input_focus.shortcut_context.return_value={'root':120,'focus':128,'epoch':33,'state':'non-input'}
+        self.check=lambda *args:Desktop.layer_move_mark_workspace(self.desk,*args)
+
+    def test_native_handoff_once_and_recheck_without_reactivation(self):
+        ticket=self.check()
+        self.assertEqual(ticket,(120,311,9,128,33))
+        popup,message,target,packet=self.desk.gui.PostMessage.call_args.args
+        self.assertEqual((popup,message,target,packet>>32),(311,0x8029,120,9))
+        self.assertEqual(self.check(ticket),ticket)
+        self.desk.gui.PostMessage.assert_called_once()
+        self.assertEqual(self.desk.require_layer_frame.call_count,2)
+
+    def test_refuse_foreign_foreground_wrong_owner_input_and_stale_epoch(self):
+        self.fg=700
+        with self.assertRaises(RuntimeError):self.check()
+        self.fg=311;self.desk.gui.GetWindow.return_value=999
+        with self.assertRaises(RuntimeError):self.check()
+        self.fg=120;self.desk.input_focus.shortcut_context.return_value['state']='input'
+        with self.assertRaises(RuntimeError):self.check()
+        with self.assertRaises(RuntimeError):self.check((120,311,8,128,33))
+        self.desk.gui.PostMessage.assert_not_called()
+
+    def test_focus_changes_between_inspection_and_mark(self):
+        self.fg=120
+        with self.assertRaises(RuntimeError):self.check((120,311,9,129,33))
+        self.desk.gui.PostMessage.assert_not_called()

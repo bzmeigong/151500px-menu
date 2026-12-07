@@ -67,22 +67,25 @@ class LayerMoveManager:
 
     async def mark(self):
         self.ensure_idle()
-        owner = await asyncio.to_thread(self.workspace)
         snapshot = self.app.desktop.layer_context
         expected = None
         if isinstance(snapshot, dict) and fresh(snapshot) and snapshot.get('layer_ids'):
             expected = (snapshot.get('session'), snapshot.get('document_id'), tuple(snapshot['layer_ids']))
         self.clear()
         epoch = self.epoch
+        ticket = await asyncio.to_thread(self.app.desktop.layer_move_mark_workspace)
+        if epoch != self.epoch:return
         view = await self.inspect({'mode': 'mark'})
-        if epoch != self.epoch or owner != await asyncio.to_thread(self.workspace):
-            return
+        if epoch != self.epoch:return
+        await asyncio.to_thread(self.app.desktop.layer_move_mark_workspace, ticket)
+        if epoch != self.epoch:return
+        self.ensure_idle()
         target = view['target']
         validate_target(target)
         if expected and expected != (target['session'], target['document_id'], tuple(target['layer_ids'])):
             raise RuntimeError('标记期间选区已改变，请重新按快捷键')
         self.sources = ids(view['source_ids'])
-        self.owner, self.original = owner, target
+        self.owner, self.original = ticket[0], target
         self.emit('waiting')
         self.app.desktop.layer_move_active = True
         self.app.desktop._native_config()

@@ -991,6 +991,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 except Exception as error:
                     if action=='layer.move.execute' and manager.view and manager.epoch==params.get('epoch'):
                         manager.publish_target(manager.view)
+                    logging.warning('Layer move %s stopped: %s',action,error)
                     if not owner:owner=app.desktop.target
                     if owner:await asyncio.to_thread(app.desktop.clipboard_feedback,owner,str(error))
                 return

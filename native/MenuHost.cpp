@@ -1386,6 +1386,9 @@ static bool focusRequestCurrent(LPARAM packet,LPARAM epoch,DWORD now) {
     const auto value=static_cast<uint64_t>(packet);const DWORD remaining=DWORD(value)-now;
     return packet>0 && (value>>32)==static_cast<uint64_t>(epoch) && remaining>0 && remaining<=500;
 }
+static bool cutMoveFocusCurrent(LPARAM packet,LPARAM epoch,DWORD now,HWND menu,HWND foreground,bool visible,bool editing) {
+    return menu && foreground==menu && !visible && !editing && focusRequestCurrent(packet,epoch,now);
+}
 static constexpr DWORD gradientStyle=WS_POPUP|WS_SYSMENU;
 static constexpr DWORD gradientExStyle=WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP|WS_EX_NOACTIVATE;
 
@@ -1715,11 +1718,13 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         if(msg==WM_APP+37)openShapeGradient();
         return TRUE;
     }
-    if (msg==WM_APP+25) {
+    if (msg==WM_APP+25 || msg==WM_APP+41) {
         // The foreground menu process can hand activation back to its owner;
         // the backend process often cannot, especially after a native script.
         HWND target=reinterpret_cast<HWND>(wp),owner=GetWindow(hwnd,GW_OWNER),fg=GetForegroundWindow();
-        if(lp && (!focusRequestCurrent(lp,menuEpoch,GetTickCount()) || !menuTools.active || !IsWindowVisible(hwnd)))return FALSE;
+        if(msg==WM_APP+41){
+            if(!cutMoveFocusCurrent(lp,menuEpoch,GetTickCount(),hwnd,fg,IsWindowVisible(hwnd)!=FALSE,menuTools.active))return FALSE;
+        }else if(lp && (!focusRequestCurrent(lp,menuEpoch,GetTickCount()) || !menuTools.active || !IsWindowVisible(hwnd)))return FALSE;
         DWORD pid=0;GetWindowThreadProcessId(fg,&pid);wchar_t name[64]{};GetClassNameW(target,name,64);
         if(target!=owner || !IsWindow(target) || !IsWindowEnabled(target) || IsIconic(target) ||
            wcscmp(name,L"Photoshop")!=0 || pid!=GetCurrentProcessId())return FALSE;
@@ -3254,6 +3259,15 @@ int main() {
         allowed=true;document="示例文档.psd";
         if (selfTest) {
             const auto focusPacket=[](uint32_t epoch,DWORD expires){return LPARAM((uint64_t(epoch)<<32)|expires);};
+            const HWND menu=reinterpret_cast<HWND>(1),other=reinterpret_cast<HWND>(2);
+            const auto packet=focusPacket(7,1500);
+            if(!cutMoveFocusCurrent(packet,7,1000,menu,menu,false,false) ||
+               cutMoveFocusCurrent(packet,7,1000,menu,other,false,false) ||
+               cutMoveFocusCurrent(packet,7,1000,menu,menu,true,false) ||
+               cutMoveFocusCurrent(packet,7,1000,menu,menu,false,true) ||
+               cutMoveFocusCurrent(packet,8,1000,menu,menu,false,false) ||
+               cutMoveFocusCurrent(packet,7,1500,menu,menu,false,false))
+                throw std::runtime_error("Cut move restored an expired, visible, editing or foreign popup");
             if(!focusRequestCurrent(focusPacket(7,1500),7,1000) || !focusRequestCurrent(focusPacket(7,1001),7,1000) ||
                !focusRequestCurrent(focusPacket(7,32),7,0xfffffff0) || focusRequestCurrent(focusPacket(7,1000),7,1000) ||
                focusRequestCurrent(focusPacket(7,999),7,1000) || focusRequestCurrent(focusPacket(7,1501),7,1000) ||
