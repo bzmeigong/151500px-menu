@@ -167,7 +167,12 @@ async function request(find,replacement){const read=await tools.read();return {t
  assert.equal(placed.before_text,undefined);assert.equal(placed.text_update,undefined);
  await assert.rejects(tools.prepareObject(create,{...args,text_edit:{revision:anchor.revision}}));
  sceneHistory++;await assert.rejects(tools.prepareObject(create,args),/改变/);sceneHistory--;
+ ps.app.foregroundColor={rgb:{red:23.5,green:147,blue:202}};
  const empty=await tools.read(true,null,false,true);
+ assert.deepEqual(clone(empty.object_text_frame.color),[24,147,202]);
+ assert(empty.advanced_typography&&empty.extended_typography&&empty.opentype_supported&&empty.kerning_supported);
+ assert(empty.paragraph_alignment_supported&&!empty.paragraph_indents_supported);
+ ps.app.foregroundColor={rgb:{red:255,green:255,blue:255}};
  const pointRequest={target:empty.target,expires_at_ms:Date.now()+5000};
  const draft={revision:empty.revision,new_text:true,value:'中文 A',origins:[0,0,0,0,0],count:1,position:[.2,.3]};
  const modal=ps.core.executeAsModal;
@@ -178,6 +183,11 @@ async function request(find,replacement){const read=await tools.read();return {t
   assert.equal(raw.textKey,draft.value);assert.equal(raw.textClickPoint.horizontal._value,20);
   assert.equal(raw.textStyleRange[0].textStyle.size._unit,'pixelsUnit');
   assert.equal(raw.textStyleRange[0].textStyle.fontPostScriptName,'MicrosoftYaHei');
+  assert.deepEqual(clone(raw.textStyleRange[0].textStyle.color),{_obj:'RGBColor',red:23.5,grain:147,blue:202});
+  const framed=await tools.prepareObject(pointRequest,{...draft,box_size:[100,30]});
+  const shape=framed.source.layer.text.textShape[0];
+  assert.equal(shape.char._value,'box');assert.equal(shape.bounds.right,100);assert.equal(shape.bounds.bottom,30);
+  assert.equal(raw.textShape[0].char._value,'paint');
   sceneHistory++;await assert.rejects(tools.prepareObject(pointRequest,draft),/改变/);sceneHistory--;
  } finally { ps.core.executeAsModal=modal; }
  row=clone(original);

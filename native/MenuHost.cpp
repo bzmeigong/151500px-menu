@@ -3422,6 +3422,14 @@ int main() {
                 std::string many="a";for(int i=1;i<200;++i)many+="\ra";
                 const auto bounded=menuSplitPreview(many,menuDefaultGroups(many));
                 if(!bounded.error.empty() || bounded.count>64)throw std::runtime_error("Caps split default exceeded group limit");
+                const std::string words="甲乙，Test_12!\nA😀B";
+                auto pick=[&](int at,int clicks){
+                    const auto range=MenuToolsPanel::canvasClickRange(words,at,clicks);
+                    return words.substr(range[0],range[1]-range[0]);
+                };
+                if(pick(3,2)!="甲乙" || pick(6,2)!="，" || pick(12,2)!="Test_12" ||
+                   pick(19,2)!="😀" || pick(12,3)!="甲乙，Test_12!" || pick(19,3)!="A😀B")
+                    throw std::runtime_error("Canvas word and paragraph selection failed");
                 const auto nested=menuIndentLines("甲\n乙😀\n丙",4,15,15,1);
                 if(!nested.error.empty() || nested.text!="甲\n\t乙😀\n\t丙" || nested.start!=5 || nested.end!=17)
                     throw std::runtime_error("List indentation lost selected UTF-8 lines or selection");

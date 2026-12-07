@@ -6,6 +6,19 @@ from backend.text_tools import TextTools,replace_parameters,split_parameters,typ
 
 
 class TextToolsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_new_paragraph_box_unlocks_indents_only_for_that_draft(self):
+        from backend.text_plan import compute
+        tools=TextTools(SimpleNamespace());tools.available=Mock()
+        tools.snapshot={'revision':'r','text':'','new_text':True,'typography_supported':True,
+                        'extended_typography':True,'paragraph_indents_supported':False}
+        args={'revision':'r','operation':'edit','draft':'new paragraph','typography':{'startIndent':12}}
+        with patch('backend.text_tools.evaluate',side_effect=compute):
+            with self.assertRaises(ValueError):await tools.preview(args)
+            await tools.preview({**args,'box_size':[100,40]})
+            self.assertEqual(tools.plan[1]['box_size'],[100,40])
+            self.assertFalse(tools.snapshot['paragraph_indents_supported'])
+            with self.assertRaises(ValueError):await tools.preview({**args,'box_size':[0,40]})
+
     async def test_extended_styles_require_capability_and_preserve_plan(self):
         from backend.text_plan import compute
         tools=TextTools(SimpleNamespace());tools.available=Mock()

@@ -585,6 +585,10 @@ class TextTools:
 
     async def preview(self,args):
         self.available();saved=self.snapshot;self.plan=None
+        style_target=saved
+        if saved and saved.get('new_text') and isinstance(args,dict) and 'box_size' in args:
+            # The new frame lives in the draft. Keep the saved point-text snapshot immutable.
+            style_target={**saved,'box_size':box_dimensions(args['box_size']),'paragraph_indents_supported':True}
         transient=False
         styles=None
         style_key=None
@@ -599,7 +603,7 @@ class TextTools:
             else:
                 style_key='typography'
                 styles=[typography(args[style_key])]
-            for style in styles:validate_style_scope(style,saved,args)
+            for style in styles:validate_style_scope(style,style_target,args)
             args={key:value for key,value in args.items() if key!=style_key}
         if isinstance(args,dict) and 'font_preview' in args:
             if (args['font_preview'] is not True or not saved or not saved.get('proof_available') or args.get('operation')!='edit' or
@@ -611,7 +615,7 @@ class TextTools:
         box=None
         shift=None
         if isinstance(args,dict) and 'box_size' in args:
-            if not saved or not saved.get('box_size') or args.get('operation')=='split':raise ValueError('当前文字框无法调整尺寸')
+            if not style_target or not style_target.get('box_size') or args.get('operation')=='split':raise ValueError('当前文字框无法调整尺寸')
             box=box_dimensions(args['box_size'])
             if 'box_shift_x' in args:
                 if not saved.get('box_shift_supported'):raise ValueError('当前文字框无法移动左边缘')
