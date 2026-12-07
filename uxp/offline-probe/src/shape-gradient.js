@@ -1,4 +1,4 @@
-const {implicitShapeStroke}=require('./core.js');
+const {implicitShapeStroke,readLayerEffects}=require('./core.js');
 
 function createShapePaint(ps,session,capture,selectionContext,legacyPreview=false) {
   const batchMasks=createBatchMasks(ps,session,capture,selectionContext,legacyPreview);
@@ -212,6 +212,149 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     return (wanted.method===undefined || actual.method===wanted.method) && actual.stops.length===wanted.stops.length && actual.stops.every((s,i)=>{
       const other=wanted.stops[i];return s.location===other.location && sameColor(s,other) && (other.midpoint===undefined || s.midpoint===other.midpoint) && (other.source===undefined || s.source===other.source);
     });
+  }
+  // Gradient Overlay owns its own gradient inside layerEffects. Only the
+  // editable paint fields cross the editor boundary, never the style object.
+  let effectRevision=0,effectObservation=null;
+  const effectOptionKeys={style:'type',angle:'angle',scale:'scale',reverse:'reverse',
+    dither:'dither',align:'align',offset_x:'offset',offset_y:'offset'};
+  const effectStopKeys={colors:['color','type','location','midpoint'],transparency:['opacity','location','midpoint']};
+  function overlayPaint(effects) {
+    const effect=effects?.gradientFill;
+    if(effects?._obj!=='layerEffects' || effects.masterFXSwitch===false ||
+      Object.prototype.hasOwnProperty.call(effects,'gradientFillMulti') || effect?._obj!=='gradientFill' ||
+      effect.enabled!==true || effect.present===false || effect.gradient?._obj!=='gradientClassEvent' ||
+      effect.gradient.gradientForm?._value!=='customStops')return null;
+    try {
+      const raw={...effect,_obj:'gradientLayer'},basic=paint(raw);
+      if(!basic)return null;
+      const result={...gradientDetail(basic,raw),enabled:true};
+      validatePaint(result);
+      return result;
+    } catch(_) {return null;}
+  }
+  function effectTarget(expected) {
+    if(expected?.session!==session || expected.layer_ids?.length!==1 ||
+      expected.layer_ids[0]!==expected.active_layer_id || !ps.app.documents.length)
+      throw Error('叠加渐变目标已改变');
+    const doc=ps.app.activeDocument,anchor=doc.activeLayers[0];
+    if(doc.id!==expected.document_id || doc.activeLayers.length!==1 || anchor?.id!==expected.active_layer_id)
+      throw Error('叠加渐变目标已改变');
+    const ancestry=[];
+    for(let layer=anchor;layer;layer=layer.parent) {
+      if(ancestry.includes(layer.id) || layer.locked || layer.allLocked || layer.pixelsLocked ||
+        layer.positionLocked || layer.transparentPixelsLocked || layer.isBackgroundLayer)
+        throw Error('请先解锁叠加渐变的目标及所属图层组');
+      ancestry.push(layer.id);
+    }
+    const order=Array.from(anchor.parent?anchor.parent.layers:doc.layers,layer=>layer.id);
+    if(!order.includes(anchor.id))throw Error('叠加渐变目标图层位置不可读取');
+    return {doc,anchor,identity:valueKey({ancestry,order,color:documentColor(doc)})};
+  }
+  async function readEffect(expected) {
+    const {doc,anchor,identity}=effectTarget(expected);
+    const [row]=await readLayerEffects(ps,doc,[anchor.id],true,false,false,['adjustment','layerFXVisible','layerLocking','layerKind']);
+    if(effectTarget(expected).identity!==identity)throw Error('叠加渐变目标图层位置已改变');
+    const {layerEffects:effects,...layer}=row;
+    // The get-layer fallback may include unrelated transient data. Compare
+    // the same explicit fields it would return through multiGet.
+    const protectedLayer=Object.fromEntries(['adjustment','layerFXVisible','layerLocking','layerKind',
+      'hasVectorMask','AGMStrokeStyleInfo'].map(k=>[k,layer[k]]));
+    const fields=valueKey({identity,layer:protectedLayer});
+    return {doc,anchor,effects,fields,identity,signature:valueKey([fields,effects]),
+      gradient:row.layerFXVisible===false?null:overlayPaint(effects)};
+  }
+  async function observeEffect(expected) {
+    const state=await readEffect(expected);
+    if(!state.gradient)return {available:false};
+    const revision='effect-'+(++effectRevision);
+    effectObservation={revision,signature:state.signature,target:valueKey(expected)};
+    let documentPath='';try {if(typeof state.doc.path==='string')documentPath=state.doc.path;}catch(_){}
+    return {available:true,revision,gradient:state.gradient,target:expected,
+      document_path:documentPath,document_name:state.doc.name,layer_name:state.anchor.name};
+  }
+  function patchEffect(original,value,before) {
+    const effect=clone(original.gradientFill),changedOptions={};
+    for(const [key,v] of Object.entries(value.options || {}))if(v!==before.options[key])changedOptions[key]=v;
+    const hasChange=k=>value[k]!==undefined && valueKey(value[k])!==valueKey(before[k]);
+    const changes={...value,options:changedOptions,method:hasChange('method')?value.method:undefined,
+      opacity_stops:hasChange('opacity_stops')?value.opacity_stops:undefined};
+    const built=build(changes,{...effect,_obj:'gradientLayer'});
+    for(const [key,field] of Object.entries(effectOptionKeys))if(key in changedOptions)effect[field]=built[field];
+    if(hasChange('method'))effect.gradientsInterpolationMethod=built.gradientsInterpolationMethod;
+    if('smoothness' in changedOptions)effect.gradient.interfaceIconFrameDimmed=built.gradient.interfaceIconFrameDimmed;
+    if(hasChange('stops'))effect.gradient.colors=built.gradient.colors;
+    if(hasChange('opacity_stops'))effect.gradient.transparency=built.gradient.transparency.map((stop,i)=>
+      ({...effect.gradient.transparency?.[i],...stop}));
+    return {...original,gradientFill:effect};
+  }
+  function protectedEffect(effects) {
+    const unowned=clone(effects),effect=unowned.gradientFill;
+    for(const key of new Set(Object.values(effectOptionKeys)))if(key!=='offset')delete effect[key];
+    if(effect.offset) {
+      delete effect.offset.horizontal;delete effect.offset.vertical;
+      if(Object.keys(effect.offset).every(k=>k==='_obj'))delete effect.offset;
+    }
+    delete effect.gradientsInterpolationMethod;
+    delete effect.gradient.interfaceIconFrameDimmed;
+    for(const [key,owned] of Object.entries(effectStopKeys)) {
+      const extras=(effect.gradient[key] || []).map(stop=>Object.fromEntries(Object.entries(stop)
+        .filter(([field])=>field!=='_obj' && !owned.includes(field))));
+      delete effect.gradient[key];
+      // Retain metadata on any host extension entries we do not own.
+      if(extras.some(extra=>Object.keys(extra).length))effect.gradient[key]=extras;
+    }
+    return valueKey(unowned);
+  }
+  async function applyEffect(request) {
+    const value=request.effect_gradient,expected=request.target;
+    if(value?.gradient?.kind!=='gradient' || value.gradient.enabled!==true)throw Error('无效叠加渐变参数');
+    validatePaint(value.gradient);
+    let uncertain=false;
+    try {return await ps.core.executeAsModal(async context=>{
+      const current=()=>!context.isCancelled && Date.now()<=request.expires_at_ms;
+      if(!current())throw Error('叠加渐变请求已取消或过期');
+      const before=await readEffect(expected),cached=effectObservation;
+      if(!before.gradient || cached?.revision!==value.revision || cached.signature!==before.signature ||
+        cached.target!==valueKey(expected))throw Error('叠加渐变已改变，请重新打开编辑器');
+      if(!current())throw Error('叠加渐变请求已取消或过期');
+      const next=patchEffect(before.effects,value.gradient,before.gradient);
+      if(valueKey(next)===valueKey(before.effects))return {verified:true,count:0,placement_moves:0};
+      const verified=overlayPaint(next);
+      if(!samePaint(verified,value.gradient) || protectedEffect(before.effects)!==protectedEffect(next))
+        throw Error('叠加渐变含有无法保留的样式数据');
+      if(!current())throw Error('叠加渐变请求已取消或过期');
+      const history=await context.hostControl.suspendHistory({documentID:expected.document_id,name:'Gradient Overlay'});
+      let historyOpen=true;
+      try {
+        if(!current() || effectTarget(expected).identity!==before.identity)
+          throw Error('叠加渐变目标已改变或请求已过期');
+        const [reply]=await ps.action.batchPlay([{_obj:'set',_target:[{_ref:'property',_property:'layerEffects'},
+          {_ref:'layer',_id:expected.active_layer_id},{_ref:'document',_id:expected.document_id}],
+          to:next,_options:{dialogOptions:'dontDisplay'}}],{});
+        if(!reply || reply._obj==='error')throw Error(reply?.message || 'Photoshop 未确认叠加渐变写入');
+        const after=await readEffect(expected);
+        if(!current() || !samePaint(after.gradient,verified) || after.fields!==before.fields ||
+          protectedEffect(after.effects)!==protectedEffect(next))throw Error('叠加渐变或保留样式读回不符');
+        uncertain=true;historyOpen=false;
+        await context.hostControl.resumeHistory(history,true);
+        uncertain=false;effectObservation=null;
+        return {verified:true,count:1,placement_moves:0};
+      } catch(error) {
+        if(historyOpen) {
+          uncertain=true;
+          try {
+            await context.hostControl.resumeHistory(history,false);
+            uncertain=(await readEffect(expected)).signature!==before.signature;
+          } catch(_) {} // Keep uncertainty if rollback or readback is unavailable.
+        }
+        throw error;
+      }
+    },{commandName:'Gradient Overlay',timeOut:0});}
+    catch(error) {
+      if(uncertain){const result=Error(String(error));result.resultUnknown=true;throw result;}
+      throw error;
+    }
   }
   function gradientPaste(member,wanted) {
     const value={...wanted.paint,enabled:true};
@@ -578,7 +721,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       return summary;
     } catch(error) {if(uncertain)error.resultUnknown=true;throw error;}
   }
-  return {observe,apply,prepareLegacy,finishLegacy,documentColor,gradientPaste,gradientPasted};
+  return {observe,apply,prepareLegacy,finishLegacy,documentColor,gradientPaste,gradientPasted,observeEffect,applyEffect};
 }
 
 // Selected vector masks only. No selection changes, paint setters or per-frame history.

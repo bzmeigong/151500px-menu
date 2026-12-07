@@ -772,6 +772,8 @@ async function probe(reason) {
         response.clipboard_options=await labels.clipboardOptions(request.clipboard_options);
       else if(request.operation==='inspect'&&request.gradient_view_target!==undefined)
         response.gradient_view=await labels.inspectGradientView(request.gradient_view_target);
+      else if(request.operation==='inspect'&&request.effect_gradient_target!==undefined)
+        response.effect_gradient=await labels.observeEffectGradient(request.effect_gradient_target);
       else if(request.operation==='inspect'&&request.text_canvas){
         response.result=await labels.readTextCanvas(request,async pixels=>{
           const entry=await folder.createFile('text-canvas-'+request.id+'.rgba',{overwrite:false});
