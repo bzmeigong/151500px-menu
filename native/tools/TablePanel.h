@@ -1322,7 +1322,7 @@ inline void MenuToolsPanel::drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 d
     const auto bounds=tableControlBounds(top,document,fit,0.f);
     const auto screen=[&](float x,float y){return ImVec2{bounds.Min.x+x*fit,bounds.Min.y+y*fit};};
     struct Job {MenuToolsPanel* panel;LPARAM epoch;uint64_t serial;ImVec2 origin;float fit;};
-    const Job job{this,menuEpoch,tableNativeSerial,bounds.Min,fit};
+    Job job{this,menuEpoch,tableNativeSerial,bounds.Min,fit};
     draw.AddCallback([](const ImDrawList*,const ImDrawCmd* command){
         const auto& job=*static_cast<const Job*>(command->UserCallbackData);
         auto& panel=*job.panel;

@@ -803,7 +803,8 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             io.DeltaTime=1.f/60.f;ImGui::NewFrame();
             ImGui::Begin("##cell-clip-test",nullptr,ImGuiWindowFlags_NoSavedSettings);
             char sample[24]="cell";
-            MenuControls::gridCellInput("##cell",sample,sizeof(sample),{113,31},5,13,ImGui::GetColorU32(ImGuiCol_Text));
+            MenuControls::gridCellInput("##cell",sample,sizeof(sample),{113,31},5,13,ImGui::GetColorU32(ImGuiCol_Text),
+                /*allowNewline=*/false,/*multipleLines=*/false);
             const auto inputBounds=ImGui::GetItemRectSize();
             ImGui::End();ImGui::Render();finishPlatformFrame();
             if(inputBounds.x!=113 || inputBounds.y>31.01f)
