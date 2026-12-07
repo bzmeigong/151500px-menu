@@ -31,6 +31,17 @@ class ImePolicyTests(unittest.TestCase):
         c.tick.return_value=201;c.complete_verification({**sample(opened=0),'tsf_disabled':True})
         self.assertEqual(reply.call_args.args,(request,0));self.assertEqual(c.policy.pending,unknown)
 
+    def test_no_tsf_context_requires_current_focus_imm_readback(self):
+        guard=SimpleNamespace(shortcut_context=lambda:{'state':'non-input','root':1,'focus':10,'epoch':4})
+        context=InputMethod(SimpleNamespace(input_focus=guard,settings={'enabled':True}))
+        observation={**sample(opened=0),'tsf_state':'NoTsfContext','focus_policy':True,'policy_windows':1}
+        for extra,expected in (({},False),({'policy_himc_null':False},False),({'policy_himc_null':True},True),
+                               ({'policy_himc_null':True,'policy_residual':True},False),
+                               ({'policy_himc_null':True,'focus':11},False)):
+            with self.subTest(extra=extra):
+                context.complete_verification({**observation,**extra})
+                self.assertEqual(bool(context.ready_context()),expected)
+
     def test_disable_readback_then_input_restore_without_layout_change(self):
         p=ImePolicy();request=p.step(sample(),7,0)
         self.assertEqual(request['wanted'],0);self.assertIsNone(p.owned)

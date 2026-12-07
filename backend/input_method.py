@@ -149,7 +149,7 @@ class InputMethod(InputLanguage):
         protected=bool((self.policy.owned or sample.get('focus_policy')) and sample.get('ime_open')==0 and not sample.get('policy_residual') and
                        (sample.get('tsf_disabled') is True or
                         (sample.get('tsf_state')=='NoTsfContext' and sample.get('focus_policy') and
-                         int(sample.get('policy_windows') or 0)>0)))
+                         sample.get('policy_himc_null') is True and int(sample.get('policy_windows') or 0)>0)))
         ready=bool(protected and not self.policy.pending and focus.get('state')=='non-input' and
                    focus.get('root')==sample.get('root') and focus.get('focus')==sample.get('focus'))
         with self.lock:
