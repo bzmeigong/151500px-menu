@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from backend.commands import validate_command
+from backend.layer_context import unavailable
 from backend.layer_move import LayerMoveManager
 from backend.settings import DEFAULTS, Settings, validate
 
@@ -90,6 +91,140 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.execute(dict(epoch=self.manager.epoch,target_ids=[4],placement='before'))
         self.app.bridge.execute_layer_move.assert_awaited_once()
         self.assertFalse(self.desktop.layer_move_active)
+
+    async def wait_for(self,predicate):
+        async def ready():
+            while not predicate():await asyncio.sleep(.005)
+        await asyncio.wait_for(ready(),.8)
+
+    async def published_choice(self):
+        self.desktop.layer_context={**self.markView['target'],'plugin_time_ms':time.time()*1000}
+        await self.mark()
+        self.desktop.target=123
+        self.desktop.menu_epoch=9
+        self.desktop.layer_move_choice_window.return_value=True
+        self.desktop.input_focus.tick.return_value=10070
+        self.app.bridge.transport.call.return_value={'layer_move':self.targetView}
+        self.desktop.layer_move_click_workspace.return_value=({'root':123,'focus':128,'epoch':7},
+                                                              (500,(7,11),(123,41,'start',15),201))
+        self.desktop.layer_context={**self.targetView['target'],'plugin_time_ms':time.time()*1000,
+                                    'locked':False,'background':False,'same_parent':True}
+        await self.wait_for(lambda:self.manager.target==self.targetView['target'])
+        choice={'hwnd':565,'pressed':10001,'released':10047,'native':{
+            'root':123,'focus':128,'layout':201,'pid':41,'thread':15,'down':10000,'observed':10020,'up':10046}}
+        click={'epoch':self.manager.epoch,'target_ids':self.targetView['target']['layer_ids'],'placement':'before','choice':choice}
+        return click,self.desktop.layer_context
+
+    async def test_explicitly_unavailable_cache_preserves_visible_choice_until_exact_refresh(self):
+        click,proved=await self.published_choice()
+        target=self.manager.target
+        self.desktop._send_menu_event.reset_mock()
+        self.desktop.layer_context=unavailable()
+        await self.wait_for(lambda:self.manager.context_gap_deadline>0)
+        self.assertEqual(self.manager.target,target)
+        self.desktop._send_menu_event.assert_not_called()
+        ticket=self.desktop.layer_move_click_workspace.return_value
+        preflight=asyncio.Event()
+        guard_calls=[]
+        running_loop=asyncio.get_running_loop()
+        def checked_focus(owner,epoch,previous=None,*,choice=None):
+            guard_calls.append((owner,epoch,previous,choice,self.app.operation_lock.locked()))
+            if previous is None:running_loop.call_soon_threadsafe(preflight.set)
+            return ticket
+        self.desktop.layer_move_click_workspace.side_effect=checked_focus
+        async def write(frozen,params,guard):
+            self.assertEqual(frozen,target)
+            self.assertTrue(self.app.operation_lock.locked())
+            await guard(frozen)
+            return {'result':'{"verified":true,"count":1}'}
+        self.app.bridge.execute_layer_move.side_effect=write
+        click_task=asyncio.create_task(self.manager.execute(click,9))
+        await asyncio.wait_for(preflight.wait(),.2)
+        await self.wait_for(lambda:not self.manager.observation_lock.locked())
+        self.assertFalse(self.app.operation_lock.locked())
+        self.app.bridge.execute_layer_move.assert_not_awaited()
+        self.desktop.layer_context={**proved,'plugin_time_ms':time.time()*1000}
+        await asyncio.wait_for(click_task,.6)
+        self.app.bridge.execute_layer_move.assert_awaited_once()
+        self.assertEqual(guard_calls,[(123,9,None,click['choice'],False),
+                                     (123,9,ticket,None,True),(123,9,ticket,None,True)])
+
+    async def test_cache_window_declines_click_without_its_owned_native_press(self):
+        click,_=await self.published_choice()
+        self.desktop.layer_context=unavailable()
+        for choice in ({**click['choice'],'native':None},
+                       {**click['choice'],'native':{**click['choice']['native'],'root':778}},
+                       {**click['choice'],'released':10015}):
+            await self.manager.execute({**click,'choice':choice},9)
+        self.desktop.layer_move_choice_window.return_value=False
+        await self.manager.execute(click,9)
+        self.desktop.layer_move_click_workspace.assert_not_called()
+        self.app.bridge.execute_layer_move.assert_not_awaited()
+
+    async def test_monitor_retires_the_marker_when_the_gap_expires(self):
+        click,_=await self.published_choice()
+        self.desktop.layer_context=unavailable()
+        with patch('backend.layer_move.CONTEXT_GAP_SECONDS',.15):
+            await self.manager.execute(click,9)
+            await self.wait_for(lambda:self.manager.target is None)
+        self.app.bridge.execute_layer_move.assert_not_awaited()
+        self.assertIsNone(self.manager.target_context)
+        self.assertEqual(self.manager.context_gap_deadline,0.)
+
+    async def test_gap_wakes_and_refuses_each_definite_document_selection_and_permission_change(self):
+        variants=(
+            dict(session='other'),
+            dict(document_id=19),
+            dict(layer_ids=[12],active_layer_id=12),
+            dict(kind='none',layer_ids=[],active_layer_id=None),
+            dict(locked=True),
+            dict(background=True),
+            dict(same_parent=False),
+        )
+        for changed in variants:
+            with self.subTest(changed=changed):
+                click,proved=await self.published_choice()
+                self.desktop.layer_context=unavailable()
+                task=asyncio.create_task(self.manager.execute(click,9))
+                await self.wait_for(lambda:self.desktop.layer_move_click_workspace.called)
+                self.desktop.layer_context={**proved,**changed,'plugin_time_ms':time.time()*1000}
+                await asyncio.wait_for(task,.6)
+                self.app.bridge.execute_layer_move.assert_not_awaited()
+                self.manager.clear()
+                self.desktop.layer_move_click_workspace.reset_mock()
+                self.desktop.layer_context={**self.markView['target'],'plugin_time_ms':time.time()*1000}
+
+    async def test_gap_rejects_native_ticket_focus_drift_and_changed_active_multiselection(self):
+        self.targetView=view(selection(7,4,5),[1],after=False)
+        click,proved=await self.published_choice()
+        self.desktop.layer_context=unavailable()
+        wrong={**click['choice']['native'],'focus':202}
+        await self.manager.execute({**click,'choice':{**click['choice'],'native':wrong}},9)
+        self.app.bridge.execute_layer_move.assert_not_awaited()
+        self.desktop.layer_move_click_workspace.reset_mock()
+        task=asyncio.create_task(self.manager.execute(click,9))
+        await self.wait_for(lambda:self.desktop.layer_move_click_workspace.called)
+        self.desktop.layer_context={**proved,'active_layer_id':5,'plugin_time_ms':time.time()*1000}
+        await asyncio.wait_for(task,.6)
+        self.app.bridge.execute_layer_move.assert_not_awaited()
+
+    async def test_gap_never_resolves_after_losing_foreground_or_raw_stale_cache(self):
+        click,proved=await self.published_choice()
+        self.desktop.layer_context=unavailable()
+        task=asyncio.create_task(self.manager.execute(click,9))
+        await self.wait_for(lambda:self.desktop.layer_move_click_workspace.called)
+        self.app.bridge._observe_transport.return_value=(None,{'session':'s','plugin_time_ms':time.time()*1000})
+        self.desktop.photoshop_foreground=False
+        self.desktop.layer_context={**proved,'plugin_time_ms':time.time()*1000}
+        await asyncio.wait_for(task,.6)
+        self.app.bridge.execute_layer_move.assert_not_awaited()
+        self.desktop.photoshop_foreground=True
+        self.desktop.layer_move_click_workspace.reset_mock()
+        self.desktop.layer_context={**proved,'plugin_time_ms':time.time()*1000-2001}
+        self.manager.publish_target(self.targetView)
+        await self.manager.execute(click,9)
+        self.desktop.layer_move_click_workspace.assert_not_called()
+        self.app.bridge.execute_layer_move.assert_not_awaited()
 
     async def test_click_refreshes_before_write_lock_and_checks_ticket_until_dispatch(self):
         from backend.desktop import Desktop

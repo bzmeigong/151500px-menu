@@ -7,6 +7,9 @@ from .layer_context import fresh
 from .operation_target import validate_target
 
 
+CONTEXT_GAP_SECONDS = .3
+
+
 def ids(value):
     if (not isinstance(value, list) or not 1 <= len(value) <= 512 or
             any(type(i) is not int or i <= 0 for i in value) or len(set(value)) != len(value)):
@@ -44,6 +47,10 @@ def published_selection_changed(snapshot,target):
     return layers!=target['layer_ids'] or type(active) is int and active in layers and active!=target['active_layer_id']
 
 
+def selection_key(snapshot):
+    return (tuple(snapshot['layer_ids']),snapshot.get('locked'),snapshot.get('background'),snapshot.get('same_parent'))
+
+
 class LayerMoveManager:
     def __init__(self, app):
         self.app = app
@@ -53,6 +60,10 @@ class LayerMoveManager:
         self.original = self.target = self.view = None
         self.monitor = None
         self.observation_lock = asyncio.Lock()
+        self.target_context = None
+        self.target_revision = 0
+        self.context_gap_deadline = 0.
+        self.context_changed = asyncio.Event()
 
     def emit(self, phase, **values):
         self.app.desktop._send_menu_event({'type': 'layer.move.state', 'phase': phase, 'epoch': self.epoch,
@@ -64,8 +75,84 @@ class LayerMoveManager:
         self.owner = 0
         self.sources = []
         self.original = self.target = self.view = None
+        self.target_context = None
+        self.end_context_gap()
         self.app.desktop.layer_move_active = False
         self.app.desktop._native_config()
+
+    def end_context_gap(self):
+        if self.context_gap_deadline:
+            self.context_gap_deadline = 0.
+            self.context_changed.set()
+            self.context_changed = asyncio.Event()
+
+    def retire_target(self):
+        self.target_revision += 1
+        self.target = self.view = self.target_context = None
+        self.end_context_gap()
+        self.emit('waiting')
+
+    def is_context_gap(self, snapshot):
+        target,desk=self.target,self.app.desktop
+        return (target is not None and self.target_context is not None and desk.target==self.owner and
+                desk.photoshop_foreground and not desk.photoshop_absent and not desk.visible and desk.settings['enabled'] and
+                isinstance(snapshot,dict) and snapshot.get('kind')=='unknown' and snapshot.get('layer_ids')==[] and
+                snapshot.get('session') in (None,target['session']) and
+                snapshot.get('document_id') in (None,target['document_id']) and
+                snapshot.get('active_layer_id') in (None,target['active_layer_id']) and
+                not snapshot.get('locked') and not snapshot.get('background') and
+                snapshot.get('same_parent',self.target_context[3])==self.target_context[3])
+
+    def keep_target_during_gap(self, snapshot):
+        if not self.is_context_gap(snapshot):return False
+        now=time.monotonic()
+        if not self.context_gap_deadline:self.context_gap_deadline=now+CONTEXT_GAP_SECONDS
+        return now<self.context_gap_deadline
+
+    def matches_displayed_target(self, snapshot, target):
+        return (current_selection(snapshot,target) and not published_selection_changed(snapshot,target) and
+                selection_key(snapshot)==self.target_context)
+
+    def captured_choice(self, choice, owner):
+        if not isinstance(choice,dict):return False
+        native=choice.get('native')
+        fields=('root','focus','layout','pid','thread','down','observed','up')
+        if (not isinstance(native,dict) or set(native)!=set(fields) or
+                any(type(native[key]) is not int or native[key]<=0 for key in fields) or
+                any(type(choice.get(key)) is not int or choice[key]<=0 for key in ('hwnd','pressed','released'))):
+            return False
+        if (native['root']!=owner or
+                choice['pressed']>=choice['released'] or
+                not native['down']<=choice['pressed']<=native['observed']<=native['up']<=choice['released'] or
+                choice['released']-native['down']>200):
+            return False
+        desk=self.app.desktop
+        tick=getattr(desk.input_focus,'tick',None)
+        return (callable(tick) and 0<=tick()-choice['released']<=200 and
+                desk.layer_move_choice_window(choice['hwnd'],owner))
+
+    @staticmethod
+    def choice_matches_ticket(choice, ticket):
+        # The existing input guard supplies the live identity even when it did
+        # not have to consume the native proof to establish non-input focus.
+        identity, scope = ticket[:2]
+        native = choice['native']
+        root,pid,_,thread = scope[2]
+        return (root,identity['focus'],scope[3],pid,thread)==tuple(
+            native[key] for key in ('root','focus','layout','pid','thread'))
+
+    async def wait_for_target_context(self, target, unchanged, deadline):
+        desk=self.app.desktop
+        while unchanged() and desk.target==self.owner and desk.photoshop_foreground and time.monotonic()<deadline:
+            wake=self.context_changed
+            snapshot=desk.layer_context
+            if self.matches_displayed_target(snapshot,target):return True
+            if not self.is_context_gap(snapshot):return False
+            try:
+                await asyncio.wait_for(wake.wait(),max(0.,deadline-time.monotonic()))
+            except asyncio.TimeoutError:
+                return False
+        return False
 
     def ensure_idle(self):
         app = self.app
@@ -135,11 +222,14 @@ class LayerMoveManager:
         if (target['session'], target['document_id']) != (self.original['session'], self.original['document_id']):
             self.clear()
             return
+        self.end_context_gap()
+        self.target_revision += 1
         self.target, self.view = target, view
         if target['layer_ids'] == self.original['layer_ids'] or set(target['layer_ids']) == set(self.sources):
-            self.emit('waiting')
-            self.target = self.view = None
+            self.retire_target()
         else:
+            snapshot=self.app.desktop.layer_context
+            self.target_context=selection_key(snapshot) if current_selection(snapshot,target) else None
             self.emit('target', target_ids=target['layer_ids'], target_name=view['target_name'],
                 can_before=view['can_before'], can_after=view['can_after'],
                 reason_before=view['reason_before'], reason_after=view['reason_after'])
@@ -149,7 +239,10 @@ class LayerMoveManager:
         raced_snapshot = None
         missing_since = last_background_check = None
         while self.epoch == epoch and not self.app.closing:
-            await asyncio.sleep(.12)
+            delay=.12
+            if self.context_gap_deadline:
+                delay=min(delay,max(0.,self.context_gap_deadline-time.monotonic()))
+            await asyncio.sleep(delay)
             if self.epoch != epoch:return
             desk = self.app.desktop
             if not desk.settings['enabled'] or desk.photoshop_absent:
@@ -158,6 +251,9 @@ class LayerMoveManager:
             if not desk.photoshop_foreground:
                 # A hidden gesture must not survive a plugin disconnect or reload.
                 missing_since = None
+                if self.context_gap_deadline:
+                    self.retire_target()
+                    previous = None
                 if last_background_check is None or time.monotonic()-last_background_check >= 2:
                     last_background_check=time.monotonic()
                     try:
@@ -181,25 +277,32 @@ class LayerMoveManager:
                             has_document and document != self.original['document_id']):
                 self.clear()
                 return
-            # Photoshop can briefly report no active document during a palette
-            # click. Retire the old placement immediately and wait for a fresh
-            # document before resolving another target.
+            # Absence of a published selection is not a new Photoshop target.
+            # Keep the already-verified UI for a short gap, never use it as write proof.
+            if self.keep_target_during_gap(snapshot):
+                if missing_since is None:missing_since = time.monotonic()
+                continue
+            if self.context_gap_deadline:
+                if (self.matches_displayed_target(snapshot,self.target) and desk.target==self.owner and
+                        time.monotonic()<self.context_gap_deadline):
+                    self.end_context_gap()
+                else:
+                    self.retire_target()
+                    previous = None
             if not has_document:
                 if missing_since is None:missing_since = time.monotonic()
                 if self.target is not None:
-                    self.target = self.view = None
-                    self.emit('waiting')
+                    self.retire_target()
                     previous = None
                 if time.monotonic() - missing_since > 2:
                     self.clear()
                     return
                 continue
             missing_since = None
-            key = (tuple(snapshot['layer_ids']),snapshot.get('locked'),snapshot.get('background'),snapshot.get('same_parent'))
+            key = selection_key(snapshot)
             if key == previous and self.target is not None:continue
             if self.target is not None:
-                self.target = self.view = None
-                self.emit('waiting')
+                self.retire_target()
             if not key[0] or list(key[0])==self.original['layer_ids'] or set(key[0])==set(self.sources):
                 previous = key
                 continue
@@ -244,24 +347,42 @@ class LayerMoveManager:
         if self.observation_lock.locked():raise RuntimeError('正在核对图层移动目标，请稍后再试')
         desk = self.app.desktop
         owner, epoch, visible = self.owner, self.epoch, desk.visible
+        shown, sources = self.target_revision, tuple(self.sources)
         if menu_epoch is None:menu_epoch=desk.menu_epoch
 
+        def unchanged():
+            return (epoch==self.epoch and self.target==target and desk.menu_epoch==menu_epoch and desk.visible==visible and
+                    (not deadline or owner==self.owner and self.target_revision==shown and tuple(self.sources)==sources))
+
         def current():
-            if epoch!=self.epoch or self.target!=target or desk.menu_epoch!=menu_epoch or desk.visible!=visible:
-                return False
-            if not current_selection(desk.layer_context,target):
-                self.target=self.view=None
-                self.emit('waiting')
+            if not unchanged():return False
+            snapshot=desk.layer_context
+            if not current_selection(snapshot,target) or deadline and not self.matches_displayed_target(snapshot,target):
+                self.retire_target()
                 return False
             return True
 
+        ticket=None
+        choice=click.get('choice')
+        deadline=0.
         async with self.observation_lock:
-            if not current():return
-            ticket=None
+            snapshot=desk.layer_context
+            if not unchanged():return
+            if self.keep_target_during_gap(snapshot):
+                if not self.captured_choice(choice,owner):return
+                deadline=self.context_gap_deadline
+            elif self.context_gap_deadline and (time.monotonic()>=self.context_gap_deadline or
+                    not self.matches_displayed_target(snapshot,target)):
+                self.retire_target()
+                return
+            elif not current():return
             if visible:
                 if owner!=await asyncio.to_thread(self.workspace):return
             else:
-                ticket=await asyncio.to_thread(desk.layer_move_click_workspace,owner,menu_epoch,choice=click.get('choice'))
+                ticket=await asyncio.to_thread(desk.layer_move_click_workspace,owner,menu_epoch,choice=choice)
+        if deadline and (not self.choice_matches_ticket(choice,ticket) or
+                not await self.wait_for_target_context(target,unchanged,deadline)):
+            return
         if not current():return
         self.ensure_idle()
         async with self.app.operation_lock:
