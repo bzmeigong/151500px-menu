@@ -557,6 +557,10 @@ static LRESULT state(HWND focus,bool inspectComposition=false) {
     value|=LRESULT(tsf.profileCookie!=TF_INVALID_COOKIE?1:0)<<37;
     value|=LRESULT(entryPending?1:0)<<36;
     value|=LRESULT(tsf.state())<<38;
+    // A missing TSF context proves nothing about the IMM association on this HWND.
+    if(inspectComposition && focusPolicy && protectedTarget && focus==GetFocus() && policyTsfForeground() &&
+       !canvasTextEditing && !entryPending && focusIndex(focus)>=0 && !associated(focus))
+        value|=LRESULT(1)<<40;
     return value;
 }
 #include "InputContextFrame.h"

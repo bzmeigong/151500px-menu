@@ -388,6 +388,9 @@ int main(int argc,char** argv) {
         check(associated(policyCanvas)==policyCanvasContext,"policy fixture association");
         check((policy(1)&0x100) && focusPolicy,"focus policy enable");
         check(associated(policyCanvas)==nullptr && focusCount==1,"canvas sync disable");
+        const LRESULT currentHimcNull=LRESULT(1)<<40;
+        check((state(policyCanvas,true)&currentHimcNull) && !(state(edit,true)&currentHimcNull),
+              "HIMC readback did not identify only the current protected focus");
         check((command(1)>>16&0xff)==1 && ((command(1)>>24)&0xff)==2,"policy state count or reason");
         check(GetKeyboardLayout(0)==layout,"policy changed keyboard profile");
         SendMessageW(policyCanvas,WM_LBUTTONDOWN,0,0);
@@ -420,6 +423,7 @@ int main(int argc,char** argv) {
         ImmAssociateContext(policyCanvas,policyCanvasContext);
         changing=false;
         check(associated(policyCanvas)==policyCanvasContext,"policy reapply precondition");
+        check(!(state(policyCanvas,true)&currentHimcNull),"reassociated HIMC was reported as absent");
         SendMessageW(policyCanvas,WM_INPUTLANGCHANGE,0,reinterpret_cast<LPARAM>(layout));
         check(associated(policyCanvas)==nullptr && focusCount==1,"input language change did not reapply policy");
         check(GetKeyboardLayout(0)==layout,"language reapply changed keyboard profile");

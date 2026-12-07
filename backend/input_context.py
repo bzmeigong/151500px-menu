@@ -110,7 +110,7 @@ class NativeImeContext:
                      policy_windows=(status>>16)&0xff,policy_reason=(status>>24)&0xff,policy_tick=tick,
                      canvas_text_editing=bool(status>>32&1),type_tool_active=bool(status>>33&1),
                      type_tool_known=bool(status>>34&1),canvas_composition=bool(status>>35&1),
-                     canvas_entry_pending=bool(status>>36&1),
+                     canvas_entry_pending=bool(status>>36&1),policy_himc_null=bool(status>>40&1),
                      tsf_state=('NotDisabled','DisabledVerified','NoTsfContext','unknown')[(status>>38)&3])
         return value
 
