@@ -103,13 +103,14 @@ module.exports = function createLabels(ps, session, options={}) {
   let nativeHintsRetryAt=0;
   // Modal creation and Caps transactions call this reader. Read scalars, never
   // pixels, effects or names. Section ends are structural records, not layers.
-  async function creationTree(doc) {
+  async function creationTree(doc,{minimum=1}={}) {
     const target=[{_ref:'document',_id:doc.id}];
     const [n,bg]=await ps.action.batchPlay(['numberOfLayers','hasBackgroundLayer'].map(key=>({_obj:'get',
       _target:[{_ref:'property',_property:key},...target],_options:{dialogOptions:'dontDisplay'}})),{});
     const count=n && n.numberOfLayers;
     if(!Number.isInteger(count)||count<1||count>4096)throw Error('Native tree range unavailable');
     const background=typeof bg?.hasBackgroundLayer==='boolean'?bg.hasBackgroundLayer:!!doc.layers[doc.layers.length-1].isBackgroundLayer,first=background?0:1,total=count+(background?1:0);
+    if(total<minimum)return null;
     const [result]=await ps.action.batchPlay([{_obj:'multiGet',_target:{_ref:target},
       extendedReference:[['layerID','parentLayerID','layerSection','itemIndex'],{_obj:'layer',index:first,count:total}],
       options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'dontDisplay'}}],{});
@@ -134,8 +135,9 @@ module.exports = function createLabels(ps, session, options={}) {
     if(stack.length||!order.length)throw Error('Unbalanced native tree');
     return {order,groups,rows:records.filter(row=>row.layerSection._value!=='layerSectionEnd')};
   }
-  async function capsTree(doc) {
-    const tree=await creationTree(doc);
+  async function capsTree(doc,options) {
+    const tree=await creationTree(doc,options);
+    if(!tree)return null;
     // Full fresh tree supplies lookup indices only. The feedback reader still
     // verifies each hint against a fresh DOM collection and exact layer ID.
     const positions=new Map();
@@ -1050,16 +1052,24 @@ function paintClipboardPart(command) {
   return /^shape\.(?:copy|paste)(Paint|Fill|Stroke|StrokeColor|FillStyle)$/.exec(command)?.[1];
 }
 
+function sameDescriptor(left,right) {
+  if(left===right)return true;
+  if(!left || !right || typeof left!=='object' || typeof right!=='object' || Array.isArray(left)!==Array.isArray(right))return false;
+  const keys=Object.keys(left);
+  return keys.length===Object.keys(right).length && keys.every(key=>Object.prototype.hasOwnProperty.call(right,key) && sameDescriptor(left[key],right[key]));
+}
+
+const documentLayerCount=doc=>({_obj:'get',_target:[{_ref:'property',_property:'numberOfLayers'},
+  {_ref:'document',_id:doc}],_options:{dialogOptions:'dontDisplay'}});
+
 function createPaintClipboard(ps,session,capture,selectionContext,readTree,shapePaint) {
   let clipboard=null;
   const clone=v=>JSON.parse(JSON.stringify(v));
-  const stable=v=>JSON.stringify(v,(k,x)=>x && !Array.isArray(x) && typeof x==='object'?
-    Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
-  const same=(a,b)=>stable(a)===stable(b);
+  const same=sameDescriptor;
   const invariantKeys=['layerKind','hasVectorMask','hasUserMask','userMaskFeather','userMaskDensity','vectorMaskFeather','vectorMaskDensity',
     'layerEffects','fillOpacity','opacity','mode','group','visible','name','layerLocking'];
   const target=(id,doc)=>[{_ref:'layer',_id:id},{_ref:'document',_id:doc}];
-  const memberFields=['layerID','parentLayerID','layerSection','adjustment','AGMStrokeStyleInfo','background',...invariantKeys];
+  const memberFields=['layerID','parentLayerID','layerSection','itemIndex','adjustment','AGMStrokeStyleInfo','background',...invariantKeys];
   const describe=(id,doc)=>({_obj:'multiGet',_target:{_ref:target(id,doc)},extendedReference:[memberFields],
     options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'dontDisplay'}});
   const vectorPath=(id,doc)=>({_obj:'get',_target:[{_ref:'property',_property:'pathContents'},
@@ -1076,7 +1086,25 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
     if(!locks || row.layerID!==id || locks.protectAll || !group && (row.background || locks.protectComposite || locks.protectPosition || locks.protectTransparency))
       throw Error('形状或祖先已锁定');
   }
-  async function snapshot(expected,context,request,accepted=false) {
+  async function ancestry(layer,doc,check,count=null) {
+    const seen=new Set(),positions=[];
+    let row=layer,id=layer.layerID;
+    while(!seen.has(id) && seen.size<64){
+      const group=id!==layer.layerID;
+      if(group && row.layerSection?._value!=='layerSectionStart')return null;
+      checkLock(row,id,group);
+      if(count!==null){
+        if(!Number.isInteger(row.itemIndex) || row.itemIndex<1 || row.itemIndex>count+1)return null;
+        positions.push([id,row.parentLayerID,row.itemIndex]);
+      }
+      if(row.parentLayerID===-1 || row.parentLayerID===0)return positions;
+      if(!Number.isInteger(row.parentLayerID) || row.parentLayerID<=0)return null;
+      seen.add(id);id=row.parentLayerID;check();
+      [row]=await batch([{_obj:'get',_target:target(id,doc),_options:{dialogOptions:'dontDisplay'}}]);
+    }
+    return null;
+  }
+  async function snapshot(expected,context,request,accepted=false,scope=null) {
     guard(context,request,accepted);await identity(expected);
     const doc=ps.app.activeDocument;
     const gradient=request.command==='gradient.pasteLayers'?request.gradient:null;
@@ -1090,13 +1118,23 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
     if(copying && ids.length!==1)throw Error('复制形状外观需要单选');
     if(!ids.length || ids.length>128)throw Error('请选择1至128个未锁定形状图层');
     const rows=[],paths=[];
-    if(part && !copying && !fillOnly && ids.length===1){
+    const tryTargeted=scope!=='tree' && part && !copying && ids.length===1;
+    let total=null;
+    if(tryTargeted){
+      try {
+        const [row,count,path]=await batch([describe(ids[0],doc.id),documentLayerCount(doc.id),
+          ...(!fillOnly?[vectorPath(ids[0],doc.id)]:[])]);
+        rows.push(row);if(path)paths.push(path);
+        if(Number.isInteger(count.numberOfLayers) && count.numberOfLayers>=1)total=count.numberOfLayers;
+      }catch(error){if(scope==='targeted')throw error;}
+    }
+    if(!rows.length && part && !copying && !fillOnly && ids.length===1){
       // Shape paste requires a vector mask. Both reads use the same fixed ID
       // and can be obtained together without changing selection or history.
       guard(context,request,accepted);
       const [row,path]=await batch([describe(ids[0],doc.id),vectorPath(ids[0],doc.id)]);
       rows.push(row);paths.push(path);
-    }else{
+    }else if(!rows.length){
       for(let start=0;start<ids.length;start+=8){guard(context,request,accepted);
         rows.push(...await batch(ids.slice(start,start+8).map(id=>describe(id,doc.id))));}
     }
@@ -1105,30 +1143,43 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
         fillOnly?!['solidColorLayer','gradientLayer','patternLayer'].includes(v.adjustment?.[0]?._obj):
         gradient?.channel!=='fill' || v.adjustment?.[0]?._obj!=='gradientLayer')))
       throw Error(gradient?'所选图层须全部支持该渐变通道；未修改':'整批仅支持带矢量蒙版的形状填充图层；未修改');
+    const check=()=>guard(context,request,accepted);
     if(copying){
       // A copy needs the fresh source and its actual ancestor locks. The
       // rest of the document is only needed for paste's order/undo checks.
-      const layer=rows[0],seen=new Set();
-      let row=layer,id=ids[0];
-      while(!seen.has(id) && seen.size<64){
-        const group=id!==ids[0];
-        if(group && row.layerSection?._value!=='layerSectionStart')break;
-        checkLock(row,id,group);
-        if(row.parentLayerID===-1){
-          await identity(expected);guard(context,request);
-          return {members:[{fill:layer.adjustment[0],stroke:layer.AGMStrokeStyleInfo??null,effects:layer.layerEffects??null}]};
-        }
-        if(!Number.isInteger(row.parentLayerID) || row.parentLayerID<=0)break;
-        seen.add(id);id=row.parentLayerID;guard(context,request);
-        [row]=await batch([{_obj:'get',_target:target(id,doc.id),_options:{dialogOptions:'dontDisplay'}}]);
+      const layer=rows[0];
+      if(await ancestry(layer,doc.id,check)){
+        await identity(expected);check();
+        return {members:[{fill:layer.adjustment[0],stroke:layer.AGMStrokeStyleInfo??null,effects:layer.layerEffects??null}]};
       }
       // Older descriptors can omit ancestry. Use the existing validated tree.
     }
+    const member=(v,order,path)=>{
+      if(v.hasVectorMask && !path)throw Error('形状路径读取不完整');
+      return {id:v.layerID,order,path:path??null,invariants:Object.fromEntries(invariantKeys.map(k=>[k,v[k]??null])),
+        fill:v.adjustment[0],stroke:v.AGMStrokeStyleInfo??null};
+    };
+    async function finish(scope,members){
+      await identity(expected);check();
+      const result={scope,identity:expected,members};
+      if(JSON.stringify(result).length>4000000)throw Error('形状外观过于复杂，请减少批量图层');
+      return result;
+    }
+    if(tryTargeted && total!==null){
+      const row=rows[0],positions=await ancestry(row,doc.id,check,total);
+      if(positions){
+        // Preserve the exact vector path, including control points that have
+        // the same mask bounds, while avoiding unrelated tree descriptors.
+        if(row.hasVectorMask && !paths.length){check();paths.push(...await batch([vectorPath(row.layerID,doc.id)]));}
+        return finish('targeted',[member(row,[total,positions],paths[0]?.pathContents)]);
+      }
+    }
+    if(scope==='targeted')throw Error('形状位置或父组读回不可用');
     const tree=await readTree(doc),parents=new Map(tree.rows.map(v=>[v.layerID,v.parentLayerID>0?v.parentLayerID:null])),descriptors=new Map(rows.map(v=>[v.layerID,v])),checked=new Set();
-    async function check(id){if(checked.has(id))return;let row=descriptors.get(id);if(!row){[row]=await batch([{_obj:'get',_target:target(id,doc.id),_options:{dialogOptions:'dontDisplay'}}]);descriptors.set(id,row);}
+    async function checkMember(id){if(checked.has(id))return;let row=descriptors.get(id);if(!row){[row]=await batch([{_obj:'get',_target:target(id,doc.id),_options:{dialogOptions:'dontDisplay'}}]);descriptors.set(id,row);}
       checkLock(row,id,tree.groups.get(id));
-      if(!parents.has(id))throw Error('形状成员已改变');checked.add(id);const parent=parents.get(id);if(parent!==null)await check(parent);}
-    for(const id of ids)await check(id);
+      if(!parents.has(id))throw Error('形状成员已改变');checked.add(id);const parent=parents.get(id);if(parent!==null)await checkMember(parent);}
+    for(const id of ids)await checkMember(id);
     if(copying){
       await identity(expected);guard(context,request);
       const layer=rows[0];
@@ -1140,15 +1191,10 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
     const pathByID=new Map(vectorIDs.map((id,i)=>[id,paths[i]?.pathContents]));
     const orders=new Map();
     for(const row of tree.rows){const parent=parents.get(row.layerID);if(!orders.has(parent))orders.set(parent,[]);orders.get(parent).push(row.layerID);}
-    const members=rows.map((v,i)=>{
-      const id=ids[i],parent=parents.get(id);
-      if(v.hasVectorMask && !pathByID.get(id))throw Error('形状路径读取不完整');
-      return {id,parent,order:orders.get(parent),path:pathByID.get(id)??null,
-        invariants:Object.fromEntries(invariantKeys.map(k=>[k,v[k]??null])),
-        fill:v.adjustment[0],stroke:v.AGMStrokeStyleInfo??null};
-    });
-    await identity(expected);
-    const result={identity:expected,members};if(stable(result).length>4000000)throw Error('形状外观过于复杂，请减少批量图层');return result;
+    return finish('tree',rows.map(v=>{
+      const parent=parents.get(v.layerID);
+      return member(v,[parent,orders.get(parent)],pathByID.get(v.layerID));
+    }));
   }
   async function choose(ids,active,doc) {
     const ordered=ids.filter(id=>id!==active).concat(active);
@@ -1183,7 +1229,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
           ...(part==='Paint' || part==='Stroke'?{stroke:stroke??defaultStroke,implicitStroke:stroke===null}:{}),
           ...(part==='StrokeColor'?{color:stroke.strokeStyleContent.color}:{}),
           ...(part==='FillStyle'?{effects}:{})});
-        if(stable(next).length>524288)throw Error('形状外观过于复杂');
+        if(JSON.stringify(next).length>524288)throw Error('形状外观过于复杂');
         if(part==='FillStyle'){
           // Photoshop's effects clipboard preserves custom contours and presets
           // that a descriptor set can normalize differently on older hosts.
@@ -1228,7 +1274,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
         // A single target stays selected. The post-write snapshot verifies
         // this and rolls back if Photoshop returned a different selection.
         if(!singlePaste)await choose(expected.layer_ids,expected.active_layer_id,doc);
-        const after=await snapshot(expected,context,request,true);
+        const after=await snapshot(expected,context,request,true,before.scope);
         for(let i=0;i<before.members.length;i++){
           const {fill:a,stroke:b,...rest}=after.members[i],{fill,stroke,...original}=before.members[i];
           const matches=gradient?shapePaint.gradientPasted({fill,stroke},{fill:a,stroke:b},wanted):
@@ -1248,7 +1294,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
           await choose(expected.layer_ids,expected.active_layer_id,doc);
           // Cancellation/expiry stops writes, but never suppresses rollback
           // verification. Only the original owned transaction is inspected.
-          const restored=await snapshot(expected,{isCancelled:false},{...request,expires_at_ms:Date.now()+30000});
+          const restored=await snapshot(expected,{isCancelled:false},{...request,expires_at_ms:Date.now()+30000},false,before.scope);
           if(!same(restored,before))uncertain=true;
         }catch(_){uncertain=true;}
         throw error;
@@ -1844,8 +1890,9 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
   return {observe,apply,prepareLegacy,finishLegacy,documentColor,gradientPaste,gradientPasted};
 }
 
-async function readLayerEffects(ps,doc,ids,includeVectorMask=false) {
+async function readLayerEffects(ps,doc,ids,includeVectorMask=false,includePosition=false) {
   const fields=includeVectorMask?['layerID','layerEffects','hasVectorMask','AGMStrokeStyleInfo']:['layerID','layerEffects'];
+  if(includePosition)fields.push('itemIndex','parentLayerID');
   let values;
   try {values=await ps.action.batchPlay(ids.map(id=>({_obj:'multiGet',
     _target:{_ref:[{_ref:'layer',_id:id},{_ref:'document',_id:doc.id}]},
@@ -2010,6 +2057,78 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
   // The native strategy prepares fresh feedback after modal exit; its DOM copy is discarded.
   const readFeedback=()=>nativeSelection?null:selectionContext();
   const commands=['moveDocumentTop','moveDocumentBottom','selectAbove','selectBelow','extendAbove','extendBelow','moveUp','moveDown','copyStyle','pasteStyle','editStyle','convertSmartObject','convertSmartObjectsIndividually'];
+  async function readOrder(doc,minimum=32,includeParents=false) {
+    // Photoshop's AM count includes nested layers and section markers.
+    try {
+      const native=await readNativeTree(doc,{minimum});
+      if(native)return includeParents?native.rows.map(row=>[row.layerID,row.parentLayerID>0?row.parentLayerID:null]):native.order;
+    }catch(_){}
+    const order=[];
+    function walk(layers,parent){for(const layer of layers){
+      const id=layer.id;order.push(includeParents?[id,parent]:id);
+      if(layer.kind===ps.constants.LayerKind.GROUP)walk(layer.layers,id);
+    }}
+    walk(doc.layers,null);return order;
+  }
+  async function styles(request) {
+    const {command,target}=request,copying=command==='copyStyle';
+    return ps.core.executeAsModal(async context=>{
+      const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
+      const sameTarget=value=>value.session===session && value.document_id===target.document_id &&
+        value.active_layer_id===target.active_layer_id && value.layer_ids.join(',')===target.layer_ids?.join(',');
+      check();if(!sameTarget(await capture()))throw Error('Caps target changed');
+      const doc=ps.app.activeDocument,selected=Array.from(doc.activeLayers),ids=target.layer_ids;
+      if(doc.id!==target.document_id || selected.length!==ids.length || !ids.includes(target.active_layer_id) ||
+          selected.some(l=>!ids.includes(l.id)))throw Error('Caps target missing');
+      if(copying && ids.length!==1)throw Error('此操作需要单选图层');
+      if(!copying && selected.some(l=>l.isBackgroundLayer || l.allLocked || l.positionLocked))throw Error('请先解锁目标图层');
+      async function snapshot(useTree=false) {
+        const rows=await readLayerEffects(ps,doc,ids,false,!copying && !useTree);
+        const effects=rows.map(row=>row.layerEffects??null);
+        if(copying)return {effects};
+        let total;
+        if(!useTree)try {total=(await ps.action.batchPlay([documentLayerCount(doc.id)],{}))[0]?.numberOfLayers;}catch(_){}
+        if(Number.isInteger(total) && total>=ids.length && rows.every(row=>Number.isInteger(row.itemIndex) &&
+            row.itemIndex>0 && row.itemIndex<=total+1 && Number.isInteger(row.parentLayerID)))
+          return {effects,position:[total,rows.map(row=>[row.layerID,row.itemIndex,row.parentLayerID])]};
+        const tree=await readOrder(doc);
+        if(ids.some(id=>!tree.includes(id)))throw Error('Caps target missing');
+        return {effects,tree};
+      }
+      const before=await snapshot();
+      if(copying && !before.effects[0])throw Error('当前图层没有可复制的样式');
+      if(!sameTarget(await capture()))throw Error('Caps target changed');
+      check();
+      let history=null,committing=false;
+      if(!copying)history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu '+command});
+      let feedback;
+      try {
+        check();
+        const [result]=await ps.action.batchPlay([{_obj:copying?'copyEffects':'pasteEffects',_options:{dialogOptions:'dontDisplay'}}],{});
+        if(!result || result._obj==='error'){
+          const error=Error(result?.message || 'Photoshop rejected command');error.cancelled=result?.result===-128;throw error;
+        }
+        if(!copying){
+          const after=await snapshot(!!before.tree);
+          if(after.effects.some(value=>!value) || !sameDescriptor(after.position,before.position) || !sameDescriptor(after.tree,before.tree))
+            throw Error('粘贴样式未通过读回核验');
+        }
+        if(!sameTarget(await capture()))throw Error('Caps selection changed');
+        feedback=readFeedback();
+        if(!copying){check();committing=true;await context.hostControl.resumeHistory(history,true);}
+        else styleClipboard=true;
+      }catch(error){
+        if(committing)error.resultUnknown=true;
+        else if(history!==null)try {
+          await context.hostControl.resumeHistory(history,false);
+          if(!sameDescriptor(await snapshot(!!before.tree),before) || !sameTarget(await capture()))throw Error('样式回滚读回不符');
+        }catch(_){error.resultUnknown=true;}
+        if(error.cancelled && !error.resultUnknown)return {verified:true,cancelled:true,count:0,command,selection_context:readFeedback()};
+        throw error;
+      }
+      return {verified:true,count:ids.length,command,selection_context:feedback};
+    },{commandName:'Menu '+command,timeOut:0});
+  }
   async function convertIndividually(request) {
     return ps.core.executeAsModal(async context=>{
       const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
@@ -2117,11 +2236,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       if(actual.document_id!==expected.document_id || actual.active_layer_id!==expected.active_layer_id || actual.layer_ids.join(',')!==expected.layer_ids?.join(','))throw Error('Caps target changed');
       timings.target_ms=Date.now()-at;
       const doc=ps.app.activeDocument;
-      function walk(layers){return Array.from(layers).flatMap(l=>[l,...(l.kind===ps.constants.LayerKind.GROUP?walk(l.layers):[])]);}
-      async function order(){
-        if(doc.layers.length>=8)try{return (await readNativeTree(doc)).order;}catch(_){}
-        return walk(doc.layers).map(l=>l.id);
-      }
+      const order=()=>readOrder(doc,8);
       at=Date.now();const before=await order(),members=new Set(before);
       if(!actual.layer_ids.length || !actual.layer_ids.includes(actual.active_layer_id) || actual.layer_ids.some(id=>!members.has(id)))throw Error('Caps target missing');
       timings.before_tree_ms=Date.now()-at;check();
@@ -2173,43 +2288,27 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
     if(command==='convertSmartObject')return convert(request);
     if(command==='convertSmartObjectsIndividually')return convertIndividually(request);
     if(['selectAbove','selectBelow','extendAbove','extendBelow'].includes(command))return select(request);
+    if(command==='copyStyle' || command==='pasteStyle')return styles(request);
     return ps.core.executeAsModal(async context=>{
       if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
       const actual=await capture();
       if(actual.document_id!==expected.document_id || actual.active_layer_id!==expected.active_layer_id || actual.layer_ids.join(',')!==expected.layer_ids?.join(','))throw Error('Caps target changed');
       const doc=ps.app.activeDocument;
-      function walk(layers){return Array.from(layers).flatMap(l=>[l,...(l.kind===ps.constants.LayerKind.GROUP?walk(l.layers):[])]);}
-      async function readOrder() {
-        // Keep full before/after tree validation. Large flat documents use
-        // the already validated scalar reader, not per-layer DOM objects.
-        if(doc.layers.length>=64)try {return (await readNativeTree(doc)).order;}catch(_){}
-        return walk(doc.layers).map(l=>l.id);
-      }
-      const order=await readOrder(),membership=new Set(order);
+      const toDocumentEdge=command==='moveDocumentTop' || command==='moveDocumentBottom';
+      const before=await readOrder(doc,32,toDocumentEdge);
+      const order=toDocumentEdge?before.map(([id])=>id):before,membership=new Set(order);
       const selected=Array.from(doc.activeLayers),active=selected.find(l=>l.id===actual.active_layer_id);
       if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
       if(!active || selected.length!==actual.layer_ids.length || selected.some(l=>!actual.layer_ids.includes(l.id) || !membership.has(l.id)))throw Error('Caps target missing');
-      if(['copyStyle','editStyle'].includes(command) && selected.length!==1)throw Error('此操作需要单选图层');
-      const selecting=['selectAbove','selectBelow','extendAbove','extendBelow'].includes(command);
-      const mutate=!selecting && command!=='copyStyle';
-      if(mutate && selected.some(l=>l.isBackgroundLayer || l.allLocked || l.positionLocked))throw Error('请先解锁目标图层');
+      if(command==='editStyle' && selected.length!==1)throw Error('此操作需要单选图层');
+      if(selected.some(l=>l.isBackgroundLayer || l.allLocked || l.positionLocked))throw Error('请先解锁目标图层');
       async function batch(descriptors){const values=await ps.action.batchPlay(descriptors,{});if(values.some(v=>v._obj==='error')){const v=values.find(v=>v._obj==='error');const e=Error(v.message || 'Photoshop rejected command');e.cancelled=v.result===-128;throw e;}return values;}
       async function effects(){return (await readLayerEffects(ps,doc,[active.id]))[0].layerEffects;}
       let history=null;
-      if(mutate && command!=='editStyle')history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu '+command});
+      if(command!=='editStyle')history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu '+command});
       try {
-        if(selecting) {
-          const descriptor={_obj:'select',_target:[{_ref:'layer',_enum:'ordinal',_value:command.endsWith('Above')?'forwardEnum':'backwardEnum'}],makeVisible:false,_options:{dialogOptions:'dontDisplay'}};
-          if(command.startsWith('extend'))descriptor.selectionModifier={_enum:'selectionModifierType',_value:'addToSelection'};
-          // Ordinal selection over a full multi-selection may keep every layer.
-          // Collapse to the verified active ID before stepping, in this same
-          // modal request and batch. Shift extension never collapses the range.
-          const descriptors=[];
-          if(!command.startsWith('extend') && selected.length>1)
-            descriptors.push({_obj:'select',_target:[{_ref:'layer',_id:active.id}],makeVisible:false,_options:{dialogOptions:'dontDisplay'}});
-          descriptors.push(descriptor);
-          await batch(descriptors);
-        } else if(command==='moveUp' || command==='moveDown') {
+        let verifyOrder=null;
+        if(command==='moveUp' || command==='moveDown') {
           const parent=active.parent,parentId=parent?.id??null;
           if(selected.some(l=>(l.parent?.id??null)!==parentId))throw Error('请在同一父组内移动');
           const siblings=Array.from(parent?parent.layers:doc.layers),indices=siblings.map((l,i)=>actual.layer_ids.includes(l.id)?i:-1).filter(i=>i>=0);
@@ -2218,13 +2317,13 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
           if(anchor && !anchor.isBackgroundLayer){const chosen=siblings.filter(l=>actual.layer_ids.includes(l.id));for(const layer of up?chosen:chosen.reverse())await layer.move(anchor,up?ps.constants.ElementPlacement.PLACEBEFORE:ps.constants.ElementPlacement.PLACEAFTER);}
           const next=Array.from(parent?parent.layers:doc.layers,l=>l.id),expectedOrder=siblings.map(l=>l.id);
           if(anchor && !anchor.isBackgroundLayer){const chosen=expectedOrder.filter(id=>actual.layer_ids.includes(id)),others=expectedOrder.filter(id=>!actual.layer_ids.includes(id));let at=others.indexOf(anchor.id)+(up?0:1);others.splice(at,0,...chosen);if(next.join(',')!==others.join(','))throw Error('Step order readback mismatch');}
-        } else if(command==='moveDocumentTop' || command==='moveDocumentBottom') {
+        } else if(toDocumentEdge) {
           const parentId=l=>l.parent?.id===doc.id?null:l.parent?.id??null;
           const parent=parentId(active);
           if(selected.some(l=>parentId(l)!==parent))throw Error('请在同一父组内选择图层');
           for(let p=active.parent;p && p.id!==doc.id;p=p.parent)if(p.allLocked || p.positionLocked)throw Error('请先解锁父组');
-          const tree=layers=>Array.from(layers).flatMap(l=>[[l.id,parentId(l)],...(l.kind===ps.constants.LayerKind.GROUP?tree(l.layers):[])]);
-          const before=tree(doc.layers),ids=new Set(actual.layer_ids),moving=new Set(walk(selected).map(l=>l.id));
+          const ids=new Set(actual.layer_ids),moving=new Set(ids);
+          for(const [id,parent] of before)if(moving.has(parent))moving.add(id);
           const siblings=Array.from(active.parent?.layers??doc.layers),chosen=siblings.filter(l=>ids.has(l.id));
           if(chosen.length!==selected.length)throw Error('文档排序目标不完整');
           const top=command==='moveDocumentTop',roots=Array.from(doc.layers),others=roots.filter(l=>!ids.has(l.id));
@@ -2233,32 +2332,27 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
             if(context.isCancelled)throw Error('Cancelled');
             await l.move(anchor,top || background?ps.constants.ElementPlacement.PLACEBEFORE:ps.constants.ElementPlacement.PLACEAFTER);
           }
-          const now=tree(doc.layers),expected=chosen.map(l=>l.id),rootIds=Array.from(doc.layers).filter(l=>!l.isBackgroundLayer).map(l=>l.id);
-          const edge=top?rootIds.slice(0,chosen.length):rootIds.slice(-chosen.length);
-          if(edge.join(',')!==expected.join(',') || chosen.some(l=>parentId(l)!==null) ||
-             JSON.stringify(now.filter(([id])=>!moving.has(id)))!==JSON.stringify(before.filter(([id])=>!moving.has(id))) ||
-             JSON.stringify(now.filter(([id])=>moving.has(id)))!==JSON.stringify(before.filter(([id])=>moving.has(id)).map(([id,parent])=>[id,ids.has(id)?null:parent])))
-            throw Error('文档排序父组／层序读回不符，已回滚');
-        } else if(command==='copyStyle') {
-          if(!await effects())throw Error('当前图层没有可复制的样式');
-          await batch([{_obj:'copyEffects',_options:{dialogOptions:'dontDisplay'}}]);
-        } else if(command==='pasteStyle') {
-          await batch([{_obj:'pasteEffects',_options:{dialogOptions:'dontDisplay'}}]);
-          const values=await readLayerEffects(ps,doc,selected.map(l=>l.id));
-          if(values.some(v=>!v.layerEffects))throw Error('粘贴样式未通过读回核验');
+          verifyOrder=now=>{
+            const expected=chosen.map(l=>l.id),rootIds=Array.from(doc.layers).filter(l=>!l.isBackgroundLayer).map(l=>l.id);
+            const edge=top?rootIds.slice(0,chosen.length):rootIds.slice(-chosen.length);
+            if(edge.join(',')!==expected.join(',') || chosen.some(l=>parentId(l)!==null) ||
+               !sameDescriptor(now.filter(([id])=>!moving.has(id)),before.filter(([id])=>!moving.has(id))) ||
+               !sameDescriptor(now.filter(([id])=>moving.has(id)),before.filter(([id])=>moving.has(id)).map(([id,parent])=>[id,ids.has(id)?null:parent])))
+              throw Error('文档排序父组／层序读回不符，已回滚');
+          };
         } else {
           // Photoshop edits the current effects object in its own dialog.
           // Never replace existing effects with an empty object before showing.
           const value=await effects() || {_obj:'layerEffects',scale:{_unit:'percentUnit',_value:100}};
           await batch([{_obj:'set',_target:[{_ref:'property',_property:'layerEffects'},{_ref:'layer',_id:active.id}],to:value,_options:{dialogOptions:'display'}}]);
         }
-        const after=await capture(),now=await readOrder();
+        const after=await capture(),afterOrder=await readOrder(doc,32,toDocumentEdge);
+        const now=toDocumentEdge?afterOrder.map(([id])=>id):afterOrder;
         if(after.document_id!==actual.document_id || now.length!==order.length || now.some(id=>!membership.has(id)))throw Error('Caps document/layer identity changed');
-        if(!selecting && after.layer_ids.join(',')!==actual.layer_ids.join(','))throw Error('Caps selection changed');
-        if(selecting && (command.startsWith('extend')?actual.layer_ids.some(id=>!after.layer_ids.includes(id)):after.layer_ids.length!==1))throw Error('Layer selection readback mismatch');
+        if(after.layer_ids.join(',')!==actual.layer_ids.join(','))throw Error('Caps selection changed');
         if(!['moveUp','moveDown','moveDocumentTop','moveDocumentBottom'].includes(command) && now.join(',')!==order.join(','))throw Error('Caps layer order changed');
+        if(verifyOrder)verifyOrder(afterOrder);
         if(history)await context.hostControl.resumeHistory(history,true);
-        if(command==='copyStyle')styleClipboard=true;
         return {verified:true,count:selected.length,command,selection_context:readFeedback()};
       } catch(error) {
         if(history){try{await context.hostControl.resumeHistory(history,false);}catch(_){error.resultUnknown=true;}}

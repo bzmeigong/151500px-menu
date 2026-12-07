@@ -5,12 +5,13 @@ const copy=v=>JSON.parse(JSON.stringify(v));
 function fixture(n=3){
  let nativeEffects=null;
  let ids=[1],active=1,store=new Map(),histories=0,rollbacks=0,writes=0,pathReads=0,treeReads=0,backup,failAt=0,cancel=false,failedRollback=false;
- let selectCalls=0,combinedReads=0,drift=0;
- for(let id=1;id<=n;id++)store.set(id,{layerID:id,layerKind:4,hasVectorMask:true,parentLayerID:-1,
+ let selectCalls=0,combinedReads=0,countReads=0,drift=0,afterWrite=null;
+ for(let id=1;id<=n;id++)store.set(id,{layerID:id,layerKind:4,hasVectorMask:true,parentLayerID:-1,itemIndex:n-id+1,
   layerLocking:{protectAll:false,protectComposite:false,protectPosition:false,protectTransparency:false},name:'shape'+id,
   adjustment:[{_obj:'gradientLayer',angle:{_unit:'angleUnit',_value:27+id},gradient:{colors:[{color:{red:20*id}},{color:{red:250}}],transparency:[{opacity:43}]} }],
   AGMStrokeStyleInfo:{_obj:'strokeStyle',strokeStyleVersion:2,strokeEnabled:true,fillEnabled:true,strokeStyleLineWidth:{_unit:'pixelsUnit',_value:id},strokeStyleLineDashSet:[2,3],strokeStyleContent:{_obj:'solidColorLayer',color:{red:10*id}}},
-  vectorMaskFeather:id+.1234,vectorMaskDensity:210-id,layerEffects:{shadow:id},hasUserMask:true,userMaskFeather:2});
+  vectorMaskFeather:id+.1234,vectorMaskDensity:210-id,layerEffects:{shadow:id},hasUserMask:true,userMaskFeather:2,
+  testPath:{shape:id,nodes:[1,2,3]}});
  const doc={id:7,mode:'RGB',bitsPerChannel:8};
  const capture=async()=>({session:'s',document_id:doc.id,active_layer_id:active,layer_ids:ids.slice().sort((a,b)=>a-b)});
  const ps={constants:{DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16}},app:{activeDocument:doc},
@@ -18,11 +19,12 @@ function fixture(n=3){
    suspendHistory:async()=>{histories++;backup={store:copy([...store]),ids:ids.slice(),active};return 1;},
    resumeHistory:async(h,commit)=>{if(!commit){rollbacks++;if(failedRollback)throw Error('rollback unavailable');store=new Map(copy(backup.store));ids=backup.ids;active=backup.active;}}
   }})},action:{batchPlay:async commands=>{
-   if(commands.length===2 && commands[0]._obj==='multiGet' && commands[1]._obj==='get' && commands[1]._target[0]._property==='pathContents')combinedReads++;
+   if(commands[0]._obj==='multiGet' && commands.some(command=>command._obj==='get' && command._target[0]._property==='pathContents'))combinedReads++;
    return commands.map(c=>{
    const id=(c._target?._ref??c._target)?.find(v=>v._ref==='layer')?._id;
    if(c._obj==='multiGet')return Object.fromEntries(c.extendedReference[0].filter(k=>k in store.get(id)).map(k=>[k,copy(store.get(id)[k])]));
-   if(c._obj==='get' && c._target[0]._property==='pathContents'){pathReads++;return {pathContents:{shape:id,nodes:[1,2,3]}};}
+   if(c._obj==='get' && c._target[0]._property==='numberOfLayers'){countReads++;return {numberOfLayers:store.size};}
+   if(c._obj==='get' && c._target[0]._property==='pathContents'){pathReads++;return {pathContents:copy(store.get(id).testPath)};}
    if(c._obj==='get')return copy(store.get(id));
    if(c._obj==='select'){selectCalls++;active=id;if(c.selectionModifier)ids.push(id);else ids=[id];return {};}
    if(c._obj==='copyEffects'){nativeEffects=copy(store.get(active).layerEffects);return {};}
@@ -42,6 +44,7 @@ function fixture(n=3){
     else if(c.to._obj==='shapeStyle' && !row.AGMStrokeStyleInfo)row.AGMStrokeStyleInfo={
       _obj:'strokeStyle',strokeEnabled:false,fillEnabled:true,strokeStyleLineWidth:{_unit:'pointsUnit',_value:1}};
     if(drift){ids=[drift];active=drift;}
+    if(afterWrite)afterWrite(row,store);
     return {};
    }
    throw Error(c._obj);
@@ -51,7 +54,9 @@ function fixture(n=3){
  const context=()=>({kind:'shape-fill'});
  const api=box.create(ps,'s',capture,context,tree,box.shape(ps,'s',capture,context));
  async function run(command,extra={}){return api.execute({command,target:await capture(),expires_at_ms:Date.now()+10000,...extra});}
- return {api,run,select(v){ids=v.slice();active=v.at(-1);},row:id=>store.get(id),pathReads:()=>pathReads,treeReads:()=>treeReads,state:()=>({histories,rollbacks,writes,selectCalls,combinedReads,data:copy([...store]),ids:ids.slice(),active}),fail(n,rollback=false){failAt=n;failedRollback=rollback;},driftTo(id){drift=id;},cancel(v){cancel=v;},doc};
+ return {api,run,select(v){ids=v.slice();active=v.at(-1);},row:id=>store.get(id),pathReads:()=>pathReads,treeReads:()=>treeReads,countReads:()=>countReads,
+  state:()=>({histories,rollbacks,writes,selectCalls,combinedReads,data:copy([...store]),ids:ids.slice(),active}),
+  fail(n,rollback=false){failAt=n;failedRollback=rollback;},driftTo(id){drift=id;},alterWrite(fn){afterWrite=fn;},cancel(v){cancel=v;},doc};
 }
 async function main(){
  for(const n of [1,2,8,128]){
@@ -61,7 +66,8 @@ async function main(){
   assert.equal(f.treeReads(),treesBeforeCopy,'Copy on a root shape does not scan unrelated layers');
   const original=f.state(),wanted=copy(f.row(1));f.select(Array.from({length:n},(_,i)=>i+1));
   const result=await f.run('shape.pastePaint');assert.equal(result.count,n);assert.equal(f.state().histories,1);assert.equal(f.state().rollbacks,0);assert.equal(f.pathReads()-pathsBeforeCopy,2*n);
-  if(n===1){assert.equal(f.state().selectCalls,0);assert.equal(f.state().combinedReads,2);}
+  if(n===1){assert.equal(f.state().selectCalls,0);assert.equal(f.state().combinedReads,2);assert.equal(f.countReads(),2);assert.equal(f.treeReads(),0);}
+  else{assert.equal(f.countReads(),0);assert.equal(f.treeReads(),2);}
   for(let id=1;id<=n;id++){const row=f.row(id),old=original.data.find(([key])=>key===id)[1];assert.deepEqual(row.adjustment,wanted.adjustment);assert.deepEqual(row.AGMStrokeStyleInfo,wanted.AGMStrokeStyleInfo);for(const key of ['name','layerEffects','vectorMaskFeather','vectorMaskDensity','userMaskFeather'])assert.deepEqual(row[key],old[key]);}
  }
  for(const part of ['Fill','Stroke','StrokeColor','FillStyle']){
@@ -73,12 +79,26 @@ async function main(){
   const stroke=part==='Stroke'?source.AGMStrokeStyleInfo:copy(dest.AGMStrokeStyleInfo);
   if(part==='StrokeColor')stroke.strokeStyleContent.color=source.AGMStrokeStyleInfo.strokeStyleContent.color;
   assert.deepEqual(actual.AGMStrokeStyleInfo,stroke);
-  assert.equal(f.state().histories,1);
+  assert.equal(f.state().histories,1);assert.equal(f.treeReads(),0);
  }
  const plain=fixture();plain.row(1).hasVectorMask=plain.row(2).hasVectorMask=false;
  delete plain.row(1).AGMStrokeStyleInfo;delete plain.row(2).AGMStrokeStyleInfo;
  await plain.run('shape.copyFill');plain.select([2]);await plain.run('shape.pasteFill');
- assert.deepEqual(plain.row(1).adjustment,plain.row(2).adjustment);
+ assert.deepEqual(plain.row(1).adjustment,plain.row(2).adjustment);assert.equal(plain.pathReads(),0);assert.equal(plain.treeReads(),0);
+ const legacyPaste=fixture();await legacyPaste.run('shape.copyPaint');legacyPaste.select([2]);delete legacyPaste.row(2).itemIndex;
+ await legacyPaste.run('shape.pastePaint');assert.equal(legacyPaste.treeReads(),2,'Older descriptors preserve full before-and-after snapshots');
+ for(const change of [
+   row=>{row.testPath.nodes[1]=2.25;},
+   row=>{row.vectorMaskFeather+=.01;},
+   row=>{row.itemIndex=1;},
+   (row,store)=>{row.parentLayerID=3;store.get(3).layerSection={_value:'layerSectionStart'};},
+   (row,store)=>{store.delete(3);}
+ ]){
+  const f=fixture();await f.run('shape.copyPaint');f.select([2]);const before=f.state();f.alterWrite(change);
+  await assert.rejects(f.run('shape.pastePaint'),error=>!error.resultUnknown && /读回不符/.test(error.message));
+  assert.equal(f.state().rollbacks,1);assert.equal(f.state().writes,1);assert.equal(f.treeReads(),0);
+  assert.deepEqual(f.state().data,before.data);
+ }
  const combined=fixture();await combined.run('shape.copyFillStyle');combined.select([2]);combined.fail(2);
  const beforeCombined=combined.state();await assert.rejects(combined.run('shape.pasteFillStyle'));
  assert.deepEqual(combined.state().data,beforeCombined.data);
