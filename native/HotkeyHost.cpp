@@ -374,11 +374,11 @@ struct InvocationGate {
         if(directCommand(e.action)){
             bool close=active && shown;active=false;
             if(close){
-                // Clipboard options can take over the existing popup. Closing
-                // it while activation is pending can leave its hidden HWND in
-                // the foreground and invalidate the Photoshop handoff.
+                // Clipboard and cut-move own the handoff from this popup.
+                // Closing first can strand its HWND when activation arrives late.
+                const bool takesPopup=e.action==CopyStyle || e.action==PasteStyle || e.action==CutMove;
                 HookEvent transition{};
-                transition.action=e.action==CopyStyle || e.action==PasteStyle?HoldPin:HoldCancel;
+                transition.action=takesPopup?HoldPin:HoldCancel;
                 return {transition,e};
             }
         }
@@ -1625,7 +1625,7 @@ static int selfTest() {
         check(!previewPointer(button,true,false));
         check(!previewPointer(button,false,false));
     }
-    for(Action command:{CopyStyle,PasteStyle,EditStyle,SelectAbove,SelectBelow,ExtendAbove,ExtendBelow,ConvertSmartObject}) {
+    for(Action command:{CopyStyle,PasteStyle,CutMove,EditStyle,SelectAbove,SelectBelow,ExtendAbove,ExtendBelow,ConvertSmartObject}) {
         for(int i=0;i<1000;++i){
             InvocationGate gate;HookEvent begin{},action{},up{};
             begin.action=HoldBegin;begin.gapMs=1000;action.action=command;up.action=HoldCancel;
@@ -1643,6 +1643,10 @@ static int selfTest() {
         auto selected=gate.feed(command);check(selected.size()==2 && selected[0].action==HoldPin && selected[1].action==CopyStyle);
         gate.feed(begin);gate.reveal();command.action=PasteStyle;
         selected=gate.feed(command);check(selected.size()==2 && selected[0].action==HoldPin && selected[1].action==PasteStyle);
+        gate.feed(begin);gate.reveal();command.action=CutMove;
+        selected=gate.feed(command);check(selected.size()==2 && selected[0].action==HoldPin && selected[1].action==CutMove);
+        HookEvent cancelled{};cancelled.action=HoldCancel;
+        check(gate.feed(cancelled).empty());
         gate.feed(begin);gate.reveal();command.action=EditStyle;
         selected=gate.feed(command);check(selected.size()==2 && selected[0].action==HoldCancel && selected[1].action==EditStyle);
         gate.feed(begin);auto moved=gate.feed(move);check(moved.size()==1 && moved[0].action==HoldBegin);

@@ -78,13 +78,18 @@ class LayerMoveManager:
             expected = (snapshot.get('session'), snapshot.get('document_id'), tuple(snapshot['layer_ids']))
         self.clear()
         epoch = self.epoch
+        # The prefix may have queued a menu open/pin on another executor thread.
+        # Finish that transition before taking the focus ticket. Host reads do
+        # not hold the panel lock.
+        async with self.app.panel_lock:
+            if epoch != self.epoch:return
+            ticket = await asyncio.to_thread(self.app.desktop.layer_move_mark_workspace)
+        if epoch != self.epoch:return
         if expected is None:
             first = (await self.inspect({'mode':'mark'}))['target']
             if epoch != self.epoch:return
             validate_target(first)
             expected = (first['session'],first['document_id'],tuple(first['layer_ids']))
-        ticket = await asyncio.to_thread(self.app.desktop.layer_move_mark_workspace)
-        if epoch != self.epoch:return
         view = await self.inspect({'mode': 'mark'})
         if epoch != self.epoch:return
         await asyncio.to_thread(self.app.desktop.layer_move_mark_workspace, ticket)

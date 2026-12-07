@@ -55,7 +55,8 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         self.desktop.clipboard_workspace.return_value=123
         self.desktop.layer_move_mark_workspace.return_value=(123,101,2,130,8)
         self.app=SimpleNamespace(bridge=bridge,desktop=self.desktop,require_uxp_enabled=lambda:None,
-            updating=False,closing=False,photoshop_launcher=Mock(active=False),stability=Mock(active=False),operation_lock=asyncio.Lock())
+            updating=False,closing=False,photoshop_launcher=Mock(active=False),stability=Mock(active=False),
+            operation_lock=asyncio.Lock(),panel_lock=asyncio.Lock())
         self.manager=LayerMoveManager(self.app)
         self.markView=view(selection(7,1,6),[1])
         self.desktop.layer_context={**self.markView['target'],'plugin_time_ms':time.time()*1000}
@@ -96,6 +97,20 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
             await self.mark()
         self.assertFalse(self.desktop.layer_move_active)
 
+    async def test_mark_waits_for_pending_menu_transition_without_locking_host_read(self):
+        def inspect(*args, **kwargs):
+            self.assertFalse(self.app.panel_lock.locked())
+            self.desktop.layer_move_mark_workspace.assert_called_once_with()
+            return {'layer_move':self.markView}
+
+        self.app.bridge.transport.call.side_effect=inspect
+        async with self.app.panel_lock:
+            mark=asyncio.create_task(self.manager.mark())
+            await asyncio.sleep(0)
+            self.desktop.layer_move_mark_workspace.assert_not_called()
+        await mark
+        self.assertTrue(self.desktop.layer_move_active)
+
     async def test_focus_changed_during_read_cannot_arm(self):
         self.desktop.layer_move_mark_workspace.side_effect=[(123,101,2,130,8),RuntimeError('focus changed')]
         with self.assertRaisesRegex(RuntimeError,'focus changed'):await self.mark()
@@ -105,8 +120,12 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_initial_context_independently_binds_selection(self):
         self.desktop.layer_context=None
-        self.app.bridge.transport.call.side_effect=[{'layer_move':self.markView},{'layer_move':self.targetView}]
-        with self.assertRaises(RuntimeError):await self.manager.mark()
+        rows=iter([self.markView,self.targetView])
+        def inspect(*args, **kwargs):
+            self.desktop.layer_move_mark_workspace.assert_called_once_with()
+            return {'layer_move':next(rows)}
+        self.app.bridge.transport.call.side_effect=inspect
+        with self.assertRaisesRegex(RuntimeError,'选区已改变'):await self.manager.mark()
         self.assertEqual(self.app.bridge.transport.call.call_count,2)
         self.assertFalse(self.desktop.layer_move_active)
 
