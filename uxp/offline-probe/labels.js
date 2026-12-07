@@ -3000,7 +3000,25 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     if(!Number.isFinite(value?._value))return NaN;
     return value._unit==='pixelsUnit'?value._value:value._unit==='pointsUnit'&&Number.isFinite(resolution)&&resolution>0?value._value*resolution/72:NaN;
   }
-  function stylesMatch(actual,wanted,resolution,original,origins,listFormatting=false) {
+  // On a newly reconstructed text layer Photoshop expands sparse horizontal Optyca paragraphs.
+  const reconstructedParagraphDefaults={
+    align:{_enum:'alignmentType',_value:'left'},autoLeadingPercentage:1.2,
+    burasagari:{_enum:'burasagari',_value:'burasagariStandard'},hangingRoman:false,hyphenate:false,
+    justificationGlyphDesired:1,justificationGlyphMaximum:1,justificationGlyphMinimum:1,
+    justificationLetterDesired:0,justificationLetterMaximum:0,justificationLetterMinimum:0,
+    justificationWordDesired:1,justificationWordMaximum:1.33,justificationWordMinimum:.8,
+    kashidaWidthType:{_enum:'kashidaWidthType',_value:'kashidaWidthMedium'},
+    leadingType:{_enum:'leadingType',_value:'leadingBelow'},
+    preferredKinsokuOrder:{_enum:'preferredKinsokuOrder',_value:'pushIn'},textEveryLineComposer:true
+  };
+  function reconstructedEqual(left,right) {
+    if(left===right)return true;
+    if(typeof left==='number'&&typeof right==='number')return Math.abs(left-right)<1e-7;
+    if(!left||!right||typeof left!=='object'||typeof right!=='object'||Array.isArray(left)!==Array.isArray(right))return false;
+    const keys=Object.keys(left);
+    return keys.length===Object.keys(right).length&&keys.every(key=>Object.prototype.hasOwnProperty.call(right,key)&&reconstructedEqual(left[key],right[key]));
+  }
+  function stylesMatch(actual,wanted,resolution,original,origins,listFormatting=false,reconstructed=false) {
     if(!same(Array.from(kernings(actual).values()),Array.from(kernings(wanted).values())))return false;
     for(const [key,field] of [['textStyleRange','textStyle'],['paragraphStyleRange','paragraphStyle']]) {
       const a=styleRuns(actual,key),b=styleRuns(wanted,key);let ai=0,bi=0;
@@ -3016,6 +3034,11 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         if(field==='paragraphStyle'&&same(style.mojiKumiName,{_enum:'mojiKumiName',_value:'Photoshop6MojiKumiNone'}))
           delete style.mojiKumiName;
         if(field==='paragraphStyle')for(const key of paragraphDistances)if(style[key]!==undefined){if(resolution===undefined)resolution=ps.app.activeDocument.resolution;style[key]=style[key]===0?0:Math.fround(pixels(style[key],resolution));}
+        if(reconstructed&&field==='paragraphStyle'&&style.textComposerEngine?._value==='textOptycaComposer'&&style.directionType?._value==='dirLeftToRight'){
+          for(const [name,value] of Object.entries(reconstructedParagraphDefaults))
+            if(reconstructedEqual(style[name],value))delete style[name];
+          for(const name of paragraphDistances)if(style[name]===0)delete style[name];
+        }
         if(field==='textStyle'&&style.color?._obj==='RGBColor'){
           const {red,grain,blue}=style.color;
           if([red,grain,blue].every(Number.isFinite))
@@ -3401,13 +3424,19 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           const target=await capture();
           if(target.document_id!==scratch.id||target.layer_ids.length!==1||target.active_layer_id!==made.layerID)
             throw Error('无法核对文字测量图层');
+          // A single make can drop the composer and direction of the last real paragraph.
+          // Apply the editable fields to the identified scratch layer before verifying all runs.
+          const restored={_obj:'textLayer'};
+          for(const name of ['textKey','textStyleRange','paragraphStyleRange','antiAlias','orientation','textGridding','textShape','textClickPoint','transform','warp','kerningRange'])
+            if(raw[name]!==undefined)restored[name]=clone(raw[name]);
+          await batch([{_obj:'set',_target:[{_ref:'textLayer',_id:made.layerID}],to:restored,_options:{dialogOptions:'silent'}}]);
           const measured=await descriptor(target);
-          if(!same(layout(measured.textKey),layout(raw))||!stylesMatch(measured.textKey,raw,canvas.resolution)||
+          if(!reconstructedEqual(layout(measured.textKey),layout(raw))||!stylesMatch(measured.textKey,raw,canvas.resolution,undefined,undefined,false,true)||
               measured.textKey.textKey!==raw.textKey)throw Error('文字测量源与对象排版不一致');
-          let wanted=Object.prototype.hasOwnProperty.call(params,'value')?plan(raw,params,canvas.resolution,canvas.width).value:null;
+          let wanted=Object.prototype.hasOwnProperty.call(params,'value')?plan(measured.textKey,params,canvas.resolution,canvas.width).value:null;
           if(params.list_layout){
             if(!wanted)throw Error('缺少列表文字映射');
-            await formatList(raw,wanted,params.list_layout,target,context);
+            await formatList(measured.textKey,wanted,params.list_layout,target,context);
           }
           const preview={...saved,row:measured,target};
           return await split({...request,target,text:params},{saved:preview,context,wanted});

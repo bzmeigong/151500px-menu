@@ -32,6 +32,30 @@ ps.constants={DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8}};
 const context={ps,session:'s',capture,tree};vm.createContext(context);vm.runInContext(source.slice(source.lastIndexOf('function createTextTools('))+'\nthis.tools=createTextTools(ps,session,capture,tree);',context);
 const tools=context.tools;
 async function request(breaks=[3,6,8]){const read=await tools.read();return {target:read.target,text:{revision:read.revision,breaks},expires_at_ms:Date.now()+5000};}
+// Check exact reconstruction separately from in-document edit and split comparisons.
+const roundTripContext={ps};
+vm.createContext(roundTripContext);
+const instrumented=source.slice(source.lastIndexOf('function createTextTools('))
+  .replace('return {read,canvas,replace,split,prepareObject','return {stylesMatch,reconstructedEqual,read,canvas,replace,split,prepareObject');
+vm.runInContext(instrumented+';this.checks=createTextTools(ps);',roundTripContext);
+const {stylesMatch,reconstructedEqual}=roundTripContext.checks;
+const paragraph={align:{_enum:'alignmentType',_value:'right'},directionType:{_enum:'directionType',_value:'dirLeftToRight'},
+  textComposerEngine:{_enum:'textComposerEngine',_value:'textOptycaComposer'}};
+const savedText={...clone(original.textKey),paragraphStyleRange:[{from:0,to:3,paragraphStyle:paragraph},{from:3,to:9,paragraphStyle:paragraph}]};
+const expanded=clone(savedText);
+for(const run of expanded.paragraphStyleRange)Object.assign(run.paragraphStyle,{autoLeadingPercentage:1.20000004768372,
+  firstLineIndent:{_unit:'pointsUnit',_value:0},justificationWordMaximum:1.33000004291534});
+const reconstructs=value=>stylesMatch(value,savedText,72,undefined,undefined,false,true);
+assert(reconstructs(expanded));
+assert(!stylesMatch(expanded,savedText,72));
+for(const field of ['directionType','textComposerEngine']){
+  const missing=clone(expanded);delete missing.paragraphStyleRange[1].paragraphStyle[field];assert(!reconstructs(missing));
+}
+const changed=clone(expanded);changed.paragraphStyleRange[1].paragraphStyle.justificationWordMaximum=1.34;
+assert(!reconstructs(changed));
+assert(reconstructedEqual({position:[14.777777777777779]},{position:[14.7777777777778]}));
+assert(!reconstructedEqual({position:[14.777]},{position:[14.778]}));
+
 (async()=>{
  let result=await tools.split(await request());assert.equal(result.count,3);assert.equal(history,1);assert.equal(commits,1);
  assert.deepEqual(layers.slice(1,-1).map(l=>l.textKey.textKey),['AA','BB','CC']);assert.deepEqual(Array.from(result.positions,r=>r.dy),[0,10,20]);assert.ok(layers.slice(1,-1).every(l=>l.parentLayerID===7&&l.visible));
