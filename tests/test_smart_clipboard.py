@@ -68,12 +68,44 @@ class SmartClipboardMenuTests(unittest.IsolatedAsyncioTestCase):
         self.desktop.clipboard_chooser.assert_called_once_with(12,7)
         await self.run_action('clipboard.choice',menu_epoch=6,params={'command':'shape.copyFill'})
         self.assertEqual(self.app._clipboard_choice['cache_token'],token)
-        self.bridge.copy_clipboard.return_value={'executed':True,'command':'shape.copyFill','target':TARGET}
+        def hide(epoch):
+            self.assertEqual(epoch,7)
+            self.desktop.visible=False
+
+        def copy(session, selection, before_publish):
+            self.assertFalse(self.desktop.visible)
+            before_publish()
+            return {'executed':True,'command':'shape.copyFill','target':TARGET}
+
+        self.desktop.hide_if_epoch.side_effect=hide
+        self.bridge.copy_clipboard.side_effect=copy
         await self.run_action('clipboard.choice',params={'command':'shape.copyFill'})
         await self.run_action('clipboard.choice',params={'command':'shape.copyFill'})
         self.assertEqual(self.bridge.copy_clipboard.call_count,2)
         self.assertEqual(self.bridge.copy_clipboard.call_args.args[:2],
             ('s',{'command':'shape.copyFill','cache_token':token,'target':TARGET}))
+        self.desktop.hide_if_epoch.assert_called_once_with(7)
+        self.desktop.clipboard_feedback.assert_called_once_with(12,'已复制填充')
+        self.app.dispatch.assert_not_awaited()
+
+    async def test_cached_copy_does_not_publish_after_new_menu_takes_over(self):
+        self.app._clipboard_choice={'owner':12,'epoch':7,'target':TARGET,
+                                    'cache_token':'s:clipboard:3','commands':['shape.copyFill']}
+
+        def hide(epoch):
+            self.desktop.visible=False
+
+        def copy(session, selection, before_publish):
+            self.desktop.visible=True
+            self.desktop.menu_epoch=8
+            before_publish()
+            self.fail('A stale choice must be rejected before UXP publication')
+
+        self.desktop.hide_if_epoch.side_effect=hide
+        self.bridge.copy_clipboard.side_effect=copy
+        await self.run_action('clipboard.choice',params={'command':'shape.copyFill'})
+        self.desktop.hide_if_epoch.assert_called_once_with(7)
+        self.desktop.clipboard_feedback.assert_not_called()
         self.app.dispatch.assert_not_awaited()
 
     async def test_direct_paste_closes_and_updates_the_original_epoch(self):

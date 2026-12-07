@@ -383,6 +383,7 @@ class Application(web.Application):
         started=time.perf_counter()
         desktop=self.desktop
         choice=None
+        chooser_handed_back=False
         async with self.panel_lock:
             scope_epoch=desktop.menu_epoch
             epoch=args.get('menu_epoch',scope_epoch if desktop.visible else None)
@@ -410,7 +411,13 @@ class Application(web.Application):
             if getattr(getattr(self,'photoshop_launcher',None),'active',False):
                 raise TaskCancelled('Photoshop 正在启动或结果待确认，未提交剪贴板操作')
             self.require_uxp_enabled()
-            require_scope()
+            require_scope(not chooser_handed_back)
+
+        def hand_back_chooser():
+            require_publication()
+            desktop.hide_if_epoch(epoch)
+            if desktop.visible or desktop.menu_epoch!=epoch:
+                raise TaskCancelled('剪贴板圆环已改变，未提交复制')
 
         async def before_paste(_):
             async with self.panel_lock:
@@ -418,10 +425,10 @@ class Application(web.Application):
 
         async def finish(message, close=False, layer_context=None, after_legacy=False):
             async with self.panel_lock:
-                try:await asyncio.to_thread(require_scope,not after_legacy)
+                try:await asyncio.to_thread(require_scope,not (after_legacy or chooser_handed_back))
                 except TaskCancelled:return
                 if layer_context is not None:desktop.layer_context=layer_context
-                if epoch is not None:
+                if epoch is not None and not chooser_handed_back:
                     if close:await asyncio.to_thread(desktop.hide_if_epoch,epoch)
                     elif desktop.hold_active:
                         await asyncio.to_thread(desktop.hide_if_epoch,epoch,restore=False)
@@ -439,7 +446,11 @@ class Application(web.Application):
                     if self.operation_lock.locked() or self.bridge.busy:
                         raise RuntimeError('操作进行中，请完成后再使用剪贴板')
                     async with self.operation_lock:
-                        await asyncio.to_thread(require_publication)
+                        # The consumed ring no longer needs to own Photoshop's
+                        # foreground while UXP reads the cached choice.
+                        async with self.panel_lock:
+                            await asyncio.to_thread(hand_back_chooser)
+                            chooser_handed_back=True
                         details=await asyncio.to_thread(self.bridge.copy_clipboard,target['session'],
                             {'cache_token':token,'command':command,'target':target},require_publication)
             else:
