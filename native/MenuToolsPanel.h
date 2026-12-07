@@ -2384,6 +2384,13 @@ struct MenuToolsPanel {
     bool hasParagraphMetrics()const{
         return boxFontPixels>0 && draftBoxSize[0]>0 && draftBoxSize[1]>0;
     }
+    std::vector<ImRect> draftContextAreas;
+    bool ownsDraftContext(POINT screen)const{
+        if(!active || !ready || mode!="typeset" || composingText())return false;
+        const ImVec2 point{float(screen.x),float(screen.y)};
+        return std::any_of(draftContextAreas.begin(),draftContextAreas.end(),
+            [&](const ImRect& area){return area.Contains(point);});
+    }
     struct StyledTextClip {
         std::string text;
         TextStyleDraft::Runs characters;
@@ -2463,6 +2470,11 @@ struct MenuToolsPanel {
         }
         const bool edited=drawInput();
         const bool focused=ImGui::IsItemActive();
+        if(scopedStyles && ImGui::IsItemVisible() && !(GImGui->CurrentItemFlags&ImGuiItemFlags_Disabled)){
+            ImRect area(ImGui::GetItemRectMin(),ImGui::GetItemRectMax());
+            area.ClipWith(ImGui::GetCurrentWindow()->ClipRect);
+            draftContextAreas.push_back(area);
+        }
         if(copy && !copied.text.empty()){
             const auto after=GetClipboardSequenceNumber();
             const char* text=ImGui::GetClipboardText();
@@ -3437,6 +3449,7 @@ struct MenuToolsPanel {
         }
     }
     void draw(float scale,ImVec2 center,bool available,bool hostForeground,ImU32 pasteboardColor) {
+        draftContextAreas.clear();
         canvasCursor=ImGuiMouseCursor_None;
         navigationPointer=CanvasPointer::normal;
         const auto pos=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
