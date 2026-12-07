@@ -1476,6 +1476,16 @@ struct MenuToolsPanel {
         return "找到图层："+std::to_string(results.at("items").size())+" · 已扫描："+std::to_string(results.value("scanned",0))+
             (results.value("truncated",false)?" · 请缩小条件":"");
     }
+    static bool canReturnFocus(HWND owner,HWND front){
+        return owner && IsWindowEnabled(owner) && !IsIconic(owner) && (front==owner ||
+            (front && GetAncestor(front,GA_ROOTOWNER)==owner && (GradientNavigation::windowClass(front,L"OWL.Dock") ||
+                GradientNavigation::windowClass(front,L"OWL.DocumentWindow"))));
+    }
+    void focusFromPhotoshop() const {
+        const HWND front=GetForegroundWindow();
+        if(!selfTest && IsWindowVisible(window) && front!=window && canReturnFocus(GetWindow(window,GW_OWNER),front))
+            SetForegroundWindow(window);
+    }
     void receive(const Json& event) {
         if(event.value("epoch",LPARAM(-1))!=menuEpoch || !IsWindowVisible(window))return;
         if(event.value("type",std::string())=="menu.tools.opened") {
@@ -1484,9 +1494,7 @@ struct MenuToolsPanel {
             standaloneTable=mode=="table";newText=mode=="new-text";if(standaloneTable || newText)mode="typeset";
             if(mode=="typeset"){
                 openedAt=GetTickCount64();
-                const HWND owner=GetWindow(window,GW_OWNER),front=GetForegroundWindow();
-                if(!selfTest && owner && front!=window && (front==owner || GetAncestor(front,GA_ROOTOWNER)==owner))
-                    SetForegroundWindow(window);
+                focusFromPhotoshop();
                 traceTypeset("opened");
                 loadViewSettings(event.value("view_settings",Json::object()));
                 styleLibrary=event.value("style_library",Json::object());
@@ -1724,7 +1732,11 @@ struct MenuToolsPanel {
             }
         } else if(action=="text.table" || result.value("continue_editing",false)){
             source.clear();revision.clear();clearPreview();clearProof();
-            if(!standaloneTable && result.value("continue_editing",false)){newText=false;submit("text.read",Json::object());}
+            if(!standaloneTable && result.value("continue_editing",false)){
+                newText=false;
+                if(mode=="typeset")focusFromPhotoshop();
+                submit("text.read",Json::object());
+            }
             else send("hide");
         } else if(action=="text.split" || action=="text.apply" || action=="text.write" || action=="text.vector") {source.clear();revision.clear();clearPreview();clearProof();changedText();}
     }
