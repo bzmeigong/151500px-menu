@@ -857,6 +857,13 @@ class Desktop:
     def _menu_message(self, hwnd, message, wparam, lparam):
         return self.gui.SendMessageTimeout(hwnd,message,wparam,lparam,2,500)[1]
 
+    def _menu_packet(self, tag, payload):
+        class CopyData(ctypes.Structure):
+            _fields_=[('tag',ctypes.c_size_t),('size',W.DWORD),('data',ctypes.c_void_p)]
+        buffer=ctypes.create_string_buffer(payload)
+        packet=CopyData(tag,len(payload)+1,ctypes.cast(buffer,ctypes.c_void_p))
+        return self._menu_message(self.hwnd,0x4a,0,ctypes.addressof(packet))
+
     def attach(self, hwnd, pid, token):
         import win32process
         if not self.process or self.process.poll() is not None or token != self.token or type(hwnd) is not int or type(pid) is not int:
@@ -1505,15 +1512,8 @@ class Desktop:
         self.menu_tools_active = False
         self.text_tool_owner = self.text_tool_foreground = None
         self.typeset_open = False
-        self.visible = True
-        self.preview_hint_anchor=[bounds[0]+anchor,
-            round(bounds[1]+bounds[3]*.5)]
-        if not clipboard_only:self.preview_pending_feedback()
-        self.restore_pending = False
         context_ready = time.perf_counter()
         logging.info('Menu panel context: %s', panel)
-        # Apply context, input protection, layout and session together before
-        # showing. Avoid three synchronous renderer-thread round trips.
         self.menu_epoch += 1
         flags = panel_flags(panel, context, hold)
         if self.menu_layer_context is not None:
@@ -1523,16 +1523,29 @@ class Desktop:
             flags |= (min(65534,anchor)+1)<<40 | int(editor_right)<<56
             flags |= int(self.settings.get('gradient_direct_overlay', True))<<57
         if clipboard_only:flags |= 1<<59
-        self._menu_message(self.hwnd, 0x8011, flags, self.menu_epoch)
+        envelope={'epoch':self.menu_epoch,'flags':flags}
         if not clipboard_only:
-            if hold and origin is not None:self._menu_message(self.hwnd,0x8017,origin[0],origin[1])
-            class CopyData(ctypes.Structure):
-                _fields_=[('tag',ctypes.c_size_t),('size',W.DWORD),('data',ctypes.c_void_p)]
-            payload=json.dumps(shape,ensure_ascii=False).encode('utf-8')
-            if len(payload)>65534:raise RuntimeError('形状颜色信息超出菜单限制')
-            buffer=ctypes.create_string_buffer(payload)
-            packet=CopyData(0x53485045,len(payload)+1,ctypes.cast(buffer,ctypes.c_void_p))
-            self._menu_message(self.hwnd,0x4a,0,ctypes.addressof(packet))
+            if hold and origin is not None:envelope['origin']=origin
+            envelope['shape']=shape
+        payload=json.dumps(envelope,ensure_ascii=False,separators=(',',':')).encode('utf-8')
+        if len(payload)+1>MAX_CONTEXT_PACKET_BYTES:
+            # Oversize optional shape data must not prevent the menu opening.
+            self.color_editor_active=False
+            envelope['shape']={'available':False}
+            payload=json.dumps(envelope,separators=(',',':')).encode('utf-8')
+        try:
+            accepted=self._menu_packet(0x4d4f504e,payload)
+        except Exception:
+            self.menu_context_pending=None
+            raise
+        if not accepted:
+            self.menu_context_pending=None
+            raise RuntimeError('操作菜单未接收本次窗口数据')
+        self.visible = True
+        self.preview_hint_anchor=[bounds[0]+anchor,
+            round(bounds[1]+bounds[3]*.5)]
+        if not clipboard_only:self.preview_pending_feedback()
+        self.restore_pending = False
         activate=activate and not bool(_inspection)
         show_popup(self.gui,self.hwnd,root,bounds,activate=activate)
         try:
@@ -1692,10 +1705,7 @@ class Desktop:
                 # actions. No PS request is retried or snapshot age extended.
                 active=False
                 payload=json.dumps({**envelope,'shape':{'available':False}}).encode('utf-8')
-            class CopyData(ctypes.Structure):
-                _fields_=[('tag',ctypes.c_size_t),('size',W.DWORD),('data',ctypes.c_void_p)]
-            buffer=ctypes.create_string_buffer(payload);packet=CopyData(0x4d435458,len(payload)+1,ctypes.cast(buffer,ctypes.c_void_p))
-            accepted=bool(self._menu_message(self.hwnd,0x4a,0,ctypes.addressof(packet)))
+            accepted=bool(self._menu_packet(0x4d435458,payload))
             self.menu_context_delivery={'phase':'applied' if accepted else 'native-rejected','epoch':pending['epoch'],
                 'menu_phase':phase,'kind':value['kind'],'selection_count':len(value['layer_ids']),
                 'packet_bytes':len(payload)+1,'selection_age_ms':max(0,round(time.time()*1000-value['plugin_time_ms'])),

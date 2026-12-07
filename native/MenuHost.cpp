@@ -1351,6 +1351,23 @@ static void setHoldMode(bool enabled) {
     if (enabled) GetCursorPos(&holdOrigin);
     updateCapsMenuKeys();
 }
+static void applyMenuOpenFlags(WPARAM wp,LPARAM lp) {
+    pieAnchorX=static_cast<int>((wp>>40)&0xffff)-1;shapePanelRight=(wp&(1ull<<56))!=0;
+    shapeDirectGradient=(wp&(1ull<<57))!=0;
+    panelKind=(wp&32)?4:static_cast<int>(wp&3);inputFocused=(wp&4)!=0;
+    layerAware=(wp&64)!=0;layerMask=(wp>>8)&15;layerKind=(wp>>12)&15;
+    layerBackground=(wp&(1u<<16))!=0;layerCount=(wp>>17)&255;
+    layerLocked=(wp&(1u<<25))!=0;layerCrossParents=(wp&(1u<<26))!=0;
+    textSourceLayer=(wp&(1ull<<58))!=0;
+    tableSourceLayer=textSourceLayer && (wp&(1ull<<60))!=0;
+    quickMask=static_cast<unsigned>((wp>>32)&127);
+    contextMode=(wp&8)!=0;menuEpoch=lp;setHoldMode((wp&16)!=0);
+    if(wp&(1ull<<59)){
+        clipboardChoice.waiting=true;
+        shapeEditor.prepare(Json{{"available",false}});
+        updateCapsMenuKeys();
+    }
+}
 static void finishHold(POINT point,bool requireHighlight=false,const POINT* currentOverride=nullptr) {
     if (!holdMode || holdFinished || pinned) return;
     if(gradientLaunching || (gradientOffered && !shapeAutoExpanded)){pinned=true;return;}
@@ -1690,8 +1707,38 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         auto* data=reinterpret_cast<COPYDATASTRUCT*>(lp);
         // 128 pattern names of 128 characters may exceed 64KiB after JSON
         // escaping. Keep a bound that covers the validated editor schema.
-        if(!data || (data->dwData!=0x53485045 && data->dwData!=0x4d435458) || !data->lpData || data->cbData<2 || data->cbData>256*1024)return FALSE;
+        constexpr ULONG_PTR openTag=0x4d4f504e;
+        if(!data || (data->dwData!=0x53485045 && data->dwData!=0x4d435458 && data->dwData!=openTag) ||
+           !data->lpData || data->cbData<2 || data->cbData>256*1024)return FALSE;
         try {auto* text=static_cast<const char*>(data->lpData);const auto value=Json::parse(text,text+data->cbData-1);
+            if(data->dwData==openTag){
+                if(text[data->cbData-1]!='\0' || !value.is_object() ||
+                   !value.at("flags").is_number_unsigned() || !value.at("epoch").is_number_unsigned())return FALSE;
+                const auto flags=value.at("flags").get<WPARAM>();
+                const auto epoch=value.at("epoch").get<uint64_t>();
+                if(epoch<=static_cast<uint64_t>(menuEpoch) || epoch>INT64_MAX)return FALSE;
+                const bool clipboard=(flags&(1ull<<59))!=0;
+                if(!clipboard && !value.at("shape").is_object())return FALSE;
+                const auto origin=value.find("origin");
+                POINT at{};
+                if(origin!=value.end()){
+                    if(clipboard || !(flags&16) || !origin->is_array() || origin->size()!=2 ||
+                       !(*origin)[0].is_number_integer() || !(*origin)[1].is_number_integer())return FALSE;
+                    for(const auto& coordinate:*origin)
+                        if(coordinate.is_number_unsigned() && coordinate.get<uint64_t>()>INT32_MAX)return FALSE;
+                    const auto x=(*origin)[0].get<int64_t>(),y=(*origin)[1].get<int64_t>();
+                    if(x<INT32_MIN || x>INT32_MAX || y<INT32_MIN || y>INT32_MAX)return FALSE;
+                    at={static_cast<LONG>(x),static_cast<LONG>(y)};
+                }
+                applyMenuOpenFlags(flags,static_cast<LPARAM>(epoch));
+                if(origin!=value.end())holdOrigin=at;
+                if(!clipboard){
+                    try{shapeEditor.prepare(value.at("shape"));expandCurrentShapeFill();}
+                    catch(...){shapeEditor.prepare(Json{{"available",false}});}
+                }
+                frameDirty=true;
+                return TRUE;
+            }
             if(data->dwData==0x4d435458){
                 const bool resume=value.value("resume",false);
                 const bool hoverReturn=value.value("hover_return",false);
@@ -1717,7 +1764,10 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                 if(!shapePanelOpen && !shapeExpansion.epoch)expandCurrentShapeFill();
             }else {shapeEditor.prepare(value);expandCurrentShapeFill();}
         }
-        catch(...) {shapeEditor.prepare(Json{{"available",false}});}
+        catch(...) {
+            if(data->dwData==openTag)return FALSE;
+            shapeEditor.prepare(Json{{"available",false}});
+        }
         frameDirty=true;
         return TRUE;
     }
@@ -1762,25 +1812,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         SetForegroundWindow(target);
         return GetForegroundWindow()==target;
     }
-    // One synchronous transition: no intermediate layout or repeated round trips.
-    if (msg==WM_APP+17) {
-        pieAnchorX=static_cast<int>((wp>>40)&0xffff)-1;shapePanelRight=(wp&(1ull<<56))!=0;
-        shapeDirectGradient=(wp&(1ull<<57))!=0;
-        panelKind=(wp&32)?4:static_cast<int>(wp&3);inputFocused=(wp&4)!=0;
-        layerAware=(wp&64)!=0;layerMask=(wp>>8)&15;layerKind=(wp>>12)&15;
-        layerBackground=(wp&(1u<<16))!=0;layerCount=(wp>>17)&255;
-        layerLocked=(wp&(1u<<25))!=0;layerCrossParents=(wp&(1u<<26))!=0;
-        textSourceLayer=(wp&(1ull<<58))!=0;
-        tableSourceLayer=textSourceLayer && (wp&(1ull<<60))!=0;
-        quickMask=static_cast<unsigned>((wp>>32)&127);
-        contextMode=(wp&8)!=0;menuEpoch=lp;setHoldMode((wp&16)!=0);
-        if(wp&(1ull<<59)){
-            clipboardChoice.waiting=true;
-            shapeEditor.prepare(Json{{"available",false}});
-            updateCapsMenuKeys();
-        }
-        return 0;
-    }
+    if (msg==WM_APP+17) {applyMenuOpenFlags(wp,lp);return 0;}
     if (msg==WM_APP+13) {pieAnchorX=-1;shapePanelRight=false;shapeDirectGradient=true;menuEpoch=lp;setHoldMode(wp!=0);return 0;}
     if (msg==WM_APP+16) {pinned=wp!=0;return 0;}
     if (msg==WM_APP+14) {
@@ -3385,6 +3417,25 @@ int main() {
                 if (panelKind!=kind || inputFocused!=bool(input) || !holdMode || contextMode || menuEpoch!=73)
                     throw std::runtime_error("Atomic pie preparation lost context/input/session");
             }
+            auto openPacket=[&](const Json& value){
+                auto bytes=value.dump();
+                COPYDATASTRUCT packet{0x4d4f504e,static_cast<DWORD>(bytes.size()+1),bytes.data()};
+                return SendMessageW(window,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&packet));
+            };
+            Json menuOpen={{"epoch",74},{"flags",uint64_t(16|2|4)|(uint64_t(250)<<40)},
+                           {"origin",{-120,640}},{"shape",{{"available",false}}}};
+            if(!openPacket(menuOpen) || menuEpoch!=74 || panelKind!=2 || !inputFocused || !holdMode ||
+               holdOrigin.x!=-120 || holdOrigin.y!=640 || pieAnchorX!=249 || clipboardChoice.waiting)
+                throw std::runtime_error("Packaged open lost origin, context, input or layout");
+            menuOpen["flags"]=0;
+            if(openPacket(menuOpen) || !holdMode || menuEpoch!=74)
+                throw std::runtime_error("Duplicate packaged open changed the active menu");
+            menuOpen["epoch"]=75;menuOpen["flags"]=16;menuOpen["origin"][0]=UINT64_MAX;
+            if(openPacket(menuOpen) || menuEpoch!=74 || holdOrigin.x!=-120)
+                throw std::runtime_error("Out-of-range origin changed the active menu");
+            if(!openPacket(Json{{"epoch",75},{"flags",(1ull<<59)|16}}) || !clipboardChoice.waiting ||
+               menuEpoch!=75 || !holdMode || inputFocused)
+                throw std::runtime_error("Clipboard-only open retained a stale context");
             // Start with a stale fully opaque surface, as on a repeated tap.
             // Each prepare/show must stay transparent until its new animation.
             for (int cycle=0;cycle<100;++cycle) {

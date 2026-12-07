@@ -93,10 +93,26 @@ class LayerContextTests(unittest.TestCase):
              patch('win32api.GetCursorPos',return_value=(500,500)), \
              patch('win32api.GetMonitorInfo',return_value={'Work':(0,0,1000,1000)}), \
              patch('win32api.MonitorFromPoint',return_value=1):
-            d._open(hold=True)
+            import ctypes
+            from ctypes import wintypes as W
+            class CopyData(ctypes.Structure):
+                _fields_=[('tag',ctypes.c_size_t),('size',W.DWORD),('data',ctypes.c_void_p)]
+            received=[]
+            def message(hwnd, code, unused, address, send_flags, timeout):
+                self.assertEqual((hwnd,code),(2,0x4a))
+                packet=CopyData.from_address(address)
+                self.assertEqual(packet.tag,0x4d4f504e)
+                self.assertEqual(ctypes.string_at(packet.data+packet.size-1,1),b"\0")
+                received.append(json.loads(ctypes.string_at(packet.data,packet.size-1)))
+                return 1,1
+            d.gui.SendMessageTimeout.side_effect=message
+            d._open(hold=True,origin=(480,510))
         d.layer_context_provider.assert_not_called()
-        sent=next(c.args for c in d.gui.SendMessageTimeout.call_args_list if c.args[1]==0x8011)
-        self.assertEqual((sent[2]>>8)&15,15)
+        d.gui.SendMessageTimeout.assert_called_once()
+        self.assertEqual(received[0]['epoch'],d.menu_epoch)
+        self.assertEqual(received[0]['origin'],[480,510])
+        self.assertEqual((received[0]['flags']>>8)&15,15)
+        self.assertEqual(received[0]['shape'],{'available':False})
         d.layer_context={'kind':'background','mask':0}
         self.assertEqual(d.menu_layer_context['kind'],'pixel')
     def test_partial_overwrite_keeps_only_fresh_same_session_cache(self):
