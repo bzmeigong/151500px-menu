@@ -136,6 +136,8 @@ class CutMoveFocusTests(unittest.TestCase):
         self.fg=311
         self.desk.gui.GetForegroundWindow.side_effect=lambda:self.fg
         self.desk.gui.PostMessage.side_effect=lambda *args:setattr(self,'fg',120)
+        self.desk.input_focus.native_epoch=33
+        self.desk.input_focus.native_sample.return_value={'workspace':True,'root':120,'focus':128}
         self.desk.input_focus.shortcut_context.return_value={'root':120,'focus':128,'epoch':33,'state':'non-input'}
         self.check=lambda *args:Desktop.layer_move_mark_workspace(self.desk,*args)
 
@@ -162,3 +164,28 @@ class CutMoveFocusTests(unittest.TestCase):
         self.fg=120
         with self.assertRaises(RuntimeError):self.check((120,311,9,129,33))
         self.desk.gui.PostMessage.assert_not_called()
+
+    def test_owner_foreground_precedes_keyboard_focus_handoff(self):
+        self.desk.input_focus.native_sample.side_effect=[{'foreign_focus':311},{'foreign_focus':311},{'root':120,'focus':128,'workspace':True}]
+        with patch('backend.desktop.time.sleep') as pause:
+            self.assertEqual(self.check(),(120,311,9,128,33))
+        self.assertEqual(pause.call_count,2)
+        self.desk.require_layer_frame.assert_called_once()
+        self.desk.gui.PostMessage.assert_called_once()
+
+    def test_foreign_focus_or_input_cannot_complete_handoff(self):
+        self.fg=120
+        for invalid in ({'foreign_focus':412},{'state':'input','root':120,'focus':128},{'blocked':True},{'root':120,'focus':130}):
+            self.desk.input_focus.native_sample.side_effect=[{'foreign_focus':311},invalid]
+            with self.subTest(invalid=invalid),patch('backend.desktop.time.sleep'),self.assertRaises(RuntimeError):
+                self.check()
+        self.desk.require_layer_frame.assert_not_called()
+
+    def test_handoff_refuses_changed_input_epoch_or_expiration(self):
+        self.fg=120;self.desk.input_focus.native_sample.return_value={'foreign_focus':311}
+        with patch('backend.desktop.time.sleep',side_effect=lambda _:setattr(self.desk.input_focus,'native_epoch',34)):
+            with self.assertRaises(RuntimeError):self.check()
+        self.desk.input_focus.native_epoch=33
+        with patch('backend.desktop.time.monotonic',side_effect=[0,.01,.1,1]),patch('backend.desktop.time.sleep'):
+            with self.assertRaises(RuntimeError):self.check()
+        self.desk.require_layer_frame.assert_not_called()
