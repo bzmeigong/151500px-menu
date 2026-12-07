@@ -200,6 +200,53 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         current.cancel.assert_called_once_with()
         self.assertTrue(editor.resume_preview_after_view)
 
+    async def test_shared_offer_requires_opt_in_and_host_capability(self):
+        desktop = SimpleNamespace(settings={'gradient_direct_overlay':True}, hwnd=1, visible=True,
+                                  menu_epoch=4, target=11, color_editor_active=True,
+                                  menu_layer_context=None, layer_context=None,
+                                  shared_gradient_offer=True, _send_menu_event=Mock(return_value=True))
+        editor = GradientEditor(SimpleNamespace(desktop=desktop, bridge=Mock()))
+        editor.app.bridge._status_snapshot.return_value = {}
+        editor.window_key = Mock(return_value=(11, 20, 1, 'cpu'))
+        process = SimpleNamespace(returncode=None, stdin=Mock(drain=AsyncMock()))
+        editor.prepare_window = AsyncMock(return_value=(process, 12))
+
+        with patch.dict('os.environ', {'PX_MENU_SHARED_GRADIENT_OFFER_TRIAL':'0'}):
+            await editor.offer(4)
+        desktop._send_menu_event.assert_not_called()
+        self.assertEqual(json.loads(process.stdin.write.call_args.args[0])['type'],'gradient.offer')
+
+        editor.standby = None
+        with patch.dict('os.environ', {'PX_MENU_SHARED_GRADIENT_OFFER_TRIAL':'1'}):
+            desktop.shared_gradient_offer = False
+            await editor.offer(4)
+            desktop._send_menu_event.assert_not_called()
+            editor.standby = None
+            editor.prewarm(desktop, 11)
+            self.assertIsNotNone(editor.standby)
+            await editor.standby[1]
+            editor.standby = None
+            desktop.shared_gradient_offer = True
+            editor.prepare_window.reset_mock()
+            editor.prewarm(desktop, 11)
+            await editor.offer(3)
+            desktop._send_menu_event.assert_not_called()
+            await editor.offer(4, 'stroke')
+            desktop._send_menu_event.assert_called_once_with({
+                'type':'gradient.offer.shared','epoch':4,'owner':11,'channel':'stroke',
+                'theme':'dark-gray','font':'small'})
+            editor.prepare_window.assert_not_awaited()
+
+            await editor.offer(4, 'stroke', legacy=True)
+            editor.prepare_window.assert_awaited_once_with(desktop,11)
+            desktop._send_menu_event.assert_called_once()
+            self.assertEqual(json.loads(process.stdin.write.call_args.args[0])['type'],'gradient.offer')
+
+            desktop._send_menu_event.return_value = False
+            process.stdin.write.reset_mock()
+            await editor.offer(4)
+            self.assertEqual(json.loads(process.stdin.write.call_args.args[0])['type'],'gradient.offer')
+
     async def test_offer_recovers_after_preparation_fails_or_is_cancelled(self):
         desktop = SimpleNamespace(settings={'gradient_direct_overlay':True}, hwnd=1, visible=True,
                                   menu_epoch=4, target=11, color_editor_active=True,

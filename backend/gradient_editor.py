@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import ntpath
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -308,11 +309,18 @@ class GradientEditor:
         return (owner, win32process.GetWindowThreadProcessId(owner)[1], desktop.hwnd,
                 desktop.settings.get('render_mode', 'cpu'))
 
-    def prewarm(self, desktop, owner=None):
+    @staticmethod
+    def shared_offer_enabled(desktop):
+        return (os.environ.get('PX_MENU_SHARED_GRADIENT_OFFER_TRIAL') == '1' and
+                getattr(desktop, 'shared_gradient_offer', False) is True)
+
+    def prewarm(self, desktop, owner=None, *, legacy=False):
         if not desktop.settings.get('gradient_direct_overlay') or not desktop.hwnd:
             if self.standby:
                 self.standby[1].add_done_callback(self.discard_window)
                 self.standby = None
+            return
+        if not legacy and self.shared_offer_enabled(desktop):
             return
         if self.lock.locked() or self.process and self.process.returncode is None:
             return
@@ -333,7 +341,20 @@ class GradientEditor:
             pending.add_done_callback(self.discard_window)
         self.standby = key, asyncio.create_task(self.prepare_window(desktop, owner))
 
-    async def offer(self, epoch, channel='fill'):
+    def _offer_event(self, desktop, epoch, channel):
+        status = self.app.bridge._status_snapshot()
+        event = {'type':'gradient.offer','epoch':epoch,'theme':status.get('ui_theme') or 'dark-gray',
+                 'font':status.get('ui_font_size') or 'small'}
+        snapshot = desktop.menu_layer_context or {}
+        active = desktop.layer_context or {}
+        if (channel in ('fill','stroke') and fresh(active) and
+                all(snapshot.get(key)==active.get(key) for key in ('session','document_id','layer_ids'))):
+            paint = metadata(snapshot.get('shape_editor')).get(channel, {})
+            if paint.get('kind') == 'gradient':
+                event['paint'] = paint
+        return event
+
+    async def offer(self, epoch, channel='fill', *, legacy=False):
         desktop = self.app.desktop
         owner = desktop.target
         def current():
@@ -341,7 +362,16 @@ class GradientEditor:
                     desktop.color_editor_active and desktop.settings.get('gradient_direct_overlay'))
         if not current():
             return
-        self.prewarm(desktop, owner)
+        if not legacy and self.shared_offer_enabled(desktop):
+            event = self._offer_event(desktop, epoch, channel)
+            if desktop._send_menu_event({**event, 'type':'gradient.offer.shared', 'owner':owner, 'channel':channel}):
+                if self.standby:
+                    self.standby[1].add_done_callback(self.discard_window)
+                    self.standby = None
+                return
+            if not current():
+                return
+        self.prewarm(desktop, owner, legacy=True)
         standby = self.standby
         if not standby:
             return
@@ -355,16 +385,7 @@ class GradientEditor:
             logging.warning('Gradient offer window preparation failed', exc_info=True)
             return
         if self.standby is standby and current() and process.returncode is None:
-            status = self.app.bridge._status_snapshot()
-            event = {'type':'gradient.offer','epoch':epoch,'theme':status.get('ui_theme') or 'dark-gray',
-                     'font':status.get('ui_font_size') or 'small'}
-            snapshot = desktop.menu_layer_context or {}
-            active = desktop.layer_context or {}
-            if (channel in ('fill','stroke') and fresh(active) and
-                    all(snapshot.get(key)==active.get(key) for key in ('session','document_id','layer_ids'))):
-                paint = metadata(snapshot.get('shape_editor')).get(channel, {})
-                if paint.get('kind') == 'gradient':
-                    event['paint'] = paint
+            event = self._offer_event(desktop, epoch, channel)
             process.stdin.write((json.dumps(event)+'\n').encode())
             await asyncio.wait_for(process.stdin.drain(),2)
 

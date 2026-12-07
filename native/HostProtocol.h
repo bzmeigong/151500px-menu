@@ -30,6 +30,10 @@ static void accept(const Json& event) {
         }
         return;
     }
+    if(type=="gradient.offer.shared"){
+        if(!gradientWindow)sharedGradientOffer.queueOffer(event);
+        return;
+    }
     if(gradientWindow){
         if(type=="gradient.offer" || type=="gradient.loading"){
             if(!gradientOwner.alive() || !gradientOwner.usable() || !IsWindowVisible(gradientAnchor)){
@@ -58,17 +62,8 @@ static void accept(const Json& event) {
             HWND workspace=gradientOwner.hwnd;
             const HWND active=GetForegroundWindow();
             if(gradientOwner.foreground(active) && GradientNavigation::windowClass(active,L"OWL.DocumentWindow"))workspace=active;
-            RECT clip{};GetWindowRect(workspace,&clip);
-            EnumChildWindows(workspace,[](HWND child,LPARAM data)->BOOL{
-                RECT surface{},image{};
-                if(IsWindowVisible(child) && GradientNavigation::windowClass(child,L"PSViewC") &&
-                   GetWindowRect(child,&surface) && GradientNavigation::findImage(child,surface,image)){
-                    *reinterpret_cast<RECT*>(data)=image;return FALSE;
-                }
-                return TRUE;
-            },reinterpret_cast<LPARAM>(&clip));
             const auto dpi=UINT(std::lround(96*ImGui_ImplWin32_GetDpiScaleForHwnd(workspace)));
-            const auto frame=GradientPanel::dockBounds(clip,dpi,gradientWorkArea(clip));
+            const auto frame=gradientOfferFrame(workspace,dpi);
             if(!SetWindowPos(window,HWND_TOP,frame.left,frame.top,frame.right-frame.left,frame.bottom-frame.top,SWP_NOACTIVATE) ||
                !updateGradientDockRegion(false) || !SetTimer(window,gradientOwnerTimer,80,nullptr)){
                 DestroyWindow(window);return;
