@@ -101,18 +101,20 @@ module.exports = function createLabels(ps, session, options={}) {
   // on every read. Reorder/delete/undo simply fall back to the original scan.
   const positionHints=new Map(),positionHintLimit=2048;
   let nativeHintsRetryAt=0;
-  // Modal creation and Caps transactions call this reader. Read scalars, never
-  // pixels, effects or names. Section ends are structural records, not layers.
-  async function creationTree(doc,{minimum=1,clipping=false}={}) {
+  // Modal creation and Caps transactions use topology by default. Only the
+  // move observer requests names and locks. Section ends are structural records.
+  async function creationTree(doc,{minimum=1,clipping=false,moveInfo=false}={}) {
     const target=[{_ref:'document',_id:doc.id}];
     const [n,bg]=await ps.action.batchPlay(['numberOfLayers','hasBackgroundLayer'].map(key=>({_obj:'get',
       _target:[{_ref:'property',_property:key},...target],_options:{dialogOptions:'dontDisplay'}})),{});
     const count=n && n.numberOfLayers;
-    if(!Number.isInteger(count)||count<1||count>4096)throw Error('Native tree range unavailable');
-    const background=typeof bg?.hasBackgroundLayer==='boolean'?bg.hasBackgroundLayer:!!doc.layers[doc.layers.length-1].isBackgroundLayer,first=background?0:1,total=count+(background?1:0);
+    if(!Number.isInteger(count)||count<0||count>4096)throw Error('Native tree range unavailable');
+    if(moveInfo && typeof bg?.hasBackgroundLayer!=='boolean')throw Error('Native background flag unavailable');
+    const background=typeof bg?.hasBackgroundLayer==='boolean'?bg.hasBackgroundLayer:!!doc.layers[doc.layers.length-1]?.isBackgroundLayer,first=background?0:1,total=count+(background?1:0);
     if(total<minimum)return null;
     const properties=['layerID','parentLayerID','layerSection','itemIndex'];
     if(clipping)properties.push('group'); // Action Manager's clipping flag, independent of layer section.
+    if(moveInfo)properties.push('background','layerLocking','name');
     const [result]=await ps.action.batchPlay([{_obj:'multiGet',_target:{_ref:target},
       extendedReference:[properties,{_obj:'layer',index:first,count:total}],
       options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'dontDisplay'}}],{});
@@ -132,6 +134,13 @@ module.exports = function createLabels(ps, session, options={}) {
           !Number.isInteger(row.parentLayerID)||(row.parentLayerID>0?row.parentLayerID:null)!==(stack.length?stack[stack.length-1]:null))
         throw Error('Invalid native tree membership');
       if(clipping && typeof row.group!=='boolean')throw Error('Native clipping flag unavailable');
+      if(moveInfo){
+        const locks=row.layerLocking;
+        if(typeof row.name!=='string'||typeof row.background!=='boolean'||
+           row.background!==(background && i===total-1)||(row.background && section!=='layerSectionContent')||
+           typeof locks?.protectAll!=='boolean'||typeof locks?.protectPosition!=='boolean')
+          throw Error('Native move metadata unavailable');
+      }
       ids.add(row.layerID);order.push(row.layerID);groups.set(row.layerID,section==='layerSectionStart');
       if(section==='layerSectionStart')stack.push(row.layerID);
     }
@@ -1886,14 +1895,16 @@ function createLayerMove(ps,session,capture,readNativeTree) {
     return {byId,children};
   }
 
-  async function snapshot(doc,checkClipping=false,preferNative=true) {
+  async function snapshot(doc,{clipping=false,preferNative=true,moveInfo=false}={}) {
     let native;
-    if(preferNative)try{native=await readNativeTree(doc,{minimum:32,clipping:checkClipping});}catch(_){}
-    if(!native)return domSnapshot(doc,checkClipping);
+    if(preferNative)try{native=await readNativeTree(doc,{minimum:moveInfo?1:32,clipping,moveInfo});}catch(_){}
+    if(!native)return domSnapshot(doc,clipping);
     const byId=new Map(),children=new Map([[null,[]]]);
     for(const row of native.rows){
       const id=row.layerID,parent=row.parentLayerID>0?row.parentLayerID:null,siblings=children.get(parent);
-      byId.set(id,{id,parent,index:siblings.length,clipped:row.group});
+      const info=moveInfo?{isBackgroundLayer:row.background,allLocked:row.layerLocking.protectAll,
+        positionLocked:row.layerLocking.protectPosition,name:row.name}:null;
+      byId.set(id,{id,parent,index:siblings.length,clipped:row.group,info});
       siblings.push(id);
       if(native.groups.get(id))children.set(id,[]);
     }
@@ -1916,6 +1927,7 @@ function createLayerMove(ps,session,capture,readNativeTree) {
       entry.layer=layer;
       return layer;
     }
+    const attributes=entry=>entry.info??resolve(entry);
     if(!valid(sourceIds) || !valid(target.layer_ids))throw Error('图层选择数量或身份无效');
     const selected=new Set(sourceIds),roots=[];
     for(const id of selected)if(!tree.byId.has(id))throw Error('标记图层已删除');
@@ -1923,7 +1935,7 @@ function createLayerMove(ps,session,capture,readNativeTree) {
       if(!selected.has(entry.id))continue;
       let nested=false;
       for(let at=entry;at;at=tree.byId.get(at.parent)){
-        const layer=resolve(at);
+        const layer=attributes(at);
         if(layer.isBackgroundLayer || layer.allLocked || layer.positionLocked)
           throw Error('请先解锁标记图层及父组，背景图层无法移动');
         if(at!==entry && selected.has(at.id))nested=true;
@@ -1935,16 +1947,16 @@ function createLayerMove(ps,session,capture,readNativeTree) {
     const parent=targets[0].parent;
     let reason=targets.some(e=>e.parent!==parent)?'请选择同一父组内的目标图层':'';
     for(const entry of targets)for(let at=entry;at;at=tree.byId.get(at.parent)){
-      const layer=resolve(at);
+      const layer=attributes(at);
       if(selected.has(at.id))reason='不能移动到自身或其子树内';
       if(at!==entry && (layer.allLocked || layer.positionLocked))reason='目标父组已锁定';
     }
     const targetSet=new Set(target.layer_ids);
     const ordered=tree.children.get(parent).filter(id=>targetSet.has(id));
     const top=tree.byId.get(ordered[0]),bottom=tree.byId.get(ordered.at(-1));
-    const afterReason=reason || (bottom.layer.isBackgroundLayer?'不能移动到背景层下方':'');
+    const afterReason=reason || (attributes(bottom).isBackgroundLayer?'不能移动到背景层下方':'');
     return {roots,parent,top,bottom,info:{source_ids:roots.map(e=>e.id),target,
-      target_name:String(top.layer.name || '').slice(0,100),can_before:!reason,can_after:!afterReason,
+      target_name:String(attributes(top).name || '').slice(0,100),can_before:!reason,can_after:!afterReason,
       reason_before:reason,reason_after:afterReason}};
   }
 
@@ -1952,14 +1964,23 @@ function createLayerMove(ps,session,capture,readNativeTree) {
     if(!query || !['mark','target'].includes(query.mode))throw Error('无效的移动观察');
     const current=await capture();
     if(query.mode==='target' && (query.session!==session || query.document_id!==current.document_id))return {changed_document:true};
-    const doc=ps.app.activeDocument,tree=await snapshot(doc);
-    const result=plan(doc,tree,query.mode==='mark'?current.layer_ids:query.source_ids,current).info;
+    let result,failure;
+    try {
+      const doc=ps.app.activeDocument;
+      if(doc.id!==current.document_id){
+        if(query.mode==='target')return {changed_document:true};
+        throw Error('读取期间文档已改变');
+      }
+      const tree=await snapshot(doc,{moveInfo:true});
+      result=plan(doc,tree,query.mode==='mark'?current.layer_ids:query.source_ids,current).info;
+    } catch(error) {failure=error;}
     const latest=await capture();
     if(!matches(current,latest)){
       if(query.mode==='target')return latest.document_id===current.document_id && latest.session===current.session?
         {changed_selection:true}:{changed_document:true};
       throw Error('读取期间选区已改变');
     }
+    if(failure)throw failure;
     return result;
   }
 
@@ -1974,7 +1995,7 @@ function createLayerMove(ps,session,capture,readNativeTree) {
       check();
       const current=await capture();
       if(!matches(current,request.target))throw Error('移动目标已改变');
-      const doc=ps.app.activeDocument,before=await snapshot(doc,true);
+      const doc=ps.app.activeDocument,before=await snapshot(doc,{clipping:true});
       // Resolve and verify all source, target and ancestor DOM objects now.
       // Moving the first source changes indices; later moves use these references.
       const {roots,parent,top,bottom,info}=plan(doc,before,p.source_ids,current);
@@ -2015,7 +2036,7 @@ function createLayerMove(ps,session,capture,readNativeTree) {
           await entry.layer.move(anchor.layer,above?ps.constants.ElementPlacement.PLACEBEFORE:ps.constants.ElementPlacement.PLACEAFTER);
         }
         check();
-        const afterTree=await snapshot(doc,true,before.native===true);
+        const afterTree=await snapshot(doc,{clipping:true,preferNative:before.native===true});
         if(ps.app.activeDocument.id!==doc.id || !equalTree(afterTree,expected) || !preservesClipping(afterTree,expected))throw Error('移动后的父组或层序读回不符');
         const descriptors=roots.map((entry,i)=>({_obj:'select',_target:[{_ref:'layer',_id:entry.id},{_ref:'document',_id:doc.id}],
           ...(i?{selectionModifier:{_enum:'selectionModifierType',_value:'addToSelection'}}:{}),makeVisible:false,_options:{dialogOptions:'dontDisplay'}}));
@@ -2026,7 +2047,7 @@ function createLayerMove(ps,session,capture,readNativeTree) {
       } catch(error) {
         try{
           await context.hostControl.resumeHistory(history,false);
-          const restored=await snapshot(doc,true,before.native===true);
+          const restored=await snapshot(doc,{clipping:true,preferNative:before.native===true});
           if(!matches(current,await capture()) || !equalTree(restored,before.children) || !preservesClipping(restored,before.children))throw Error('回滚读回不符');
           uncertain=false;
         }catch(_){error.resultUnknown=true;}
