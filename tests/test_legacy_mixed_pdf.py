@@ -9,6 +9,16 @@ from tests.test_legacy_list_pdf import pdf
 
 
 class HistoricalMixedListTests(TestCase):
+    def test_pdfl_source_color_uses_its_exact_three_decimal_encoding(self):
+        planned=tuple(value/255 for value in (140,30,100))
+        published=(.549,.1176,.3922)
+        embedded=(.549,.118,.392)
+        self.assertTrue(mixed.source_color_matches(planned,published,False))
+        self.assertTrue(mixed.source_color_matches(planned,embedded,True))
+        self.assertFalse(mixed.source_color_matches(planned,embedded,False))
+        self.assertFalse(mixed.source_color_matches(planned,(.549,.119,.392),True))
+        self.assertFalse(mixed.source_color_matches((140/255,31/255,100/255),embedded,True))
+
     def test_ideograph_breaks_and_position_preserve_inline_advance(self):
         ref=mixed.Style('Test',20,24,(0,0,0))
         color=mixed.Style('Test',20,24,(1,0,0))

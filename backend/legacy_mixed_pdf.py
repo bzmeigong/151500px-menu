@@ -327,13 +327,23 @@ def read_page(data):
     return page,cells
 
 
+def source_color_matches(planned,observed,pdfl):
+    for expected,actual in zip(planned,observed,strict=True):
+        if abs(expected-actual)<.0002:continue
+        if not pdfl or abs(round(round(expected,4),3)-actual)>1e-8:return False
+    return True
+
+
 def source_faces(positions,observed,page,faces):
     from .legacy_list_pdf import _encoding,_outline
     require(len(positions)==len(observed))
     mapping={}
+    # PDFL rounds the Skia RGB operator to three decimal places when Photoshop
+    # embeds the original page. A one-channel 8-bit style change remains distinct.
+    pdfl=str((page.pdf.metadata or {}).get('/Producer','')).startswith('Adobe PDF Library ')
     for (char,style,x,y),(original,font,em,rgb,ox,oy) in zip(positions,observed,strict=True):
         require(char==original and abs(glyph_size(style.em)-em)<.025 and abs(x-ox)<.08 and abs(y-oy)<.03 and
-                all(abs(a-b)<.0002 for a,b in zip(style.rgb,rgb,strict=True)))
+                source_color_matches(style.rgb,rgb,pdfl))
         require(mapping.setdefault(style.font,font)==font)
     require(len(set(mapping.values()))==len(mapping))
     for postscript,key in mapping.items():
