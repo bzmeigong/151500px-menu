@@ -42,6 +42,16 @@ class MixedGateTests(unittest.TestCase):
                 for part in ('','appearance-'):
                     self.assertIn(f'text-object-list-v1-mixed-{part}{dpi}',TEXT_OBJECT_PROFILES)
 
+    def test_dispatch_requires_exact_owned_model_render_and_edit(self):
+        assets=gate.locked_assets(ASSETS,72);model=json.loads(assets['source.json'])
+        params={**gate.edit_parameters(model,'revision'),'revision':'revision'}
+        digest=gate.DIGESTS[72][2]
+        gate.verify_dispatch(model,digest,params)
+        with self.assertRaisesRegex(ValueError,'隔离样本'):gate.verify_dispatch(model,'f'*64,params)
+        changed={**model,'layer':{**model['layer'],'name':'unrelated'}}
+        with self.assertRaisesRegex(ValueError,'隔离样本'):gate.verify_dispatch(changed,digest,params)
+        with self.assertRaisesRegex(ValueError,'编辑'):gate.verify_dispatch(model,digest,{**params,'value':'different'})
+
     def test_corrupt_or_swapped_assets_fail_preflight(self):
         with tempfile.TemporaryDirectory() as name:
             area=Path(name);shutil.copytree(ASSETS/'72',area/'72')
