@@ -2662,19 +2662,35 @@ struct MenuToolsPanel {
     }
     struct StyledTextClip {
         std::string text;
-        TextStyleDraft::Runs characters;
+        TextStyleDraft::Runs styles;
         DWORD sequence;
     };
     static StyledTextClip& textClipboard(){
         static StyledTextClip clip{};
         return clip;
     }
-    TextStyleDraft::Runs clipboardStyles(int first,int last)const{
+    TextStyleDraft::Runs clipboardStyles(int first,int last,bool includeParagraphs=false)const{
         TextStyleDraft::Runs result;
         std::set<std::string> keys;
         for(const auto* ranges:{&styleDraft.source,&styleDraft.edits})
-            for(const auto& [key,runs]:*ranges)if(!paragraphProperty(key))keys.insert(key);
+            for(const auto& [key,runs]:*ranges)if(includeParagraphs || !paragraphProperty(key))keys.insert(key);
+        const std::string_view body(draft);
         for(const auto& key:keys){
+            if(paragraphProperty(key)){
+                for(int head=first;head<last;){
+                    const auto newline=body.find('\n',head);
+                    const int stop=int(newline==body.npos?body.size():newline);
+                    if((!head || body[head-1]=='\n') && stop<=last){
+                        const auto base=styleDraft.source.find(key),edit=styleDraft.edits.find(key);
+                        const auto staged=edit==styleDraft.edits.end()?nullptr:TextStyleDraft::valueAt(edit->second,head);
+                        const auto original=base==styleDraft.source.end()?nullptr:TextStyleDraft::valueAt(base->second,head);
+                        Json value=staged?*staged:original?parseDisplayedStyle(key,original->get<std::string>()):Json(nullptr);
+                        if(!value.is_null())result[key].push_back({head-first,stop+1-first,std::move(value)});
+                    }
+                    head=stop+1;
+                }
+                continue;
+            }
             std::set<int> edges{first,last};
             for(const auto* ranges:{&styleDraft.source,&styleDraft.edits}){
                 auto it=ranges->find(key);
@@ -2694,10 +2710,29 @@ struct MenuToolsPanel {
         return result;
     }
     void applyClipboardStyles(const TextStyleDraft::Runs& runs,int at,int length,bool uniform){
+        const std::string_view body(draft);
         for(const auto& [key,entries]:runs){
             if(key=="color" && !textRgb)continue;
-            for(const auto& run:entries)
-                styleDraft.set(key.c_str(),{at+(uniform?0:run.first),at+(uniform?length:run.last)},run.value);
+            const bool paragraph=paragraphProperty(key);
+            for(const auto& run:entries){
+                const int first=at+(uniform?0:run.first),last=at+(uniform?length:run.last);
+                if(paragraph){
+                    // Only a complete pasted paragraph owns the destination's paragraph marker.
+                    if(uniform || first<0 || last<=first || size_t(last-1)>body.size() ||
+                       (first && body[first-1]!='\n') || (size_t(last-1)<body.size() && body[last-1]!='\n'))continue;
+                    if(key=="align"){
+                        if(!extendedTypography || !paragraphAlignmentSupported || listParagraphsManaged())continue;
+                        if(run.value!="left" && run.value!="center" && run.value!="right" &&
+                           (!advancedTypography || !paragraphIndentsSupported))continue;
+                    }else if(key!="spaceBefore" && key!="spaceAfter"){
+                        if(!paragraphIndentsSupported || (listParagraphsManaged() && key!="endIndent") ||
+                           (eastAsianParagraphProperty(key) && !eastAsianParagraphSupported) ||
+                           ((key=="hyphenate" || key=="hyphenateCapitalized" || key=="hangingRoman" ||
+                             key=="textEveryLineComposer") && !advancedTypography))continue;
+                    }
+                }
+                styleDraft.set(key.c_str(),{first,last},run.value);
+            }
         }
         editorStyleRange={-1,-1,-1,-1};
         localDraftGeneration=-1;
@@ -2728,10 +2763,10 @@ struct MenuToolsPanel {
         const bool valid=first>=start && last>=first && last<=end && size_t(last)<=before.size();
         StyledTextClip copied{};
         if(copy && valid && last>first){
-            copied.text=before.substr(first,last-first);copied.characters=clipboardStyles(first,last);
+            copied.text=before.substr(first,last-first);copied.styles=clipboardStyles(first,last,true);
         }
         const auto sequence=GetClipboardSequenceNumber();
-        const bool richPaste=paste && valid && sequence && sequence==clip.sequence && !clip.characters.empty();
+        const bool richPaste=paste && valid && sequence && sequence==clip.sequence && !clip.styles.empty();
         std::string expected;
         if(richPaste){
             expected=before;expected.replace(first,last-first,clip.text);
@@ -2761,7 +2796,7 @@ struct MenuToolsPanel {
             if(group>=0 && edited)replaceGroupText(group,groupBuffer.data());
             changedText();
             if(richPaste && expected==draft && sequence==GetClipboardSequenceNumber())
-                applyClipboardStyles(clip.characters,first,int(clip.text.size()),false);
+                applyClipboardStyles(clip.styles,first,int(clip.text.size()),false);
         }
         if(!edited && typingWidget==id && (!focused || selectionStart!=selectionEnd || cursorPos!=typingCaret))typingWidget=0;
         if(scopedStyles && !composingText() && !(GImGui->CurrentItemFlags&ImGuiItemFlags_Disabled) &&
@@ -2774,7 +2809,7 @@ struct MenuToolsPanel {
             }
             const int lo=selectionStart==selectionEnd?cursorPos:std::min(selectionStart,selectionEnd);
             const int hi=selectionStart==selectionEnd?cursorPos:std::max(selectionStart,selectionEnd);
-            const bool rich=clip.sequence && clip.sequence==GetClipboardSequenceNumber() && text==clip.text && !clip.characters.empty();
+            const bool rich=clip.sequence && clip.sequence==GetClipboardSequenceNumber() && text==clip.text && !clip.styles.empty();
             std::string normalized;
             for(size_t i=0;i<text.size();++i){
                 if(text[i]=='\r'){
@@ -2803,7 +2838,7 @@ struct MenuToolsPanel {
                     focusGroupAfterPaste=group;
                 }else std::memcpy(draft,next.c_str(),next.size()+1);
                 changedText();
-                applyClipboardStyles(keep?clip.characters:target,lo,int(normalized.size()),plain);
+                applyClipboardStyles(keep?clip.styles:target,lo,int(normalized.size()),plain);
                 cursorPos=selectionStart=selectionEnd=lo+int(normalized.size());
                 ++draftBufferId;restoreDraftFocus=group<0;ImGui::CloseCurrentPopup();
             }

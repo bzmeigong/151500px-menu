@@ -5317,6 +5317,27 @@ int main() {
                         }
                         {
                             MenuToolsPanel sample;sample.mode="typeset";sample.textRgb=true;sample.scopedStyles=true;
+                            sample.extendedTypography=true;sample.paragraphAlignmentSupported=true;
+                            sample.setDraft("Ab\nCD");sample.styleDraft.set("align",{0,3},"right");
+                            sample.styleDraft.set("align",{3,6},"center");
+                            const auto paragraphs=sample.clipboardStyles(0,5,true);
+                            if(sample.clipboardStyles(1,4,true).count("align") || sample.clipboardStyles(0,5).count("align"))
+                                throw std::runtime_error("Partial or plain copies picked up paragraph formatting");
+                            sample.setDraft("XAb\nCD");sample.styleDraft={};
+                            sample.applyClipboardStyles(paragraphs,1,5,false);
+                            if(!sample.styleDraft.overrideFor("align",{0,4}).is_null() ||
+                               sample.styleDraft.overrideFor("align",{4,7})!="center")
+                                throw std::runtime_error("Paste changed a neighboring paragraph or lost the final paragraph style");
+                            sample.setDraft("Ab\nCDx");sample.styleDraft={};
+                            sample.applyClipboardStyles(paragraphs,0,5,false);
+                            if(sample.styleDraft.overrideFor("align",{0,3})!="right" ||
+                               !sample.styleDraft.overrideFor("align",{3,6}).is_null())
+                                throw std::runtime_error("Paste lost paragraph alignment or changed unselected trailing text");
+                            sample.managedList=true;sample.styleDraft={};sample.applyClipboardStyles(paragraphs,0,5,false);
+                            if(sample.styleDraft.edits.count("align"))throw std::runtime_error("Paste overrode managed list alignment");
+                        }
+                        {
+                            MenuToolsPanel sample;sample.mode="typeset";sample.textRgb=true;sample.scopedStyles=true;
                             sample.setDraft("甲😀\nAB\nZ");sample.textTab=3;
                             sample.replaceSplitFields({{0,7},{8,10},{11,12}});
                             sample.styleDraft.set("size",{0,3},12);
