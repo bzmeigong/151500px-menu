@@ -226,8 +226,8 @@ class UxpManager:
         extras=[p.name for p in self.plugin.iterdir() if p.name not in OWNED]
         if extras:raise RuntimeError('插件目录含非管理文件，已保留：'+', '.join(extras))
         manifest_path=self.plugin/'manifest.json'
-        manifest=json.loads(manifest_path.read_text('utf-8-sig')) if manifest_path.exists() else {}
-        if manifest and manifest.get('id')!=PLUGIN_ID:
+        manifest=json.loads(manifest_path.read_text('utf-8-sig')) if manifest_path.exists() else None
+        if manifest is not None and (not isinstance(manifest,dict) or manifest.get('id')!=PLUGIN_ID):
             raise RuntimeError('插件目录属于其他插件，已保留')
         tracked=self.state().get('owned',{})
         receipt=self.runtime/'offline-install.json'
