@@ -4938,9 +4938,9 @@ int main() {
                            style.at("alignments")!=Json({"inherit","right"}) || style.at("mode")!="tags" || style.at("radius")!=18)
                             throw std::runtime_error("Table columns or tag appearance did not round-trip");
                         ImGui::ClearActiveID();editor.selectTableCell(0,false);boxFrame();
-                        ImGui::ActivateItemByID(options->GetID("预览分组"));boxFrame();
+                        activateIcon(options,"##text-edit-mode",1,"拆分模式");
                         if(editor.textTab!=3 || !editor.tablePlaced)throw std::runtime_error("Starting split lost the table");
-                        ImGui::ActivateItemByID(options->GetID("结束拆分"));boxFrame();
+                        activateIcon(options,"##text-edit-mode",0,"编辑文字");
                         if(editor.textTab!=0)throw std::runtime_error("Ending split did not return to the text frame");
                         if(!editor.tablePlaced || editor.cells[0][1]!="second")throw std::runtime_error("Changing text tools discarded the table");
                         editor.tablePlaced=false;boxFrame();boxFrame();
@@ -4959,14 +4959,16 @@ int main() {
                             throw std::runtime_error("Unexpected request before text commit fixture: "+editor.pendingAction);
                         editor.saveViewSettings();editor.pending=false;editor.textDirty=false;editor.planId="box-plan";editor.resultKind="replace";
                         const auto count=testedActions.size();
-                        ImGui::ActivateItemByID(body->GetID("写回当前文字"));boxFrame();
-                        if(editor.pending || testedActions.size()!=count)throw std::runtime_error("Typeset retained the ordinary text write action: "+editor.pendingAction+" "+std::to_string(testedActions.size()-count));
+                        ImGui::ActivateItemByID(body->GetID("写回原文字层"));boxFrame();
+                        if(!editor.pending || editor.pendingAction!="text.apply" || testedActions.size()!=count+1)
+                            throw std::runtime_error("Typeset original text write did not apply the verified plan");
+                        editor.pending=false;ImGui::ClearActiveID();boxFrame();
                         ImGui::ActivateItemByID(body->GetID("生成矢量智能对象"));boxFrame();
-                        if(!editor.pending || editor.pendingAction!="text.vector" || testedActions.size()!=count+1)
+                        if(!editor.pending || editor.pendingAction!="text.vector" || testedActions.size()!=count+2)
                             throw std::runtime_error("Typeset vector creation action failed");
                         editor.pending=false;editor.vectorObject=true;boxFrame();
                         ImGui::ActivateItemByID(body->GetID("更新矢量智能对象"));boxFrame();
-                        if(!editor.pending || editor.pendingAction!="text.vector" || testedActions.size()!=count+2)
+                        if(!editor.pending || editor.pendingAction!="text.vector" || testedActions.size()!=count+3)
                             throw std::runtime_error("Typeset vector update action failed: pending="+std::to_string(editor.pending)+
                                 " action="+editor.pendingAction+" records="+std::to_string(testedActions.size()-count)+" plan="+editor.planId);
                         editor.pending=false;
@@ -5054,6 +5056,23 @@ int main() {
                         editor.loadStyleRanges(Json{{"textStyle",Json::array({Json{{"from",0},{"to",6},
                             {"values",Json{{"fontPostScriptName","Original"},{"size","12"}}}}})},
                             {"paragraphStyle",Json::array({Json{{"from",0},{"to",6},{"values",Json{{"spaceAfter","0"}}}}})}});
+                        // Character boundaries must survive both UTF-8 clipboard offsets and Photoshop UTF-16 ranges.
+                        {
+                            MenuToolsPanel sample;sample.mode="typeset";sample.textRgb=true;sample.setDraft("甲😀乙Z");
+                            sample.loadStyleRanges(Json{{"textStyle",Json::array({
+                                Json{{"from",0},{"to",1},{"values",Json{{"size","12"},{"color","#112233"}}}},
+                                Json{{"from",1},{"to",4},{"values",Json{{"size","48"},{"color","#dd2200"}}}}
+                            })}});
+                            sample.styleDraft.set("syntheticBold",{3,7},true);
+                            auto copied=sample.clipboardStyles(0,7);
+                            sample.applyClipboardStyles(copied,0,7,false);
+                            const auto size=sample.styleDraft.overrideFor("size",{3,7});
+                            if(size!=48 || sample.styleDraft.overrideFor("size",{0,3})!=12 ||
+                               sample.styleDraft.overrideFor("syntheticBold",{3,7})!=true ||
+                               sample.styleDraft.overrideFor("color",{3,7})!=Json::array({221,34,0}) ||
+                               sample.draftUnits(7)!=3)
+                                throw std::runtime_error("Mixed clipboard boundaries: "+sample.styleDraft.serialize(11,[&](int at){return sample.draftUnits(at);}).dump()+" units="+std::to_string(sample.draftUnits(7)));
+                        }
                         editor.selectionStart=0;editor.selectionEnd=1;
                         editor.setFont("FirstFont");
                         editor.selectionStart=3;editor.selectionEnd=4;
@@ -5126,7 +5145,7 @@ int main() {
                             ImGui::NewFrame();
                             ImGui::SetNextWindowSize({viewportWidth,140});
                             ImGui::Begin("##body-width-test",nullptr,ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoDecoration);
-                            editor.drawDraft(110);
+                            editor.drawDraft(110,1.f);
                             ImGui::End();ImGui::Render();finishPlatformFrame();
                             DWRITE_TEXT_METRICS metrics{};
                             if(!editor.localDraftReady || editor.localDraftWidth!=92 || editor.localDraftEm!=12 ||

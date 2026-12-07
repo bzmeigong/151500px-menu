@@ -13,7 +13,7 @@
 #include <unordered_map>
 
 struct MenuToolsPanel {
-    bool active=false,opening=false,ready=false,pending=false,focus=false,vectorObject=false;
+    bool active=false,opening=false,ready=false,pending=false,focus=false,vectorObject=false,objectSplitSupported=false;
     std::string mode,error,source,sourceDisplay,revision,layerName;
     char name[801]{},grouping[4001]{};
     char draft[80001]{},find[801]{},replacement[2001]{},separator[801]{},joiner[801]=" ";
@@ -423,6 +423,37 @@ struct MenuToolsPanel {
         const auto it=nextCharacterStyles.find(key);
         return nextCharacterAt==range[0] && it!=nextCharacterStyles.end()?it->second:Json(nullptr);
     }
+    static Json parseDisplayedStyle(const std::string& key,const std::string& shown){
+        Json value;
+        if(shown.empty() || shown=="继承" || shown=="混合" || shown=="沿用原值")return value;
+        if(key=="fontPostScriptName")value=shown;
+        else if(key=="leading" && shown=="自动")value="auto";
+        else if(key=="color" && shown.size()==7 && shown[0]=='#'){
+            unsigned int rgb=0;
+            if(std::sscanf(shown.c_str(),"#%x",&rgb)==1)value=Json::array({(rgb>>16)&255,(rgb>>8)&255,rgb&255});
+        }else if(key=="textEveryLineComposer")value=shown=="整段";
+        else if(key.rfind("justify",0)==0){
+            float a=0,b=0,c=0;
+            if(std::sscanf(shown.c_str()," %f , %f , %f",&a,&b,&c)==3)value=Json::array({a,b,c});
+        }else if(key=="align"){
+            for(const char* name:alignmentKeys)if(displayStyle(key,name)==shown)value=name;
+        }else{
+            bool enumeration=false;
+            for(int i=0;i<IM_ARRAYSIZE(enumKeys);++i)if(key==enumKeys[i]){
+                enumeration=true;
+                for(int j=1;j<IM_ARRAYSIZE(enumValues[i]) && enumValues[i][j] && enumValues[i][j][0];++j)
+                    if(displayStyle(key,enumValues[i][j])==shown)value=enumValues[i][j];
+            }
+            if(!enumeration){
+                if(shown=="开启" || shown=="关闭")value=shown=="开启";
+                else{
+                    char* end=nullptr;const double number=std::strtod(shown.c_str(),&end);
+                    if(end!=shown.c_str() && !*end && std::isfinite(number))value=number;
+                }
+            }
+        }
+        return value;
+    }
     Json captureStylePreset(bool paragraph)const {
         auto fields=Json::object();
         for(const auto& [key,runs]:styleDraft.source){
@@ -431,32 +462,7 @@ struct MenuToolsPanel {
             if(!value.is_null()){fields[key]=std::move(value);continue;}
             const auto shown=currentStyle(key.c_str());
             if(shown=="继承" || shown=="混合")continue;
-            if(key=="fontPostScriptName")value=shown;
-            else if(key=="leading" && shown=="自动")value="auto";
-            else if(key=="color" && shown.size()==7 && shown[0]=='#'){
-                unsigned int rgb=0;
-                if(std::sscanf(shown.c_str(),"#%x",&rgb)==1)value=Json::array({(rgb>>16)&255,(rgb>>8)&255,rgb&255});
-            }else if(key=="textEveryLineComposer")value=shown=="整段";
-            else if(key.rfind("justify",0)==0){
-                float a=0,b=0,c=0;
-                if(std::sscanf(shown.c_str()," %f , %f , %f",&a,&b,&c)==3)value=Json::array({a,b,c});
-            }else if(key=="align"){
-                for(const char* name:alignmentKeys)if(displayStyle(key,name)==shown)value=name;
-            }else{
-                bool enumeration=false;
-                for(int i=0;i<IM_ARRAYSIZE(enumKeys);++i)if(key==enumKeys[i]){
-                    enumeration=true;
-                    for(int j=1;j<IM_ARRAYSIZE(enumValues[i]) && enumValues[i][j] && enumValues[i][j][0];++j)
-                        if(displayStyle(key,enumValues[i][j])==shown)value=enumValues[i][j];
-                }
-                if(!enumeration){
-                    if(shown=="开启" || shown=="关闭")value=shown=="开启";
-                    else{
-                        char* end=nullptr;const double number=std::strtod(shown.c_str(),&end);
-                        if(end!=shown.c_str() && !*end && std::isfinite(number))value=number;
-                    }
-                }
-            }
+            value=parseDisplayedStyle(key,shown);
             if(!value.is_null())fields[key]=std::move(value);
         }
         return fields;
@@ -756,7 +762,7 @@ struct MenuToolsPanel {
             if(textTab==3 && splitMode!=0 && !separator[0])return "请输入分隔符或正则；仍可写回当前文字";
             return "等待自动预览 · 尚未写入PS";
         }
-        return resultKind=="split"?"拆分预览 · "+std::to_string(resultCount)+" 个文字层":"处理结果 · 确认后写入PS";
+        return resultKind=="split"?"拆分预览 · "+std::to_string(resultCount)+(vectorObject?" 个智能对象":" 个文字层"):"处理结果 · 确认后写入PS";
     }
     Json textParams()const {
         Json args={{"revision",revision},{"draft",draft},{"operation","edit"}};
@@ -920,7 +926,7 @@ struct MenuToolsPanel {
                     {float((rgb>>16)&255)/255,float((rgb>>8)&255)/255,float(rgb&255)/255},
                     at("syntheticBold",offset)=="开启",at("syntheticItalic",offset)=="开启",
                     at("underline",offset)=="开启",at("strikethrough",offset)=="开启",{}};
-                if(bodyInk){
+                if(bodyInk && !(color.size()==7 && color[0]=='#')){
                     const auto color=ImGui::ColorConvertU32ToFloat4(bodyInk);
                     run.rgb={color.x,color.y,color.z};
                 }
@@ -1386,6 +1392,7 @@ struct MenuToolsPanel {
             canvasSourceWidth=canvasSourceHeight=0;
             fontRaster.setPhotoshopOwner(GetWindow(window,GW_OWNER));
             vectorObject=result.value("vector_object",false);
+            objectSplitSupported=vectorObject && result.value("object_split_supported",false);
             clearProof();proofAvailable=result.value("proof_available",false);
             objectProofAvailable=result.value("object_proof",false);proofAttempt.clear();
             isolatedProofAvailable=result.value("isolated_proof",false) && (proofAvailable || objectProofAvailable);
@@ -2241,7 +2248,133 @@ struct MenuToolsPanel {
     bool hasParagraphMetrics()const{
         return boxFontPixels>0 && draftBoxSize[0]>0 && draftBoxSize[1]>0;
     }
-    bool drawDraft(float height) {
+    struct StyledTextClip {
+        std::string text;
+        TextStyleDraft::Runs characters;
+        DWORD sequence;
+    };
+    static StyledTextClip& textClipboard(){
+        static StyledTextClip clip{};
+        return clip;
+    }
+    TextStyleDraft::Runs clipboardStyles(int first,int last)const{
+        TextStyleDraft::Runs result;
+        std::set<std::string> keys;
+        for(const auto* ranges:{&styleDraft.source,&styleDraft.edits})
+            for(const auto& [key,runs]:*ranges)if(!paragraphProperty(key))keys.insert(key);
+        for(const auto& key:keys){
+            std::set<int> edges{first,last};
+            for(const auto* ranges:{&styleDraft.source,&styleDraft.edits}){
+                auto it=ranges->find(key);
+                if(it==ranges->end())continue;
+                for(const auto& run:it->second){
+                    if(run.first>first && run.first<last)edges.insert(run.first);
+                    if(run.last>first && run.last<last)edges.insert(run.last);
+                }
+            }
+            for(auto at=edges.begin();at!=edges.end() && std::next(at)!=edges.end();++at){
+                const int end=*std::next(at);
+                Json value=styleDraft.overrideFor(key.c_str(),{*at,end});
+                if(value.is_null())value=parseDisplayedStyle(key,styleDraft.current(key.c_str(),{*at,*at},displayStyle,false));
+                if(!value.is_null())result[key].push_back({*at-first,end-first,std::move(value)});
+            }
+        }
+        return result;
+    }
+    void applyClipboardStyles(const TextStyleDraft::Runs& runs,int at,int length,bool uniform){
+        for(const auto& [key,entries]:runs){
+            if(key=="color" && !textRgb)continue;
+            for(const auto& run:entries)
+                styleDraft.set(key.c_str(),{at+(uniform?0:run.first),at+(uniform?length:run.last)},run.value);
+        }
+        editorStyleRange={-1,-1,-1,-1};
+        localDraftGeneration=-1;
+    }
+    template<class Draw>
+    bool editDraftWidget(float scale,const Draw& drawInput){
+        const auto id=ImGui::GetID("##draft");
+        auto* state=ImGui::GetInputTextState(id);
+        const auto& io=ImGui::GetIO();
+        const bool active=scopedStyles && state && ImGui::GetActiveID()==id && !composingText() &&
+            !(GImGui->CurrentItemFlags&ImGuiItemFlags_Disabled);
+        const int first=active?std::min(state->GetSelectionStart(),state->GetSelectionEnd()):std::min(selectionStart,selectionEnd);
+        const int last=active?std::max(state->GetSelectionStart(),state->GetSelectionEnd()):std::max(selectionStart,selectionEnd);
+        const bool ctrl=active && io.KeyCtrl && !io.KeyShift && !io.KeyAlt && !io.KeySuper;
+        const bool shift=active && io.KeyShift && !io.KeyCtrl && !io.KeyAlt && !io.KeySuper;
+        const auto pressed=[&](ImGuiKey k){return ImGui::IsKeyPressed(k,ImGuiInputFlags_None,id);};
+        const bool copy=(ctrl && (pressed(ImGuiKey_C) || pressed(ImGuiKey_X) || pressed(ImGuiKey_Insert))) ||
+            (shift && pressed(ImGuiKey_Delete));
+        const bool paste=(ctrl && pressed(ImGuiKey_V)) || (shift && pressed(ImGuiKey_Insert));
+        auto& clip=textClipboard();
+        const std::string_view before(draft);
+        const bool valid=first>=0 && last>=first && size_t(last)<=before.size();
+        StyledTextClip copied{};
+        if(copy && valid && last>first){
+            copied.text=before.substr(first,last-first);copied.characters=clipboardStyles(first,last);
+        }
+        const auto sequence=GetClipboardSequenceNumber();
+        const bool richPaste=paste && valid && sequence && sequence==clip.sequence && !clip.characters.empty();
+        std::string expected;
+        if(richPaste){
+            expected=before;expected.replace(first,last-first,clip.text);
+        }
+        const bool edited=drawInput();
+        const bool focused=ImGui::IsItemActive();
+        if(copy && !copied.text.empty()){
+            const auto after=GetClipboardSequenceNumber();
+            const char* text=ImGui::GetClipboardText();
+            if(after && after!=sequence && text && copied.text==text){
+                copied.sequence=after;clip=std::move(copied);
+            }
+        }
+        const bool applyStyles=richPaste && expected==draft && sequence==GetClipboardSequenceNumber();
+        if(edited || applyStyles){
+            checkpointDraft(styleAnchor.c_str());changedText();
+            if(applyStyles)applyClipboardStyles(clip.characters,first,int(clip.text.size()),false);
+        }
+        if(scopedStyles && !composingText() && !(GImGui->CurrentItemFlags&ImGuiItemFlags_Disabled) &&
+           ImGui::BeginPopupContextItem("##draft-paste")){
+            const char* clipboard=ImGui::GetClipboardText();
+            std::string text;
+            if(clipboard){
+                const size_t bytes=strnlen(clipboard,sizeof(draft));
+                if(bytes<sizeof(draft))text.assign(clipboard,bytes);
+            }
+            const int lo=std::min(selectionStart,selectionEnd),hi=std::max(selectionStart,selectionEnd);
+            const bool rich=clip.sequence && clip.sequence==GetClipboardSequenceNumber() && text==clip.text && !clip.characters.empty();
+            std::string normalized;
+            for(size_t i=0;i<text.size();++i){
+                if(text[i]=='\r'){
+                    normalized.push_back('\n');
+                    if(i+1<text.size() && text[i+1]=='\n')++i;
+                }else normalized.push_back(text[i]);
+            }
+            std::string next=draft;
+            bool fits=lo>=0 && hi>=lo && size_t(hi)<=next.size() && !normalized.empty();
+            if(fits){
+                next.replace(lo,hi-lo,normalized);
+                const int units=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,next.data(),int(next.size()),nullptr,0);
+                fits=next.size()<sizeof(draft) && units>0 && units<=20000;
+            }
+            ImGui::BeginDisabled(!rich || !fits);
+            const bool keep=MenuControls::button("保留样式粘贴",scale);
+            ImGui::EndDisabled();ImGui::BeginDisabled(!fits);
+            const bool plain=MenuControls::button("不带样式粘贴",scale);
+            ImGui::EndDisabled();
+            if(keep || plain){
+                const int styleAt=lo==int(std::strlen(draft)) && lo>0?int(ImTextFindPreviousUtf8Codepoint(draft,draft+lo)-draft):lo;
+                const auto target=plain?clipboardStyles(styleAt,styleAt+1):TextStyleDraft::Runs{};
+                checkpointDraft();std::memcpy(draft,next.c_str(),next.size()+1);
+                changedText();
+                applyClipboardStyles(keep?clip.characters:target,lo,int(normalized.size()),plain);
+                cursorPos=selectionStart=selectionEnd=lo+int(normalized.size());
+                ++draftBufferId;restoreDraftFocus=true;ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+        return focused;
+    }
+    bool drawDraft(float height,float scale) {
         ImGui::PushID(int(menuEpoch));
         ImGui::PushID(draftBufferId);
         bool active;
@@ -2267,10 +2400,7 @@ struct MenuToolsPanel {
             pickFromLayout=styled && canvasPicking && !composingText();
             if(pickFromLayout)canvasPickedByte=canvasByteAt({(pointer.x-origin.x)/zoom,(pointer.y-origin.y)/zoom});
             if(restoreDraftFocus)ImGui::SetKeyboardFocusHere();
-            if(MenuControls::canvasText("##draft",draft,sizeof(draft),size,em,ink,true,!styled,draftCallback,this,mode=="typeset")){
-                checkpointDraft(styleAnchor.c_str());changedText();
-            }
-            active=ImGui::IsItemActive();
+            active=editDraftWidget(scale,[&]{return MenuControls::canvasText("##draft",draft,sizeof(draft),size,em,ink,true,!styled,draftCallback,this,mode=="typeset");});
             pickFromLayout=false;
             if(styled){
                 // Keep overset paragraphs editable here even though the document clips them.
@@ -2280,10 +2410,7 @@ struct MenuToolsPanel {
             ImGui::EndChild();
         }else{
             if(restoreDraftFocus)ImGui::SetKeyboardFocusHere();
-            if(MenuControls::multiline("##draft",draft,sizeof(draft),height,draftCallback,this,mode=="typeset")){
-                checkpointDraft(styleAnchor.c_str());changedText();
-            }
-            active=ImGui::IsItemActive();
+            active=editDraftWidget(scale,[&]{return MenuControls::multiline("##draft",draft,sizeof(draft),height,draftCallback,this,mode=="typeset");});
         }
         ImGui::PopID();ImGui::PopID();
         return active;
@@ -2877,24 +3004,34 @@ struct MenuToolsPanel {
         if(MenuControls::button(label,scale))applyToTextFrame(tool);
         ImGui::EndDisabled();
     }
+    bool offersOriginalTextWrite()const{
+        return mode=="typeset" && !newText && !vectorObject && !tablePlaced && textTab!=3 && textTab!=6 &&
+            !draftListChanged && !listParagraphsManaged();
+    }
     void drawTypesetAction(float scale,bool available,bool alignRight=false){
         if(revision.empty())return;
         const bool table=textTab==6 || (mode=="typeset" && tablePlaced),split=textTab==3 && !table;
         const bool splitWithTable=table && textTab==3 && !tableObject;
         const bool combined=table && !tableObject && (draft!=sourceDisplay || hasStyles() || draftListChanged || (resultKind=="replace" && resultValue!=sourceDisplay));
+        const bool original=offersOriginalTextWrite();
         const char* label=table?(combined?"应用文字和表格":tableObject?"更新表格":"创建独立表格"):
-            split?"拆成多个图层":vectorObject?"更新矢量智能对象":"生成矢量智能对象";
+            split?(vectorObject?"拆成多个智能对象":"拆成多个文字层"):original?"写回原文字层":vectorObject?"更新矢量智能对象":"生成矢量智能对象";
         const bool toolPreviewReady=!table || !usesCanvasResult() || (!textDirty && !planId.empty());
         const bool eligible=available && !pending && directTextTool<0 && toolPreviewReady && !splitWithTable && (table?(canWriteTable(available) && (!combined || (!vectorObject && !planId.empty() && resultKind=="replace"))):
-            split?!vectorObject && !hasStyles() && !planId.empty() && resultKind=="split":
+            split?(!vectorObject || objectSplitSupported) && !hasStyles() && !planId.empty() && resultKind=="split":
             fontCandidate.empty() && fontPreview.empty() && canWriteText() && !planId.empty() && resultKind=="replace" &&
                 (kerningEdits.empty() || textTab==0));
         const char* reason=!available?"当前 Photoshop 目标不可用":pending?"正在处理上一项请求":
-            splitWithTable?"请先结束拆分或撤下表格":!fontCandidate.empty() || !fontPreview.empty()?"请先确认或移开字体试用":
+            splitWithTable?"请返回编辑文字模式，或撤下待创建的表格":!fontCandidate.empty() || !fontPreview.empty()?"请先确认或移开字体试用":
             !table && !draft[0]?"正文不能为空":table && !tablePlaced?"请先将表格放入画布":
             table && !canWriteTable(available)?"请检查表格尺寸并输入有效内容":
-            split && hasStyles()?"请先写回排版修改，再拆分图层":planId.empty()?"等待预览结果计算完成":
+            split && vectorObject && !objectSplitSupported?"此文字对象需要核对可拆分的文字源":split && hasStyles()?"当前排版改动尚未写入图层":planId.empty()?"等待预览结果计算完成":
             "请检查当前草稿和预览结果";
+        if(original){
+            ImGui::BeginDisabled(!eligible);
+            if(MenuControls::button("生成矢量智能对象",scale))submit("text.vector",Json{{"revision",revision},{"plan_id",planId}});
+            ImGui::EndDisabled();
+        }
         if(alignRight){
             const auto w=ImGui::CalcTextSize(label).x+2*ImGui::GetStyle().FramePadding.x;
             ImGui::SetCursorPosX(ImGui::GetCursorPosX()+std::max(0.f,ImGui::GetContentRegionAvail().x-w));
@@ -2916,7 +3053,7 @@ struct MenuToolsPanel {
             else{
                 Json args={{"revision",revision},{"plan_id",planId}};
                 if(newText)args["position"]={textOrigin.x,textOrigin.y};
-                submit(split?"text.apply":"text.vector",std::move(args));
+                submit(split || original?"text.apply":"text.vector",std::move(args));
             }
         }
     }
@@ -3044,13 +3181,21 @@ struct MenuToolsPanel {
         sideTextActive=false;
         if(!hasSplitFields() && !editingOnCanvas() && !draftInCanvas()){
             {MenuTextStyle text(MenuTextRole::Body);ImGui::TextUnformatted("编辑文字");}
-            sideTextActive=drawDraft(110*scale);
+            sideTextActive=drawDraft(110*scale,scale);
             markEditable(available);
+        }
+        if(unified){
+            const char* modes[]={"编辑文字","拆分模式"};
+            int selected=textTab==3?1:0;
+            if(MenuControls::segments("##text-edit-mode",modes,selected,scale)){
+                directTextTool=-1;textTab=selected?3:0;showCanvasSource=true;editingCanvasResult=false;changedText();
+            }
         }
         int editingTool=textTab;
         const auto section=[&](int tool,const char* label){
             editingTool=tool;
             if(!unified)return textTab==tool;
+            if((textTab==3)!=(tool==3))return false;
             MenuControls::sectionHeading(label,scale);
             return true;
         };
@@ -3082,9 +3227,6 @@ struct MenuToolsPanel {
             if(splitMode==0){MenuControls::input("##groups","如 1-2,3",grouping,sizeof(grouping));if(ImGui::IsItemEdited())updateTool();}
             else {MenuControls::input("##separator",splitMode==1?"输入分隔符":"如 [,，]",separator,sizeof(separator));if(ImGui::IsItemEdited())updateTool();}
             const char* layouts[]={"保留位置","逐行排列"};if(MenuControls::segments("##split-layout",layouts,splitLayout,scale))updateTool();
-            if(unified && MenuControls::button(textTab==3?"结束拆分":"预览分组",scale)){
-                directTextTool=-1;textTab=textTab==3?0:3;showCanvasSource=true;editingCanvasResult=false;changedText();
-            }
             MenuControls::detailLine("留空按行拆分，最多 64 组",scale);
             if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("分组示例：1-2,3。保留位置需要原有换行边界。",scale);
         }
@@ -3097,6 +3239,10 @@ struct MenuToolsPanel {
         }
         {
             MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("%s",textStatus().c_str());
+            if(unified && textTab==3 && !planId.empty()){
+                if(vectorObject && !objectSplitSupported)ImGui::TextWrapped("此对象缺少可核验的文字源或拆分能力");
+                else if(hasStyles())ImGui::TextWrapped("请先在编辑文字模式写入当前排版改动");
+            }
         }
         const bool showResult=mode!="typeset";
         if(showResult)
@@ -3123,7 +3269,7 @@ struct MenuToolsPanel {
         }
         ImGui::EndDisabled();
         if(textTab==3) {
-            ImGui::BeginDisabled(vectorObject || hasStyles() || planId.empty() || resultKind!="split" || pending);
+            ImGui::BeginDisabled((vectorObject && !objectSplitSupported) || hasStyles() || planId.empty() || resultKind!="split" || pending);
             if(MenuControls::button("拆成多个图层",scale))submit("text.apply",Json{{"revision",revision},{"plan_id",planId}});
             ImGui::EndDisabled();
         }
@@ -3151,16 +3297,22 @@ struct MenuToolsPanel {
             typeset?ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse:0);
         ImGui::PopStyleColor();
         bool fitKey=false;
-        if(typeset){
-            const char* resize=maximized?"还原":"最大化";
-            const float dragWidth=std::max(1.f,ImGui::GetContentRegionAvail().x-2*(h+gap)-.5f);
-            const float titleHeight=figmaDisplayWidgetHeight*scale;
+        const bool toolbarInTitle=typeset && !standaloneTable && ready && !opening && !(pending && !writeProgress.empty());
+        const auto titleStart=ImGui::GetCursorScreenPos();
+        const float titleHeight=figmaDisplayWidgetHeight*scale;
+        const float windowButtonsX=titleStart.x+ImGui::GetContentRegionAvail().x-2*titleHeight-gap;
+        const auto dragBar=[&](float width){
+            if(width<=0)return;
             bool doubleClick=false;
-            if(MenuControls::windowDragBar(standaloneTable?"表格":newText?"新建文字":"画布排版",titleHeight,dragWidth,scale,doubleClick) && !maximized){
+            if(MenuControls::windowDragBar("",titleHeight,width,scale,doubleClick) && !maximized){
                 dragging=true;GetCursorPos(&dragPointer);
             }
             if(doubleClick)toggleMaximized();
-            ImGui::SameLine();
+        };
+        if(typeset){
+            const char* resize=maximized?"还原":"最大化";
+            if(!toolbarInTitle)dragBar(windowButtonsX-titleStart.x-gap);
+            ImGui::SetCursorScreenPos({windowButtonsX,titleStart.y});
             if(MenuControls::iconButton(resize,maximized?49:48,scale,false,titleHeight))toggleMaximized();
             ImGui::SameLine();
             if(MenuControls::iconButton("关闭",41,scale,false,titleHeight)){
@@ -3170,7 +3322,7 @@ struct MenuToolsPanel {
             const bool keyboard=available && hostForeground && !composingText() && !io.KeyAlt && !io.KeySuper &&
                 !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) && !resizeHandle;
             if(keyboard && io.KeyCtrl && !io.KeyShift){
-                if(!standaloneTable && !revision.empty() && ImGui::IsKeyPressed(ImGuiKey_F,false))focusFind=true;
+                if(!standaloneTable && textTab!=3 && !revision.empty() && ImGui::IsKeyPressed(ImGuiKey_F,false))focusFind=true;
                 fitKey=ImGui::IsKeyPressed(ImGuiKey_0,false) || ImGui::IsKeyPressed(ImGuiKey_Keypad0,false);
                 const bool zoomIn=ImGui::IsKeyPressed(ImGuiKey_Equal,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd,false);
                 const bool zoomOut=ImGui::IsKeyPressed(ImGuiKey_Minus,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract,false);
@@ -3289,10 +3441,19 @@ struct MenuToolsPanel {
                 const float iconWidth=figmaDisplayIconWidth*scale;
                 const float toolbarHeight=figmaDisplayWidgetHeight*scale;
                 MenuControls::ToolbarStyle toolbarStyle(toolbarHeight);
+                if(toolbarInTitle)ImGui::SetCursorScreenPos(titleStart);
                 const auto toolbarStart=ImGui::GetCursorScreenPos();
-                const float toolbarEnd=toolbarStart.x+ImGui::GetContentRegionAvail().x;
+                const float fullEnd=toolbarStart.x+ImGui::GetContentRegionAvail().x;
+                float firstRowEnd=toolbarStart.x;
+                const auto recordFirstRow=[&]{
+                    if(ImGui::GetItemRectMin().y<toolbarStart.y+toolbarHeight)
+                        firstRowEnd=std::max(firstRowEnd,ImGui::GetItemRectMax().x);
+                };
                 const auto joinToolbar=[&](float width,bool divider=true){
+                    recordFirstRow();
                     const auto previous=ImGui::GetItemRectMax();
+                    const bool first=ImGui::GetItemRectMin().y<toolbarStart.y+toolbarHeight;
+                    const float toolbarEnd=toolbarInTitle && first?windowButtonsX-titleHeight-gap:fullEnd;
                     if(previous.x+gap+width>toolbarEnd)return;
                     ImGui::SameLine(0,gap);
                     if(divider){
@@ -3386,6 +3547,13 @@ struct MenuToolsPanel {
                         },true);
                     ImGui::EndDisabled();
                 }
+                if(toolbarInTitle){
+                    recordFirstRow();
+                    const auto bodyStart=ImGui::GetCursorScreenPos();
+                    ImGui::SetCursorScreenPos({firstRowEnd+gap,titleStart.y});
+                    dragBar(windowButtonsX-firstRowEnd-2*gap);
+                    ImGui::SetCursorScreenPos(bodyStart);
+                }
                 ImGui::PopID();
             }
             const auto body=ImGui::GetContentRegionAvail();
@@ -3421,7 +3589,7 @@ struct MenuToolsPanel {
                 ImGui::SameLine();
                 // Only canvasPan moves this viewport. ImGui can otherwise scroll the
                 // child to reveal an off-screen text caret, leaving a bare strip.
-                const bool showFind=!tableObject && !revision.empty();
+                const bool showFind=textTab!=3 && !tableObject && !revision.empty();
                 const bool wideFind=centerWidth>=340*scale;
                 const float findHeight=showFind?(wideFind?2.f:3.f)*(h+ImGui::GetStyle().ItemSpacing.y):0.f;
                 ImGui::BeginGroup();
@@ -3442,13 +3610,6 @@ struct MenuToolsPanel {
                 const bool processedCanvas=textTab!=3 && directTextTool<0 && showsCanvasResult();
                 const bool shapedResult=processedCanvas && textTab!=3 && editingOnCanvas() && scopedStyles && canvasGlyphTarget.prepare(device);
                 const int shownBackground=canIsolate?backgroundMode:0;
-                if(thumbnail && !fallbackDraftActive && textTab!=6 && (!processedCanvas || shapedResult)){
-                    MenuTextStyle status(MenuTextRole::Secondary);
-                    ImGui::AlignTextToFramePadding();
-                    if(std::abs(canvasAngle)>.05f)ImGui::Text("%s · %.0f%% · %.1f°",canvasReference?"原画布":processedCanvas?"处理结果":"本地草稿",canvasZoom*100,canvasAngle);
-                    else ImGui::Text("%s · %.0f%%",canvasReference?"原画布":processedCanvas?"处理结果":"本地草稿",canvasZoom*100);
-                    ImGui::SameLine();ImGui::Dummy({0,menuControlHeight*scale});
-                }
                 if(canvasState==CanvasState::limited || canvasState==CanvasState::failed){
                     ImGui::BeginDisabled(pending || !hostForeground);
                     if(MenuControls::button("重试背景",scale))requestCanvas();
@@ -3488,7 +3649,7 @@ struct MenuToolsPanel {
                                 ImGui::GetFontSize(),ImGui::GetColorU32(ImGuiCol_Text),scale);
                         }
                         ImGui::EndChild();
-                    }else fallbackDraftActive=drawDraft(std::max(h,extent.y-gap));
+                    }else fallbackDraftActive=drawDraft(std::max(h,extent.y-gap),scale);
                     if(hit)ImGui::GetIO().MousePos=pointer;
                     if(withTable)drawTableControl(scale,available && hostForeground && (!pending || tableReadPending()),
                         p,end,top,doc,fit,CanvasViewTransform({},0));
@@ -3769,11 +3930,8 @@ struct MenuToolsPanel {
                             // its backing input's unrotated pointer hit area.
                             if(rotated || navigating || tableHit)ImGui::GetIO().MousePos={-FLT_MAX,-FLT_MAX};
                             ImGui::BeginDisabled(resizeHandle!=0);
-                            if(MenuControls::canvasText("##draft",draft,sizeof(draft),{textEnd.x-textAt.x,textEnd.y-textAt.y},
-                                em,ink,canvasWrap,!styled,draftCallback,this,true)){
-                                checkpointDraft(styleAnchor.c_str());changedText();
-                            }
-                            canvasTextActive=ImGui::IsItemActive();
+                            canvasTextActive=editDraftWidget(scale,[&]{return MenuControls::canvasText("##draft",draft,sizeof(draft),
+                                {textEnd.x-textAt.x,textEnd.y-textAt.y},em,ink,canvasWrap,!styled,draftCallback,this,true);});
                             if(rotated || navigating || tableHit)ImGui::GetIO().MousePos=pointer;
                             pickFromLayout=false;
                             ImGui::EndDisabled();
@@ -3832,7 +3990,8 @@ struct MenuToolsPanel {
             ImGui::BeginChild("##text-body",{0,bodyHeight},ImGuiChildFlags_None);
             const float stacked=showTable && !tableBeside?std::floor((bodyHeight-h-gap)*.45f):0.f;
             if(stacked>0)tablePanel({0,stacked});
-            if(typeset)ImGui::BeginChild("##text-options",{0,std::max(h,bodyHeight-h-gap-(stacked>0?stacked+gap:0))},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
+            const float actionsHeight=(offersOriginalTextWrite()?2.f:1.f)*(h+gap);
+            if(typeset)ImGui::BeginChild("##text-options",{0,std::max(h,bodyHeight-actionsHeight-(stacked>0?stacked+gap:0))},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
             drawText(scale,canEdit,typeset);
             if(typeset){ImGui::EndChild();drawTypesetAction(scale,canEdit,true);}
             ImGui::EndChild();

@@ -248,14 +248,23 @@ class MenuTools:
             elif action=='text.table':result=await self.text.table(params,menu_guard=guard)
             elif action=='text.vector':result=await self.text.vector(params,menu_guard=guard)
             else:result=await self.text.split(params,menu_guard=guard)
-            if action in ('text.apply','text.write','text.table','text.vector') and result.get('result'):
+            if action in ('text.apply','text.split','text.write','text.table','text.vector') and result.get('result'):
                 desktop=self.app.desktop
                 original=self.table_target if getattr(self,'new_text',False) else desktop.menu_layer_context or {}
                 current=desktop.layer_context
                 written=json.loads(result['result'])
+                next_layer=None
                 if action=='text.table' or written.get('engine')=='native-pdf-vector':
+                    next_layer=written.get('layer_id')
+                elif action in ('text.apply','text.split','text.write'):
+                    created=written.get('layer_ids')
+                    if isinstance(created,list) and 2<=len(created)<=64 and all(type(i) is int and i>0 for i in created) and len(set(created))==len(created) and written.get('count')==len(created):
+                        next_layer=created[0]
+                    elif created is None and action!='text.split' and original.get('kind')=='text' and len(original.get('layer_ids',[]))==1:
+                        next_layer=original['layer_ids'][0]
+                if type(next_layer) is int and next_layer>0:
                     result['continue_editing']=bool(epoch==desktop.menu_epoch and desktop.visible and fresh(current)
-                        and written.get('verified') and current.get('layer_ids')==[written.get('layer_id')]
+                        and written.get('verified') and current.get('layer_ids')==[next_layer]
                         and all(original.get(k)==current.get(k) for k in ('session','document_id')))
                     if result['continue_editing']:
                         desktop.menu_layer_context=dict(current)

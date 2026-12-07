@@ -178,6 +178,21 @@ class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['continue_editing'])
         self.assertEqual(desktop.menu_layer_context['document_id'],1)
 
+    async def test_split_continues_on_verified_first_group_only(self):
+        desktop=self.app.desktop
+        original={**desktop.menu_layer_context,'kind':'text'}
+        desktop.visible=True
+        desktop.menu_epoch=7
+        for request,(ids,selected,expected) in enumerate((
+                ([5,6],5,True),([5,6],6,False),([5,5],5,False)),1):
+            desktop.menu_layer_context=dict(original)
+            desktop.layer_context={**original,'layer_ids':[selected],'plugin_time_ms':int(time.time()*1000)}
+            self.tools.text.apply=AsyncMock(return_value={'message':'OK','result':json.dumps({
+                'verified':True,'count':2,'layer_ids':ids})})
+            result=await self.tools.request(self.request('text.apply',request=request))
+            self.assertEqual(result.get('continue_editing',False),expected)
+            self.assertEqual(desktop.menu_layer_context['layer_ids'],[5] if expected else original['layer_ids'])
+
     async def test_open_is_epoch_bound_and_never_queues(self):
         await self.tools.open({'menu_epoch':6,'params':{'mode':'split'}})
         self.app.desktop.open_menu_tools.assert_called_once_with('split',6)
