@@ -31,6 +31,8 @@ class Style:
     leading: float
     rgb: tuple
     tracking: float = 0.
+    bold: bool = False
+    italic: bool = False
 
 
 @dataclass(frozen=True)
@@ -95,7 +97,7 @@ def rows(model):
             name=v['fontPostScriptName']
             require(re.fullmatch('[a-zA-Z0-9_-]{1,128}',name) and v.get('fontAvailable') is not False
                     and v.get('horizontalScale',100)==v.get('verticalScale',100)==100
-                    and not any(v.get(k) for k in ('syntheticItalic','syntheticBold')))
+                    and all(type(v.get(k,False)) is bool for k in ('syntheticItalic','syntheticBold')))
             em=css_units(v['size'],dpi)
             lead=em*para.get('autoLeading',120)/100 if v.get('autoLeading',True) else css_units(v['leading'],dpi)
             col=v.get('color',{})
@@ -104,7 +106,7 @@ def rows(model):
             require(all(0<=v<=1 for v in rgb))
             tracking=v.get('tracking',0)
             require(type(tracking) in (int,float) and abs(tracking)<=1000)
-            return Style(name,em,lead,rgb,tracking*em/1000)
+            return Style(name,em,lead,rgb,tracking*em/1000,v.get('syntheticBold',False),v.get('syntheticItalic',False))
         spans=[]
         for run in fonts:
             left=max(body_at,run['from']);right=min(end,run['to'])
@@ -116,7 +118,7 @@ def rows(model):
         anchor=spans[0].style
         marker_style=anchor
         if any(ord(ch)>127 for ch in marker):
-            marker_style=Style('SegoeUISymbol',anchor.em,anchor.leading,anchor.rgb,anchor.tracking)
+            marker_style=Style('SegoeUISymbol',anchor.em,anchor.leading,anchor.rgb,anchor.tracking,anchor.bold,anchor.italic)
         lines.append((min(5,len(found[1])//4) if found else 0,Span(marker,marker_style),spans,
                       css_units(para.get('spaceBefore',0),dpi),css_units(para.get('spaceAfter',0),dpi)))
         start=end+1
@@ -302,7 +304,7 @@ def read_page(data):
     # Axis-aligned PDF CTM and text line/current matrices. Td moves the
     # line origin, independently of how many glyphs the preceding Tj showed.
     m=(1.,1.,0.,0.);stack=[];rgb=(0.,0.,0.);font=None;size=None;cells=[]
-    sx=sy=1.;x=y=px=0.
+    sx=sy=1.;skew=x=y=px=0.
     for args,op in content.operations:
         if op==b'q':stack.append((m,rgb))
         elif op==b'Q':m,rgb=stack.pop()
@@ -322,9 +324,9 @@ def read_page(data):
         elif op==b'g':rgb=(float(args[0]),)*3
         elif op==b'Tf':font,size=args[0],float(args[1])
         elif op==b'Tm':
-            sx,b,c,sy,x,y=map(float,args);require(b==c==0);px=x
+            sx,b,skew,sy,x,y=map(float,args);require(b==0 and sx and sy);px=x
         elif op==b'Td':
-            x+=sx*float(args[0]);y+=sy*float(args[1]);px=x
+            x+=sx*float(args[0])+skew*float(args[1]);y+=sy*float(args[1]);px=x
         elif op in (b'TJ',b'Tj'):
             require(font is not None and size is not None)
             count,cmap,widths,default=metrics[font]
@@ -335,7 +337,7 @@ def read_page(data):
                 for i in range(0,len(raw),count):
                     code=int.from_bytes(raw[i:i+count],'big');ch=cmap[code]
                     w=widths.get(code,default);require(w is not None)
-                    cells.append((ch,font,abs(size*sx*m[0])/.75,rgb,(m[0]*px+m[2])/.75,(height-m[1]*y-m[3])/.75))
+                    cells.append((ch,font,abs(size*sx*m[0])/.75,rgb,(m[0]*px+m[2])/.75,(height-m[1]*y-m[3])/.75,skew*m[0]/(sy*m[1])))
                     px+=w*size*sx/1000
         else:require(op in (b'BT',b'ET',b'BDC',b'EMC',b'W',b'W*',b'n',b'RG',b'G'))
     require(cells and len(cells)<=20000 and not stack)
@@ -356,19 +358,19 @@ def source_faces(positions,observed,page,faces):
     # PDFL rounds the Skia RGB operator to three decimal places when Photoshop
     # embeds the original page. A one-channel 8-bit style change remains distinct.
     pdfl=str((page.pdf.metadata or {}).get('/Producer','')).startswith('Adobe PDF Library ')
-    for (char,style,x,y),(original,font,em,rgb,ox,oy) in zip(positions,observed,strict=True):
+    for (char,style,x,y),(original,font,em,rgb,ox,oy,skew) in zip(positions,observed,strict=True):
         require(char==original and abs(glyph_size(style.em)-em)<.025 and abs(x-ox)<.08 and abs(y-oy)<.03 and
-                source_color_matches(style.rgb,rgb,pdfl))
-        require(mapping.setdefault(style.font,font)==font)
+                source_color_matches(style.rgb,rgb,pdfl) and abs(skew-(.25 if style.italic else 0))<.0001)
+        require(mapping.setdefault((style.font,style.bold),font)==font)
     require(len(set(mapping.values()))==len(mapping))
-    for postscript,key in mapping.items():
+    for (postscript,bold),key in mapping.items():
         font=page['/Resources']['/Font'][key]
         face=faces[postscript]
         width,codes,widths,default=font_codes(font)
         if width==2:
-            require(face['truetype'] and font['/BaseFont'].split('+')[-1].lstrip('/')==postscript)
+            require(not bold and face['truetype'] and font['/BaseFont'].split('+')[-1].lstrip('/')==postscript)
             verify_embedded_font(font,face,codes)
-        else:require(not face['truetype'])
+        else:require(bold or not face['truetype'])
         encoding=_encoding(font) if width==1 else None
         for code,char in codes.items():
             g=face['glyphs'].get(str(ord(char)))
@@ -377,7 +379,13 @@ def source_faces(positions,observed,page,faces):
             require(abs(g['width']-widths.get(code,default))<(1.01 if width==2 else .03))
             if encoding:
                 path=font['/CharProcs'][encoding[code]].get_data()
-                require(len(path)<=1000000 and _outline(path.decode('ascii'))==_outline(g['path']))
+                require(len(path)<=1000000)
+                embedded=_outline(path.decode('ascii'))
+                if bold:
+                    # Reuse the authenticated synthetic outline only for known
+                    # glyphs. A base face outline cannot replace its bold stroke.
+                    require(embedded and not font.get('/Resources') and embedded[-1][0] in ('f','f*'))
+                else:require(embedded==_outline(g['path']))
     return mapping
 
 
@@ -388,28 +396,30 @@ def write_page(page,positions,faces,mapping):
     resources=DictionaryObject();fonts=DictionaryObject();resources[NameObject('/Font')]=fonts
     p[NameObject('/Resources')]=resources
     symbols={}
-    for font_index,(name,key) in enumerate(mapping.items()):
+    for font_index,((name,bold),key) in enumerate(mapping.items()):
         font=page['/Resources']['/Font'][key];face=faces[name];resource=NameObject('/L'+str(font_index))
-        characters={ch for ch,s,_,_ in positions if s.font==name}
-        if face['truetype']:
+        characters={ch for ch,s,_,_ in positions if (s.font,s.bold)==(name,bold)}
+        if face['truetype'] and not bold:
             fonts[resource]=embed_truetype(writer,face)
-            symbols[name]=(resource,{ch:f'{ord(ch):04X}' for ch in characters})
+            symbols[name,bold]=(resource,{ch:f'{ord(ch):04X}' for ch in characters})
         else:
             f=font.clone(writer);_,codes,_,_=font_codes(font)
             existing={ch:code for code,ch in codes.items()};added={}
+            require(not bold or characters<=existing.keys())
             available=iter(sorted(set(range(max(1,font['/FirstChar']),256))-set(codes)))
             for ch in sorted(characters-existing.keys()):
                 code=next(available,None);require(code is not None)
                 existing[ch]=code;added[ch]=face['glyphs'][str(ord(ch))]
             _extend_font(f,writer,existing,added)
             fonts[resource]=f.indirect_reference
-            symbols[name]=(resource,{ch:f'{code:02X}' for ch,code in existing.items()})
+            symbols[name,bold]=(resource,{ch:f'{code:02X}' for ch,code in existing.items()})
     # Skia expresses the PDF scale as these two matrices. Combining them
     # changes hinting at exact pixel boundaries in a TrueType text run.
     ops=[f'q .23999999 0 0 -.23999999 0 {float(page.mediabox.height):.7f} cm 3.125 0 0 3.125 0 0 cm']
     for ch,sty,x,y in positions:
-        font,cmap=symbols[sty.font];r,g,b=sty.rgb
-        ops.append(f'{r:.4f} {g:.4f} {b:.4f} rg BT {font} {glyph_size(sty.em):.6f} Tf 1 0 0 -1 {x:.5f} {y:.5f} Tm <{cmap[ch]}> Tj ET')
+        font,cmap=symbols[sty.font,sty.bold];r,g,b=sty.rgb
+        skew='.25' if sty.italic else '0'
+        ops.append(f'{r:.4f} {g:.4f} {b:.4f} rg BT {font} {glyph_size(sty.em):.6f} Tf 1 0 {skew} -1 {x:.5f} {y:.5f} Tm <{cmap[ch]}> Tj ET')
     ops.append('Q');p[NameObject('/Contents')]=pdf_stream(writer,'\n'.join(ops).encode('ascii'))
     out=BytesIO();writer.write(out);require(out.tell()<=16*1024*1024)
     return out.getvalue()
@@ -450,7 +460,7 @@ def reflow(data,previous,changed,directory,exe=None):
                 return [(c,style,x,y+shift) for c,style,x,y in items]
             first=translate(first);final=translate(final)
         mapping=source_faces(first,observed,page,faces)
-        require(all(style.font in mapping for _,style,_,_ in final))
+        require(all((style.font,style.bold) in mapping for _,style,_,_ in final))
         return write_page(page,final,faces,mapping)
     except (IndexError,KeyError,StopIteration,TypeError,OverflowError,AttributeError,struct.error,OSError,subprocess.TimeoutExpired) as exc:
         raise ValueError('中文混排需要沿用原渲染器') from exc
