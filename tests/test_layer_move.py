@@ -265,3 +265,28 @@ class CutMoveFocusTests(unittest.TestCase):
         with patch('backend.desktop.time.monotonic',side_effect=[0,.01,.1,1]),patch('backend.desktop.time.sleep'):
             with self.assertRaises(RuntimeError):self.check()
         self.desk.require_layer_frame.assert_not_called()
+
+    def test_own_popup_return_requires_independent_read_in_new_generation(self):
+        new={'root':120,'focus':128,'epoch':34,'state':'non-input'}
+        self.desk.gui.IsWindowVisible.return_value=False
+        self.desk.input_focus.verify_mark_focus.return_value=new
+        def returned(*_):
+            self.fg=120
+            self.desk.cut_menu_return=(311,120,34)
+            self.desk.input_focus.native_epoch=34
+            self.desk.input_focus.shortcut_context.return_value=new
+        self.desk.gui.PostMessage.side_effect=returned
+        self.assertEqual(self.check(),(120,311,9,128,34))
+        self.desk.input_focus.verify_mark_focus.assert_called_once_with(120,128,34)
+        self.desk.input_focus.verify_mark_focus.reset_mock()
+        for wrong,visible in [((312,120,34),False),((311,121,34),False),((311,120,35),False),((311,120,34),True)]:
+            self.fg=311
+            self.desk.input_focus.native_epoch=33
+            self.desk.input_focus.shortcut_context.return_value={**new,'epoch':33}
+            self.desk.gui.IsWindowVisible.return_value=visible
+            def other(*_):
+                returned()
+                self.desk.cut_menu_return=wrong
+            self.desk.gui.PostMessage.side_effect=other
+            with self.subTest(wrong=wrong,visible=visible),self.assertRaises(RuntimeError):self.check()
+        self.desk.input_focus.verify_mark_focus.assert_not_called()
