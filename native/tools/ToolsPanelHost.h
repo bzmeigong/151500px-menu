@@ -181,6 +181,10 @@ struct MenuToolsPanel {
     char styleName[193]{};
     int stylePresetKind=0;
     std::string stylePresetError;
+    Json tablePresetLibrary=Json::object();
+    char tablePresetName[193]{};
+    std::string selectedTablePreset,tablePresetError;
+    bool tablePresetPending=false;
     struct TableDraft {
         decltype(cells) grid;
         std::string width,height;
@@ -638,6 +642,8 @@ struct MenuToolsPanel {
                 traceTypeset("opened");
                 loadViewSettings(event.value("view_settings",Json::object()));
                 styleLibrary=event.value("style_library",Json::object());
+                tablePresetLibrary=event.value("table_presets",Json::object());
+                for(const auto& item:tablePresetLibrary.items())requireText(item.key());
             }
             if(mode=="split" || mode=="typeset")submit("text.read",Json::object());
             else changeSearch(ImGui::GetTime()-.18);
@@ -645,7 +651,18 @@ struct MenuToolsPanel {
         }
         if(event.value("type",std::string())=="menu.tools.styles"){
             if(active && mode=="typeset"){
-                if(event.value("ok",false)){styleLibrary=event.at("styles");styleName[0]='\0';stylePresetError.clear();}
+                if(event.value("domain",std::string())=="table"){
+                    tablePresetPending=false;
+                    if(event.value("ok",false)){
+                        tablePresetLibrary=event.at("table_presets");
+                        selectedTablePreset=event.value("selected",std::string());
+                        tablePresetName[0]='\0';tablePresetError.clear();
+                        for(const auto& item:tablePresetLibrary.items())requireText(item.key());
+                    }else{
+                        tablePresetError=event.value("message","表格预设保存失败");
+                        requireText(tablePresetError);
+                    }
+                }else if(event.value("ok",false)){styleLibrary=event.at("styles");styleName[0]='\0';stylePresetError.clear();}
                 else stylePresetError=event.value("message","排版预设保存失败");
             }
             return;
@@ -889,6 +906,7 @@ struct MenuToolsPanel {
     void drawTableTypography(float scale);
     void drawTableColorOption(const char* label,const char* id,bool& enabled,float* rgb);
     void drawTableAppearance(float scale);
+    void drawTablePresets(float scale);
     void drawTableSpacing(const char* title,int& uniform,bool& perSide,std::array<int,4>& sides,int defaultValue,float scale);
     std::array<float,9> tableEdges(float width)const;
     void selectTableCell(int index,bool edit);

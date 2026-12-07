@@ -83,6 +83,7 @@ class MenuTools:
                 event['view_settings']=typeset_settings.load(self.app.runtime/'typeset-view.json')
                 self.new_text_defaults=event['view_settings'].get('new_text_style',{})
                 event['style_library']=typeset_settings.load_styles(self.app.runtime/'typeset-styles.json')
+                event['table_presets']=typeset_settings.load_table_presets(self.app.runtime/'table-presets.json')
                 logging.info('Typeset epoch=%s stage=open elapsed_ms=%d',epoch,(time.monotonic()-started)*1000)
             self.app.desktop.event(event)
         return {'message':'Caps工具已打开','epoch':epoch}
@@ -109,7 +110,7 @@ class MenuTools:
     async def preferences(self,args):
         epoch=args.get('menu_epoch');value=args.get('params')
         if (type(epoch) is not int or epoch!=self.epoch or
-                not isinstance(value,dict) or set(value) not in ({'view_settings'},{'style_name','style'})):
+                not isinstance(value,dict) or set(value) not in ({'view_settings'},{'style_name','style'},{'table_preset'})):
             raise ValueError('排版设置会话已改变')
         desktop=self.app.desktop
         if not desktop.visible or not desktop.typeset_open or desktop.menu_epoch!=epoch:
@@ -117,6 +118,19 @@ class MenuTools:
         if 'view_settings' in value:
             saved=typeset_settings.save(self.app.runtime/'typeset-view.json',value['view_settings'])
             return {'view_settings':saved}
+        if 'table_preset' in value:
+            event={'type':'menu.tools.styles','epoch':epoch,'domain':'table'}
+            try:
+                presets,selected=typeset_settings.edit_table_presets(self.app.runtime/'table-presets.json',value['table_preset'])
+            except ValueError as error:
+                desktop.event({**event,'ok':False,'message':str(error)})
+                raise
+            except OSError as error:
+                message='无法保存表格预设'
+                desktop.event({**event,'ok':False,'message':message})
+                raise ValueError(message) from error
+            desktop.event({**event,'ok':True,'table_presets':presets,'selected':selected})
+            return {'table_presets':presets,'selected':selected}
         try:
             styles=typeset_settings.save_style(self.app.runtime/'typeset-styles.json',value['style_name'],value['style'])
         except ValueError as error:

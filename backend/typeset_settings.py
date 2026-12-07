@@ -1,10 +1,18 @@
 """Persist view preferences without serializing any document or draft."""
 
+from copy import deepcopy
 from .settings import atomic_json
 import json
 
 
 DEFAULTS={'background':0,'rgb':[1.0,1.0,1.0],'zoom':1.0,'scope':0}
+TABLE_PRESETS={
+    '电商参数三线表': {'header':True,'header_bold':True,'border_style':'three-line','border_width':1,
+                  'border_color':[49,60,77],'padding':8},
+    '浅灰斑马纹': {'header':True,'header_fill':[227,233,243],'header_bold':True,'fill':[255,255,255],
+                'alternate_fill':[245,247,250],'border_style':'horizontal','border_color':[205,211,222]},
+    '极简无框标签': {'mode':'tags','fill':[233,238,246],'radius':16,'padding':9,'tag_border':False},
+}
 
 
 def new_text_style(value):
@@ -81,3 +89,76 @@ def save_style(path,name,entry):
     styles[name]=validate_style(entry)
     atomic_json(path,styles)
     return styles
+
+
+def _table_preset_style(value):
+    from .text_object import table_style
+    if not isinstance(value,dict) or {'weights','alignments'} & value.keys():
+        raise ValueError('表格预设只保存外观样式，不包含列宽或列对齐')
+    return table_style(value,0)
+
+
+def _table_preset_name(value):
+    if not isinstance(value,str) or not 1<=len(value.strip())<=48 or any(
+            ord(c)<32 or 0xd800<=ord(c)<=0xdfff for c in value):
+        raise ValueError('请输入 1 至 48 个字符的表格预设名称')
+    return value.strip()
+
+
+def _saved_table_presets(path):
+    try:
+        raw=json.loads(path.read_text('utf-8'))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(raw,dict) or len(raw)>64:
+        raise ValueError('已保存的表格预设无效')
+    for name,style in raw.items():
+        if _table_preset_name(name)!=name or name in TABLE_PRESETS:
+            raise ValueError('已保存的表格预设名称无效')
+        _table_preset_style(style)
+    return raw
+
+
+def _table_preset_library(saved):
+    return {**{name:{'builtin':True,'style':deepcopy(style)} for name,style in TABLE_PRESETS.items()},
+            **{name:{'builtin':False,'style':style} for name,style in saved.items()}}
+
+
+def load_table_presets(path):
+    try:
+        return _table_preset_library(_saved_table_presets(path))
+    except (OSError, ValueError):
+        return _table_preset_library({})
+
+
+def edit_table_presets(path, command):
+    operations={'save':{'action','name','style'},'rename':{'action','name','new_name'},'delete':{'action','name'}}
+    action=command.get('action') if isinstance(command,dict) else None
+    if not isinstance(action,str) or action not in operations or set(command)!=operations[action]:
+        raise ValueError('表格预设操作无效')
+    name=_table_preset_name(command['name'])
+    if name in TABLE_PRESETS:
+        raise ValueError('内置表格预设无法修改')
+    try:
+        saved=_saved_table_presets(path)
+    except (OSError, ValueError) as error:
+        raise ValueError('无法读取已保存的表格预设，原文件已保留') from error
+    if action=='save':
+        if name in saved:
+            raise ValueError('已有同名表格预设')
+        if len(saved)>=64:
+            raise ValueError('最多可保存 64 个自定义表格预设')
+        saved[name]=_table_preset_style(command['style'])
+    elif name not in saved:
+        raise ValueError('表格预设已不存在')
+    elif action=='rename':
+        new_name=_table_preset_name(command['new_name'])
+        if new_name in TABLE_PRESETS or new_name in saved:
+            raise ValueError('已有同名表格预设')
+        saved[new_name]=saved.pop(name)
+        name=new_name
+    else:
+        del saved[name]
+        name=''
+    atomic_json(path,saved)
+    return _table_preset_library(saved),name

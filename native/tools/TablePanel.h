@@ -209,7 +209,49 @@ inline void MenuToolsPanel::drawTableColorOption(const char* label,const char* i
     }
 }
 
+inline void MenuToolsPanel::drawTablePresets(float scale){
+    if(!MenuControls::section("表格预设",false))return;
+    std::vector<std::pair<std::string,std::string>> rows;
+    for(const auto& item:tablePresetLibrary.items())rows.emplace_back(item.key(),item.key());
+    const char* label=selectedTablePreset.empty()?"应用表格样式":selectedTablePreset.c_str();
+    ImGui::BeginDisabled(tablePresetPending);
+    const int index=MenuControls::listChoice("##table-presets",label,rows,nullptr,nullptr,nullptr,{},scale,"暂无表格预设");
+    if(index>=0){
+        selectedTablePreset=rows[index].second;
+        const auto previous=tableStyle();
+        auto appearance=tablePresetLibrary.at(selectedTablePreset).at("style");
+        appearance["weights"]=previous.at("weights");
+        appearance["alignments"]=previous.at("alignments");
+        loadTableStyle(appearance);tableChanged();
+    }
+    MenuControls::input("##table-preset-name","预设名称",tablePresetName,sizeof(tablePresetName));
+    const auto submit=[&](Json command){
+        tablePresetPending=true;tablePresetError.clear();
+        sendMenuTool("menu.tools.preferences",Json{{"table_preset",std::move(command)}});
+    };
+    ImGui::BeginDisabled(!tablePresetName[0]);
+    if(MenuControls::button("保存当前表格样式",scale)){
+        auto appearance=tableStyle();
+        appearance.erase("weights");appearance.erase("alignments");
+        submit({{"action","save"},{"name",tablePresetName},{"style",std::move(appearance)}});
+    }
+    ImGui::EndDisabled();
+    const bool editable=tablePresetLibrary.contains(selectedTablePreset) &&
+        !tablePresetLibrary.at(selectedTablePreset).value("builtin",true);
+    ImGui::BeginDisabled(!editable);
+    ImGui::BeginDisabled(!tablePresetName[0]);
+    if(MenuControls::button("重命名预设",scale))
+        submit({{"action","rename"},{"name",selectedTablePreset},{"new_name",tablePresetName}});
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if(MenuControls::button("删除预设",scale))submit({{"action","delete"},{"name",selectedTablePreset}});
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if(!tablePresetError.empty()){MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("%s",tablePresetError.c_str());}
+}
+
 inline void MenuToolsPanel::drawTableAppearance(float scale){
+    drawTablePresets(scale);
     MenuControls::sectionHeading("表头",scale);
     if(MenuControls::check("首行为表头",tableHeader))tableChanged();
     if(tableHeader){
