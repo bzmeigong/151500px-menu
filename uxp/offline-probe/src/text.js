@@ -916,7 +916,11 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     if(native.phase!=='completed'){
       let unknown=native.result_unknown===true;
       if(!unknown)try{const row=prepared.anchor_history!==undefined?await tableAnchor(request.target):await descriptor(request.target,true);unknown=!same(row,prepared.row);}catch(_){unknown=true;}
-      const error=Error(native.error||'文字对象执行失败');error.resultUnknown=unknown;throw error;
+      const error=Error(native.error||'文字对象执行失败');error.resultUnknown=unknown;
+      if(!unknown && native.not_executed===true && native.legacy_list_route==='legacy-list-v1-not-executed'){
+        error.legacyListRoute=native.legacy_list_route;error.notExecuted=true;
+      }
+      throw error;
     }
     if(request.object_proof===true){
       const f=native.result,scale=request.proof_scale??1,before=prepared.proofBefore;

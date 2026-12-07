@@ -1,5 +1,23 @@
 #pragma once
 
+static void drawGradientWindowFrame() {
+    const bool moving=gradientPanel.overlay && (gradientFocusing || gradientRefreshAt || gradientPanel.viewWaiting);
+    if(gradientPanel.overlay && !updateGradientDockRegion(false)){
+        failGradientOverlay("画布叠加窗口无法显示");
+    }
+    gradientPanel.draw(false,moving || gradientViewDirty,gradientLoadingEpoch!=0,gradientAwaitingPointer);
+    if(gradientPanel.overlay && !gradientPanel.terminal)gradientKeyboardFocus();
+    if(gradientPanel.dismissRequested)hideGradientEditor();
+    if(gradientPanel.editingOpacity())stopGradientSample();
+    if(gradientPanel.overlay && !gradientViewDirty && !gradientOwner.hidden && gradientPanel.editable()){
+        if(!gradientCanvas.draw(!moving && gradientOwner.foreground(GetForegroundWindow())) &&
+            gradientCanvas.view.current() && gradientPanel.editable()){
+            failGradientOverlay("当前渐变无法在画布上显示控制柄");
+        }
+    }
+    else if(!gradientGeometryCheck && gradientCanvas.visual && IsWindowVisible(gradientCanvas.visual))gradientCanvas.hide();
+}
+
 static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) {
     int frames=0;
     std::string scannedDocument,scannedNotice,scannedTask,scannedSearch,scannedGradientMessage;
@@ -132,21 +150,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
             }
             ImGui::NewFrame();
             if(gradientWindow){
-                const bool moving=gradientPanel.overlay && (gradientFocusing || gradientRefreshAt || gradientPanel.viewWaiting);
-                if(gradientPanel.overlay && !updateGradientDockRegion(false)){
-                    failGradientOverlay("画布叠加窗口无法显示");
-                }
-                gradientPanel.draw(false,moving || gradientViewDirty,gradientLoadingEpoch!=0,gradientAwaitingPointer);
-                if(gradientPanel.overlay && !gradientPanel.terminal)gradientKeyboardFocus();
-                if(gradientPanel.dismissRequested)hideGradientEditor();
-                if(gradientPanel.editingOpacity())stopGradientSample();
-                if(gradientPanel.overlay && !gradientViewDirty && !gradientOwner.hidden && gradientPanel.editable()){
-                    if(!gradientCanvas.draw(!moving && gradientOwner.foreground(GetForegroundWindow())) &&
-                        gradientCanvas.view.current() && gradientPanel.editable()){
-                        failGradientOverlay("当前渐变无法在画布上显示控制柄");
-                    }
-                }
-                else if(!gradientGeometryCheck && gradientCanvas.visual && IsWindowVisible(gradientCanvas.visual))gradientCanvas.hide();
+                drawGradientWindowFrame();
             }else {
                 drawMenu();updateCapsMenuKeys();
                 windowNavigationIme(window,IsWindowVisible(window) && !GImGui->PlatformImeData.WantTextInput);

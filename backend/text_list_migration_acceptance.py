@@ -2,10 +2,12 @@
 import hashlib
 import json
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from . import text_list, text_object
 from .text_object_acceptance import FIXTURE_LAYER_STATE, cleanup, native, native_test_files, owned_document
-from .text_tools import prepare_list_update
+from .text_tools import TextTools, prepare_list_update
 
 FIXTURES={
     72:('low.psd','1d138ce2769edd291a86df49af29b1178b6af6b6f5eca48c046ebc565188885b'),
@@ -132,17 +134,93 @@ def undo_differences(previous,restored):
     return {key:{'before':previous[key],'after':restored[key]} for key in keys if previous[key]!=restored[key]}
 
 
+def editor_body_draft(source):
+    value=source['layer']['text']['textKey']
+    if value.count('保留文字')!=1:
+        raise ValueError('旧列表编辑样本的正文锚点不唯一')
+    return value.replace('保留文字','保留字字',1)
+
+
+async def apply_editor_body(test, observed, draft, guard):
+    """Share the public text plan and apply method under the owned stability slot."""
+    app=test.app
+
+    def reserved(*_args,**_kwargs):
+        guard()
+        if not app.operation_lock.locked() or not test.active:
+            raise RuntimeError('旧列表编辑验收失去隔离测试锁')
+
+    @asynccontextmanager
+    async def existing_lock():
+        # Stability already holds the actual application lock for this run.
+        reserved()
+        yield
+
+    async def menu_guard(_=None):
+        reserved()
+
+    consumed=False
+    def read_observation(operation, **params):
+        nonlocal consumed
+        reserved()
+        if consumed or operation!='inspect' or params!={'text_inspect':True}:
+            raise RuntimeError('旧列表编辑验收只使用已核验的原始文字读取')
+        consumed=True
+        return observed
+
+    async def place(target,params,**kwargs):
+        reserved()
+        if target!=observed['text']['target'] or params.get('value')!=draft:
+            raise RuntimeError('旧列表编辑草稿或目标已改变')
+        return await app.bridge.execute_text_object(target,params,
+            _fixture_guard=reserved,_require_native_list=True,**kwargs)
+
+    async def broadcast(_event):
+        # The enclosing stability run owns the public busy state.
+        pass
+
+    class OwnedTextTools(TextTools):
+        def available(self):
+            reserved()
+            app.require_uxp_enabled()
+            if app.bridge.busy:raise RuntimeError('旧列表编辑之前仍有操作待核对')
+
+    class OwnedBridge:
+        transport=SimpleNamespace(call=read_observation)
+        execute_text_object=staticmethod(place)
+
+        @property
+        def busy(self):
+            return app.bridge.busy
+
+        @property
+        def layer_context(self):
+            return app.bridge.layer_context
+
+    bridge=OwnedBridge()
+    desktop=SimpleNamespace(focus_search_result=reserved)
+    editor=OwnedTextTools(SimpleNamespace(bridge=bridge,desktop=desktop,
+                                         operation_lock=existing_lock(),broadcast=broadcast))
+    model=await editor.read({})
+    preview=await editor.preview({'revision':model['revision'],'draft':draft,'operation':'edit'})
+    if not model.get('vector_object') or not preview['changed'] or preview['value']!=draft:
+        raise RuntimeError('旧列表正文编辑未生成有变更的矢量文字草稿')
+    return await editor.apply({'revision':model['revision'],'plan_id':preview['plan_id']},menu_guard=menu_guard)
+
+
 async def run(test):
     profile=test.report['profile']
     dpi=int(profile.rsplit('-',1)[-1]);prerender='-prerender-' in profile
     control=prerender or '-control-' in profile
     native_route='-native-' in profile
+    editor_body='-editor-native-' in profile
     appearance='-appearance-' in profile
     test.report['round']=1 if dpi==72 else 2
     name='151500px text acceptance '+test.report['run_id']+' '+str(dpi)
     work=native_test_files(test.report['run_id']);psd=work/(name+'.psd')
     mixed='-mixed-' in profile
-    if mixed:
+    mixed_fixture=mixed or editor_body
+    if mixed_fixture:
         from . import legacy_mixed_acceptance as mixed_gate
         assets=mixed_gate.locked_assets(test.app.runtime/'acceptance-fixtures'/'list-v1-mixed',dpi)
         previous=json.loads(assets['source.json']);expected=json.loads(assets['expected.json'])
@@ -159,7 +237,7 @@ async def run(test):
     test.report.update(native_test_files=str(work),cleanup='retained-text-object-fixture',
                        text_fixture={'creation_unconfirmed':True,'name':name})
     await test.save()
-    if mixed:
+    if mixed_fixture:
         fixture=await mixed_gate.create_fixture(test,name,work,assets,dpi)
     else:
         fixture=await test.step('legacy-fixture',lambda:native(test,"""
@@ -208,7 +286,8 @@ async def run(test):
     published=PublishedListControl(fixed.parent,dpi,previous,digest,layer_name=fixture['layer_name']) if prerender else None
     owned=owned_document(fixture['document_id'],[name+'.psd'])
     async def read():return (await test.test_read(text_inspect=True))['text']
-    before=await read()
+    observed=await test.test_read(text_inspect=True)
+    before=observed['text']
     if (before['target']['session']!=test.report['versions']['session'] or
         before['target']['document_id']!=fixture['document_id'] or before['target']['layer_ids']!=[fixture['layer_id']] or
         text_object.read(before['object_xmp'])!=previous or text_object.render_hash(before['object_xmp'])!=digest):
@@ -218,6 +297,9 @@ async def run(test):
         'profile':profile,'session':before['target']['session'],'document_id':fixture['document_id'],
         'layer_id':fixture['layer_id'],'input_sha256':input_digest,'original_render':digest,
         'original_source_sha256':hashlib.sha256(text_object.source(previous)).hexdigest()}
+    if editor_body:
+        test.report['legacy_sample'].update(source_kind='synthetic-list-v1-body-edit',
+            edit_method='TextTools.apply',expected_text=editor_body_draft(previous))
     if mixed:
         test.report['legacy_sample'].update(source_kind='synthetic-list-v1-mixed-edit',
             expected_source=mixed_gate.DIGESTS[dpi][1],expected_pdf=mixed_gate.DIGESTS[dpi][3])
@@ -238,21 +320,36 @@ async def run(test):
     def guard():
         test.check()
         if test.report['text_fixture']!=fixture:raise ValueError('Wrong migration owner')
-    write=await test.step('legacy-native-update',lambda:test.app.bridge.execute_text_object(
-        before['target'],params,before_dispatch=test.before_dispatch,_fixture_guard=guard,
-        _migrate_legacy=not (control or native_route),_published_list_control=published,
-        _require_native_list=native_route))
+    if editor_body:
+        draft=test.report['legacy_sample']['expected_text']
+        write=await test.step('legacy-editor-apply',lambda:apply_editor_body(test,observed,draft,guard))
+    else:
+        write=await test.step('legacy-native-update',lambda:test.app.bridge.execute_text_object(
+            before['target'],params,before_dispatch=test.before_dispatch,_fixture_guard=guard,
+            _migrate_legacy=not (control or native_route),_published_list_control=published,
+            _require_native_list=native_route))
     test.report['legacy_sample']['task_id']=write['task_id']
     result=json.loads(write['result'])
     if not result.get('verified') or result.get('count')!=1:raise RuntimeError('Missing native confirmation')
+    if native_route and result.get('legacy_list_route')!='native-list-v1':
+        raise RuntimeError('Missing the verified native list route')
+    if editor_body and result.get('layer_id')!=fixture['layer_id']:
+        raise RuntimeError('旧列表编辑改变了原智能对象图层')
     after=await read()
     if (after['target']['document_id']!=fixture['document_id'] or after['target']['session']!=before['target']['session'] or
             after['target']['layer_ids']!=[result['layer_id']]):raise ValueError('Changed migration target')
     migrated=text_object.read(after['object_xmp'])
     render_after=text_object.render_hash(after['object_xmp'])
-    mode='native-only' if native_route else 'published-prerender' if prerender else 'published-control' if control else 'migration'
-    test.report['legacy_source_comparison']={'mode':mode,
+    mode='native-editor' if editor_body else 'native-only' if native_route else 'published-prerender' if prerender else 'published-control' if control else 'migration'
+    test.report['legacy_source_comparison']={'mode':mode,'route':result.get('legacy_list_route'),
         'before_schema':previous['schema'],'after_schema':migrated['schema'],'before_render':digest,'after_render':render_after}
+    if editor_body:
+        expected_body={**previous,'layer':{**previous['layer'],'text':{**raw,'textKey':draft}}}
+        if (not text_list.legacy_vector(migrated) or render_after==digest or
+                text_list.read(migrated['layer']['xmp'])!=text_list.read(previous['layer']['xmp']) or
+                mixed_gate.style_signature(migrated)!=mixed_gate.style_signature(expected_body)):
+            raise RuntimeError('旧列表正文、样式、列表选项或嵌入 PDF 未按预期写回')
+        test.report['legacy_source_comparison']['edited_source_verified']=True
     if published:
         published.verify_prepared(migrated,digest)
         test.report['legacy_source_comparison'].update(canonical_source_sha256=PUBLISHED[dpi][0],locked_input_sha256=PUBLISHED[dpi][2])

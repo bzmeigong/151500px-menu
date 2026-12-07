@@ -14,7 +14,7 @@ from runpy import run_path
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from backend.text_list_migration_acceptance import FIXTURES,fixture_source,PublishedListControl
+from backend.text_list_migration_acceptance import FIXTURES,PublishedListControl,editor_body_draft,fixture_source
 from backend import legacy_mixed_acceptance as mixed_gate
 from backend import text_list,text_object
 from backend.settings import atomic_json
@@ -133,8 +133,9 @@ def collect_visual(directory,detail,dpi):
     return result
 
 
-def evidence_root(output,published_control,prerender=False,mixed=False,native_route=False):
+def evidence_root(output,published_control,prerender=False,mixed=False,native_route=False,editor_edit=False):
     path=output.resolve()
+    if editor_edit:return path.with_name(path.name+'-native-editor-edit')
     if native_route:return path.with_name(path.name+'-native-route')
     if mixed:return path.with_name(path.name+'-mixed-edit')
     if prerender:return path.with_name(path.name+'-published-prerender')
@@ -167,14 +168,16 @@ async def live(args,fixtures):
             raise RuntimeError('Live Photoshop or pending state changed')
         check_snapshot(outer('snapshot'),backup,pid)
     guard()
-    from PIL import Image
-    Image.init()  # Require the offline comparator before requesting Photoshop work.
-    root=evidence_root(args.output,args.published_control,args.published_prerender,args.mixed_edit,args.native_route)
+    if args.sample!='undo' and not args.native_editor_edit:
+        from PIL import Image
+        Image.init()  # Require the offline comparator before requesting appearance work.
+    root=evidence_root(args.output,args.published_control,args.published_prerender,args.mixed_edit,args.native_route,args.native_editor_edit)
     root.mkdir(parents=True,exist_ok=False)
-    staged=data/'acceptance-fixtures'/('list-v1-mixed' if args.mixed_edit else 'list-v1')
+    mixed_fixture=args.mixed_edit or args.native_editor_edit
+    staged=data/'acceptance-fixtures'/('list-v1-mixed' if mixed_fixture else 'list-v1')
     staged.mkdir(parents=True,exist_ok=True)
     for dpi,src in fixtures.items():
-        if args.mixed_edit:
+        if mixed_fixture:
             assets=mixed_gate.locked_assets(src,dpi)
             directory=staged/str(dpi);directory.mkdir(exist_ok=True)
             for name,value in assets.items():
@@ -194,7 +197,7 @@ async def live(args,fixtures):
             PublishedListControl(staged,dpi,source,prior)
     baseline=outer('resources')
     timings=[]
-    samples=(args.sample,) if args.sample else ('undo','appearance')
+    samples=('undo',) if args.native_editor_edit else (args.sample,) if args.sample else ('undo','appearance')
     matrix=((mode,dpi,sample) for mode,dpi in PROFILES if dpi in fixtures for sample in samples)
     for mode,dpi,sample in matrix:
         guard()
@@ -205,7 +208,7 @@ async def live(args,fixtures):
                 guard();verify_resources()
                 started=time.monotonic()
                 prefix='text-object-list-v1-'
-                profile=prefix+('native-' if args.native_route else 'mixed-' if args.mixed_edit else
+                profile=prefix+('editor-native-' if args.native_editor_edit else 'native-' if args.native_route else 'mixed-' if args.mixed_edit else
                                 'prerender-' if args.published_prerender else 'control-' if args.published_control else '')
                 profile+=('appearance-' if sample=='appearance' else '')+str(dpi)
                 state={'phase':'start-submitted','request_id':uuid.uuid4().hex,'session':hello['session'],'pid':pid,'service':service,'profile':profile,'resources':mode,'dpi':dpi,'resend':False}
@@ -232,16 +235,21 @@ async def live(args,fixtures):
         comparison=collect_visual(directory,detail,dpi) if sample=='appearance' else None
         require_completed(detail)
         info=detail.get('legacy_sample',{})
-        if (info.get('purpose')!=sample or info.get('dpi')!=dpi or info.get('input_sha256')!=(mixed_gate.HOST_FIXTURES[dpi][0] if args.mixed_edit else FIXTURES[dpi][1])
+        if (info.get('purpose')!=sample or info.get('dpi')!=dpi or info.get('input_sha256')!=(mixed_gate.HOST_FIXTURES[dpi][0] if mixed_fixture else FIXTURES[dpi][1])
                 or info.get('session')!=hello['session'] or not info.get('task_id')):
             raise RuntimeError('Maintenance sample belongs to a different request or fixture')
         if args.mixed_edit and (info.get('expected_pdf')!=mixed_gate.DIGESTS[dpi][3] or
                 detail.get('legacy_source_comparison',{}).get('edited_source_verified') is not True):
             raise RuntimeError('Missing mixed-style source or reference verification')
-        if args.native_route:
+        if args.native_route or args.native_editor_edit:
             exported=detail.get('legacy_source_comparison',{})
-            if (exported.get('mode'),exported.get('before_schema'),exported.get('after_schema'))!=('native-only',2,1):
+            mode='native-editor' if args.native_editor_edit else 'native-only'
+            if (exported.get('mode'),exported.get('route'),exported.get('before_schema'),
+                    exported.get('after_schema'))!=(mode,'native-list-v1',2,1):
                 raise RuntimeError('Missing native-only legacy source migration proof')
+            if args.native_editor_edit and (info.get('edit_method')!='TextTools.apply' or
+                    exported.get('edited_source_verified') is not True):
+                raise RuntimeError('Missing the verified old-list editor body edit')
         if sample=='appearance':
             if comparison is None or not comparison['pass']:
                 raise RuntimeError('Source and updated appearance differ or are missing; review the two PNGs')
@@ -262,6 +270,8 @@ def main():
     modes=p.add_mutually_exclusive_group()
     modes.add_argument('--mixed-edit',action='store_true',help='Use the pinned synthetic mixed Chinese/list-v1 edit samples')
     modes.add_argument('--native-route',action='store_true',help='Require the normal native writer without Edge fallback')
+    modes.add_argument('--native-editor-edit',action='store_true',
+                       help='Run one pinned CJK body edit through TextTools.apply and verify Undo')
     modes.add_argument('--published-prerender',action='store_true',help='Use the two pinned published PDF samples')
     modes.add_argument('--published-control',action='store_true',
                    help='Use the published schema 2 update and save evidence in OUTPUT-published-control')
@@ -269,16 +279,21 @@ def main():
     args=p.parse_args()
     fixtures={72:args.fixture_72,300:args.fixture_300}
     if args.dpi:fixtures={args.dpi:fixtures[args.dpi]}
+    if args.native_editor_edit and args.sample not in (None,'undo'):
+        p.error('--native-editor-edit holds the independent Undo sample only')
     for dpi,path in fixtures.items():
-        if args.mixed_edit:
-            if path:p.error('--mixed-edit uses only the packaged synthetic fixture')
+        if args.mixed_edit or args.native_editor_edit:
+            if path:p.error('This profile uses only the packaged synthetic fixture')
             path=ROOT/'tools/fixtures/list-v1-mixed';fixtures[dpi]=path
             assets=mixed_gate.locked_assets(path,dpi)
             model=json.loads(assets['source.json']);expected=json.loads(assets['expected.json'])
-            edit=mixed_gate.edit_parameters(model,'offline')
-            if edit['value']!=expected['layer']['text']['textKey']:raise ValueError('Fixed mixed edit mismatch')
-            print(json.dumps({'dpi':dpi,'scope':'offline synthetic mixed source and published PDF',
-                'fixture_sha256':mixed_gate.HOST_FIXTURES[dpi][0],'published_reference':mixed_gate.DIGESTS[dpi][3]}),
+            if args.native_editor_edit:
+                evidence={'scope':'offline pinned editor-body edit','expected_text':editor_body_draft(model)}
+            else:
+                edit=mixed_gate.edit_parameters(model,'offline')
+                if edit['value']!=expected['layer']['text']['textKey']:raise ValueError('Fixed mixed edit mismatch')
+                evidence={'scope':'offline synthetic mixed source and published PDF','published_reference':mixed_gate.DIGESTS[dpi][3]}
+            print(json.dumps({'dpi':dpi,'fixture_sha256':mixed_gate.HOST_FIXTURES[dpi][0],**evidence}),
                 file=sys.stderr if args.live else sys.stdout)
             continue
         if not path:p.error('Supply the pinned historical PSD for each selected resolution')

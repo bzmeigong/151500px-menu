@@ -941,6 +941,11 @@ async function probe(reason) {
     } catch (error) {
       response.phase='failed';response.error=String(error);response.result_unknown=!!error.resultUnknown;
       if(smartPaste && (!smartPasteStarted || error.notExecuted===true && !response.result_unknown))response.not_executed=true;
+      if(request.command==='text.object' && error.legacyListRoute==='legacy-list-v1-not-executed' &&
+         error.notExecuted===true && !response.result_unknown){
+        response.not_executed=true;
+        response.legacy_list_route=error.legacyListRoute;
+      }
     }
     // This executes after the awaited modal function (including its finally)
     // returned or rejected. Content rollback can still be unknown independently.

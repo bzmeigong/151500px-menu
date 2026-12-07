@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 
 // Window focus, navigation, and the Caps Win32 message procedure.
 static bool focusRequestCurrent(LPARAM packet,LPARAM epoch,DWORD now) {
@@ -115,6 +116,120 @@ static RECT gradientWindowBounds(RECT work,UINT dpi) {
     const LONG x=work.left+std::max(0L,(work.right-work.left-width)/2),y=work.top+std::max(0L,(work.bottom-work.top-height)/2);
     return {x,y,x+width,y+height};
 }
+static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
+    if(msg==WM_LBUTTONDOWN || msg==WM_RBUTTONDOWN || msg==WM_KILLFOCUS ||
+       (msg==WM_KEYDOWN && wp==VK_TAB))RemovePropW(hwnd,GradientNavigation::editorIdleProperty);
+    if(msg==WM_SETFOCUS && gradientPanel.overlay && ImGui::GetCurrentContext())
+        windowNavigationIme(hwnd,!GImGui->PlatformImeData.WantTextInput);
+    if(gradientAwaitingPointer && (msg==WM_MOUSEMOVE || (msg==WM_TIMER && wp==gradientOwnerTimer))){
+        const HWND front=GetForegroundWindow();
+        DWORD_PTR valid=0;
+        if(!IsWindowVisible(gradientAnchor) || (front!=gradientAnchor && !gradientOwner.foreground(front)) ||
+           !SendMessageTimeoutW(gradientAnchor,WM_APP+36,0,gradientLoadingEpoch,SMTO_ABORTIFHUNG,100,&valid) || !valid){
+            gradientAwaitingPointer=false;gradientLoadingEpoch=0;
+            KillTimer(hwnd,gradientOwnerTimer);ShowWindow(hwnd,SW_HIDE);
+            SetWindowLongPtrW(hwnd,GWLP_HWNDPARENT,0);return 0;
+        }
+        POINT at{};GetCursorPos(&at);
+        if(WindowFromPoint(at)!=hwnd)gradientPointerWasOutside=true;
+        else if(gradientPointerWasOutside && !((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000) &&
+                SendMessageW(gradientAnchor,WM_APP+37,0,gradientLoadingEpoch)){
+            gradientAwaitingPointer=false;
+            frameDirty=true;
+        }
+        return 0;
+    }
+    if(msg==WM_SETCURSOR && gradientPanel.overlay && LOWORD(lp)==HTCLIENT){
+        POINT at{};if(GetCursorPos(&at) && ScreenToClient(hwnd,&at) && PtInRect(&gradientPanel.moveGrip,at)){
+            SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));return TRUE;
+        }
+    }
+    if(gradientAwaitingPointer && msg==WM_SETCURSOR && LOWORD(lp)==HTCLIENT){
+        SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;
+    }
+    const bool localKey=msg>=GradientNavigation::editKeyFirst && msg<GradientNavigation::editKeyFirst+GradientNavigation::EditKeyCount;
+    if(msg==GradientNavigation::editKeyFirst+GradientNavigation::CompareUp && gradientOwner.hwnd==reinterpret_cast<HWND>(wp)){
+        gradientPanel.compare(false);return 0;
+    }
+    if(localKey || msg==GradientNavigation::applyOverlay || msg==GradientNavigation::deleteStops){
+        const HWND front=GetForegroundWindow();
+        if(front==reinterpret_cast<HWND>(lp) && gradientOwner.hwnd==reinterpret_cast<HWND>(wp) &&
+           (front==hwnd || gradientOwner.foreground(front)) && IsWindowVisible(hwnd) &&
+           gradientPanel.overlay && !gradientViewDirty && !gradientPanel.viewWaiting && !gradientLoadingEpoch &&
+           !gradientDockMoving && gradientCanvas.active<0 && gradientPanel.gesture==GradientPanel::none &&
+           !GetCapture() && !GradientNavigation::sampling(hwnd) && !GradientNavigation::held() &&
+           ImGui::GetCurrentContext() && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
+           !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId)){
+            if(localKey && gradientPanel.editable()){
+                switch(msg-GradientNavigation::editKeyFirst){
+                case GradientNavigation::Undo:gradientPanel.undoDraft(-1);break;
+                case GradientNavigation::Redo:gradientPanel.undoDraft(1);break;
+                case GradientNavigation::SelectAll:gradientPanel.selectAll();break;
+                case GradientNavigation::Left:gradientPanel.nudge(-4);break;
+                case GradientNavigation::Right:gradientPanel.nudge(4);break;
+                case GradientNavigation::CoarseLeft:gradientPanel.nudge(-41);break;
+                case GradientNavigation::CoarseRight:gradientPanel.nudge(41);break;
+                case GradientNavigation::CompareDown:gradientPanel.compare(true);break;
+                }
+            }else if(msg==GradientNavigation::applyOverlay)gradientPanel.finish(true);
+            else if(gradientPanel.editable()){gradientPanel.remove();gradientPanel.flush(true);}
+        }
+        return 0;
+    }
+    if(msg==GradientNavigation::cancelSample || (GradientNavigation::sampling(hwnd) &&
+        ((msg==WM_KEYDOWN && wp==VK_ESCAPE) || msg==WM_RBUTTONDOWN))){stopGradientSample();return 0;}
+    if(msg==WM_APP+33 && gradientWindow){invalidateGradientView();return 0;}
+    if(msg==WM_CAPTURECHANGED)gradientDockMoving=false;
+    if(gradientPanel.overlay && (msg==WM_LBUTTONDOWN || msg==WM_MOUSEMOVE || msg==WM_LBUTTONUP)){
+        POINT at{short(LOWORD(lp)),short(HIWORD(lp))};
+        if(msg==WM_LBUTTONDOWN && PtInRect(&gradientPanel.moveGrip,at)){
+            gradientDockOffset=at;SetCapture(hwnd);gradientDockMoving=GetCapture()==hwnd;return 0;
+        }
+        if(gradientDockMoving){
+            if(msg==WM_LBUTTONUP){ReleaseCapture();gradientDockMoving=false;return 0;}
+            if(GetCursorPos(&at)){
+                RECT frame{};GetWindowRect(hwnd,&frame);
+                positionGradientDock(frame,{at.x-gradientDockOffset.x,at.y-gradientDockOffset.y},gradientWorkArea(gradientCanvas.view.clip));
+                if(SetWindowPos(hwnd,nullptr,frame.left,frame.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE))gradientDockMoved=true;
+            }
+            return 0;
+        }
+    }
+    if(gradientLoadingEpoch && !gradientPanel.ready() &&
+       (msg==WM_CLOSE || (msg==WM_KEYDOWN && wp==VK_ESCAPE) ||
+        (msg==WM_TIMER && wp==gradientOwnerTimer && (!IsWindowVisible(gradientAnchor) || !gradientOwner.alive())))){
+        if(msg!=WM_TIMER)PostMessageW(gradientAnchor,WM_APP+35,0,gradientLoadingEpoch);
+        DestroyWindow(hwnd);return 0;
+    }
+    if(msg==WM_TIMER && wp==gradientOwnerTimer){
+        if(!gradientPanel.dismissRequested && (!gradientLoadingEpoch || gradientPanel.ready()))gradientOwner.update(hwnd);
+        return 0;
+    }
+    if(msg==WM_CLOSE && gradientPanel.ready()){cancelGradientEditor();return 0;}
+    if(msg==WM_KEYDOWN && wp==VK_ESCAPE && gradientPanel.ready() &&
+        (!ImGui::GetCurrentContext() || !ImGui::GetIO().WantTextInput)){
+        cancelGradientEditor();return 0;
+    }
+    if(msg==WM_MOUSEACTIVATE && gradientPanel.overlay && LOWORD(lp)==HTCLIENT &&
+        gradientOwner.foreground(GetForegroundWindow()))return MA_NOACTIVATE;
+    if(msg==WM_APP+32){DestroyWindow(hwnd);return 0;}
+    if(msg==WM_NCCALCSIZE || msg==WM_NCPAINT)return 0;
+    if(msg==WM_NCACTIVATE)return DefWindowProcW(hwnd,msg,wp,-1);
+    if(msg==WM_NCHITTEST){
+        POINT point={short(LOWORD(lp)),short(HIWORD(lp))};
+        RECT client{};
+        if(ScreenToClient(hwnd,&point) && GetClientRect(hwnd,&client))
+            return HTCLIENT;
+    }
+    if(msg==WM_GETMINMAXINFO){
+        auto* limits=reinterpret_cast<MINMAXINFO*>(lp);
+        const auto minimum=gradientMinimum(UINT(std::lround(96*ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd))));
+        limits->ptMinTrackSize={minimum.cx,minimum.cy};
+        return 0;
+    }
+    return std::nullopt;
+}
+
 static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(menuToolsVisible() && (msg==WM_LBUTTONUP || msg==WM_CAPTURECHANGED))menuTools.finishTableColumnDrag();
     const bool inspection=msg==WM_APP+11 || msg==WM_APP+18 || msg==WM_APP+19 || msg==WM_APP+24 ||
@@ -130,116 +245,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     }
     if(msg==WM_KILLFOCUS || msg==WM_DESTROY || (msg==WM_SHOWWINDOW && !wp))windowNavigationIme(hwnd,false);
     if(gradientWindow){
-        if(msg==WM_LBUTTONDOWN || msg==WM_RBUTTONDOWN || msg==WM_KILLFOCUS ||
-           (msg==WM_KEYDOWN && wp==VK_TAB))RemovePropW(hwnd,GradientNavigation::editorIdleProperty);
-        if(msg==WM_SETFOCUS && gradientPanel.overlay && ImGui::GetCurrentContext())
-            windowNavigationIme(hwnd,!GImGui->PlatformImeData.WantTextInput);
-        if(gradientAwaitingPointer && (msg==WM_MOUSEMOVE || (msg==WM_TIMER && wp==gradientOwnerTimer))){
-            const HWND front=GetForegroundWindow();
-            DWORD_PTR valid=0;
-            if(!IsWindowVisible(gradientAnchor) || (front!=gradientAnchor && !gradientOwner.foreground(front)) ||
-               !SendMessageTimeoutW(gradientAnchor,WM_APP+36,0,gradientLoadingEpoch,SMTO_ABORTIFHUNG,100,&valid) || !valid){
-                gradientAwaitingPointer=false;gradientLoadingEpoch=0;
-                KillTimer(hwnd,gradientOwnerTimer);ShowWindow(hwnd,SW_HIDE);
-                SetWindowLongPtrW(hwnd,GWLP_HWNDPARENT,0);return 0;
-            }
-            POINT at{};GetCursorPos(&at);
-            if(WindowFromPoint(at)!=hwnd)gradientPointerWasOutside=true;
-            else if(gradientPointerWasOutside && !((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000) &&
-                    SendMessageW(gradientAnchor,WM_APP+37,0,gradientLoadingEpoch)){
-                gradientAwaitingPointer=false;
-                frameDirty=true;
-            }
-            return 0;
-        }
-        if(msg==WM_SETCURSOR && gradientPanel.overlay && LOWORD(lp)==HTCLIENT){
-            POINT at{};if(GetCursorPos(&at) && ScreenToClient(hwnd,&at) && PtInRect(&gradientPanel.moveGrip,at)){
-                SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));return TRUE;
-            }
-        }
-        if(gradientAwaitingPointer && msg==WM_SETCURSOR && LOWORD(lp)==HTCLIENT){
-            SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;
-        }
-        const bool localKey=msg>=GradientNavigation::editKeyFirst && msg<GradientNavigation::editKeyFirst+GradientNavigation::EditKeyCount;
-        if(msg==GradientNavigation::editKeyFirst+GradientNavigation::CompareUp && gradientOwner.hwnd==reinterpret_cast<HWND>(wp)){
-            gradientPanel.compare(false);return 0;
-        }
-        if(localKey || msg==GradientNavigation::applyOverlay || msg==GradientNavigation::deleteStops){
-            const HWND front=GetForegroundWindow();
-            if(front==reinterpret_cast<HWND>(lp) && gradientOwner.hwnd==reinterpret_cast<HWND>(wp) &&
-               (front==hwnd || gradientOwner.foreground(front)) && IsWindowVisible(hwnd) &&
-               gradientPanel.overlay && !gradientViewDirty && !gradientPanel.viewWaiting && !gradientLoadingEpoch &&
-               !gradientDockMoving && gradientCanvas.active<0 && gradientPanel.gesture==GradientPanel::none &&
-               !GetCapture() && !GradientNavigation::sampling(hwnd) && !GradientNavigation::held() &&
-               ImGui::GetCurrentContext() && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
-               !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId)){
-                if(localKey && gradientPanel.editable()){
-                    switch(msg-GradientNavigation::editKeyFirst){
-                    case GradientNavigation::Undo:gradientPanel.undoDraft(-1);break;
-                    case GradientNavigation::Redo:gradientPanel.undoDraft(1);break;
-                    case GradientNavigation::SelectAll:gradientPanel.selectAll();break;
-                    case GradientNavigation::Left:gradientPanel.nudge(-4);break;
-                    case GradientNavigation::Right:gradientPanel.nudge(4);break;
-                    case GradientNavigation::CoarseLeft:gradientPanel.nudge(-41);break;
-                    case GradientNavigation::CoarseRight:gradientPanel.nudge(41);break;
-                    case GradientNavigation::CompareDown:gradientPanel.compare(true);break;
-                    }
-                }else if(msg==GradientNavigation::applyOverlay)gradientPanel.finish(true);
-                else if(gradientPanel.editable()){gradientPanel.remove();gradientPanel.flush(true);}
-            }
-            return 0;
-        }
-        if(msg==GradientNavigation::cancelSample || (GradientNavigation::sampling(hwnd) &&
-            ((msg==WM_KEYDOWN && wp==VK_ESCAPE) || msg==WM_RBUTTONDOWN))){stopGradientSample();return 0;}
-        if(msg==WM_APP+33 && gradientWindow){invalidateGradientView();return 0;}
-        if(msg==WM_CAPTURECHANGED)gradientDockMoving=false;
-        if(gradientPanel.overlay && (msg==WM_LBUTTONDOWN || msg==WM_MOUSEMOVE || msg==WM_LBUTTONUP)){
-            POINT at{short(LOWORD(lp)),short(HIWORD(lp))};
-            if(msg==WM_LBUTTONDOWN && PtInRect(&gradientPanel.moveGrip,at)){
-                gradientDockOffset=at;SetCapture(hwnd);gradientDockMoving=GetCapture()==hwnd;return 0;
-            }
-            if(gradientDockMoving){
-                if(msg==WM_LBUTTONUP){ReleaseCapture();gradientDockMoving=false;return 0;}
-                if(GetCursorPos(&at)){
-                    RECT frame{};GetWindowRect(hwnd,&frame);
-                    positionGradientDock(frame,{at.x-gradientDockOffset.x,at.y-gradientDockOffset.y},gradientWorkArea(gradientCanvas.view.clip));
-                    if(SetWindowPos(hwnd,nullptr,frame.left,frame.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE))gradientDockMoved=true;
-                }
-                return 0;
-            }
-        }
-        if(gradientLoadingEpoch && !gradientPanel.ready() &&
-           (msg==WM_CLOSE || (msg==WM_KEYDOWN && wp==VK_ESCAPE) ||
-            (msg==WM_TIMER && wp==gradientOwnerTimer && (!IsWindowVisible(gradientAnchor) || !gradientOwner.alive())))){
-            if(msg!=WM_TIMER)PostMessageW(gradientAnchor,WM_APP+35,0,gradientLoadingEpoch);
-            DestroyWindow(hwnd);return 0;
-        }
-        if(msg==WM_TIMER && wp==gradientOwnerTimer){
-            if(!gradientPanel.dismissRequested && (!gradientLoadingEpoch || gradientPanel.ready()))gradientOwner.update(hwnd);
-            return 0;
-        }
-        if(msg==WM_CLOSE && gradientPanel.ready()){cancelGradientEditor();return 0;}
-        if(msg==WM_KEYDOWN && wp==VK_ESCAPE && gradientPanel.ready() &&
-            (!ImGui::GetCurrentContext() || !ImGui::GetIO().WantTextInput)){
-            cancelGradientEditor();return 0;
-        }
-        if(msg==WM_MOUSEACTIVATE && gradientPanel.overlay && LOWORD(lp)==HTCLIENT &&
-            gradientOwner.foreground(GetForegroundWindow()))return MA_NOACTIVATE;
-        if(msg==WM_APP+32){DestroyWindow(hwnd);return 0;}
-        if(msg==WM_NCCALCSIZE || msg==WM_NCPAINT)return 0;
-        if(msg==WM_NCACTIVATE)return DefWindowProcW(hwnd,msg,wp,-1);
-        if(msg==WM_NCHITTEST){
-            POINT point={short(LOWORD(lp)),short(HIWORD(lp))};
-            RECT client{};
-            if(ScreenToClient(hwnd,&point) && GetClientRect(hwnd,&client))
-                return HTCLIENT;
-        }
-        if(msg==WM_GETMINMAXINFO){
-            auto* limits=reinterpret_cast<MINMAXINFO*>(lp);
-            const auto minimum=gradientMinimum(UINT(std::lround(96*ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd))));
-            limits->ptMinTrackSize={minimum.cx,minimum.cy};
-            return 0;
-        }
+        if(const auto result=gradientWindowMessage(hwnd,msg,wp,lp))return *result;
     }
     if(msg==WM_APP+31){
         if(IsWindowVisible(hwnd) && GetForegroundWindow()==hwnd && lp==menuEpoch)return AllowSetForegroundWindow(static_cast<DWORD>(wp));

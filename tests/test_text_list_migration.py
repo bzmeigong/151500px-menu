@@ -5,13 +5,46 @@ from runpy import run_path
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock,patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock,Mock,patch
 
-from backend import text_list
-from backend.text_list_migration_acceptance import fixture_source
+from backend import legacy_mixed_acceptance, text_list, text_plan
+from backend.text_list_migration_acceptance import apply_editor_body,editor_body_draft,fixture_source
 from backend.text_tools import prepare_list_update
 from tests.test_text_list import FOREIGN, OPTIONS
 from tests.test_text_object import SOURCE
+
+
+class OwnedEditorFixtureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_changed_body_uses_public_apply_and_one_reserved_native_commit(self):
+        root=Path(__file__).resolve().parents[1]/'tools/fixtures/list-v1-mixed'
+        assets=legacy_mixed_acceptance.locked_assets(root,72)
+        model=json.loads(assets['source.json'])
+        xmp=legacy_mixed_acceptance.layer_xmp(model,legacy_mixed_acceptance.HOST_FIXTURES[72][1])
+        target={'session':'host','document_id':7,'active_layer_id':12,'layer_ids':[12]}
+        observed={'session':'host','text':{'target':target,'revision':'r','name':'List','object_xmp':xmp}}
+        draft=editor_body_draft(model)
+        self.assertIn('保留字字',draft)
+        lock=asyncio.Lock()
+        write=AsyncMock(return_value={'task_id':'verified'})
+        app=SimpleNamespace(operation_lock=lock,require_uxp_enabled=Mock(),
+                            bridge=SimpleNamespace(busy=False,layer_context={},execute_text_object=write))
+        test=SimpleNamespace(app=app,active=True)
+        guard=Mock()
+        with self.assertRaisesRegex(RuntimeError,'隔离测试锁'):
+            await apply_editor_body(test,observed,draft,guard)
+        write.assert_not_awaited()
+        async with lock:
+            with patch('backend.text_tools.evaluate',side_effect=text_plan.compute):
+                self.assertEqual(await apply_editor_body(test,observed,draft,guard),{'task_id':'verified'})
+            self.assertTrue(lock.locked())
+        write.assert_awaited_once()
+        actual,payload=write.await_args.args
+        self.assertEqual(actual,target)
+        self.assertEqual(payload['value'],draft)
+        self.assertEqual(payload['object_source'],model)
+        self.assertTrue(write.await_args.kwargs['_require_native_list'])
+        self.assertGreater(guard.call_count,3)
 
 
 class LegacyMigrationTests(unittest.TestCase):

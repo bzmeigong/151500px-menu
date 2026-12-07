@@ -1085,6 +1085,7 @@ class UxpBridge(PhotoshopBridge):
                 from .text_object_native import invoke
                 def reject(error):
                     rejected={**{k:request[k] for k in ('id','session','operation','token')},'schema':1,'phase':'failed','error':str(error),'not_executed':True,'result_unknown':False,'execution_exit':{'engine':'backend-preflight','not_started':True,'exited':True}}
+                    if historical:rejected['legacy_list_route']='legacy-list-v1-not-executed'
                     atomic_json(folder/('legacy-result-'+request['id']+'.json'),rejected)
                     return json.dumps(rejected)
                 if 'breaks' in params:
@@ -1121,7 +1122,8 @@ class UxpBridge(PhotoshopBridge):
                             model,content=native_list
                             output=folder/('text-object-'+request['id']+'.pdf')
                             with output.open('xb') as handle:handle.write(content)
-                            prepared.update(source=model,vector_pdf_sha256=hashlib.sha256(content).hexdigest(),
+                            prepared.update(source=model,legacy_list_route='native-list-v1',
+                                vector_pdf_sha256=hashlib.sha256(content).hexdigest(),
                                 render_started_ms=public_started,render_finished_ms=int(time.time()*1000),
                                 external_text_bounds=[0,0,round(model['canvas']['width']),round(model['canvas']['height'])])
                         elif native_list_required:
@@ -1176,6 +1178,7 @@ class UxpBridge(PhotoshopBridge):
                         elif legacy_list:
                             from .text_object_render import render as render_legacy
                             pdf=render_legacy({**model,'schema':2,'renderer':'list-v1'},folder,request['id'])
+                            prepared['legacy_list_route']='edge-list-v1'
                             if model['schema']==1:
                                 prepared['external_text_bounds']=[0,0,round(model['canvas']['width']),round(model['canvas']['height'])]
                         else:

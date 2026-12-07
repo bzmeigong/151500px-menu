@@ -215,6 +215,12 @@ async function request(find,replacement){const read=await tools.read();return {t
   const written=await tools.finishObject(req,prepared,receipt,{xmp:metadata});
   assert.deepEqual(clone(written.new_text_style),pref);
   target=clone(reopened.target);row=clone(pixelAnchor);
+  const declined={phase:'failed',error:'no certified legacy layout',result_unknown:false,
+    not_executed:true,legacy_list_route:'legacy-list-v1-not-executed'};
+  await assert.rejects(tools.finishObject(req,prepared,declined,{}),
+    error=>error.notExecuted===true && error.legacyListRoute==='legacy-list-v1-not-executed' && !error.resultUnknown);
+  await assert.rejects(tools.finishObject(req,prepared,{...declined,result_unknown:true},{}),
+    error=>error.resultUnknown===true && error.notExecuted===undefined && error.legacyListRoute===undefined);
   fonts.shift();
   const fallback=await tools.read(true,null,false,true,pref);
   assert.equal(fallback.style_source.textStyleRange[0].textStyle.fontPostScriptName,'Example-Regular');
