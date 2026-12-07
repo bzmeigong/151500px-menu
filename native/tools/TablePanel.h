@@ -965,3 +965,53 @@ inline bool MenuToolsPanel::canWriteTable(bool available)const{
     return width>=0 && height>=0 && (!width || width<=size.x) && (!height || height<=size.y) &&
         size.x<=30000.f && size.y<=30000.f && size.x*size.y<=64000000.f;
 }
+
+inline void MenuToolsPanel::drawStandaloneTable(float scale,float gap,float h,ImU32 pasteboardColor,bool available,bool hostForeground) {
+    if(!error.empty())ImGui::TextWrapped("%s",error.c_str());
+    if(!canvasMessage.empty())ImGui::TextWrapped("%s",canvasMessage.c_str());
+    if(revision.empty()){if(error.empty())ImGui::TextUnformatted("正在读取表格画布…");}
+    else{
+        const char* backgrounds[]={"文档背景","透明背景","纯色背景"};const int icons[]={78,79,13};
+        if(MenuControls::iconSegments("##table-background",backgrounds,icons,backgroundMode,scale,true))changedView();
+        if(backgroundMode==2){
+            ImGui::SameLine();if(MenuControls::colorSwatch("##table-canvas-color",backgroundRgb,false))changedView();
+        }
+        ImGui::SameLine();
+        const char* zoomLabels[]={"缩小","放大","适合窗口"};const int zoomIcons[]={75,76,77};int zoom=-1;
+        if(MenuControls::iconSegments("##table-zoom",zoomLabels,zoomIcons,zoom,scale,true)){
+            if(zoom==2){canvasZoom=1;canvasPan={};}else canvasZoom=std::clamp(canvasZoom*(zoom==0?1.f/1.2f:1.2f),.25f,8.f);
+            changedView();
+        }
+        for(const bool redo:{false,true}){
+            ImGui::SameLine();ImGui::BeginDisabled((redo?redoDrafts:undoDrafts).empty());
+            if(MenuControls::button(redo?"重做":"撤销",scale))restoreDraft(redo);
+            ImGui::EndDisabled();
+        }
+        const auto body=ImGui::GetContentRegionAvail();
+        const float typography=std::min(body.x*.25f,190*scale);
+        const float inspector=std::min(body.x*.35f,210*scale);
+        ImGui::BeginChild("##standalone-table-text-style",{typography,body.y},ImGuiChildFlags_Borders,ImGuiWindowFlags_AlwaysVerticalScrollbar);
+        drawTableTypography(scale);
+        ImGui::EndChild();ImGui::SameLine();
+        ImGui::BeginChild("##standalone-table-canvas",{std::max(1.f,body.x-inspector-typography-2*gap),body.y},ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+        drawTableCanvas(scale,pasteboardColor,available && hostForeground);
+        ImGui::EndChild();ImGui::SameLine();
+        const auto edge=ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine({edge.x-gap*.5f,edge.y},{edge.x-gap*.5f,edge.y+body.y},
+            ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
+        ImGui::BeginGroup();
+        ImGui::BeginChild("##standalone-table-inspector",{inspector,std::max(h,body.y-h-gap)},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
+        drawTable(scale);ImGui::EndChild();
+        drawTypesetAction(scale,available && hostForeground,true);ImGui::EndGroup();
+    }
+}
+
+inline void MenuToolsPanel::drawTableInspector(ImVec2 panelSize,float scale) {
+    ImGui::BeginChild("##table-properties",panelSize,ImGuiChildFlags_Borders,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+    MenuControls::sectionHeading("表格",scale,false);
+    drawTableInsertion(scale);
+    ImGui::BeginChild("##table-options",{},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
+    drawTable(scale);
+    ImGui::EndChild();
+    ImGui::EndChild();
+}

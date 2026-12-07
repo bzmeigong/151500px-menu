@@ -878,3 +878,12 @@ inline void MenuToolsPanel::drawTypography(float scale,TypographyRegion region) 
         if(fontSampleFrame!=ImGui::GetFrameCount())closeFontSamples();
     }
 }
+
+inline void MenuToolsPanel::drawParagraphInspector(float scale,ImVec2 extent) {
+    MenuControls::PropertyRowSpacing spacing(scale);
+    ImGui::BeginChild("##layout-typography",extent,ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
+    if(tablePlaced || tableInspector || tableObject)drawTableTypography(scale);
+    drawTypography(scale,TypographyRegion::paragraph);
+    if(!tableObject && !revision.empty())drawListStyle(scale,true);
+    ImGui::EndChild();
+}
