@@ -572,6 +572,57 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError,'隔离文档'):
             await self.bridge.execute_text_object(self.target,args,_migrate_legacy=True)
 
+    async def test_published_control_checks_prepared_source_inside_the_reserved_operation(self):
+        from copy import deepcopy
+        from hashlib import sha256
+        from backend import text_object
+        from backend.text_list_migration_acceptance import PUBLISHED,PublishedListControl
+        from tests.test_text_object import SOURCE
+        model=deepcopy(SOURCE);model.update(schema=2,renderer='list-v1')
+        model['canvas']['resolution']=72
+        canonical=sha256(text_object.source(model)).hexdigest()
+        original_pdf=PUBLISHED[72][1];pinned_pdf=PUBLISHED[72][2]
+        xml=text_object.write('',model).replace('</rdf:Description>',
+            f'<pxText:render xmlns:pxText="{text_object.NAMESPACE}">{original_pdf}</pxText:render></rdf:Description>')
+        value=model['layer']['text']['textKey']
+        params={'revision':'r','value':value,'count':0,'origins':list(range(len(value.encode('utf-16-le'))//2+1)),
+                'object_source':model,'object_render':original_pdf}
+        work=Path(self.temp.name)
+        source=deepcopy(model);source.pop('renderer');source['schema']=1
+        assets=Path(__file__).resolve().parents[1]/'tools/fixtures/list-v1'
+        with patch.dict(PUBLISHED,{72:(canonical,*PUBLISHED[72][1:])}):
+            control=PublishedListControl(assets,72,model,original_pdf)
+            with self.assertRaises(ValueError):
+                await self.bridge.execute_text_object(self.target,params,_published_list_control=control)
+            with self.assertRaises(ValueError):
+                await self.bridge.execute_text_object(self.target,{**params,'published_list_control':'arbitrary.pdf'})
+            for changed in (False,True):
+                ident={'id':'drift' if changed else 'exact','session':'test','operation':'set_label','token':'fixture',
+                       'expires_at_ms':int(time.time()*1000)+10000}
+                def dispatch(op,**options):
+                    if op=='capture':return {'target':self.target}
+                    prepared={'source':deepcopy(source),'kind':'smart-object','before_xmp':xml,'before_render':original_pdf}
+                    if changed:prepared['source']['layer']['name']='changed during preparation'
+                    reply=options['native_preview'](work,ident,{'prepared':prepared})
+                    if changed:
+                        failed=json.loads(reply)
+                        self.assertTrue(failed['not_executed'])
+                        self.assertFalse(failed['result_unknown'])
+                        self.assertFalse((work/'text-object-drift.pdf').exists())
+                    else:
+                        self.assertEqual(prepared['vector_pdf_sha256'],pinned_pdf)
+                        self.assertEqual(prepared['source_sha256'],canonical)
+                        self.assertEqual(sha256((work/'text-object-exact.pdf').read_bytes()).hexdigest(),pinned_pdf)
+                    return {'result':{'verified':not changed}}
+                self.bridge.transport.call.side_effect=dispatch
+                with patch('backend.uxp_bridge.running_application',return_value=Mock()), \
+                     patch('backend.text_object_render.render') as renderer, \
+                     patch('backend.text_object_native.invoke',return_value='verified') as invoke:
+                    await self.bridge.execute_text_object(self.target,params,_fixture_guard=lambda:None,
+                                                          _published_list_control=control)
+                renderer.assert_not_called()
+                self.assertEqual(invoke.call_count,0 if changed else 1)
+
     async def test_split_callback_compares_the_captured_render_digest(self):
         from tests.test_text_object import SOURCE
         digest='a'*64

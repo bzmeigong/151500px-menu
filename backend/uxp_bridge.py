@@ -774,7 +774,7 @@ class UxpBridge(PhotoshopBridge):
             if proof_frame:proof_frame[0].close()
             raise
 
-    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,progress=None):
+    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,_published_list_control=None,progress=None):
         from .text_tools import replace_parameters,split_parameters
         from . import text_list,text_object
         params=dict(params);existing=params.pop('object_source',None);render=params.pop('object_render',None)
@@ -809,6 +809,11 @@ class UxpBridge(PhotoshopBridge):
         if historical and (proof_scale is not None or any(key in params for key in ('typography','typography_runs','kerning'))):
             raise ValueError('此历史文字对象不支持该排版操作')
         legacy_list=historical and not _migrate_legacy
+        if _published_list_control is not None:
+            from .text_list_migration_acceptance import PublishedListControl
+            if type(_published_list_control) is not PublishedListControl or _fixture_guard is None or not legacy_list:
+                raise ValueError('预渲染对照需要已核对的隔离历史列表')
+            _published_list_control.verify(existing,render)
         if _migrate_legacy and not historical:raise ValueError('迁移需要已核验的历史列表对象')
         # The original list renderer applies its own hanging indents and marker
         # columns. Ask UXP only for the ordinary text edit in this case.
@@ -899,6 +904,8 @@ class UxpBridge(PhotoshopBridge):
                             from .table_pdf import render as render_table
                             render_table(model,pdf,progress)
                             prepared['external_table']=True
+                        elif _published_list_control is not None:
+                            prepared['vector_pdf_sha256']=_published_list_control.write(pdf,model,prepared['before_render'])
                         elif legacy_list:
                             from .text_object_render import render as render_legacy
                             pdf=render_legacy({**model,'schema':2,'renderer':'list-v1'},folder,request['id'])

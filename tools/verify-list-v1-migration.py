@@ -14,8 +14,8 @@ from runpy import run_path
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-from backend.text_list_migration_acceptance import FIXTURES,fixture_source
-from backend import text_list
+from backend.text_list_migration_acceptance import FIXTURES,fixture_source,PublishedListControl
+from backend import text_list,text_object
 from backend.settings import atomic_json
 def line_boxes(path):
     from PIL import Image
@@ -125,8 +125,9 @@ def collect_visual(directory,detail,dpi):
     return result
 
 
-def evidence_root(output,published_control):
+def evidence_root(output,published_control,prerender=False):
     path=output.resolve()
+    if prerender:return path.with_name(path.name+'-published-prerender')
     return path.with_name(path.name+'-published-control') if published_control else path
 
 
@@ -158,7 +159,7 @@ async def live(args,fixtures):
     guard()
     from PIL import Image
     Image.init()  # Require the offline comparator before requesting Photoshop work.
-    root=evidence_root(args.output,args.published_control)
+    root=evidence_root(args.output,args.published_control,args.published_prerender)
     root.mkdir(parents=True,exist_ok=False)
     staged=data/'acceptance-fixtures'/'list-v1'
     staged.mkdir(parents=True,exist_ok=True)
@@ -166,18 +167,27 @@ async def live(args,fixtures):
         dest=staged/FIXTURES[dpi][0]
         if not dest.exists():
             with dest.open('xb') as output:output.write(src.read_bytes())
-        fixture_source(dest,dpi)
+        source,prior=fixture_source(dest,dpi)
+        if args.published_prerender:
+            control=PublishedListControl(ROOT/'tools/fixtures/list-v1',dpi,source,prior)
+            output=staged/f'published-{dpi}.pdf'
+            if not output.exists():control.write(output,source,prior)
+            PublishedListControl(staged,dpi,source,prior)
     baseline=outer('resources')
     timings=[]
-    for mode,dpi in PROFILES:
+    samples=(args.sample,) if args.sample else ('undo','appearance')
+    matrix=((mode,dpi,sample) for mode,dpi in PROFILES if dpi in fixtures for sample in samples)
+    for mode,dpi,sample in matrix:
         guard()
-        directory=root/mode/str(dpi);directory.mkdir(parents=True)
+        directory=root/mode/str(dpi)/sample;directory.mkdir(parents=True)
         with resource_profile(mode,baseline,directory/'resources.json') as verify_resources:
             ws=await websocket_connect(HTTPRequest('ws://127.0.0.1:15151/websocket',headers={'Origin':'http://127.0.0.1:15151'}))
             try:
                 guard();verify_resources()
                 started=time.monotonic()
-                profile=('text-object-list-v1-control-' if args.published_control else 'text-object-list-v1-')+str(dpi)
+                prefix='text-object-list-v1-'
+                profile=prefix+('prerender-' if args.published_prerender else 'control-' if args.published_control else '')
+                profile+=('appearance-' if sample=='appearance' else '')+str(dpi)
                 state={'phase':'start-submitted','request_id':uuid.uuid4().hex,'session':hello['session'],'pid':pid,'service':service,'profile':profile,'resources':mode,'dpi':dpi,'resend':False}
                 atomic_json(directory/'driver.json',state)
                 reply=await asyncio.wait_for(api['request'](ws,'stability.start',_request_id=state['request_id'],profile=profile),20)
@@ -197,16 +207,22 @@ async def live(args,fixtures):
                 if detail.get('profile')!=profile:raise RuntimeError('Unexpected exported profile')
                 trace={key:value for key,value in detail.items() if key.startswith('legacy_') or
                        key in ('run_id','profile','phase','error','native_request','original_request_pending')}
-                atomic_json(directory/'undo-trace.json',trace)
+                atomic_json(directory/(sample+'-trace.json'),trace)
             finally:ws.close()
-        comparison=collect_visual(directory,detail,dpi)
+        comparison=collect_visual(directory,detail,dpi) if sample=='appearance' else None
         require_completed(detail)
-        if detail['legacy_layout']['dpi']!=dpi:raise RuntimeError('Migration report belongs to a different fixture')
-        if comparison is None or not comparison['pass']:
-            raise RuntimeError('Source and updated appearance differ or are missing; review the two PNGs')
+        info=detail.get('legacy_sample',{})
+        if (info.get('purpose')!=sample or info.get('dpi')!=dpi or info.get('input_sha256')!=FIXTURES[dpi][1]
+                or info.get('session')!=hello['session'] or not info.get('task_id')):
+            raise RuntimeError('Maintenance sample belongs to a different request or fixture')
+        if sample=='appearance':
+            if comparison is None or not comparison['pass']:
+                raise RuntimeError('Source and updated appearance differ or are missing; review the two PNGs')
+        elif detail.get('legacy_single_undo',{}).get('one_undo') is not True:
+            raise RuntimeError('Missing native single-undo receipt')
         guard()
         state.update(phase='verified',elapsed_ms=elapsed);atomic_json(directory/'driver.json',state)
-        timings.append({'profile':mode,'dpi':dpi,'elapsed_ms':elapsed,'directory':str(directory)})
+        timings.append({'profile':mode,'dpi':dpi,'sample':sample,'document_id':info['document_id'],'task_id':info['task_id'],'elapsed_ms':elapsed,'directory':str(directory)})
         atomic_json(root/'timings.json',timings)
 
 
@@ -214,14 +230,24 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--fixture-72',required=True,type=Path);p.add_argument('--fixture-300',required=True,type=Path)
     p.add_argument('--live',action='store_true')
-    p.add_argument('--published-control',action='store_true',
+    p.add_argument('--dpi',type=int,choices=(72,300))
+    p.add_argument('--sample',choices=('undo','appearance'),help='Run one independent evidence sample (default: both)')
+    modes=p.add_mutually_exclusive_group()
+    modes.add_argument('--published-prerender',action='store_true',help='Use the two pinned published PDF samples')
+    modes.add_argument('--published-control',action='store_true',
                    help='Use the published schema 2 update and save evidence in OUTPUT-published-control')
     p.add_argument('--version');p.add_argument('--uxp');p.add_argument('--backup-receipt',type=Path);p.add_argument('--output',type=Path)
     args=p.parse_args()
     fixtures={72:args.fixture_72,300:args.fixture_300}
+    if args.dpi:fixtures={args.dpi:fixtures[args.dpi]}
     for dpi,path in fixtures.items():
         model,digest=fixture_source(path,dpi)
-        print(json.dumps({'dpi':dpi,'fixture_sha256':FIXTURES[dpi][1],'render_sha256':digest,
+        info={}
+        if args.published_prerender:
+            control=PublishedListControl(ROOT/'tools/fixtures/list-v1',dpi,model,digest)
+            info={'profile':'published-prerender','locked_input_sha256':hashlib.sha256(control.pdf).hexdigest(),
+                  'canonical_source_sha256':hashlib.sha256(text_object.source(model)).hexdigest()}
+        print(json.dumps({**info,'dpi':dpi,'fixture_sha256':FIXTURES[dpi][1],'render_sha256':digest,
               'schema':model['schema'],'paragraphs':len(model['layer']['text']['paragraphStyleRange']),
               'start':text_list.read(model['layer']['xmp'])['start'],'scope':'offline source and embedded PDF'},ensure_ascii=False),file=sys.stderr if args.live else sys.stdout)
     if args.live:
