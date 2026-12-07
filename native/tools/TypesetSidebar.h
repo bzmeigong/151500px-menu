@@ -31,6 +31,7 @@ inline std::string MenuToolsPanel::textStatus()const {
 
 inline Json MenuToolsPanel::textParams()const {
     Json args={{"revision",revision},{"draft",draft},{"operation","edit"}};
+    if(!findSourceOrigins.empty() && localListRange[0]<0)args["source_origins"]=findSourceOrigins;
     if(textTab==1 && !editingCanvasResult){args["operation"]="replace";args["find"]=find;args["replacement"]=replacement;args["regex"]=replaceMode==1;args["ignore_case"]=caseMode==1;}
     if(textTab==2 && !editingCanvasResult){const char* operations[]={"trim","remove-empty","space","join","upper","lower"};args["operation"]=operations[tidyMode];if(tidyMode==3)args["separator"]=joiner;}
     if(textTab==3){const char* modes[]={"lines","literal","regex"};args["operation"]="split";args["mode"]=modes[splitMode];args["groups"]=grouping[0]?std::string(grouping):menuDefaultGroups(draft);args["separator"]=separator;args["layout"]=splitLayout==0?"original":"lines";}
@@ -84,6 +85,11 @@ inline void MenuToolsPanel::continueTextResult(bool keepTool){
             editorStyleRange={-1,-1,-1,-1};
         }else if(styleBytes[0]>=0){styleBytes={remap(styleBytes[0],false),remap(styleBytes[1],true)};}
         styleAnchor=value;
+        if(!findSourceOrigins.empty()){
+            std::vector<int> next;next.reserve(resultDraftOrigins.size());
+            for(const int origin:resultDraftOrigins)next.push_back(findSourceOrigins[origin]);
+            findSourceOrigins=std::move(next);findOriginAnchor=value;
+        }
     }
     setDraft(value);if(!keepTool)textTab=0;
     editingCanvasResult=keepTool;
@@ -106,12 +112,92 @@ inline void MenuToolsPanel::textFrameAction(int tool,const char* label,float sca
     ImGui::EndDisabled();
 }
 
+inline void MenuToolsPanel::setFindRanges(std::vector<MenuControls::TextRange> ranges){
+    const auto positions=textUnitPositions(draft);
+    const auto at=[&](int byte){return UINT32(std::lower_bound(positions.begin(),positions.end(),byte)-positions.begin());};
+    findUnits.clear();findUnits.reserve(ranges.size());
+    for(const auto& range:ranges)findUnits.emplace_back(at(range.first),at(range.second));
+    findRanges=std::move(ranges);findCount=int(findRanges.size());++findMatchesSerial;
+}
+inline void MenuToolsPanel::localFind(){
+    std::vector<MenuControls::TextRange> ranges;
+    const std::string_view value=draft,query=find;
+    if(textUnitPositions(query).size()>202){findDirty=false;findError="查找内容超出上限";return;}
+    if(!query.empty())for(size_t next=value.find(query);next!=std::string_view::npos;next=value.find(query,next+query.size()))
+        ranges.emplace_back(int(next),int(next+query.size()));
+    setFindRanges(std::move(ranges));findDirty=false;
+}
+inline void MenuToolsPanel::jumpFind(int step){
+    if(findRanges.empty())return;
+    const auto at=[&](int byte){return int(std::lower_bound(findRanges.begin(),findRanges.end(),byte,
+        [](const auto& range,int offset){return range.first<offset;})-findRanges.begin());};
+    const int count=int(findRanges.size());
+    if(findResume>=0){findIndex=at(findResume)%count;findResume=-1;}
+    else if(findIndex<0)findIndex=(at(cursorPos)+(step<0?count-1:0))%count;
+    else findIndex=(findIndex+count+step)%count;
+    selectionStart=findRanges[findIndex].first;selectionEnd=cursorPos=findRanges[findIndex].second;
+    showCanvasSource=true;restoreDraftFocus=true;revealFindMatch=true;
+}
+inline Json MenuToolsPanel::findParams()const{
+    return {{"revision",revision},{"draft",draft},{"find",find},{"regex",replaceMode==1},{"ignore_case",caseMode==1}};
+}
+inline void MenuToolsPanel::replaceFind(bool current,std::optional<std::array<int,2>> scope){
+    if(!ready || pending || composingText() || scopedListSaved || localListRange[0]>=0 || findRanges.empty())return;
+    auto args=findParams();
+    args["replacement"]=replacement;args["replace_in"]=scope?Json(*scope):Json(nullptr);args["only_current"]=current;
+    if(!findSourceOrigins.empty())args["source_origins"]=findSourceOrigins;
+    findReplacing=true;findOnlyCurrent=current;findReplaceSelection=current?std::nullopt:scope;
+    findReplacement=replacement;requestedFindEpoch=findEpoch;findError.clear();
+    submit("text.find",std::move(args));
+}
+inline void MenuToolsPanel::applyFindReplacement(const Json& result){
+    const int count=result.value("count",-1);
+    if(count==0){if(findOnlyCurrent)findStep=1;return;}
+    const auto value=result.value("value",std::string());
+    const auto next=result.value("source_origins",std::vector<int>()),relative=result.value("draft_origins",std::vector<int>());
+    const int resume=result.value("resume_byte",-1),length=int(std::strlen(draft));
+    const auto before=textUnitPositions(draft),after=textUnitPositions(value);
+    if(count<0 || value.size()>=sizeof(draft) || value.find('\0')!=std::string::npos || !textBoundary(value,resume) ||
+       next.empty() || relative.size()!=next.size() || next.size()+1!=after.size() || relative.front()<0 ||
+       relative.back()!=int(before.size())-2 || !std::is_sorted(relative.begin(),relative.end()) ||
+       next.front()<0 || next.back()>20000 || !std::is_sorted(next.begin(),next.end())){
+        findError="替换结果的位置无效";return;
+    }
+    checkpointDraft();
+    undoDrafts.back().textSelection=std::array<int,3>{selectionStart,selectionEnd,cursorPos};
+    const auto remap=[&](int byte,bool){
+        const auto unit=std::lower_bound(before.begin(),before.end(),byte)-before.begin();
+        const auto mapped=std::lower_bound(relative.begin(),relative.end(),unit)-relative.begin();
+        return after[mapped];
+    };
+    if(scopedStyles){styleDraft.remap(remap);editorStyleRange={-1,-1,-1,-1};}
+    else if(styleBytes[0]>=0){styleBytes={remap(styleBytes[0],false),remap(styleBytes[1],true)};}
+    std::map<int,Json> keptKerning;
+    for(const auto& [at,style]:kerningEdits){
+        const auto [first,last]=pairSpan(draft,at);
+        const int mapped=remap(at,false);
+        const auto [a,b]=pairSpan(value,mapped);
+        if(first>=0 && a>=0 && remap(first,false)==a && remap(last,true)==b &&
+           std::string_view(draft,length).substr(first,last-first)==std::string_view(value).substr(a,b-a))
+            keptKerning.emplace(mapped,style);
+    }
+    kerningEdits=std::move(keptKerning);kerningAnchor=styleAnchor=findOriginAnchor=value;findSourceOrigins=next;
+    kerningFieldAt=-1;kerningFieldInvalid=false;nextCharacterStyles.clear();nextCharacterAt=-1;
+    std::snprintf(draft,sizeof(draft),"%s",value.c_str());++draftBufferId;
+    textTab=0;editingCanvasResult=false;showCanvasSource=true;
+    if(findReplaceSelection){selectionStart=remap((*findReplaceSelection)[0],false);selectionEnd=cursorPos=remap((*findReplaceSelection)[1],true);}
+    else selectionStart=selectionEnd=cursorPos=resume;
+    lastSelectionStart=selectionStart;lastSelectionEnd=selectionEnd;restoreDraftFocus=true;
+    if(findOnlyCurrent){findResume=resume;findStep=1;}
+    changedText();
+}
+
 inline void MenuToolsPanel::drawFindBar(float scale,bool wide){
     const float gap=ImGui::GetStyle().ItemSpacing.x;
     const float width=ImGui::GetContentRegionAvail().x;
     const float field=wide?std::max(1.f,(width-gap)*.5f):-1.f;
     const float findWidth=wide?field:width;
-    const float countWidth=std::min(findWidth*.47f,ImGui::CalcTextSize("20000 处匹配").x+2*gap);
+    const float countWidth=std::min(findWidth*.47f,ImGui::CalcTextSize("40001 / 40001").x+2*gap);
     bool edited=false;
     if(focusFind){ImGui::SetKeyboardFocusHere();focusFind=false;}
     const bool jump=MenuControls::input("##find","查找内容",find,sizeof(find),MenuControls::Emphasis::Neutral,
@@ -119,7 +205,8 @@ inline void MenuToolsPanel::drawFindBar(float scale,bool wide){
     findInputActive=ImGui::IsItemActive();
     edited|=ImGui::IsItemEdited();
     ImGui::SameLine();
-    const auto count=findCount<0?std::string(find[0]?"查找中…":"匹配数"):std::to_string(findCount)+" 处匹配";
+    const auto count=findCount<0?std::string(find[0]?"查找中…":"匹配数"):
+        std::to_string(findIndex>=0?findIndex+1:0)+" / "+std::to_string(findCount);
     MenuControls::countLabel(findError.empty()?count.c_str():"查找失败",countWidth,scale);
     if(!findError.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip(findError.c_str(),scale);
     if(wide)ImGui::SameLine();
@@ -132,28 +219,38 @@ inline void MenuToolsPanel::drawFindBar(float scale,bool wide){
     if(edited && directTextTool>=0){directTextTool=-1;textTab=0;changedText();}
     const int flags=replaceMode|caseMode<<1;
     if(findTracked!=find || findDraft!=draftGeneration || findFlags!=flags){
+        if(findTracked!=find || findFlags!=flags){findStep=0;findResume=-1;revealFindMatch=false;if(find[0])showCanvasSource=true;}
         findTracked=find;findDraft=draftGeneration;findFlags=flags;++findEpoch;
-        findRanges.clear();findError.clear();findCount=findIndex=-1;
-        findDirty=bool(find[0]);findJump=false;findChanged=ImGui::GetTime();
+        setFindRanges({});findError.clear();findCount=findIndex=-1;
+        findDirty=bool(find[0]);findChanged=ImGui::GetTime();
     }
-    if(jump && find[0] && !composingText())findJump=true;
+    if(jump && find[0] && !composingText())findStep=ImGui::GetIO().KeyShift?-1:1;
+    if(findDirty && flags==0 && !composingText())localFind();
     if(findDirty && !pending && !composingText() && !(GImGui->CurrentItemFlags&ImGuiItemFlags_Disabled) &&
-       (findJump || ImGui::GetTime()-findChanged>=.18)){
+       (findStep || ImGui::GetTime()-findChanged>=(replaceMode==1?.18:.05))){
         findDirty=false;requestedFindEpoch=findEpoch;
-        submit("text.find",Json{{"revision",revision},{"draft",draft},{"find",find},{"regex",replaceMode==1},{"ignore_case",caseMode==1}});
-    }
-    if(findJump && findCount>=0){
-        findJump=false;
-        if(!findRanges.empty()){
-            findIndex=(findIndex+1)%int(findRanges.size());
-            selectionStart=findRanges[findIndex].first;selectionEnd=cursorPos=findRanges[findIndex].second;
-            showCanvasSource=true;restoreDraftFocus=true;
-        }
+        submit("text.find",findParams());
     }
     if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("正则表达式支持捕获组",scale);
+    ImGui::BeginDisabled(findRanges.empty() || composingText() || findReplacing);
+    if(MenuControls::button("上一个",scale))findStep=-1;
     ImGui::SameLine();
-    if(enter && find[0] && !pending && !composingText() && kerningEdits.empty())applyToTextFrame(1);
-    textFrameAction(1,"替换到文字框",scale);
+    if(MenuControls::button("下一个",scale))findStep=1;
+    ImGui::EndDisabled();
+    if(findStep && findCount>=0){jumpFind(findStep);findStep=0;}
+    ImGui::BeginDisabled(pending || composingText() || scopedListSaved || localListRange[0]>=0 || findRanges.empty());
+    if((MenuControls::button("替换当前",scale) || enter) && !pending && !composingText() && !findRanges.empty()){
+        if(findIndex<0)jumpFind(1);
+        if(findIndex>=0)replaceFind(true,std::array<int,2>{findRanges[findIndex].first,findRanges[findIndex].second});
+    }
+    ImGui::SameLine();
+    if(MenuControls::button("全部替换",scale))replaceFind(false,std::nullopt);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(selectionStart==selectionEnd);
+    if(MenuControls::button("仅在选区替换",scale))replaceFind(false,
+        std::array<int,2>{std::min(selectionStart,selectionEnd),std::max(selectionStart,selectionEnd)});
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
 }
 
 inline void MenuToolsPanel::drawListStyle(float scale,bool unified){

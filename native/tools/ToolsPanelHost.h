@@ -23,12 +23,18 @@ struct MenuToolsPanel {
     std::string mode,error,source,sourceDisplay,revision,layerName;
     char name[801]{},grouping[4001]{};
     char draft[80001]{},find[801]{},replacement[2001]{},separator[801]{},joiner[801]=" ";
-    bool focusFind=false,findInputActive=false,findDirty=false,findJump=false;
+    bool focusFind=false,findInputActive=false,findDirty=false,findReplacing=false;
     int findDraft=-1,findFlags=-1,findCount=-1,findIndex=-1;
+    int findStep=0,findResume=-1,findMatchesSerial=0;
+    bool revealFindMatch=false;
     unsigned findEpoch=0,requestedFindEpoch=0;
     double findChanged=0;
-    std::string findTracked,findError;
+    std::string findTracked,findError,findReplacement,findOriginAnchor;
     std::vector<MenuControls::TextRange> findRanges;
+    std::vector<std::pair<UINT32,UINT32>> findUnits;
+    std::vector<int> findSourceOrigins;
+    bool findOnlyCurrent=false;
+    std::optional<std::array<int,2>> findReplaceSelection;
     char listCustom[9]{},listStart[9]="1";
     inline static constexpr const char* listKinds[]={"bullet","numbered","remove"},*listMarkers[]={"auto","disc","circle","square","dash","check","custom"},*listStyles[]={"decimal","right-paren","parens","lower-alpha","upper-alpha","lower-roman","upper-roman","hierarchical","mixed"};
     Json draftList=nullptr;bool draftListChanged=false;
@@ -226,6 +232,8 @@ struct MenuToolsPanel {
         std::vector<std::array<int,2>> groups;
         std::string groupRule;
         ImVec2 origin={.1f,.1f};
+        std::vector<int> sourceOrigins;
+        std::optional<std::array<int,3>> textSelection;
     };
     std::vector<DraftState> undoDrafts,redoDrafts;
     ImGuiID typingWidget=0;
@@ -266,6 +274,7 @@ struct MenuToolsPanel {
         DraftState state{tableSnapshot,text,styleDraft,kerningEdits,draftBoxSize,draftBoxOffset,nextCharacterStyles,nextCharacterAt,draftList,draftListChanged};
         state.origin=textOrigin;
         if(hasSplitFields() && groupDraft==text){state.groups=groupFields;state.groupRule=groupRule;}
+        if(findOriginAnchor==text)state.sourceOrigins=findSourceOrigins;
         return state;
     }
     void checkpointDraft(const char* prior=nullptr,bool tableOnly=false) {
@@ -283,6 +292,7 @@ struct MenuToolsPanel {
         target.push_back(draftState(draft));
         auto state=std::move(source.back());source.pop_back();
         target.back().tableOnly=state.tableOnly;
+        if(state.textSelection)target.back().textSelection=std::array<int,3>{selectionStart,selectionEnd,cursorPos};
         if(state.table && tableSnapshot!=state.table){
             tableSnapshot=state.table;
             const auto& t=*tableSnapshot;
@@ -301,9 +311,15 @@ struct MenuToolsPanel {
         if(newText){textOrigin=state.origin;paragraphIndentsSupported=draftBoxSize[0]>0;}
         nextCharacterStyles=std::move(state.typingStyles);nextCharacterAt=state.typingAt;
         draftList=std::move(state.list);draftListChanged=state.listChanged;
+        findSourceOrigins=std::move(state.sourceOrigins);findOriginAnchor=draft;
         selectionStart=selectionEnd=cursorPos=std::min(cursorPos,int(state.text.size()));
         while(cursorPos>0 && (static_cast<unsigned char>(draft[cursorPos])&0xc0)==0x80)--cursorPos;
         selectionStart=selectionEnd=lastSelectionStart=lastSelectionEnd=cursorPos;
+        if(state.textSelection){
+            const auto& range=*state.textSelection;
+            selectionStart=range[0];selectionEnd=range[1];cursorPos=range[2];
+            lastSelectionStart=std::min(range[0],range[1]);lastSelectionEnd=std::max(range[0],range[1]);
+        }
         ++draftBufferId;restoreDraftFocus=canvasTextActive || fallbackDraftActive || sideTextActive;
         editorStyleRange={-1,-1,-1,-1};kerningFieldAt=-1;kerningFieldInvalid=false;
         changedText();
@@ -344,7 +360,29 @@ struct MenuToolsPanel {
     static std::pair<int,int> pairSpan(std::string_view text,int at);
     void remapKerning();
     void remapStyleRange();
-    void changedText(){if(directTextTool>=0||localListRange[0]>=0){directTextTool=-1;textTab=0;localListRange={-1,-1};}remapKerning();remapStyleRange();if(!scopedStyles)styleAnchor=draft;proofCurrent=false;proofAttempt.clear();sharpAttempt=sharpProofScale=1;++draftGeneration;planId.clear();resultValue.clear();resultPreview.clear();resultKind.clear();resultDraftOrigins.clear();textMatches.clear();matchSource.clear();error.clear();textDirty=true;textChanged=ImGui::GetTime();}
+    static bool textBoundary(std::string_view value,int byte){
+        return byte>=0 && byte<=int(value.size()) && (byte==int(value.size()) || (static_cast<unsigned char>(value[byte])&0xc0)!=0x80);
+    }
+    void remapFindOrigins(){
+        if(findSourceOrigins.empty() || findOriginAnchor==draft)return;
+        const std::string_view before=findOriginAnchor,after=draft;
+        const int shortest=int(std::min(before.size(),after.size()));
+        int prefix=0,suffix=0;
+        while(prefix<shortest && before[prefix]==after[prefix])++prefix;
+        while(!textBoundary(before,prefix) || !textBoundary(after,prefix))--prefix;
+        while(suffix<shortest-prefix && before[before.size()-1-suffix]==after[after.size()-1-suffix])++suffix;
+        while(!textBoundary(before,int(before.size())-suffix) || !textBoundary(after,int(after.size())-suffix))--suffix;
+        const auto oldUnits=textUnitPositions(before),newUnits=textUnitPositions(after);
+        const auto at=[](const auto& offsets,int byte){return int(std::lower_bound(offsets.begin(),offsets.end(),byte)-offsets.begin());};
+        const int first=at(oldUnits,prefix),oldEnd=at(oldUnits,int(before.size())-suffix),newEnd=at(newUnits,int(after.size())-suffix);
+        auto& origins=findSourceOrigins;
+        if(origins.size()+1!=oldUnits.size()){origins.clear();findOriginAnchor.clear();return;}
+        const int inherited=origins[std::min(first,std::max(0,int(origins.size())-2))];
+        origins.erase(origins.begin()+first,origins.begin()+oldEnd);
+        origins.insert(origins.begin()+first,newEnd-first,inherited);
+        findOriginAnchor=draft;
+    }
+    void changedText(){if(directTextTool>=0||localListRange[0]>=0){directTextTool=-1;textTab=0;localListRange={-1,-1};}remapKerning();remapStyleRange();remapFindOrigins();if(!scopedStyles)styleAnchor=draft;proofCurrent=false;proofAttempt.clear();sharpAttempt=sharpProofScale=1;++draftGeneration;planId.clear();resultValue.clear();resultPreview.clear();resultKind.clear();resultDraftOrigins.clear();textMatches.clear();matchSource.clear();error.clear();textDirty=true;textChanged=ImGui::GetTime();}
     void changedStyle(){
         styleBytes=selectedStyleBytes(styleScope);styleAnchor=draft;
         styleEndOfText=styleBytes[1]>int(styleAnchor.size());
@@ -410,6 +448,9 @@ struct MenuToolsPanel {
     ID3D11ShaderResourceView* sharpProofImage=nullptr;
     CanvasTransparency transparency;
     int localDraftGeneration=-1;
+    int localLayoutSerial=0,findRectsLayout=-1,findRectsMatches=-1;
+    struct FindRect { ImRect bounds;int index; };
+    std::vector<FindRect> findRects;
     uint64_t localGlyphDevice=0;
     std::string localLayoutPlan;
     float localDraftWidth=0,localDraftHeight=0,localDraftEm=0;
@@ -448,10 +489,12 @@ struct MenuToolsPanel {
     void beginCanvasSelection(ImVec2 point);
     static void drawGlyphs(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,
                            float width,float height,const std::vector<FontSampleRaster::DraftLayout>& layout,int skip=-1);
-    void drawCanvasSelection(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,ImU32 ink,bool focus,bool followCaret=false);
+    void updateFindRects(float clipHeight);
+    void drawFindHighlights(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,float clipHeight);
+    void drawCanvasSelection(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,ImU32 ink,bool focus,bool followCaret=false,bool matches=false);
     static void drawLayoutSelection(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,ImU32 ink,
                                     bool focus,bool followCaret,const DraftRows& rows,float width,float clipHeight,
-                                    UINT32 firstUnit,UINT32 lastUnit,UINT32 cursorUnit);
+                                    UINT32 firstUnit,UINT32 lastUnit,UINT32 cursorUnit,bool drawSelection=true);
     bool loadProofPixels(BYTE* bytes,DWORD length,int width,int height,ID3D11ShaderResourceView** image);
     bool loadCanvas(const Json& value);
     bool searchDirty=false;
@@ -692,21 +735,23 @@ struct MenuToolsPanel {
         }
         pending=false;
         if(pendingAction=="text.find"){
-            if(requestedFindEpoch!=findEpoch || findDraft!=draftGeneration || findTracked!=find)return;
+            const bool replacing=findReplacing;findReplacing=false;
+            if(requestedFindEpoch!=findEpoch || findDraft!=draftGeneration || findTracked!=find ||
+               (replacing && findReplacement!=replacement))return;
             if(!event.value("ok",false)){findError=event.value("error",std::string("查找失败"));requireText(findError);return;}
             const auto& result=event.at("result");
+            if(replacing){applyFindReplacement(result);return;}
             const int count=result.at("count").get<int>(),length=int(std::strlen(draft));
             const auto& ranges=result.at("matches");
             if(count<0 || !ranges.is_array() || ranges.size()!=size_t(count))return;
-            std::vector<MenuControls::TextRange> checked;
+            std::vector<MenuControls::TextRange> checked;int previous=0;
             for(const auto& row:ranges){
                 if(!row.is_array() || row.size()!=2 || !row[0].is_number_integer() || !row[1].is_number_integer())return;
                 const int first=row[0].get<int>(),last=row[1].get<int>();
-                if(first<0 || last<first || last>length || (static_cast<unsigned char>(draft[first])&0xc0)==0x80 ||
-                   (static_cast<unsigned char>(draft[last])&0xc0)==0x80)return;
-                checked.emplace_back(first,last);
+                if(first<previous || last<first || last>length || !textBoundary(draft,first) || !textBoundary(draft,last))return;
+                checked.emplace_back(first,last);previous=last;
             }
-            findRanges=std::move(checked);findCount=count;return;
+            setFindRanges(std::move(checked));return;
         }
         if((pendingAction=="text.preview" || pendingAction=="text.proof") && previewGeneration!=draftGeneration)return;
         if(event.value("action",std::string())=="layers.search" && searchDirty)return;
@@ -804,6 +849,7 @@ struct MenuToolsPanel {
             managedList=scopedListSaved||result.value("list_options",Json(nullptr)).is_object();
             canvasAvailable=result.value("canvas_available",false) || result.value("canvas_edit_available",false);
             if((textTab==5 || textTab==7) && !sourceStyles.is_object())textTab=0;
+            findSourceOrigins.clear();findOriginAnchor.clear();
             source=result.at("text").get<std::string>();sourceDisplay=source;std::replace(sourceDisplay.begin(),sourceDisplay.end(),'\r','\n');
             revision=result.at("revision").get<std::string>();layerName=result.at("name").get<std::string>();
             grouping[0]=0;splitLayout=source.find_first_of("\r\n")==std::string::npos?1:0;regroup();requireText(source);requireText(layerName);
@@ -1050,6 +1096,12 @@ struct MenuToolsPanel {
             }
         }
     }
+    void setFindRanges(std::vector<MenuControls::TextRange> ranges);
+    void localFind();
+    void jumpFind(int step);
+    Json findParams()const;
+    void replaceFind(bool current,std::optional<std::array<int,2>> scope);
+    void applyFindReplacement(const Json& result);
     void drawFindBar(float scale,bool wide);
     void drawListStyle(float scale,bool unified);
     void drawText(float scale,bool available,bool pinnedAction=false);

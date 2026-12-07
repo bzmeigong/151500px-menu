@@ -600,6 +600,9 @@ class TextTools:
         snapshot=self.snapshot
         args=parameters({**args,'operation':'find-change' if 'replacement' in args else 'find'})
         if not snapshot or args['revision']!=snapshot['revision']:raise ValueError('文字读取已过期，请重新读取')
+        xml=snapshot.get('list_xmp','')
+        if args['operation']=='find-change' and 'scopes' in xml and text_list.scopes(xml,snapshot['text']):
+            raise ValueError('请使用选区列表操作并保留正文段落')
         result=await asyncio.to_thread(evaluate,snapshot['text'],args)
         if self.snapshot is not snapshot:raise ValueError('文字读取已改变，请重新查找')
         return result

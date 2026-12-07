@@ -221,7 +221,7 @@ inline bool MenuToolsPanel::layoutLocalDraft(float width,float height,float em,b
     if(localGlyphDevice==canvasGlyphTarget.generation() && localDraftGeneration==draftGeneration &&
        std::string_view(localLayoutPlan)==plan && width==localDraftWidth && height==localDraftHeight && localDraftEm==em && localDraftInk==bodyInk)
         return localDraftReady;
-    localGlyphDevice=canvasGlyphTarget.generation();
+    localGlyphDevice=canvasGlyphTarget.generation();++localLayoutSerial;
     localDraftGeneration=draftGeneration;localDraftWidth=width;localDraftHeight=height;localDraftEm=em;
     localLayoutPlan=plan;localDraftInk=bodyInk;
     const std::string_view text=processed?std::string_view(resultValue):std::string_view(draft);
@@ -467,18 +467,86 @@ inline void MenuToolsPanel::drawGlyphs(ImDrawList& draw,const CanvasViewTransfor
     draw.AddCallback(ImDrawCallback_ResetRenderState,nullptr);
 }
 
-inline void MenuToolsPanel::drawCanvasSelection(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,ImU32 ink,bool focus,bool followCaret){
+inline void MenuToolsPanel::updateFindRects(float clipHeight){
+    if(findRectsLayout==localLayoutSerial && findRectsMatches==findMatchesSerial)return;
+    findRectsLayout=localLayoutSerial;findRectsMatches=findMatchesSerial;findRects.clear();
+    std::vector<DWRITE_HIT_TEST_METRICS> boxes;
+    std::vector<bool> zeroPlaced(findUnits.size(),false);
+    const auto append=[&](const DWRITE_HIT_TEST_METRICS& hit,int index,float minimum){
+        const float left=minimum>0?std::min(hit.left,localDraftWidth-minimum):hit.left;
+        const ImRect clipped({std::max(0.f,left),std::max(0.f,hit.top)},
+            {std::min(localDraftWidth,left+std::max(hit.width,minimum)),std::min(clipHeight,hit.top+hit.height)});
+        if(clipped.Min.x<clipped.Max.x && clipped.Min.y<clipped.Max.y)findRects.push_back({clipped,index});
+    };
+    for(const auto& paragraph:localLayout)for(const auto* span:{
+        static_cast<const FontSampleRaster::DraftFragment*>(&paragraph),&paragraph.marker}){
+        if(!span->text)continue;
+        const UINT32 end=span->start+span->length;
+        auto found=std::lower_bound(findUnits.begin(),findUnits.end(),span->start,
+            [](const auto& range,UINT32 position){return range.second<position;});
+        for(;found!=findUnits.end() && found->first<=end;++found){
+            const int index=int(found-findUnits.begin());
+            const UINT32 first=std::max(found->first,span->start),last=std::min(found->second,end);
+            if(first<last){
+                UINT32 count=0;
+                span->text->HitTestTextRange(first-span->start,last-first,span->x,span->y,nullptr,0,&count);
+                boxes.resize(count);
+                if(count && SUCCEEDED(span->text->HitTestTextRange(first-span->start,last-first,span->x,span->y,boxes.data(),count,&count)))
+                    for(UINT32 n=0;n<count;++n)append(boxes[n],index,0.f);
+            }else if(found->first==found->second && first==last && !zeroPlaced[index]){
+                DWRITE_HIT_TEST_METRICS hit{};float x=0,y=0;
+                const UINT32 position=first-span->start;
+                const bool trailing=position && position==span->length;
+                if(SUCCEEDED(span->text->HitTestTextPosition(position-(trailing?1:0),trailing,&x,&y,&hit))){
+                    hit.left=span->x+x;hit.top=span->y+y;hit.width=0;
+                    const size_t previous=findRects.size();append(hit,index,1.f);zeroPlaced[index]=findRects.size()!=previous;
+                }
+            }
+        }
+    }
+}
+
+inline void MenuToolsPanel::drawFindHighlights(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,float clipHeight){
+    if(findDraft!=draftGeneration || findUnits.empty())return;
+    updateFindRects(clipHeight);
+    const ImRect visible(draw.GetClipRectMin(),draw.GetClipRectMax());
+    const auto transform=[&](ImVec2 p){return ImVec2{at.x+p.x*factor.x,at.y+p.y*factor.y};};
+    const auto neutral=ImGui::GetColorU32(ImGuiCol_CheckMark,.26f),selected=ImGui::GetColorU32(ImGuiCol_CheckMark,.58f);
+    bool reveal=revealFindMatch;
+    for(const auto& item:findRects){
+        const auto points=view.quad(transform(item.bounds.Min),transform(item.bounds.Max));
+        ImRect bounds(points[0],points[0]);for(const auto& corner:points)bounds.Add(corner);
+        const bool current=item.index==findIndex;
+        if(reveal && current){
+            revealFindMatch=reveal=false;
+            if(!visible.Overlaps(bounds)){
+                const auto center=visible.GetCenter(),match=bounds.GetCenter();
+                canvasPan.x+=center.x-match.x;canvasPan.y+=center.y-match.y;
+                changedView();
+            }
+        }
+        if(visible.Overlaps(bounds))draw.AddQuadFilled(points[0],points[1],points[2],points[3],current?selected:neutral);
+    }
+    if(reveal)revealFindMatch=false;
+}
+
+inline void MenuToolsPanel::drawCanvasSelection(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,ImU32 ink,bool focus,bool followCaret,bool matches){
     const float clipHeight=localDraftInk && !localLayout.empty()?std::max(localDraftHeight,localLayout.back().bottom):localDraftHeight;
+    matches=matches && findDraft==draftGeneration && localDraftGeneration==draftGeneration;
+    if(matches)drawFindHighlights(draw,view,at,factor,clipHeight);
+    const bool activeMatch=matches && findIndex>=0 && findIndex<int(findRanges.size()) &&
+        findRanges[findIndex].first==std::min(selectionStart,selectionEnd) &&
+        findRanges[findIndex].second==std::max(selectionStart,selectionEnd);
     drawLayoutSelection(draw,view,at,factor,ink,focus,followCaret,localLayout,localDraftWidth,clipHeight,
-        draftUnits(selectionStart),draftUnits(selectionEnd),draftUnits(cursorPos));
+        draftUnits(selectionStart),draftUnits(selectionEnd),draftUnits(cursorPos),!activeMatch);
 }
 
 inline void MenuToolsPanel::drawLayoutSelection(ImDrawList& draw,const CanvasViewTransform& view,ImVec2 at,ImVec2 factor,ImU32 ink,
                                 bool focus,bool followCaret,const DraftRows& rows,float width,float clipHeight,
-                                UINT32 firstUnit,UINT32 lastUnit,UINT32 cursorUnit){
+                                UINT32 firstUnit,UINT32 lastUnit,UINT32 cursorUnit,bool drawSelection){
     const UINT32 lo=std::min(firstUnit,lastUnit),hi=std::max(firstUnit,lastUnit);
     const auto transform=[&](float x,float y){return ImVec2{at.x+x*factor.x,at.y+y*factor.y};};
-    if(focus && hi>lo){
+    if(focus && drawSelection && hi>lo){
         const auto background=ImGui::GetColorU32(ImGuiCol_TextSelectedBg);
         for(const auto& para:rows)for(const auto* fragment:{
             static_cast<const FontSampleRaster::DraftFragment*>(&para),&para.marker}){
@@ -858,7 +926,7 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
     // child to reveal an off-screen text caret, leaving a bare strip.
     const bool showFind=textTab!=3 && !tableObject && !revision.empty();
     const bool wideFind=centerWidth>=340*scale;
-    const float findHeight=showFind?(wideFind?2.f:3.f)*(h+ImGui::GetStyle().ItemSpacing.y):0.f;
+    const float findHeight=showFind?(wideFind?4.f:5.f)*(h+ImGui::GetStyle().ItemSpacing.y):0.f;
     ImGui::BeginGroup();
     const bool showCharacterBar=!tableObject && sourceStyles.is_object() && !revision.empty();
     const float characterHeight=showCharacterBar?std::min(bodyHeight*.35f,6*(h+gap)):0;
@@ -1172,7 +1240,7 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
             drawGroupFields(start,width,em,canvasTextFrame?canvasInk:ImGui::GetColorU32(ImGuiCol_Text),scale,canvasReference);
             if(tableHit || navigating)ImGui::GetIO().MousePos=pointer;
             ImGui::PopClipRect();
-        }else if(editingOnCanvas() && (rotatedText.Overlaps(ImRect(p,end)) || wasTextActive)
+        }else if(editingOnCanvas() && (rotatedText.Overlaps(ImRect(p,end)) || wasTextActive || revealFindMatch)
            && textEnd.x>textAt.x && textEnd.y>textAt.y){
             ImGui::PushClipRect(p,end,true);
             const float layoutHeight=canvasSourceHeight>0?canvasSourceHeight:thumbnailSize.y;
@@ -1227,7 +1295,7 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
                 ImGui::EndDisabled();
                 if(styled){
                     draw->PushClipRect(p,end,true);
-                    drawCanvasSelection(*draw,view,textAt,factor,ink,canvasTextActive && localDraftGeneration==draftGeneration);
+                    drawCanvasSelection(*draw,view,textAt,factor,ink,canvasTextActive && localDraftGeneration==draftGeneration,false,showFind);
                     draw->PopClipRect();
                 }
                 ImGui::PopID();ImGui::PopID();

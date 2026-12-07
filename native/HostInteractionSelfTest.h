@@ -666,6 +666,34 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             for(auto* child:ImGui::GetCurrentWindow()->DC.ChildWindows)for(const auto& vertex:child->DrawList->VtxBuffer)if(vertex.col==color)++accented;
             if(accented<8)throw std::runtime_error("Matched text did not render accent glyphs");
             {
+                MenuToolsPanel editor;editor.mode="typeset";editor.scopedStyles=true;
+                std::strcpy(editor.draft,"猫😀猫猫");std::strcpy(editor.find,"猫");
+                editor.findDraft=editor.draftGeneration;
+                editor.localFind();editor.jumpFind(1);editor.jumpFind(1);
+                if(editor.findCount!=3 || editor.findIndex!=1 || editor.selectionStart!=7 || editor.selectionEnd!=10)
+                    throw std::runtime_error("Canvas find did not use UTF-8 match boundaries");
+                if(!editor.layoutLocalDraft(128*scale,70*scale,16*scale))throw std::runtime_error("Canvas find layout unavailable");
+                auto* draw=ImGui::GetWindowDrawList();const auto at=draw->GetClipRectMin();
+                editor.drawFindHighlights(*draw,CanvasViewTransform({},0),{at.x+8,at.y+8},{1,1},70*scale);
+                int normal=0,current=0;
+                for(const auto& vertex:draw->VtxBuffer){
+                    normal+=vertex.col==ImGui::GetColorU32(ImGuiCol_CheckMark,.26f);
+                    current+=vertex.col==ImGui::GetColorU32(ImGuiCol_CheckMark,.58f);
+                }
+                if(normal<8 || current<4)throw std::runtime_error("Canvas find did not draw all matches and the active match");
+                editor.styleDraft.edits["size"]={{7,10,12},{10,13,20}};
+                editor.applyFindReplacement(Json{{"count",1},{"value","猫😀猫"},{"source_origins",{0,1,2,4,5}},
+                    {"draft_origins",{0,1,2,4,5}},{"resume_byte",7}});
+                const auto& retained=editor.styleDraft.edits.at("size");
+                if(editor.undoDrafts.size()!=1 || retained.size()!=1 || retained[0].first!=7 || retained[0].value!=20 ||
+                   editor.textParams().at("source_origins")!=Json({0,1,2,4,5}))
+                    throw std::runtime_error("Single replacement did not preserve mixed style origins and one undo point");
+                editor.restoreDraft(false);
+                if(std::string(editor.draft)!="猫😀猫猫" || editor.selectionStart!=7 || editor.selectionEnd!=10 ||
+                   editor.styleDraft.edits.at("size").size()!=2)
+                    throw std::runtime_error("Canvas replacement undo lost text, mixed styles or selection");
+            }
+            {
                 MenuTextStyle text(MenuTextRole::Body);
                 const std::string list="• "+std::string(80,'x')+"\n    1.1. "+std::string(80,'y');
                 const auto rows=MenuControls::previewLines(list.c_str(),180*scale,true);
