@@ -1,6 +1,8 @@
 from copy import deepcopy
 from io import BytesIO
+import hashlib
 import unittest
+from unittest.mock import Mock
 
 from pypdf import PdfReader,PdfWriter
 from pypdf.generic import ArrayObject,DecodedStreamObject,DictionaryObject,FloatObject,NameObject,NumberObject
@@ -29,7 +31,7 @@ def pdf():
         return writer._add_object(obj)
     chars=' .89AB'
     cmap=(f'{len(chars)} beginbfchar\n'+''.join(f'<{i:02x}> <{ord(c):04x}>\n' for i,c in enumerate(chars,1))+'endbfchar').encode()
-    glyph=stream(b'500 0 d0 0 0 300 400 re f')
+    glyph=stream(b'500 0 0 -400 300 0 d1\n0 0 m\n300 0 l\n0 -400 l\n0 0 l\nh\nf\n')
     font=DictionaryObject({NameObject('/Type'):NameObject('/Font'),NameObject('/Subtype'):NameObject('/Type3'),
         NameObject('/CharProcs'):DictionaryObject({NameObject('/letter'):glyph}),NameObject('/ToUnicode'):stream(cmap),
         NameObject('/FontBBox'):ArrayObject(map(NumberObject,[0,-400,300,0])),
@@ -58,12 +60,29 @@ class LegacyVectorListTests(unittest.TestCase):
         self.assertEqual([(g[0]['x'],g[0]['y']) for g in rows],[(10,140),(34,140),(10,120),(34,120)])
         self.assertEqual(legacy_list_pdf.reflow(updated,changed,changed),updated)
 
+    def test_only_identical_mixed_source_and_identified_pdf_bypass_reflow(self):
+        data=pdf();digest=hashlib.sha256(data).hexdigest()
+        original=source('8.\t中文 Mixed\r9.\t层级')
+        original['layer']['name']='已核验的原对象'
+        raw=original['layer']['text']
+        raw['textStyleRange']=[{'from':0,'to':6,'textStyle':{'fontPostScriptName':'Chinese'}},
+                              {'from':6,'to':16,'textStyle':{'fontPostScriptName':'Example'}}]
+        raw['paragraphStyleRange'][0]['paragraphStyle']={'spaceAfter':12}
+        changed=deepcopy(original);changed.pop('renderer');changed['schema']=1
+        changed['layer']['xmp']=text_list.mark_vector(original['layer']['xmp'])
+        reader=Mock(side_effect=AssertionError('Unchanged bytes do not require fonts'))
+        self.assertEqual(legacy_list_pdf.render_verified(data,original,changed,digest,reader),data)
+        with self.assertRaises(ValueError):legacy_list_pdf.render_verified(data,original,changed,'0'*64,reader)
+        changed['layer']['text']['textStyleRange'][0]['textStyle']['size']=24
+        with self.assertRaises(ValueError):legacy_list_pdf.render_verified(data,original,changed,digest,reader)
+        reader.assert_not_called()
+
     def test_added_outline_requires_matching_original_advances_and_pair_positions(self):
         original=source('8.\tA B\r9.\tB A')
         changed=source('8.\tAQ AB\r9.\tB A')
         def physical(font,letters,pairs):
             self.assertEqual(font,'Example')
-            return {'glyphs':{c:{'width':500,'box':[0,-400,300,0],'path':'0 0 m 300 0 l 0 -400 l h f'} for c in letters},
+            return {'glyphs':{c:{'width':500,'box':[0,-400,300,0],'path':'0 0 m\n300 0 l\n0 -400 l\nh\nf\n'} for c in letters},
                     'pairs':dict.fromkeys(pairs,0)}
         data=legacy_list_pdf.reflow(pdf(),original,changed,physical)
         page=PdfReader(BytesIO(data)).pages[0]
@@ -71,11 +90,12 @@ class LegacyVectorListTests(unittest.TestCase):
         self.assertTrue(any(str(key).startswith('/extra') for key in vector['/CharProcs']))
         self.assertEqual(legacy_list_pdf._words_from_runs(page)[0][1][0]['text'],'AQ AB')
         self.assertEqual(legacy_list_pdf.reflow(data,changed,changed),data)
-        for mismatch in ('width','pair'):
+        for mismatch in ('width','pair','outline'):
             def different(font,letters,pairs):
                 obtained=physical(font,letters,pairs)
                 if mismatch=='width':obtained['glyphs']['A']['width']+=1
-                else:obtained['pairs']['8.']+=1
+                elif mismatch=='pair':obtained['pairs']['8.']+=1
+                else:obtained['glyphs']['A']['path']=obtained['glyphs']['A']['path'].replace('300 0 l','290 0 l')
                 return obtained
             with self.subTest(mismatch=mismatch),self.assertRaises(ValueError):
                 legacy_list_pdf.reflow(pdf(),original,changed,different)
