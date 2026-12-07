@@ -26,7 +26,11 @@ async function main() {
       selectionContextFresh:async()=>selection,documentTarget:()=>({session:'test',document_ids:[1],active_document_id:1}),
       isShapeTool:()=>false,selectionMatches:()=>true,
       hasKnownStyleClipboard:()=>knownStyle,
-      captureSelection:async()=>{captures++;return clipboardTarget;},
+      captureKnownStyleTarget:async()=>{
+        captures++;
+        if(pasteFault==='binding changed')throw Error('Clipboard target changed during binding');
+        return {target:clipboardTarget,binding:'native-am'};
+      },
       clipboardSmartCopy:async value=>{
         copies++;
         if(value.command)assert.deepEqual(JSON.parse(JSON.stringify(value.target)),clipboardTarget);
@@ -187,11 +191,17 @@ async function main() {
   assert.equal(forged.response,null);assert.equal(forged.durable,undefined);
   const style=await smart(paste);
   assert.equal(style.response.clipboard_route,'known-style');
+  assert.equal(style.response.clipboard_binding,'native-am');
   assert.equal(style.response.result.command,'pasteStyle');
   assert.equal(style.response.result.executed,true);
   for(const key of ['clipboard_bind_ms','clipboard_bound_receipt_ms','clipboard_execute_ms'])
     assert.ok(Number.isFinite(style.response.timings_ms[key]),key);
   assert.equal(captures,1);assert.equal(pasteOptions,6);
+  pasteFault='binding changed';
+  const misbound=await smart(paste);
+  assert.equal(misbound.response.phase,'failed');assert.equal(misbound.response.not_executed,true);
+  assert.equal(JSON.parse(misbound.durable).captured_target,undefined);
+  assert.equal(pastes,4,'Failed binding never reaches the executor');
   pasteFault='locked';
   const locked=await smart(paste);
   assert.equal(locked.response.phase,'completed');assert.equal(locked.response.result.executed,false);
@@ -203,7 +213,7 @@ async function main() {
   pasteFault='unknown';
   const unknown=await smart(paste);
   assert.equal(unknown.response.result_unknown,true);assert.equal(unknown.response.not_executed,undefined);
-  await tick();assert.equal(pastes,7);assert.equal(captures,4);assert.equal(pasteOptions,6);
+  await tick();assert.equal(pastes,7);assert.equal(captures,5);assert.equal(pasteOptions,6);
   console.log('PASS: network-free startup, token, expiry, operation and duplicate fencing; smart clipboard receipts');
 }
 async function capabilityMatrix() {

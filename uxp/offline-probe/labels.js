@@ -528,6 +528,44 @@ module.exports = function createLabels(ps, session, options={}) {
       return {session,document_id:doc.id,active_layer_id:active.layerID,layer_ids:ids};
     } catch(_) {return capture();} // Read-only compatibility fallback, never a write retry.
   }
+  async function captureKnownStyleTarget() {
+    // Repeat the document and selection on either side of the active layer
+    // within this one host batch. The modal still checks the full target.
+    const property=nativeSelectionProperty;
+    const values=await ps.action.batchPlay([property('documentID'),property('targetLayersIDs'),
+      property('layerID',true),property('targetLayersIDs'),property('documentID')],{});
+    const [firstDoc,firstSelection,active,lastSelection,lastDoc]=Array.isArray(values)?values:[];
+    function readID(row,key) {
+      const value=row?._obj==='error'?undefined:row?.[key];
+      if(value===undefined)return null;
+      if(!Number.isSafeInteger(value) || value<=0)throw Error('剪贴板目标身份无效');
+      return value;
+    }
+    function readIDs(row) {
+      const refs=row?._obj==='error'?undefined:row?.targetLayersIDs;
+      if(refs===undefined)return null;
+      if(!Array.isArray(refs) || refs.some(ref=>ref?._ref!=='layer' || !Number.isSafeInteger(ref._id) || ref._id<=0))
+        throw Error('剪贴板选区身份无效');
+      const ids=refs.map(ref=>ref._id).sort((a,b)=>a-b);
+      if(new Set(ids).size!==ids.length)throw Error('剪贴板选区身份无效');
+      return ids;
+    }
+    const beforeDoc=readID(firstDoc,'documentID'),afterDoc=readID(lastDoc,'documentID');
+    const beforeIDs=readIDs(firstSelection),afterIDs=readIDs(lastSelection),activeID=readID(active,'layerID');
+    const documentID=beforeDoc??afterDoc,ids=beforeIDs??afterIDs;
+    if(beforeDoc && afterDoc && beforeDoc!==afterDoc || beforeIDs && afterIDs && !sameDescriptor(beforeIDs,afterIDs) ||
+        ids && activeID && !ids.includes(activeID))throw Error('剪贴板目标已改变');
+    if(ids && !ids.length)throw Error('没有选中图层');
+    if(beforeDoc && afterDoc && beforeIDs && afterIDs && activeID)
+      return {target:{session,document_id:documentID,active_layer_id:activeID,layer_ids:ids},binding:'native-am'};
+
+    // Unsupported descriptor properties can fall back, but any identity we
+    // did obtain remains binding. Never turn an observed change into a retry.
+    const target=await captureSelection();
+    if(documentID && target.document_id!==documentID || activeID && target.active_layer_id!==activeID ||
+        ids && !sameDescriptor(target.layer_ids,ids))throw Error('剪贴板目标已改变');
+    return {target,binding:'compatibility'};
+  }
   function selectionMatches(value) {
     if(!value || value.session!==session || !Array.isArray(value.layer_ids) || !ps.app.documents.length)return false;
     const doc=ps.app.activeDocument;
@@ -1028,7 +1066,7 @@ module.exports = function createLabels(ps, session, options={}) {
     return {samples,equivalent:Object.values(samples).every(sample=>signature(sample.value)===signature(samples.dom.value)),
       constant_contract:{layer_kinds:Object.fromEntries(Object.entries(ps.constants.LayerKind))}};
   }
-  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,clipboardSmartCopy,hasKnownStyleClipboard,inspectLayerMove:layerMove.inspect,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
+  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,clipboardSmartCopy,hasKnownStyleClipboard,captureKnownStyleTarget,inspectLayerMove:layerMove.inspect,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
     if(!nativeSelection)return shapePaint.observe(...args);
     // Only explicit optional editor reads enter a short read-only modal scope.
     // Idle selection polling uses batchPlay and never occupies modal execution.
@@ -3081,9 +3119,13 @@ async function nativeSelectionContext(ps,session,reader,checkpoint=null,targeted
   return {...step.value,read_path:'native-24.2',...(targeted && total<=8?{read_scope:'bounded-tree'}:{}),...(fallback?{read_fallback:fallback}:{})};
 }
 
+function nativeSelectionProperty(name,layer=false) {
+  return {_obj:'get',_target:[{_ref:'property',_property:name},
+    {_ref:layer?'layer':'document',_enum:'ordinal',_value:'targetEnum'}],_options:{dialogOptions:'silent'}};
+}
 async function nativeCapture(ps,session) {
   if(await nativeDocumentCount(ps)===0)throw Error('No active document; no operation submitted');
-  const property=(name,layer=false)=>({_obj:'get',_target:[{_ref:'property',_property:name},{_ref:layer?'layer':'document',_enum:'ordinal',_value:'targetEnum'}],_options:{dialogOptions:'silent'}});
+  const property=nativeSelectionProperty;
   const result=await ps.action.batchPlay([property('documentID'),property('targetLayersIDs'),property('layerID',true)],{});
   if(!Array.isArray(result)||result.length!==3||result.some(v=>!v||v._obj==='error'))throw Error('Native target unavailable');
   const id=result[0].documentID,refs=result[1].targetLayersIDs,active=result[2].layerID;

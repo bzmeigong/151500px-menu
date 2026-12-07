@@ -748,8 +748,11 @@ async function probe(reason) {
           knownStylePaste=labels.hasKnownStyleClipboard();
           response.clipboard_route=knownStylePaste?'known-style':'options';
           try {
-            smartPasteOptions=knownStylePaste?{target:await labels.captureSelection(),commands:['pasteStyle']}:
-              await labels.clipboardOptions('paste');
+            if(knownStylePaste){
+              const {target,binding}=await labels.captureKnownStyleTarget();
+              smartPasteOptions={target,commands:['pasteStyle']};
+              response.clipboard_binding=binding;
+            }else smartPasteOptions=await labels.clipboardOptions('paste');
           }finally {timings.clipboard_bind_ms=Date.now()-started;}
           const {commands,target}=smartPasteOptions;
           if(target?.session!==session || !Number.isSafeInteger(target.document_id) || target.document_id<=0 ||
