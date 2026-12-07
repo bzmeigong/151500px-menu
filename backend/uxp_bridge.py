@@ -1049,7 +1049,7 @@ class UxpBridge(PhotoshopBridge):
             if 'position' in params:text_object.table_position(params['position'])
             if 'layout' in params:text_object.table_layout(params['layout'])
             appearance=params.pop('style',existing.get('style') if isinstance(existing,dict) else None)
-            if appearance is not None:text_object.table_style(appearance,len(params['cells'][0]))
+            if appearance is not None:text_object.table_style(appearance,len(params['cells'][0]),rows=len(params['cells']))
             if table_layout is not None:
                 from .table_pdf import TableLayout
                 if (type(table_layout) is not TableLayout or not appearance or appearance.get('wrap') is not True or

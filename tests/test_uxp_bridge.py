@@ -539,10 +539,10 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
         from backend import table_pdf
         model={'schema':3,'canvas':{'width':100,'height':100,'resolution':72,'mode':'RGB','depth':8,
                                    'profile':'sRGB IEC61966-2.1'},
-               'table':[['甲\n乙']],'style':{'wrap':True,'font_size':10}}
+               'table':[['甲\n乙'],['尾']],'style':{'wrap':True,'font_size':10,'row_weights':[1,3]}}
         shape={'bounds':[0,0,25,240],'path':'0 0 m\n25 0 l\n25 10 l\nh\nf\n',
                'height':240,'line_count':2,'advance':25,'baseline':85}
-        with patch.object(table_pdf,'_wrapped_outlines',return_value=[shape]):
+        with patch.object(table_pdf,'_wrapped_outlines',return_value=[shape,shape]):
             compiled=table_pdf.prepare_wrap(model)
         folder=Path(self.temp.name)
         payload={'revision':'r','cells':model['table'],'layout':{'width':100,'height':100},'style':model['style']}
@@ -570,6 +570,12 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
             await self.bridge.execute_text_object(self.target,payload,table_layout=compiled)
             invoke.assert_called_once()
             self.assertTrue((folder/'text-object-stable-layout.pdf').exists())
+            self.assertEqual(invoke.call_args.args[4]['style']['row_weights'],[1,3])
+            identity['id']='weights-drifted'
+            await self.bridge.execute_text_object(self.target,{**payload,'style':{**model['style'],'row_weights':[3,1]}},
+                                                  table_layout=compiled)
+            self.assertEqual(invoke.call_count,1)
+            self.assertFalse((folder/'text-object-weights-drifted.pdf').exists())
             identity['id']='drifted-layout'
             canvas['profile']='Adobe RGB (1998)'
             await self.bridge.execute_text_object(self.target,payload,table_layout=compiled)

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from pypdf import PdfReader
 
-from backend import table_pdf
+from backend import table_pdf, text_object
 from backend.text_tools import TextTools
 
 
@@ -89,6 +89,43 @@ class TableLayoutProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(compiled.preview(renderer='direct2d'),response['layout'])
         self.assertEqual(self.worker.call_count,1)
 
+    async def test_custom_row_heights_are_bound_to_the_exact_native_preview_and_pdf(self):
+        args={**self.args,'preview_renderer':'direct2d'}
+        original=await self.tools.table_layout(args)
+        new_style={**args['style'],'row_weights':[1,3]}
+        custom={**args,'style':new_style}
+        preview=await self.tools.table_layout(custom)
+        old,layout=original['layout'],preview['layout']
+        self.assertEqual(layout['row_extra'],old['row_extra'])
+        self.assertAlmostEqual(layout['row_edges'][1],old['row_edges'][1]-.25*layout['row_extra'])
+        self.assertEqual(layout['column_edges'],old['column_edges'])
+        self.assertEqual(layout['row_edges'][-1],96)
+        self.assertEqual([row[0]['lines'] for row in layout['cells']],[2,1])
+        self.assertNotEqual(old['drawing'],layout['drawing'])
+        self.tools._apply.assert_not_called()
+        args.pop('preview_renderer')
+        for mismatch in ({**args,'layout_id':preview['layout_id']},
+                         {**args,'style':new_style,'layout_id':original['layout_id']}):
+            with self.assertRaisesRegex(ValueError,'最新预览'):
+                await self.tools.table(mismatch)
+        self.tools._apply.assert_not_called()
+        await self.tools.table({**args,'style':new_style,'layout_id':preview['layout_id']})
+        compiled=self.tools._apply.await_args.kwargs['table_layout']
+        self.assertEqual(compiled.preview(renderer='direct2d'),layout)
+        model=self.tools._table_layout_model(self.tools.snapshot,{**args,'style':new_style})
+        self.assertEqual(text_object.read(text_object.write('',model)),model)
+        with tempfile.TemporaryDirectory() as folder:
+            pdf=Path(folder)/'table.pdf'
+            table_pdf.render(model,pdf,table_layout=compiled)
+            content=PdfReader(pdf).pages[0].get_contents().get_data().decode('ascii').splitlines()
+            self.assertEqual(content[1:],list(compiled.preview()['commands']))
+            model['style']={**new_style,'row_weights':[3,1]}
+            rejected=Path(folder)/'wrong.pdf'
+            with self.assertRaisesRegex(ValueError,'不一致'):
+                table_pdf.render(model,rejected,table_layout=compiled)
+            self.assertFalse(rejected.exists())
+        self.assertEqual(self.worker.call_count,1,'Only different break widths or text need new shaping')
+
     async def test_native_drawing_keeps_even_odd_glyphs_and_rejects_unknown_ops(self):
         model=self.tools._table_layout_model(self.tools.snapshot,self.args)
         compiled=table_pdf.prepare_wrap(model)
@@ -130,6 +167,16 @@ class TableLayoutProtocolTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(table_pdf,'_MAX_TABLE_PREVIEW_BYTES',16),self.assertRaisesRegex(ValueError,'大小限制'):
             await self.tools.table_layout(self.args)
         self.assertIsNone(self.tools.table_layout_plan)
+        self.tools._apply.assert_not_called()
+
+    async def test_invalid_row_shapes_never_reach_the_worker_or_transaction(self):
+        for style in ({'row_weights':[1,2]}, {'wrap':True,'row_weights':[1]},
+                      {'wrap':True,'row_weights':[1,False]}, {'wrap':True,'row_weights':[0,1]},
+                      {'wrap':True,'row_weights':[1,100001]}, {'wrap':True,'row_weights':''}):
+            candidate={**self.args,'style':style}
+            with self.subTest(style=style),self.assertRaisesRegex(ValueError,'自定义行高'):
+                await self.tools.table_layout(candidate)
+        self.worker.assert_not_called()
         self.tools._apply.assert_not_called()
 
     async def test_original_table_commit_uses_existing_path(self):

@@ -576,7 +576,7 @@ class TextTools:
             if self.snapshot and 'table' in self.snapshot:raise ValueError('已有表格的位置由 Photoshop 图层控制')
             params['position']=text_object.table_position(args['position'])
         if 'layout' in args:params['layout']=text_object.table_layout(args['layout'])
-        if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]))
+        if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]),rows=len(params['cells']))
         return params
 
     @staticmethod
@@ -817,7 +817,7 @@ class TextTools:
                 raise ValueError('当前文档尚不支持表格草稿预览')
             params={'revision':saved['revision'],'cells':text_object.table_cells(args['cells'])}
             if 'layout' in args:params['layout']=text_object.table_layout(args['layout'])
-            if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]))
+            if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]),rows=len(params['cells']))
             key=self.table_proof_key(params)
         else:
             if (set(args)-{'revision','plan_id','scale','isolated','vector'} or not self.plan or args.get('plan_id')!=self.plan[0]

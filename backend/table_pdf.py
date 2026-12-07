@@ -369,6 +369,7 @@ def _draw_cell_lines(ops, value, bold, forms, box, em, align, vertical, ink):
 @dataclass(frozen=True)
 class _WrappedTableLayout:
     row_heights: list[float]
+    row_extra: float
     insets: list[tuple]
     cells: dict[tuple[int,int], tuple[str,float,str,bool]]
     outlines: dict[tuple[str,float,str,bool], dict]
@@ -434,8 +435,15 @@ def _wrap_table(model, edges, rule, em, bold_header):
     spare = height - sum(required)
     if spare < -1e-6:
         raise ValueError('当前表格高度无法容纳自动换行，请增加表格高度')
-    extra = max(0.0,spare)/len(rows)
-    return _WrappedTableLayout([value+extra for value in required],insets,cells,outlines)
+    spare = max(0.0,spare)
+    weights = style.get('row_weights')
+    if weights is None:
+        extra = spare/len(rows)
+        heights = [value+extra for value in required]
+    else:
+        total = sum(weights)
+        heights = [value+spare*weight/total for value,weight in zip(required,weights,strict=True)]
+    return _WrappedTableLayout(heights,spare,insets,cells,outlines)
 
 
 def _draw_wrapped_cell(ops, name, outline, box, em, vertical, ink):
@@ -494,6 +502,7 @@ class TableLayout:
     height: float
     density: float
     rows: tuple
+    row_extra: float
     columns: tuple
     cells: tuple
     forms: tuple[_TableForm, ...]
@@ -503,7 +512,7 @@ class TableLayout:
         # The PDF page changes from document pixels to points and flips Y.
         # The preview starts in top-left document pixels and uses the same paint operators.
         value = {'schema': 1, 'size': [self.width,self.height], 'density': self.density,
-                 'row_edges': self.rows, 'column_edges': self.columns,
+                 'row_edges': self.rows, 'row_extra': self.row_extra, 'column_edges': self.columns,
                  'cells': [[{'outer': cell.outer, 'content': cell.content, 'lines': cell.lines}
                             for cell in row] for row in self.cells]}
         if renderer=='direct2d':
@@ -663,7 +672,7 @@ def _compose(model, progress=None):
             _table_rules(ops,width,height,edges,row_edges,outer,rule,border_kind,border_color,header_rule)
         elif header_rule:
             _table_rules(ops,width,height,edges,row_edges,outer,rule,'none',border_color,True)
-    return TableLayout(digest,width,height,density,tuple(row_edges),tuple(edges),
+    return TableLayout(digest,width,height,density,tuple(row_edges),wrap.row_extra if wrap else 0.,tuple(edges),
                        tuple(tuple(row) for row in frames),tuple(resources),tuple(ops))
 
 

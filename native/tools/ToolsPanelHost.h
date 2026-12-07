@@ -107,6 +107,13 @@ struct MenuToolsPanel {
     Json tableNativeArgs;
     std::string tableNativeLayoutId;
     std::vector<float> tableNativeRows,tableNativeColumns;
+    double tableNativeRowExtra=0;
+    std::vector<int> tableRowWeights;
+    struct TableRowDrag {
+        int edge=0;
+        float pointer=0,fit=0;
+        ImVec2 origin{};
+    } tableRowDrag;
     bool tableNativePresented=false,tableNativeColor=false;
     uint64_t tableNativeSerial=0;
     bool tableInspector=false,tablePlaced=false,tableFocus=false,tableEditing=false;
@@ -229,7 +236,12 @@ struct MenuToolsPanel {
     bool tableNativeCurrent()const;
     Json tableArguments()const;
     void acceptTableDrawing(const Json& result);
-    void drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 document,float fit,bool available);
+    void requestTableNativeLayout();
+    int averageTableRowWeight()const;
+    static int tableDividerOffset(double displacement,double span,int total,int before,int after);
+    static void drawTableHeaderLabel(ImDrawList& draw,const ImRect& bounds,const char* value,bool selected,float scale);
+    bool drawWrappedRowHandles(ImDrawList& draw,const ImRect& bounds,float fit,float scale,bool available);
+    void drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 document,float fit,float scale,bool available);
     void drawWrappedTableControls(float scale);
     void finishTableColumnDrag();
     void tableCellChanged(size_t row,size_t column);
@@ -1216,7 +1228,8 @@ struct MenuToolsPanel {
                 }
             }
             if(keyboard && !io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Escape,false)){
-                if(canvasTextActive || fallbackDraftActive || sideTextActive || groupFieldActive || findInputActive || tableEditing){
+                if(tableRowDrag.edge>0){tableRowDrag={};ImGui::ClearActiveID();}
+                else if(canvasTextActive || fallbackDraftActive || sideTextActive || groupFieldActive || findInputActive || tableEditing){
                     if(tableEditing)cancelTableCellEdit();
                     ImGui::ClearActiveID();restoreDraftFocus=focusFind=tableEditing=false;
                 }else if(pickTextOrigin || canvasZoomMode || canvasZoomDragging){

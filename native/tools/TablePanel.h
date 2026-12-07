@@ -108,6 +108,12 @@ inline void MenuToolsPanel::loadTableStyle(const Json& style){
         tableTextColor[i]=tableTextColorEnabled?textColor.at(i).get<float>()/255.f:.125f;
     }
     tableWrap=style.value("wrap",false);
+    tableRowDrag={};tableRowWeights.clear();
+    const auto rowWeights=style.value("row_weights",Json::array());
+    if(tableWrap && rowWeights.is_array() && rowWeights.size()==cells.size() &&
+       std::all_of(rowWeights.begin(),rowWeights.end(),[](const auto& weight){
+           return weight.is_number_integer() && weight>=1 && weight<=100000;
+       }))tableRowWeights=rowWeights.get<std::vector<int>>();
     tableHeader=style.value("header",false);
     tableHeaderBold=style.value("header_bold",false);
     tableHeaderRule=style.value("header_rule",false);
@@ -157,7 +163,10 @@ inline Json MenuToolsPanel::tableStyle()const{
     if(tableFontSize)style["font_size"]=tableFontSize;
     if(tableVertical>=0)style["vertical_align"]=tableVerticalKeys[tableVertical];
     if(tableTextColorEnabled)style["text_color"]=rgb(tableTextColor.data(),true);
-    if(tableWrap)style["wrap"]=true;
+    if(tableWrap){
+        style["wrap"]=true;
+        if(!tableRowWeights.empty())style["row_weights"]=tableRowWeights;
+    }
     if(tableHeader)style["header"]=true;
     if(tableHeaderBold)style["header_bold"]=true;
     if(tableHeaderRule)style["header_rule"]=true;
@@ -226,6 +235,9 @@ inline void MenuToolsPanel::drawTablePresets(float scale){
         auto appearance=tablePresetLibrary.at(selectedTablePreset).at("style");
         appearance["weights"]=previous.at("weights");
         appearance["alignments"]=previous.at("alignments");
+        if(previous.contains("row_weights")){
+            appearance["wrap"]=true;appearance["row_weights"]=previous.at("row_weights");
+        }
         loadTableStyle(appearance);tableChanged();
     }
     MenuControls::input("##table-preset-name","预设名称",tablePresetName,sizeof(tablePresetName));
@@ -236,7 +248,7 @@ inline void MenuToolsPanel::drawTablePresets(float scale){
     ImGui::BeginDisabled(!tablePresetName[0]);
     if(MenuControls::button("保存当前表格样式",scale)){
         auto appearance=tableStyle();
-        appearance.erase("weights");appearance.erase("alignments");
+        appearance.erase("weights");appearance.erase("alignments");appearance.erase("row_weights");
         submit({{"action","save"},{"name",tablePresetName},{"style",std::move(appearance)}});
     }
     ImGui::EndDisabled();
@@ -317,6 +329,20 @@ inline void MenuToolsPanel::drawTableSpacing(const char* title,int& uniform,bool
     ImGui::PopID();
 }
 
+inline int MenuToolsPanel::tableDividerOffset(double displacement,double span,int total,int before,int after){
+    const int desired=int(std::lround(std::clamp(displacement/span,-1.0,1.0)*total));
+    return std::clamp(desired,std::max(1-before,after-100000),std::min(after-1,100000-before));
+}
+
+inline void MenuToolsPanel::drawTableHeaderLabel(ImDrawList& draw,const ImRect& bounds,const char* value,bool selected,float scale){
+    const MenuTextStyle text(MenuTextRole::Secondary);
+    draw.AddRectFilled(bounds.Min,bounds.Max,ImGui::GetColorU32(selected?ImGuiCol_ButtonHovered:ImGuiCol_FrameBg));
+    draw.AddRect(bounds.Min,bounds.Max,ImGui::GetColorU32(ImGuiCol_Border),0,0,menuControlBorder*scale);
+    const auto measured=ImGui::CalcTextSize(value),center=bounds.GetCenter();
+    if(measured.x+2>=bounds.GetWidth() || measured.y+2>=bounds.GetHeight())return;
+    draw.AddText({center.x-measured.x*.5f,center.y-measured.y*.5f},ImGui::GetColorU32(ImGuiCol_Text),value);
+}
+
 inline std::array<float,9> MenuToolsPanel::tableEdges(float width)const{
     const size_t cols=cells.front().size();
     const int total=std::accumulate(tableWeights.begin(),tableWeights.begin()+cols,0);
@@ -346,6 +372,10 @@ inline void MenuToolsPanel::cancelTableCellEdit(){
     lastTableEdit=-1;tableEditing=tableFocus=false;
 }
 
+inline int MenuToolsPanel::averageTableRowWeight()const{
+    return std::accumulate(tableRowWeights.begin(),tableRowWeights.end(),0)/int(tableRowWeights.size());
+}
+
 inline bool MenuToolsPanel::pasteTableBlock(std::string_view text){
     if(tableCell<0 || cells.empty() || cells.front().empty())return false;
     const auto row=size_t(tableCell/8),column=size_t(tableCell%8),prior=cells.front().size();
@@ -355,6 +385,7 @@ inline bool MenuToolsPanel::pasteTableBlock(std::string_view text){
     const int weight=std::accumulate(tableWeights.begin(),tableWeights.begin()+prior,0)/int(prior);
     for(size_t j=prior;j<columns;++j){tableWeights[j]=weight;tableColumnAlign[j]=0;}
     cells.resize(std::max(cells.size(),row+data.rows.size()));
+    if(!tableRowWeights.empty())tableRowWeights.resize(cells.size(),averageTableRowWeight());
     for(auto& line:cells)line.resize(columns);
     for(size_t i=0;i<data.rows.size();++i)for(size_t j=0;j<data.rows[i].size();++j){
         cells[row+i][column+j]=std::move(data.rows[i][j]);requireText(cells[row+i][column+j]);
@@ -399,8 +430,13 @@ inline void MenuToolsPanel::changeTableStructure(bool rowAxis,int row,int column
     if(index<0 || index>=count || (delta<0?count<=1:count>=limit))return;
     if(after && delta>0)++index;
     if(rowAxis){
-        if(delta>0)cells.emplace(cells.begin()+index,cols);
-        else cells.erase(cells.begin()+index);
+        if(delta>0){
+            cells.emplace(cells.begin()+index,cols);
+            if(!tableRowWeights.empty())tableRowWeights.insert(tableRowWeights.begin()+index,averageTableRowWeight());
+        }else{
+            cells.erase(cells.begin()+index);
+            if(!tableRowWeights.empty())tableRowWeights.erase(tableRowWeights.begin()+index);
+        }
     }else if(delta>0){
         const int average=std::accumulate(tableWeights.begin(),tableWeights.begin()+cols,0)/cols;
         for(auto& line:cells)line.emplace(line.begin()+index);
@@ -498,6 +534,7 @@ inline void MenuToolsPanel::drawTable(float scale){
     if(tableNativeTrial()){
         if(MenuControls::check("自动换行",tableWrap)){
             if(tableWrap){const auto size=tableSize();setTableSize(size.x,size.y);}
+            else {tableRowDrag={};tableRowWeights.clear();}
             tableNativeLayoutId.clear();tableNativePresented=false;tableChanged();
         }
         if(tableWrap)drawWrappedTableControls(scale);
@@ -521,8 +558,10 @@ inline void MenuToolsPanel::drawTable(float scale){
         if(!MenuControls::number(rowAxis?"##table-row-count":"##table-count",count,
             std::max(1.f,ImGui::GetContentRegionAvail().x),1,1,rowAxis?12:8,"%.0f"))return;
         const int next=int(std::lround(count));
-        if(rowAxis)cells.resize(next,std::vector<std::string>(prior));
-        else{
+        if(rowAxis){
+            cells.resize(next,std::vector<std::string>(prior));
+            if(!tableRowWeights.empty())tableRowWeights.resize(cells.size(),averageTableRowWeight());
+        }else{
             const int average=std::accumulate(tableWeights.begin(),tableWeights.begin()+prior,0)/prior;
             for(auto& line:cells)line.resize(next);
             for(int index=std::min(prior,next);index<int(tableWeights.size());++index){
@@ -642,7 +681,7 @@ inline void MenuToolsPanel::drawTableCanvas(float scale,ImU32 pasteboard,bool av
     const auto page=backgroundMode==0 && showDocument?tableBackgroundBounds(top,documentEnd,fit):ImRect(top,documentEnd);
     drawCanvasBackground(draw,upright.quad(page.Min,page.Max),backgroundMode,showDocument);
     if(tableWrap){
-        drawNativeTable(draw,top,document,fit,available && over && !canvasPanning);
+        drawNativeTable(draw,top,document,fit,scale,available && over && !canvasPanning);
         draw.PopClipRect();return;
     }
     draw.PopClipRect();
@@ -816,8 +855,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
             const int total=std::accumulate(tableDragWeights.begin(),tableDragWeights.begin()+columns,0);
             const int left=tableDragWeights[index-1],right=tableDragWeights[index];
             const double span=std::max(1e-6,double(fit)*size.x);
-            const auto shift=std::lround(std::clamp((mouse.x-tableColumnPointer)/span,-1.0,1.0)*total);
-            const int offset=std::clamp(int(shift),std::max(1-left,right-100000),std::min(right-1,100000-left));
+            const int offset=tableDividerOffset(mouse.x-tableColumnPointer,span,total,left,right);
             if(tableWeights[index-1]!=left+offset){
                 tableWeights[index-1]=left+offset;tableWeights[index]=right-offset;
                 edges=tableEdges(size.x);tableColumnChanged=true;tableLayoutDirty=true;
@@ -964,23 +1002,15 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
     if(draggingTable){
         draw.AddRect(origin,tableEnd,highlight,0,0,menuControlBorder*scale);
     }else{
-        MenuTextStyle text(MenuTextRole::Secondary);
-        const auto label=[&](ImVec2 start,ImVec2 finish,const char* value,bool selected){
-            draw.AddRectFilled(start,finish,ImGui::GetColorU32(selected?ImGuiCol_ButtonHovered:ImGuiCol_FrameBg));
-            draw.AddRect(start,finish,ImGui::GetColorU32(ImGuiCol_Border),0,0,menuControlBorder*scale);
-            const auto measured=ImGui::CalcTextSize(value);
-            if(measured.x+2>=finish.x-start.x || measured.y+2>=finish.y-start.y)return;
-            draw.AddText({(start.x+finish.x-measured.x)*.5f,(start.y+finish.y-measured.y)*.5f},
-                ImGui::GetColorU32(ImGuiCol_Text),value);
-        };
         for(int col=0;col<columns;++col){
             const char name[]={char('A'+col),0};
-            label({screen(edges[col],0).x,origin.y-header},screen(edges[col+1],0),name,tableCell>=0 && tableCell%8==col);
+            drawTableHeaderLabel(draw,{{screen(edges[col],0).x,origin.y-header},screen(edges[col+1],0)},name,
+                tableCell>=0 && tableCell%8==col,scale);
         }
         for(int row=0;row<rows;++row){
             const auto name=std::to_string(row+1);
-            label({origin.x-header,screen(0,row*rowHeight).y},screen(0,(row+1)*rowHeight),name.c_str(),
-                tableCell>=0 && tableCell/8==row);
+            drawTableHeaderLabel(draw,{{origin.x-header,screen(0,row*rowHeight).y},screen(0,(row+1)*rowHeight)},
+                name.c_str(),tableCell>=0 && tableCell/8==row,scale);
         }
         if(tableCell>=0){
             const auto box=cellBox(tableCell/8,tableCell%8,false);
@@ -1166,7 +1196,9 @@ inline void MenuToolsPanel::acceptTableDrawing(const Json& result){
         const auto& layout=result.at("layout");
         const auto id=result.at("layout_id").get<std::string>();
         const auto size=layout.at("size").get<std::array<float,2>>();
-        if(result.at("revision")!=revision || layout.at("schema")!=1 || id.size()!=32 ||
+        const double extra=layout.at("row_extra").get<double>();
+        if(!std::isfinite(extra) || extra<0 || extra>size[1] ||
+           result.at("revision")!=revision || layout.at("schema")!=1 || id.size()!=32 ||
            id.find_first_not_of("0123456789abcdef")!=std::string::npos ||
            size[0]!=tableDimension(tableWidth) || size[1]!=tableDimension(tableHeight))
             throw std::invalid_argument("Invalid table preview identity");
@@ -1183,7 +1215,8 @@ inline void MenuToolsPanel::acceptTableDrawing(const Json& result){
         auto* painter=canvasGlyphTarget.prepare(device);
         if(!painter)throw std::invalid_argument("Direct2D unavailable");
         tableNativeDrawing.load(*painter,layout.at("drawing"),canvasGlyphTarget.generation());
-        tableNativeRows=std::move(rows);tableNativeColumns=std::move(columns);tableNativeLayoutId=id;++tableNativeSerial;
+        tableNativeRows=std::move(rows);tableNativeColumns=std::move(columns);
+        tableNativeRowExtra=extra;tableNativeLayoutId=id;++tableNativeSerial;
     }catch(const std::exception&){
         tableNativeLayoutId.clear();error="无法核对当前表格的矢量预览";
         requireText(error);
@@ -1209,18 +1242,83 @@ inline void MenuToolsPanel::drawWrappedTableControls(float scale){
         ImGui::PopID();
     }
     const auto size=tableSize();
-    const bool eligible=tablePlaced && !tableEditing && canvasState!=CanvasState::stale &&
+    const bool eligible=tablePlaced && !pending && !tableEditing && tableRowDrag.edge==0 && canvasState!=CanvasState::stale &&
         tableDimension(tableWidth)>0 && tableDimension(tableHeight)>0 &&
         size.x==tableDimension(tableWidth) && size.y==tableDimension(tableHeight);
-    if(MenuControls::primaryButton("生成换行预览",0,eligible,"请先结束单元格编辑并确认表格宽高")){
-        tableNativeLayoutId.clear();tableNativePresented=false;tableNativeArgs=tableArguments();
-        auto args=tableNativeArgs;args["preview_renderer"]="direct2d";
-        submit("text.table.layout",std::move(args));
+    if(MenuControls::primaryButton("生成换行预览",0,eligible,"请先结束单元格编辑并确认表格宽高"))
+        requestTableNativeLayout();
+    if(!tableRowWeights.empty()){
+        ImGui::BeginDisabled(!eligible);
+        if(MenuControls::button("恢复自动行高",scale)){
+            tableRowWeights.clear();tableChanged();requestTableNativeLayout();
+        }
+        ImGui::EndDisabled();
     }
 }
 
-inline void MenuToolsPanel::drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 document,float fit,bool available){
-    if(!tableNativeCurrent())return;
+inline void MenuToolsPanel::requestTableNativeLayout(){
+    tableNativeLayoutId.clear();tableNativePresented=false;tableNativeArgs=tableArguments();
+    auto args=tableNativeArgs;args["preview_renderer"]="direct2d";
+    submit("text.table.layout",std::move(args));
+}
+
+inline bool MenuToolsPanel::drawWrappedRowHandles(ImDrawList& draw,const ImRect& bounds,float fit,float scale,bool available){
+    const int rows=int(cells.size());
+    const float railLeft=bounds.Min.x-menuControlHeight*scale;
+    const auto y=[&](int edge){return bounds.Min.y+tableNativeRows[edge]*fit;};
+    for(int row=0;row<rows;++row){
+        const auto name=std::to_string(row+1);
+        drawTableHeaderLabel(draw,{{railLeft,y(row)},{bounds.Min.x,y(row+1)}},name.c_str(),
+            tableCell>=0 && tableCell/8==row,scale);
+    }
+    const double spare=tableNativeRowExtra*fit;
+    const auto mouse=ImGui::GetIO().MousePos;
+    const bool canDrag=available && tableNativePresented && !pending && !tableEditing && !composingText() &&
+        spare>=1 && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup);
+    if(!canDrag || ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+       (tableRowDrag.edge>0 && (tableRowDrag.fit!=fit || tableRowDrag.origin.x!=bounds.Min.x ||
+        tableRowDrag.origin.y!=bounds.Min.y))){
+        tableRowDrag={};return false;
+    }
+    int hovered=0;
+    if(mouse.x>=railLeft && mouse.x<bounds.Min.x && mouse.y>=bounds.Min.y && mouse.y<bounds.Max.y){
+        float nearest=menuCompactGap*scale;
+        for(int edge=1;edge<rows;++edge){
+            const float distance=std::abs(mouse.y-y(edge));
+            if(distance<nearest){hovered=edge;nearest=distance;}
+        }
+    }
+    if(hovered>0 && tableRowDrag.edge==0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+        tableRowDrag={hovered,mouse.y,fit,bounds.Min};
+    const int edge=tableRowDrag.edge>0?tableRowDrag.edge:hovered;
+    if(edge<1 || edge>=rows){tableRowDrag={};return false;}
+    canvasCursor=ImGuiMouseCursor_ResizeNS;
+    ImGui::SetMouseCursor(canvasCursor);
+    const auto tint=ImGui::GetColorU32(ImGuiCol_NavCursor);
+    if(tableRowDrag.edge==0){
+        draw.AddLine({railLeft,y(edge)},{bounds.Max.x,y(edge)},tint,menuControlBorder*scale);
+        return false;
+    }
+    const auto weights=tableRowWeights.empty()?std::vector<int>(rows,1024):tableRowWeights;
+    const auto total=std::accumulate(weights.begin(),weights.end(),0);
+    const int upper=weights[edge-1],lower=weights[edge];
+    // Only move spare space between the two neighbors. Each row keeps the full text block.
+    const int offset=tableDividerOffset(mouse.y-tableRowDrag.pointer,spare,total,upper,lower);
+    const float guide=y(edge)+float(spare*offset/total);
+    if(ImGui::IsMouseReleased(ImGuiMouseButton_Left)){
+        tableRowDrag={};
+        if(offset){
+            tableRowWeights=weights;
+            tableRowWeights[edge-1]+=offset;tableRowWeights[edge]-=offset;
+            tableChanged();requestTableNativeLayout();
+        }
+    }else if(!ImGui::IsMouseDown(ImGuiMouseButton_Left))tableRowDrag={};
+    else draw.AddLine({railLeft,guide},{bounds.Max.x,guide},tint,menuControlBorder*scale);
+    return true;
+}
+
+inline void MenuToolsPanel::drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 document,float fit,float scale,bool available){
+    if(!tableNativeCurrent()){tableRowDrag={};return;}
     const auto bounds=tableControlBounds(top,document,fit,0.f);
     const auto screen=[&](float x,float y){return ImVec2{bounds.Min.x+x*fit,bounds.Min.y+y*fit};};
     struct Job {MenuToolsPanel* panel;LPARAM epoch;uint64_t serial;ImVec2 origin;float fit;};
@@ -1255,7 +1353,9 @@ inline void MenuToolsPanel::drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 d
         gpu->OMSetRenderTargets(1,view.GetAddressOf(),nullptr);
     },&job,sizeof(job));
     draw.AddCallback(ImDrawCallback_ResetRenderState,nullptr);
-    if(available && ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
+    const bool rowGesture=drawWrappedRowHandles(draw,bounds,fit,scale,available);
+    if(tableNativeLayoutId.empty())return;
+    if(!rowGesture && available && ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
         const auto mouse=ImGui::GetIO().MousePos;
         if(bounds.Contains(mouse)){
             const auto coordinate=[](const auto& edges,float value){
@@ -1274,7 +1374,8 @@ inline void MenuToolsPanel::drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 d
 }
 
 inline bool MenuToolsPanel::canWriteTable(bool available)const{
-    if(!available || (tableWrap && (!tableNativeCurrent() || !tableNativePresented)) || canvasState==CanvasState::stale || !tablePlaced || cells.empty() || cells.front().empty() ||
+    if(!available || (tableWrap && (tableRowDrag.edge>0 || !tableNativeCurrent() || !tableNativePresented)) ||
+       canvasState==CanvasState::stale || !tablePlaced || cells.empty() || cells.front().empty() ||
        tableCanvas[0]<=0 || tableCanvas[1]<=0)return false;
     if(tableMode && std::none_of(cells.begin(),cells.end(),[](const auto& row){
         return std::any_of(row.begin(),row.end(),[](const auto& value){return tableCellHasInk(value);});
