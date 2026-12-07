@@ -199,6 +199,25 @@ class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(stored.get('new_text_style'),style if request==4 else None)
                 self.assertEqual(stored['zoom'],3)
 
+    async def test_verified_plain_creation_remembers_font_and_follows_the_new_layer(self):
+        from backend import typeset_settings
+
+        desktop=self.app.desktop
+        desktop.visible=True;desktop.menu_epoch=7
+        desktop.layer_context={**desktop.menu_layer_context,'layer_ids':[3],'plugin_time_ms':int(time.time()*1000)}
+        self.tools.table_target=dict(desktop.menu_layer_context)
+        self.tools.new_text=True
+        style={'font':'Example-Regular','family':'Example','size':17}
+        self.tools.text.apply=AsyncMock(return_value={'message':'OK','result':json.dumps({
+            'engine':'native-text-layer','verified':True,'layer_id':3,'new_text_style':style})})
+        with TemporaryDirectory() as folder:
+            self.app.runtime=Path(folder)
+            result=await self.tools.request(self.request('text.apply'))
+            self.assertTrue(result['continue_editing'])
+            self.assertFalse(self.tools.new_text)
+            self.assertEqual(desktop.menu_layer_context['layer_ids'],[3])
+            self.assertEqual(typeset_settings.load(self.app.runtime/'typeset-view.json')['new_text_style'],style)
+
     async def test_split_continues_on_verified_first_group_only(self):
         desktop=self.app.desktop
         original={**desktop.menu_layer_context,'kind':'text'}

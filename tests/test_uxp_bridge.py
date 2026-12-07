@@ -845,6 +845,15 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.transport.call.call_count,1)
         self.assertEqual(self.bridge.transport.call.call_args.args,('set_label',))
         self.assertEqual(self.bridge.transport.call.call_args.kwargs['target'],self.target)
+
+    async def test_native_text_creation_keeps_the_existing_text_replace_dispatch_and_frozen_anchor(self):
+        payload={'revision':'r','value':'甲😀','origins':[0,0,0,0],'count':1,
+                 'new_text':True,'position':[.25,.4],'box_size':[120,45]}
+        await self.bridge.execute_text(self.target,payload,'text.replace')
+        self.bridge.transport.call.assert_called_once_with('set_label',command='text.replace',target=self.target,text=payload)
+        self.bridge._application.assert_not_called()
+        with self.assertRaisesRegex(ValueError,'不使用旧图层草稿'):
+            await self.bridge.execute_text(self.target,payload,'text.replace',proof_history=17)
     async def test_preview_2400_routes_by_loaded_executor_and_explicit_capability(self):
         folder=Path(self.temp.name);self.bridge.transport.folder=folder
         params={'revision':'r','fill':{'kind':'solid','enabled':True,'rgb':[12,34,56]},

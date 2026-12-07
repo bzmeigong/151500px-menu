@@ -299,8 +299,9 @@ class MenuTools:
                 original=self.table_target if getattr(self,'new_text',False) else desktop.menu_layer_context or {}
                 current=desktop.layer_context
                 written=json.loads(result['result'])
-                if (getattr(self,'new_text',False) and action=='text.vector' and written.get('verified') is True and
-                        written.get('engine')=='native-pdf-vector' and 'new_text_style' in written):
+                new_text_engine=(action,written.get('engine')) in (('text.vector','native-pdf-vector'),('text.apply','native-text-layer'))
+                if (getattr(self,'new_text',False) and new_text_engine and written.get('verified') is True and
+                        'new_text_style' in written):
                     try:
                         path=self.app.runtime/'typeset-view.json'
                         style=typeset_settings.new_text_style(written['new_text_style'])
@@ -316,7 +317,7 @@ class MenuTools:
                             and written.get('layer_id',created[0])==created[0] and written.get('verified') is True):
                         next_layer=created[0]
                         current=await self.split_selection(desktop,epoch,original,next_layer)
-                elif action=='text.table' or written.get('engine')=='native-pdf-vector':
+                elif action=='text.table' or new_text_engine or written.get('engine')=='native-pdf-vector':
                     next_layer=written.get('layer_id')
                 elif action in ('text.apply','text.write') and original.get('kind')=='text' and len(original.get('layer_ids',[]))==1:
                     next_layer=original['layer_ids'][0]

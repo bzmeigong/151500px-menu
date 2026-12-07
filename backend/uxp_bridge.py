@@ -999,7 +999,13 @@ class UxpBridge(PhotoshopBridge):
     async def execute_text(self,target,params,action,before_dispatch=None,proof_history=None,proof_scale=1,proof_isolated=False):
         from .text_tools import replace_parameters,split_parameters
         if action not in ('text.replace','text.split','text.proof'):raise ValueError('无效的文字操作')
-        params=split_parameters(params) if action=='text.split' else replace_parameters(params,allow_xmp=True)
+        if action=='text.replace' and isinstance(params,dict) and params.get('new_text') is True:
+            from .text_object import table_position
+            if proof_history is not None:raise ValueError('新建普通文字不使用旧图层草稿')
+            params=dict(params);params.pop('new_text');position=table_position(params.pop('position',None))
+            params={**replace_parameters(params),'new_text':True,'position':position}
+        else:
+            params=split_parameters(params) if action=='text.split' else replace_parameters(params,allow_xmp=True)
         if self.execution_guard:self.execution_guard()
         proof_frame=None
         def write(action):

@@ -239,6 +239,11 @@ def font_in_run(style,fallback):
 
 def mapped_parameters(value,split=False):
     keys={'revision','value','origins','count'}|({'breaks','layout'} if split else set())
+    if not split and isinstance(value,dict) and 'text_kind' in value:
+        kind=value['text_kind']
+        if kind not in ('paint','box') or (kind=='box')!=('box_size' in value) or 'box_shift_x' in value:
+            raise ValueError('文字形态草稿无效')
+        keys.add('text_kind')
     if not split and isinstance(value,dict) and 'box_size' in value:
         keys.add('box_size');box_dimensions(value['box_size'])
         if 'box_shift_x' in value:
@@ -615,6 +620,19 @@ class TextTools:
             args=dict(args)
             selection=args.pop('list_range')
         style_target=saved
+        shape=None
+        if isinstance(args,dict) and 'text_kind' in args:
+            shape=args['text_kind'];captured=(saved or {}).get('native_text_shape')
+            if (not isinstance(captured,dict) or captured.get('kind') not in ('paint','box') or
+                    shape not in ('paint','box') or shape==captured['kind'] or args.get('operation')!='edit' or
+                    saved.get('vector_object') or 'list_options' in args or 'box_shift_x' in args or
+                    text_list.read(saved.get('list_xmp','')) is not None or
+                    'scopes' in saved.get('list_xmp','') and text_list.scopes(saved['list_xmp'],saved.get('text')) or
+                    (shape=='box')!=('box_size' in args)):
+                raise ValueError('请从普通水平文字读取当前形态后转换')
+            style_target={**saved,'box_size':box_dimensions(args['box_size']) if shape=='box' else None,
+                          'paragraph_indents_supported':shape=='box'}
+            args={key:value for key,value in args.items() if key!='text_kind'}
         if saved and saved.get('new_text') and isinstance(args,dict) and 'box_size' in args:
             # The new frame lives in the draft. Keep the saved point-text snapshot immutable.
             style_target={**saved,'box_size':box_dimensions(args['box_size']),'paragraph_indents_supported':True}
@@ -687,6 +705,7 @@ class TextTools:
         if kern:payload['kerning']=kern
         if box:payload['box_size']=box
         if shift is not None:payload['box_shift_x']=shift
+        if shape:payload['text_kind']=shape
         payload['revision']=saved['revision'];payload=mapped_parameters(payload,split)
         changed_list=None
         if not split and not carried and params['operation']!='list' and result['value']!=saved['text'] and 'list_xmp' in saved:
@@ -749,9 +768,17 @@ class TextTools:
         return memory,{**frame,**({'table':True} if table else {'plan_id':key})}
 
     async def apply(self,args,menu_guard=None):
+        position=None
+        if isinstance(args,dict) and 'position' in args:
+            snapshot=self.snapshot or {}
+            if (not snapshot.get('new_text') or snapshot.get('plain_text_create') is not True or
+                    not self.plan or self.plan[2]!='text.replace'):
+                raise ValueError('当前文字位置由图层控制')
+            args=dict(args);position=text_object.table_position(args.pop('position'))
         if not isinstance(args,dict) or set(args)!={'revision','plan_id'} or not self.plan or args['plan_id']==self.transient_plan or (args['plan_id'],args['revision'])!=(self.plan[0],self.plan[1]['revision']):
             raise ValueError('预览已改变，请重新计算后确认')
         identity,params,command=self.plan;self.plan=None
+        if position is not None:params={**params,'position':position}
         proof=self.proved;self.proved=None
         return await self._apply(params,command,menu_guard,proof[1] if proof and proof[0]==identity else None)
 
@@ -768,11 +795,13 @@ class TextTools:
         if local and (object_operation or command not in ('text.replace','text.proof')):
             raise ValueError('局部列表只支持普通水平文字层')
         if not local and 'scopes' in xml and text_list.scopes(xml,snapshot['text']) and (
-                object_operation or command=='text.split' or 'find' in params or
+                object_operation or command=='text.split' or 'find' in params or 'text_kind' in params or
                 params.get('value',snapshot['text'])!=snapshot['text'] or 'list_options' in params):
             raise ValueError('当前图层包含局部列表，请保留正文段落并使用选区列表操作')
         if snapshot.get('new_text'):
-            if command!='text.object' or 'cells' in params or 'list_options' in params:raise ValueError('请先置入新文字，再调整列表或插入表格')
+            plain=command=='text.replace' and snapshot.get('plain_text_create') is True and 'position' in params
+            if (command!='text.object' and not plain) or 'cells' in params or 'list_options' in params:
+                raise ValueError('请先置入新文字，再调整列表或插入表格')
             params={**params,'new_text':True}
         if snapshot.get('vector_object'):
             if command=='text.split' and not snapshot.get('object_split_supported'):raise ValueError('当前对象的文字排版尚不能核对拆分位置')

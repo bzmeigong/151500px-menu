@@ -26,6 +26,49 @@ class TextToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tools.plan[1]['origins'],[0,1,2,4,5,6,7])
         self.assertNotIn('source_origins',tools.plan[1])
 
+    async def test_new_plain_text_reuses_one_frozen_modify_call_and_keeps_the_vector_choice(self):
+        from backend.text_plan import compute
+
+        target={'document_id':8,'active_layer_id':4,'layer_ids':[4],'session':'s'}
+        bridge=SimpleNamespace(execute_text=AsyncMock(return_value={'message':'done'}),
+                               execute_text_object=AsyncMock(return_value={'message':'done'}),layer_context={},busy=False)
+        app=SimpleNamespace(bridge=bridge,operation_lock=asyncio.Lock(),broadcast=AsyncMock(),
+                            desktop=SimpleNamespace(focus_search_result=Mock()))
+        tools=TextTools(app);tools.available=Mock()
+        snapshot={'revision':'r','target':target,'text':'','new_text':True,'plain_text_create':True}
+        tools.snapshot=snapshot
+        guard=AsyncMock()
+        with patch('backend.text_tools.evaluate',side_effect=compute):
+            pending=await tools.preview({'revision':'r','draft':'甲😀','operation':'edit'})
+            apply={'revision':'r','plan_id':pending['plan_id'],'position':[.25,.4]}
+            await tools.apply(apply,guard)
+            with self.assertRaisesRegex(ValueError,'位置由图层控制'):
+                await tools.apply(apply,guard)
+            tools.snapshot=snapshot
+            pending=await tools.preview({'revision':'r','draft':'甲😀','operation':'edit'})
+            await tools.vector({**apply,'plan_id':pending['plan_id']},guard)
+        payload={'revision':'r','value':'甲😀','count':1,'origins':[0,0,0,0],'new_text':True,'position':[.25,.4]}
+        bridge.execute_text.assert_awaited_once_with(target,payload,'text.replace',before_dispatch=guard)
+        bridge.execute_text_object.assert_awaited_once_with(target,payload,before_dispatch=guard)
+
+    async def test_natural_text_shape_conversion_is_bounded_by_the_read_descriptor(self):
+        tools=TextTools(SimpleNamespace());tools.available=Mock()
+        draft='甲😀\n尾'
+        tools.snapshot={'revision':'r','text':'甲😀\r尾','native_text_shape':{'kind':'paint'},'list_xmp':''}
+        args={'revision':'r','draft':draft,'operation':'edit','text_kind':'box','box_size':[120,45]}
+        await tools.preview(args)
+        self.assertEqual(tools.plan[1]['text_kind'],'box')
+        self.assertEqual(tools.plan[1]['box_size'],[120,45])
+        self.assertEqual(tools.plan[1]['origins'],list(range(6)))
+        for patch_values in ({'text_kind':'paint','box_size':None},{'box_size':[0,45]},{'box_shift_x':1},
+                             {'operation':'split'},{'list_options':None}):
+            with self.assertRaises(ValueError):
+                await tools.preview({**args,**patch_values})
+        tools.snapshot.update(native_text_shape={'kind':'box'},box_size=[120,45])
+        await tools.preview({key:value for key,value in {**args,'text_kind':'paint'}.items() if key!='box_size'})
+        self.assertEqual(tools.plan[1]['text_kind'],'paint')
+        self.assertNotIn('box_size',tools.plan[1])
+
     async def test_new_paragraph_box_unlocks_indents_only_for_that_draft(self):
         from backend.text_plan import compute
         tools=TextTools(SimpleNamespace());tools.available=Mock()
