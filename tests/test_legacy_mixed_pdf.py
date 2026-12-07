@@ -72,6 +72,19 @@ class HistoricalMixedListTests(TestCase):
         self.assertEqual(groups[1][2][0].text,'')
         self.assertEqual(groups[1][2][0].style.font,'Body')
 
+    def test_synthetic_glyphs_keep_original_outline_and_require_covered_characters(self):
+        page=PdfReader(io.BytesIO(pdf())).pages[0]
+        font_key=next(iter(page['/Resources']['/Font']))
+        style=mixed.Style('Test',16,20,(0,0,0),bold=True,italic=True)
+        faces={'Test':{'truetype':False,'glyphs':{}}}
+        original=page['/Resources']['/Font'][font_key]['/CharProcs']['/letter'].get_data()
+        data=mixed.write_page(page,[('A',style,10,20)],faces,{('Test',True):font_key})
+        edited=PdfReader(io.BytesIO(data)).pages[0]
+        self.assertEqual(edited['/Resources']['/Font']['/L0']['/CharProcs']['/letter'].get_data(),original)
+        self.assertEqual(mixed.read_page(data)[1][0][-1],.25)
+        with self.assertRaises(ValueError):
+            mixed.write_page(page,[('Z',style,10,20)],faces,{('Test',True):font_key})
+
     def test_original_page_rejects_partial_clip_and_text_position_change(self):
         reader=PdfReader(io.BytesIO(pdf()))
         page=reader.pages[0]
@@ -84,4 +97,4 @@ class HistoricalMixedListTests(TestCase):
         with self.assertRaises(ValueError):mixed.read_page(buf.getvalue())
         style=mixed.Style('Example',12,14,(0,0,0))
         with self.assertRaises(ValueError):
-            mixed.source_faces([('A',style,30,50)],[('A','/F1',12,(0,0,0),32,50)],page,{})
+            mixed.source_faces([('A',style,30,50)],[('A','/F1',12,(0,0,0),32,50,0)],page,{})
