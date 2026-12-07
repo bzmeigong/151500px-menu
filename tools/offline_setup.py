@@ -10,7 +10,8 @@ import sys
 import tempfile
 import shutil
 if not getattr(sys,'frozen',False):sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from offline_install import OfflineInstall
+from offline_install import OfflineInstall, verify_payload
+from backend.version import APP_VERSION
 from backend.photoshop_version import MIN_PHOTOSHOP_TEXT,installed_paths,check_install_hosts,exe_version,require_version
 
 running_host_paths=[]
@@ -49,7 +50,7 @@ def running_names():
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('--operation',choices=('install','uninstall','rollback'),default='install')
+    parser.add_argument('--operation',choices=('install','uninstall','rollback','verify'),default='install')
     parser.add_argument('--quiet',action='store_true')
     parser.add_argument('--no-launch',action='store_true')
     parser.add_argument('--result-file',type=Path)
@@ -58,6 +59,14 @@ def main():
     parser.add_argument('--photoshop-exe',type=Path,help='Photoshop.exe in a custom installation folder')
     args=parser.parse_args()
     try:
+        source=Path(sys._MEIPASS) if getattr(sys,'frozen',False) else Path(__file__).resolve().parents[1]/'.runtime/offline-payload'
+        if args.operation=='verify':
+            manifest=verify_payload(source/'payload')
+            if args.result_file:
+                args.result_file.write_text(json.dumps({
+                    'ok': True, 'version': APP_VERSION, 'plugin_version': manifest['version']
+                }), 'utf-8')
+            return 0
         if args.wait_for_pid:
             api=ctypes.WinDLL('kernel32',use_last_error=True)
             api.OpenProcess.restype=wintypes.HANDLE
@@ -110,7 +119,6 @@ def main():
             for host in running_host_paths:
                 if host is None:raise RuntimeError('无法核验运行中的 Photoshop 版本，请正常关闭 PS 后再安装')
                 require_version(exe_version(host))
-            source=Path(sys._MEIPASS) if getattr(sys,'frozen',False) else Path(__file__).resolve().parents[1]/'.runtime/offline-payload'
             running='photoshop.exe' in names
             if running and not installer.plugin_is_current(source/'payload',True):
                 raise RuntimeError('请先保存并正常关闭 Photoshop，再重新运行安装包。插件版本或凭据有变化，需要下次启动重新加载。')

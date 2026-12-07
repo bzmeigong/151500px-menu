@@ -16,6 +16,17 @@ PLUGIN_FILES = ('manifest.json', 'main.js', 'labels.js', 'probe-config.js')
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
+def verify_payload(payload):
+    payload=Path(payload)
+    hashes=json.loads((payload/'SHA256.json').read_text('utf-8'))
+    expected={'151500px-menu.exe', 'plugin/manifest.json', 'plugin/main.js', 'plugin/labels.js'}
+    if set(hashes)!=expected:raise RuntimeError('Unexpected package contents')
+    for relative,wanted in hashes.items():
+        if digest(payload/relative)!=wanted:raise RuntimeError('Package checksum mismatch: '+relative)
+    manifest=validate_uxp(payload/'plugin')
+    if manifest['host']['minVersion']!=MIN_PHOTOSHOP_TEXT:raise RuntimeError('Incompatible Photoshop version floor')
+    return manifest
+
 class OfflineInstall:
     def __init__(self, local, roaming, shortcuts=None):
         self.root = application_data_root(Path(local).resolve())
@@ -63,14 +74,8 @@ class OfflineInstall:
         except (OSError,ValueError,KeyError):return False
 
     def install(self, payload, setup, make_shortcuts=lambda:None, preserve_plugin=False):
+        manifest=verify_payload(payload)
         payload=Path(payload)
-        hashes=json.loads((payload/'SHA256.json').read_text('utf-8'))
-        expected={'151500px-menu.exe', 'plugin/manifest.json', 'plugin/main.js', 'plugin/labels.js'}
-        if set(hashes)!=expected:raise RuntimeError('Unexpected package contents')
-        for relative,wanted in hashes.items():
-            if digest(payload/relative)!=wanted:raise RuntimeError('Package checksum mismatch: '+relative)
-        manifest=validate_uxp(payload/'plugin')
-        if manifest['host']['minVersion']!=MIN_PHOTOSHOP_TEXT:raise RuntimeError('Incompatible Photoshop version floor')
         if (self.plugin/'manifest.json').exists():
             installed=json.loads((self.plugin/'manifest.json').read_text('utf-8-sig'))
             if installed.get('id')!=PLUGIN_ID:raise RuntimeError('Plugin directory belongs to a different plugin; preserved')

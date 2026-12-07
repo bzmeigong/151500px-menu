@@ -4,6 +4,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from backend.version import APP_VERSION
+from offline_package_check import verify_installer
 parser=argparse.ArgumentParser()
 parser.add_argument('--exe',type=Path,default=ROOT/'dist/151500px-menu.exe')
 parser.add_argument('--output-dir',type=Path,default=ROOT/'dist')
@@ -34,6 +35,8 @@ subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--onefile','--w
     '--icon',str(ROOT/'frontend/public/icon.ico'),'--version-file',str(version),'--add-data',str(stage)+';payload',
     str(ROOT/'tools/offline_setup.py')],check=True)
 output=output_directory/('151500px-menu-OfflineSetup-'+APP_VERSION+'.exe')
+expected_plugin=json.loads((stage/'plugin/manifest.json').read_text('utf-8-sig'))['version']
+verify_installer(output, APP_VERSION, expected_plugin)
 output.with_suffix('.exe.sha256').write_text(hashlib.sha256(output.read_bytes()).hexdigest()+'  '+output.name+'\n','ascii')
 archive=output_directory/('151500px-menu-Offline-'+APP_VERSION+'.zip')
 with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as bundle:
