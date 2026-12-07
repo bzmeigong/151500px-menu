@@ -487,6 +487,8 @@ class Desktop:
                     if self.input_language:self.input_language.protect()
                     if self.input_focus:self.input_focus.protect(event.get('input_epoch'))
                 elif event.get('type') == 'input.language.activity':
+                    if event.get('returned_from_menu'):
+                        self.cut_menu_return=(event['returned_from_menu'],event['hwnd'],event['input_epoch'])
                     if event.get('hwnd'):self._refresh_native_foreground()
                     if self.input_language:self.input_language.activity()
                     if self.input_focus:
@@ -725,6 +727,8 @@ class Desktop:
                 raise RuntimeError('未确认标记开始时的焦点')
             if self.visible:self.hide(restore=False)
             foreground=self.gui.GetForegroundWindow()
+            saw_popup=foreground==popup
+            renewed=False
             if not expected and foreground==popup and self.restore_pending:
                 if not 0<epoch<0x80000000 or self.gui.GetWindow(popup,4)!=owner:
                     raise RuntimeError('剪切移动的菜单所有者已改变')
@@ -735,8 +739,19 @@ class Desktop:
         while True:
             with self.window_lock:
                 foreground=self.gui.GetForegroundWindow()
-                if time.monotonic()>=deadline or self.input_focus.native_epoch!=input_epoch:
+                if time.monotonic()>=deadline:
                     raise RuntimeError('图层移动的焦点等待已过期')
+                saw_popup=saw_popup or foreground==popup
+                current_epoch=self.input_focus.native_epoch
+                if current_epoch!=input_epoch:
+                    # Windows changed the input generation when our exact hidden popup
+                    # returned to its owner. Re-observe the new generation from scratch.
+                    if (expected or renewed or not saw_popup or current_epoch!=input_epoch+1 or
+                            getattr(self,'cut_menu_return',None)!=(popup,owner,current_epoch) or foreground!=owner or
+                            self.gui.IsWindowVisible(popup) or self.gui.GetWindow(popup,4)!=owner):
+                        raise RuntimeError('图层移动的焦点已改变')
+                    input_epoch=current_epoch
+                    renewed=True
                 if (self.visible or (self.target,self.hwnd,self.menu_epoch)!=scope or
                         (self._workspace_root(foreground)!=owner and
                          (expected or foreground!=popup or not self.restore_pending))):
@@ -762,7 +777,7 @@ class Desktop:
                             if expected or foreign_focus!=popup or self.gui.GetWindow(popup,4)!=owner:
                                 raise RuntimeError('焦点已离开图层移动菜单')
                         elif sample.get('workspace') and sample.get('root')==owner and sample.get('focus')==origin_focus:
-                            if observed.get('state')!='non-input' or observed.get('focus')!=origin_focus:
+                            if renewed or observed.get('state')!='non-input' or observed.get('focus')!=origin_focus:
                                 break
                             self.require_layer_frame(accepted=observed)
                             ticket=(*scope,observed['focus'],observed['epoch'])

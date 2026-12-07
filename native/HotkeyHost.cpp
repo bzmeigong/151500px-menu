@@ -679,13 +679,17 @@ static void CALLBACK languageFocusEvent(HWINEVENTHOOK,DWORD event,HWND hwnd,LONG
     if(!hwnd)return;
     if(event==EVENT_SYSTEM_FOREGROUND) {
         static HWND previous=nullptr;
-        const bool fromMenu=menuWindow(std::exchange(previous,hwnd));
+        const HWND prior=std::exchange(previous,hwnd);
+        const bool fromMenu=menuWindow(prior);
         // Foreground identity is decided here, on the message thread, so the
         // low-level hooks can answer from the snapshot without OpenProcess.
         updateForegroundScope(hwnd,true);
         if(!menuWindow(hwnd)) {
-            if(!resumeSearchContext(fromMenu,config,hwnd))advanceInput();
-            emit(LanguageActivity,hwnd);
+            const bool advanced=!resumeSearchContext(fromMenu,config,hwnd);
+            if(advanced)advanceInput();
+            const bool ownReturn=advanced && fromMenu && prior==config.overlay &&
+                !IsWindowVisible(prior) && GetWindow(prior,GW_OWNER)==hwnd && photoshopProcessWindow(hwnd);
+            emit(LanguageActivity,hwnd,ownReturn?prior:nullptr);
         }
         return;
     }
@@ -1379,7 +1383,7 @@ static void writeActions() {
                 continue;
             }
             if (action==LanguageProtect) line="{\"type\":\"input.language.protect\",\"input_epoch\":"+std::to_string(event.inputEpoch)+"}\n";
-            else if (action==LanguageActivity) line="{\"type\":\"input.language.activity\",\"input_epoch\":"+std::to_string(event.inputEpoch)+",\"hwnd\":"+std::to_string(reinterpret_cast<uintptr_t>(event.hwnd))+"}\n";
+            else if (action==LanguageActivity) line="{\"type\":\"input.language.activity\",\"input_epoch\":"+std::to_string(event.inputEpoch)+",\"hwnd\":"+std::to_string(reinterpret_cast<uintptr_t>(event.hwnd))+",\"returned_from_menu\":"+std::to_string(reinterpret_cast<uintptr_t>(event.root))+"}\n";
             else if (action==LanguageEditEnd) line="{\"type\":\"input.language.edit_end\",\"input_epoch\":"+std::to_string(event.inputEpoch)+"}\n";
             else if (action==PanelClick) line="{\"type\":\"panel.click\",\"input_epoch\":"+std::to_string(event.inputEpoch)+",\"hwnd\":"+std::to_string(reinterpret_cast<uintptr_t>(event.hwnd))+",\"root\":"+std::to_string(reinterpret_cast<uintptr_t>(event.root))+"}\n";
             else if(action==TextThumbnail)line="{\"type\":\"text.thumbnail\",\"identity\":"+std::to_string(event.frameId)+
