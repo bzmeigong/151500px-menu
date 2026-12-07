@@ -82,6 +82,11 @@ class TableAppearanceTests(unittest.TestCase):
         content = self.draw({'header': True, 'header_rule': True, 'border_style': 'three-line'}, [['', '']])
         self.assertEqual([line for line in content if line.endswith(' re f')], ['0 0 124 1 re f', '0 95 124 1 re f'])
 
+    def test_explicit_border_width_can_use_the_full_range_in_normal_cells(self):
+        content = self.draw({'border_style': 'horizontal', 'border_width': 12})
+        self.assertIn('0 26 124 12 re f', content)
+        self.assertIn('0 84 124 12 re f', content)
+
     def test_borderless_tags_keep_round_fills_text_and_empty_cells_transparent(self):
         style = {'mode': 'tags', 'fill': [100, 120, 140], 'radius': 9}
         rows = [['Tag', '']]

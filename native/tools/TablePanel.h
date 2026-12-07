@@ -851,7 +851,10 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
     }
     float smallest=size.x;
     for(int i=0;i<columns;++i)smallest=std::min(smallest,edges[i+1]-edges[i]);
-    const float rule=std::min({tableBorderWidth>0?float(tableBorderWidth):density,smallest/12,rowHeight/12});
+    const auto strokeLimit=[&](float width,float height){
+        return tableBorderWidth>0?std::min(width,height)*.49f:std::min(width/12,height/12);
+    };
+    const float rule=std::min(tableBorderWidth>0?float(tableBorderWidth):density,strokeLimit(smallest,rowHeight));
     const bool explicitMargin=tableMarginPerSide || tableMargin>=0;
     const bool separated=tableMode || (tableMarginPerSide?
         std::any_of(tableMarginSides.begin(),tableMarginSides.end(),[](int value){return value>0;}):tableMargin>0);
@@ -870,7 +873,9 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
         const float gap=tableMode && insetTag?std::min({3*density,width/8,rowHeight/8}):0.f;
         return ImRect({edges[col]+gap,row*rowHeight+gap},{edges[col+1]-gap,(row+1)*rowHeight-gap});
     };
-    const auto cellRule=[&](float width,float height){return explicitMargin?std::min({rule,width/12,height/12}):rule;};
+    const auto cellRule=[&](float width,float height){
+        return explicitMargin?std::min(rule,strokeLimit(width,height)):rule;
+    };
     const auto fillInk=[](const float* rgb){
         return ImGui::ColorConvertFloat4ToU32({rgb[0],rgb[1],rgb[2],1});
     };

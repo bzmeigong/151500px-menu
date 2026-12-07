@@ -253,7 +253,8 @@ def _cell_insets(style, width, height, density, rule, tags):
     margin = style.get('margin_sides', (style.get('margin', default_margin),)*4)
     top, right, bottom, left = _fit_sides(margin, width, height, .8)
     width, height = width-right-left, height-top-bottom
-    cell_rule = min(rule, width/12, height/12) if 'margin' in style or 'margin_sides' in style else rule
+    stroke_limit = min(width,height)*.49 if 'border_width' in style else min(width/12,height/12)
+    cell_rule = min(rule,stroke_limit) if 'margin' in style or 'margin_sides' in style else rule
     default_padding = min(4*density,width/8,height/8)
     padding = min(style.get('padding',default_padding),width/3,height/3)
     content = (padding,)*4 if 'padding_sides' not in style else _fit_sides(style['padding_sides'],width,height,2/3)
@@ -384,7 +385,8 @@ def render(model, path, progress=None):
         edges.append(edges[-1]+width*weight/sum(weights))
     row_h = height / len(rows)
     smallest = min(b-a for a,b in zip(edges,edges[1:]))
-    rule = min(style.get('border_width',density), smallest/12, row_h/12)
+    stroke_limit = min(smallest,row_h)*.49 if 'border_width' in style else min(smallest/12,row_h/12)
+    rule = min(style.get('border_width',density),stroke_limit)
     tags = style.get('mode')=='tags'
     separated = tags or style.get('margin',0)>0 or any(style.get('margin_sides',()))
     radius = style.get('radius',0)
