@@ -331,12 +331,12 @@ class IndependentMarkFocusTests(unittest.TestCase):
         self.worker.native_sample.side_effect=[self.sample,{**self.sample,'focus':114}]
         self.read();self.assertFalse(self.worker.mark_probe[-1])
 
-    def test_pending_tool_read_is_not_reused_or_overwritten(self):
-        from backend.input_tool import ToolObservation
-        worker=Mock(lock=threading.RLock())
-        worker.path.exists.return_value=True
-        with self.assertRaises(RuntimeError):ToolObservation.read_new(worker,self.sample['identity'])
-        worker.read.assert_not_called()
+    def test_pending_tool_read_leaves_mark_probe_unconfirmed(self):
+        from backend.input_tool import ToolReadError
+        self.tool.side_effect=ToolReadError('previous-read-unconfirmed','上次输入状态读取仍待确认')
+        self.read()
+        self.assertFalse(self.worker.mark_probe[-1])
+        self.worker.accessibility.read.assert_not_called()
 
 class BrowseMoveTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

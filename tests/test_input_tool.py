@@ -78,6 +78,97 @@ class ToolObservationTests(unittest.TestCase):
         self.assertEqual(archive['state'],'unknown');self.assertFalse(archive['original_producer_exited'])
         self.assertTrue(archive['original_read_settled']);self.assertFalse(self.reader.path.exists())
 
+    def live_pending(self, *, settled=True, **observation):
+        self.identity=[10,20,'2026-11-04 15:00:00+00:00',30]
+        self.heartbeat['session']='1793804500000-beef'
+        now=time.time()*1000
+        request=self.pending(schema=2,publication='published',session=self.heartbeat['session'],expires_at_ms=now-6000)
+        wire={key:value for key,value in request.items() if key!='publication'}
+        atomic_json(self.folder/'input-tool-request.json',{**wire,'schema':1,'token':'private-test-token'})
+        self.reply(request,completed_at_ms=now-5000,isModal=True)
+        if settled:
+            atomic_json(self.folder/'input-tool-state.json',{'schema':1,'session':request['session'],'token':'private-test-token',
+                'created_at_ms':now,'settled_read':{'id':request['id'],'completed_at_ms':now-5000},**observation})
+        return request
+
+    def test_independent_read_archives_late_same_session_receipt_before_publishing(self):
+        old=self.live_pending()
+        prior={path.name:path.read_bytes() for path in [self.reader.path,*(self.folder.glob('input-tool-*.json'))]}
+        document_write=self.root/'uxp-pending.json'
+        document_write.write_bytes(b'{"operation":"set_label","state":"unknown"}')
+        original=document_write.read_bytes()
+
+        def publish(source,destination):
+            archive=list((self.root/'ime-readonly-archive').glob('*.json'))
+            self.assertEqual(len(archive),1)
+            saved=json.loads(archive[0].read_text('utf-8'))
+            self.assertEqual(saved['request'],old)
+            self.assertEqual(saved['state'],'unknown')
+            self.assertTrue(saved['original_read_settled'])
+            self.assertFalse(saved['original_republished'])
+            self.assertFalse(saved['marked_successful'])
+            for row in saved['files']:
+                if row['name'] in prior:
+                    self.assertEqual(bytes.fromhex(row['bytes_hex']),prior[row['name']])
+            self.assertNotIn(document_write.name,[row['name'] for row in saved['files']])
+            current=json.loads(source.read_text('utf-8'))
+            self.assertNotEqual(current['id'],old['id'])
+            self.assertEqual(current['session'],old['session'])
+            source.replace(destination)
+            self.reply(current,classID='moveTool',isModal=False)
+
+        with patch('backend.input_tool.publish_request',side_effect=publish) as sent:
+            self.assertEqual(self.reader.read_new(self.identity),{'classID':'moveTool','isModal':False})
+        sent.assert_called_once()
+        self.assertFalse(self.reader.path.exists())
+        self.assertEqual(document_write.read_bytes(),original)
+        self.assertEqual(self.reader.snapshot()['last_retired_unknown']['request_id'],old['id'])
+
+    def test_independent_read_rejects_late_receipt_without_matching_settled_watermark(self):
+        for settled, observation in ((False,{}),(True,{'token':'other-token'}),
+                                     (True,{'session':'other-session'}),
+                                     (True,{'settled_read':{'id':'b'*32,'completed_at_ms':1}})):
+            with self.subTest(settled=settled,observation=observation):
+                (self.folder/'input-tool-state.json').unlink(missing_ok=True)
+                self.reader.retirement_scope=None
+                self.live_pending(settled=settled,**observation)
+                prior={path:path.read_bytes() for path in [self.reader.path,*(self.folder.glob('input-tool-*.json'))]}
+                with patch('backend.input_tool.publish_request') as publish,self.assertRaises(ToolReadError) as raised:
+                    self.reader.read_new(self.identity)
+                self.assertEqual(raised.exception.reason,'previous-read-unconfirmed')
+                self.assertEqual({path:path.read_bytes() for path in prior},prior)
+                self.assertFalse((self.root/'ime-readonly-archive').exists())
+                publish.assert_not_called()
+
+    def test_independent_read_validates_pending_identity_before_attempting_retirement(self):
+        old=self.live_pending()
+        atomic_json(self.reader.path,{**old,'operation':'document.write'})
+        raw=self.reader.path.read_bytes()
+        with patch.object(self.reader,'retire_previous') as retire,patch('backend.input_tool.publish_request') as publish:
+            with self.assertRaises(ToolReadError) as raised:self.reader.read_new(self.identity)
+        self.assertEqual(raised.exception.reason,'pending-invalid')
+        self.assertEqual(self.reader.path.read_bytes(),raw)
+        retire.assert_not_called()
+        publish.assert_not_called()
+
+    def test_independent_read_does_not_retire_its_new_unanswered_request_inline(self):
+        old=self.live_pending()
+        clock=[10.]
+        watcher=SimpleNamespace(wait=lambda timeout:clock.__setitem__(0,11.))
+        from contextlib import nullcontext
+        with patch.object(self.reader,'settled_read',return_value=True),patch.object(
+                self.reader,'retire_previous',wraps=self.reader.retire_previous) as retire,patch(
+                'backend.input_tool.PluginDataWatcher',return_value=nullcontext(watcher)),patch(
+                'backend.input_tool.time.monotonic',side_effect=lambda:clock[0]):
+            with self.assertRaises(ToolReadError) as raised:self.reader.read_new(self.identity)
+        self.assertEqual(raised.exception.reason,'request-unconfirmed')
+        retire.assert_called_once()
+        current=json.loads(self.reader.path.read_bytes())
+        self.assertNotEqual(current['id'],old['id'])
+        self.assertEqual(current['publication'],'published')
+        self.assertEqual(json.loads((self.folder/'input-tool-request.json').read_bytes())['id'],current['id'])
+        self.assertEqual(self.reader.snapshot()['last_retired_unknown']['request_id'],old['id'])
+
     def test_unconfirmed_producer_and_non_readonly_envelope_keep_the_old_slot(self):
         old=self.old_session();raw=self.reader.path.read_bytes()
         with patch('backend.input_tool.time.monotonic',return_value=1),patch('backend.input_tool.previous_tool_producer_exited',return_value=False),patch('backend.input_tool.publish_request') as publish:
@@ -390,8 +481,8 @@ class ToolObservationTests(unittest.TestCase):
     def test_unknown_wrong_id_token_and_session_are_never_republished(self):
         for changes in ({'id':'b'*32},{'token':'other'},{'session':'other'}):
             original=self.pending();self.reply(original,**changes);before=self.reader.path.read_bytes()
-            with patch('backend.input_tool.time.monotonic',side_effect=[0,1]),self.assertRaisesRegex(RuntimeError,'不重发'):
-                self.reader.read()
+            with self.assertRaisesRegex(RuntimeError,'不重发'):
+                self.reader.read(wait=False)
             self.assertEqual(self.reader.path.read_bytes(),before)
             self.assertFalse((self.folder/'input-tool-request.json').exists())
 

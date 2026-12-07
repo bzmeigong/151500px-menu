@@ -261,15 +261,13 @@ class ToolObservation:
         return recheck
 
     def read_new(self,identity):
-        with self.lock:
-            if self.path.exists():
-                raise RuntimeError('上次输入状态读取仍待确认')
-            return self.read(identity=identity)
+        # A mark probe must use its own request, even if an earlier receipt has arrived.
+        return self.read(identity=identity,new_request=True)
 
-    def read(self,publish=True,wait=True,identity=None):
+    def read(self,publish=True,wait=True,identity=None,*,new_request=False):
         with self.lock:
             try:
-                value=self._read(publish,wait,identity)
+                value=self._read(publish,wait,identity,new_request=new_request)
                 self.report={'state':'ready' if value else 'idle','observed_at_ms':round(time.time()*1000)}
                 return value
             except (RuntimeError,OSError,ValueError,TypeError) as error:
@@ -278,7 +276,7 @@ class ToolObservation:
                 if isinstance(error,ToolReadError) and error.details:self.last_failure={**error.details,'observed_at_ms':self.report['observed_at_ms']}
                 raise
 
-    def _read(self,publish=True,wait=True,identity=None):
+    def _read(self,publish=True,wait=True,identity=None,*,new_request=False):
         try:
             folder,heartbeat=self.transport.observe()
             if identity is not None:
@@ -309,8 +307,10 @@ class ToolObservation:
                 not isinstance(request['session'],str) or not request['session'] or
                 type(request['expires_at_ms']) not in (int,float) or not math.isfinite(request['expires_at_ms'])):
                 raise ToolReadError('pending-invalid','ENG原观察身份损坏，未重发')
-            if request['session']!=heartbeat['session']:
+            if new_request or request['session']!=heartbeat['session']:
                 if not self.retire_previous(request,folder,heartbeat,identity):
+                    if new_request:
+                        raise ToolReadError('previous-read-unconfirmed','上次输入状态读取仍待确认')
                     # A recent authenticated publication from the verified live
                     # session is independent of the older request and its slot.
                     if publish and identity is not None:
@@ -371,7 +371,7 @@ class ToolObservation:
                         return {'classID':value['classID'],'isModal':value['isModal']}
                 except (FileNotFoundError,PermissionError,json.JSONDecodeError):pass
                 if changes is not None:changes.wait(min(.025,max(0,deadline-time.monotonic())))
-        if identity and self.settled_read(request,folder,heartbeat) and self.retire_previous(request,folder,heartbeat,identity):
+        if not new_request and identity and self.settled_read(request,folder,heartbeat) and self.retire_previous(request,folder,heartbeat,identity):
             self.retry_after=time.monotonic()
             return None
         raise ToolReadError('request-unconfirmed','ENG原工具观察尚未确认，保留身份；不重发或COM回退')
