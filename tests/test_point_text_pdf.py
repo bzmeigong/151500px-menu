@@ -137,6 +137,22 @@ class PointTextPdfTests(unittest.TestCase):
             paragraph['burasagari' if key=='kinsoku' else key]=value
             self.assertIsNone(point_text_pdf.layout(candidate,extended=True))
 
+    def test_native_trial_accepts_photoshop_paragraph_enum_and_preserves_existing_route(self):
+        model = point_source()
+        paragraph = model['layer']['text']['paragraphStyleRange'][0]['paragraphStyle']
+        paragraph['mojiKumiName'] = {'_enum':'mojiKumiName', '_value':'Photoshop6MojiKumiSet2'}
+        with patch.dict('os.environ', {'PX_MENU_DIRECTWRITE_POINT_TRIAL':'1'}):
+            native = point_text_pdf.layout(model)
+            self.assertIsInstance(native, point_text_pdf.PointPlan)
+            simple = point_text_pdf.layout(model, extended=False)
+            with patch.object(point_text_pdf, '_point_glyphs', return_value=None), patch.object(
+                    point_text_pdf, '_render_simple', return_value=[1,2,3,4]) as existing:
+                path = Path('existing.pdf')
+                self.assertEqual(point_text_pdf.render(model, native, path), [1,2,3,4])
+                existing.assert_called_once_with(model, simple, path, None, None)
+            with patch.object(point_text_pdf, '_native_layout', return_value=None):
+                self.assertEqual(point_text_pdf.layout(model), simple)
+
     def test_trial_rejects_style_split_inside_surrogate_pair(self):
         model = point_source()
         raw = model['layer']['text']
