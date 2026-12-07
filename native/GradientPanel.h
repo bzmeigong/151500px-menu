@@ -721,6 +721,55 @@ struct GradientPanel {
             paintChanged();
         }
     }
+    struct ToneDrag {
+        Json baseline;
+        uint32_t selected=0;
+        int channel=-1,row=-1;
+        float value=0;
+    } toneDrag;
+    bool batchTone() const{return (selection[1] & (selection[1]-1))!=0;}
+    void adjustTones(const Json& baseline,int axis,double requested){
+        auto& stops=track(1);
+        std::vector<perceptual::Color> tones;
+        const double referenceHue=perceptual::lch(baseline.at(colorTarget()).at("rgb").get<perceptual::Color>())[2];
+        for(int i=0;i<int(baseline.size());++i)
+            if(selected(1,i))tones.push_back(perceptual::lch(baseline[i].at("rgb").get<perceptual::Color>(),referenceHue));
+        const double applied=perceptual::sharedToneShift(tones,axis,requested);
+        size_t index=0;bool changed=false;
+        for(int i=0;i<int(baseline.size());++i)if(selected(1,i)){
+            auto tone=tones[index++];
+            tone[axis]+=applied;
+            auto color=baseline[i];
+            if(std::abs(applied)>1e-10){
+                color["rgb"]=perceptual::fromLch(tone[0],tone[1],perceptual::hue(tone[2]));
+                color["source"]="userStop";
+            }
+            if(color!=stops[i]){stops[i]=std::move(color);changed=true;}
+        }
+        if(changed)paintChanged();
+    }
+    void drawBatchTone(float width){
+        if(toneDrag.channel!=channel || toneDrag.selected!=selection[1])toneDrag={};
+        constexpr float peaks[]={180.f,40.f,100.f};
+        const char* labels[]={"色相","色度","明度"};
+        const char* ids[]={"##gradient-tone-h","##gradient-tone-c","##gradient-tone-l"};
+        const float labelWidth=ImGui::CalcTextSize("色相 +180.0°").x+menuDenseGap*scale;
+        for(int row=0;row<3;++row){
+            float value=toneDrag.row==row?toneDrag.value:0.f;
+            char label[64];std::snprintf(label,sizeof(label),row==0?"%s %+.1f°":"%s %+.1f%%",labels[row],value);
+            const auto field=ImGui::GetID(ids[row]);
+            ImGui::SetNextItemWidth(width);
+            ImRect rail;
+            const bool changed=MenuControls::labeledSliderRail(label,ids[row],value,peaks[row],"%.1f",
+                ImGuiSliderFlags_AlwaysClamp,menuGradientBarHeight*scale,labelWidth,rail,-peaks[row]);
+            if(changed){
+                if(toneDrag.row!=row)toneDrag={track(1),selection[1],channel,row,0.f};
+                toneDrag.value=value;
+                adjustTones(toneDrag.baseline,2-row,row==0?value:value/100.);
+            }
+            if(toneDrag.row==row && ImGui::GetActiveID()!=field)toneDrag={};
+        }
+    }
     void colorPicker(float width){
         auto& stops=track(1);
         const int index=colorTarget();
@@ -976,6 +1025,7 @@ struct GradientPanel {
             {
                 ImGui::BeginDisabled(!canEdit);
                 if(editingOpacity())opacityPicker(pickerBodyWidth*scale);
+                else if(hasRgbPicker() && batchTone())drawBatchTone(pickerBodyWidth*scale);
                 else if(hasRgbPicker())colorPicker(pickerBodyWidth*scale);
                 if(!editingOpacity()){colorValues();if(hasRgbPicker())hexField(pickerBodyWidth*scale);}
                 ImGui::EndDisabled();

@@ -34,7 +34,7 @@ inline void panelFrame(ImDrawList* draw,ImVec2 a,ImVec2 b,float scale) {
     outline(draw,{a.x+inset,a.y+inset},{b.x-inset,b.y-inset},scale);
 }
 inline bool labeledSliderRail(const char* label,const char* id,float& value,float maximum,const char* format,
-                              ImGuiSliderFlags flags,float railHeight,float labelSpace,ImRect& rail) {
+                              ImGuiSliderFlags flags,float railHeight,float labelSpace,ImRect& rail,float minimum=0.f) {
     const auto origin=ImGui::GetCursorScreenPos();
     const auto width=ImGui::CalcItemWidth(),height=ImGui::GetFrameHeight();
     const auto field=ImGui::GetID(id);
@@ -46,7 +46,7 @@ inline bool labeledSliderRail(const char* label,const char* id,float& value,floa
     ImGui::SetNextItemWidth(width-labelSpace);
     const int first=draw->VtxBuffer.Size;
     if(!editing)ImGui::PushStyleColor(ImGuiCol_Text,ImU32(0));
-    const bool changed=ImGui::SliderFloat(id,&value,0.f,maximum,format,flags);
+    const bool changed=ImGui::SliderFloat(id,&value,minimum,maximum,format,flags);
     if(!editing)ImGui::PopStyleColor();
     rail={ImGui::GetItemRectMin(),ImGui::GetItemRectMax()};
     if(!editing){

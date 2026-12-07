@@ -42,6 +42,24 @@ inline Color mix(Color a,Color b,double t,const std::string& method){
     if(method=="linear"){for(int i=0;i<3;++i)a[i]=encoded(linear(a[i]/255)*(1-t)+linear(b[i]/255)*t)*255;return a;}
     for(int i=0;i<3;++i)a[i]+=(b[i]-a[i])*t;return a;
 }
+// Restrict the shift as a group so relative lightness and chroma stay intact.
+inline double sharedToneShift(const std::vector<Color>& tones,int axis,double requested){
+    const auto fits=[&](double shift) {
+        return std::all_of(tones.begin(),tones.end(),[&](Color tone){
+            tone[axis]+=shift;
+            return tone[0]>=0 && tone[0]<=1 && tone[1]>=0 &&
+                gamut(rgbLinear(cartesian(tone[0],tone[1],hue(tone[2]))));
+        });
+    };
+    if(fits(requested))return requested;
+    double valid=0,rejected=1;
+    for(int step=0;step<20;++step){
+        const double midpoint=(valid+rejected)*.5;
+        if(fits(midpoint*requested))valid=midpoint;
+        else rejected=midpoint;
+    }
+    return requested*valid;
+}
 // Only visible relationships are selectable; no hidden harmony modes.
 inline constexpr int wheelCount=4;
 inline constexpr std::array<double,wheelCount> wheelOffsets={0,-30,30,180};

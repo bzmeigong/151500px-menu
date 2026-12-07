@@ -225,6 +225,15 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                    (updatedAxis.at(movingEnd?1.:0.)-moving).length()>1e-8)
                     throw std::runtime_error("Dragging a gradient endpoint moved the opposite endpoint");
             }
+            const std::vector<perceptual::Color> tones{{.5,.06,45},{.55,.08,55}};
+            for(int axis=0;axis<3;++axis){
+                const double request=axis==2?30.:.02;
+                if(std::abs(perceptual::sharedToneShift(tones,axis,request)-request)>1e-6)
+                    throw std::runtime_error("In-gamut batch tone did not retain a shared shift");
+            }
+            const double limited=perceptual::sharedToneShift(tones,0,1.);
+            if(limited<=0 || limited>=.45)
+                throw std::runtime_error("Batch tone shared lightness was not constrained by all stops");
             GradientPanel range;
             range.resizeOverview(GradientPanel::viewportLeft,1024);
             range.resizeOverview(GradientPanel::viewportRight,3072);
