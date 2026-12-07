@@ -300,6 +300,54 @@ def _visible_cell(value):
     return any(not c.isspace() and c not in '\u200b\u200c\u200d\ufeff' for c in value)
 
 
+def _table_outlines(rows, family, bold_header):
+    glyph_options = {'text_family': family} if family else {}
+    if os.environ.get('PX_MENU_DIRECTWRITE_TABLE_TRIAL') == '1':
+        glyph_options['try_directwrite'] = True
+    regular, bold = {}, {}
+    for row, values in enumerate(rows):
+        cells = bold if row == 0 and bold_header else regular
+        for value in values:
+            if _visible_cell(value):
+                cells[value] = None
+    for weight, cells in ((False, regular), (True, bold)):
+        if not cells:
+            continue
+        values = list(cells)
+        options = dict(glyph_options, text_family=family, bold=True) if weight else glyph_options
+        outlines = _glyphs(values, **options)
+        if outlines is None:
+            raise ValueError('所选表格字体无法生成全部单元格的矢量字形，请选择包含这些字符的字体')
+        for value, outline in zip(values, outlines, strict=True):
+            yield (value, weight), outline
+
+
+def _table_rules(ops, width, height, edges, rows, radius, rule, kind, color, header_rule):
+    row_height = height / rows
+    if kind in ('grid','outer'):
+        stroke_ink = _op(*(v / 255 for v in color), 'RG') if color else _op(.125, 'G')
+        ops.extend([_op(stroke_ink,rule,'w'),_rect(rule/2,rule/2,width-rule,height-rule,radius-rule/2)+' S'])
+    if kind=='grid':
+        row_indices = range(1, rows)
+    elif kind=='horizontal':
+        row_indices = range(rows+1)
+    elif kind=='three-line':
+        row_indices = (0,1,rows) if rows>1 else (0,rows)
+    else:
+        row_indices = (1,) if header_rule and rows>1 else ()
+    if kind!='grid' and not row_indices:
+        return
+    ops.extend(['q',_rect(0,0,width,height,radius)+' W n',_color(color) if color else '.125 g'])
+    if kind=='grid':
+        ops.extend(_op(x-rule/2,0,rule,height,'re f') for x in edges[1:-1])
+    for row in row_indices:
+        if row == 0 or row == rows:
+            ops.append(_op(radius,0 if row == 0 else height-rule,width-2*radius,rule,'re f'))
+        else:
+            ops.append(_op(0,row*row_height-rule/2,width,rule,'re f'))
+    ops.append('Q')
+
+
 def render(model, path, progress=None):
     source(model)
     rows, canvas = model['table'], model['canvas']
@@ -310,18 +358,13 @@ def render(model, path, progress=None):
     page = writer.add_blank_page(width/density, height/density)
     resources = DictionaryObject()
     page[NameObject('/Resources')] = DictionaryObject({NameObject('/XObject'): resources})
-    unique = list(dict.fromkeys(value for row in rows for value in row if _visible_cell(value)))
     forms = {}
     if progress:
         progress('正在生成表格字形')
     family = style.get('font_family')
-    glyph_options = {'text_family': family} if family else {}
-    if os.environ.get('PX_MENU_DIRECTWRITE_TABLE_TRIAL') == '1':
-        glyph_options['try_directwrite'] = True
-    outlines = _glyphs(unique, **glyph_options)
-    if outlines is None:
-        raise ValueError('所选表格字体无法生成全部单元格的矢量字形，请选择包含这些字符的字体')
-    for i, (value, outline) in enumerate(zip(unique, outlines, strict=True)):
+    header = style.get('header',False)
+    bold_header = header and style.get('header_bold',False)
+    for i, (key, outline) in enumerate(_table_outlines(rows, family, bold_header)):
         x, y, w, h = outline['bounds']
         if not all(math.isfinite(v) for v in (x,y,w,h)) or min(w,h)<=0:
             raise ValueError('单元格没有可见的矢量轮廓')
@@ -333,58 +376,66 @@ def render(model, path, progress=None):
                       NameObject('/Resources'):DictionaryObject()})
         name = NameObject(f'/C{i}')
         resources[name] = writer._add_object(glyph)
-        forms[value] = name, x, y, w, h, outline.get('baseline', y+h)
+        forms[key] = name, x, y, w, h, outline.get('baseline', y+h)
 
     weights = style.get('weights', [1]*len(rows[0]))
     edges = [0]
     for weight in weights:
         edges.append(edges[-1]+width*weight/sum(weights))
     row_h = height / len(rows)
-    rule = min(density, min(b-a for a,b in zip(edges,edges[1:]))/12, row_h/12)
+    smallest = min(b-a for a,b in zip(edges,edges[1:]))
+    rule = min(style.get('border_width',density), smallest/12, row_h/12)
     tags = style.get('mode')=='tags'
     separated = tags or style.get('margin',0)>0 or any(style.get('margin_sides',()))
     radius = style.get('radius',0)
+    outer = min(radius,smallest/2,row_h/2)
     fill, alternate = style.get('fill'), style.get('alternate_fill')
+    header_fill = style.get('header_fill') if header else None
+    header_text_color = style.get('header_text_color') if header else None
+    header_rule = header and style.get('header_rule',False)
+    border_kind = style.get('border_style','grid') if not tags else 'grid'
+    border_color = style.get('border_color')
+    stroke_ink = _op(*(v / 255 for v in border_color), 'RG') if border_color else _op(.125, 'G')
     ops = [_op(1/density,0,0,-1/density,0,height/density,'cm')]
-    def border(x,y,w,h,r,stroke=rule):
-        ops.extend([_op(.125,'G',stroke,'w'),_rect(x+stroke/2,y+stroke/2,w-stroke,h-stroke,r-stroke/2)+' S'])
     if not separated:
-        outer = min(radius,min(b-a for a,b in zip(edges,edges[1:]))/2,row_h/2)
         if fill:
             ops.extend([_color(fill),_rect(0,0,width,height,outer)+' f'])
+        if header_fill:
+            ops.extend(['q',_rect(0,0,width,height,outer)+' W n',_color(header_fill),_op(0,0,width,row_h,'re f'),'Q'])
         if alternate:
             ops.extend(['q',_rect(0,0,width,height,outer)+' W n',_color(alternate)])
             ops.extend(_op(0,r*row_h,width,row_h,'re f') for r in range(1,len(rows),2))
             ops.append('Q')
-        border(0,0,width,height,outer)
-        ops.extend(['q',_rect(0,0,width,height,outer)+' W n','.125 g'])
-        ops.extend(_op(x-rule/2,0,rule,height,'re f') for x in edges[1:-1])
-        ops.extend(_op(0,r*row_h-rule/2,width,rule,'re f') for r in range(1,len(rows)))
-        ops.append('Q')
+        _table_rules(ops,width,height,edges,len(rows),outer,rule,border_kind,border_color,header_rule)
     font_size = style.get('font_size')
     vertical_align = style.get('vertical_align', 'top' if 'padding_sides' in style else 'center')
     nominal_scale = (font_size*density if font_size is not None else min(12*density,row_h*.55))/100
-    if forms:
-        above = max(b-y for _,_,y,_,_,b in forms.values())
-        below = max(y+h-b for _,_,y,_,h,b in forms.values())
-        baseline_offset = (above-below)*nominal_scale/2
-    else:
-        baseline_offset = 0
+    baseline_offsets = {}
+    for bold in (False,True):
+        outlines = [outline for (_,weight),outline in forms.items() if weight==bold]
+        above = max((b-y for _,_,y,_,_,b in outlines), default=0)
+        below = max((y+h-b for _,_,y,_,h,b in outlines), default=0)
+        baseline_offsets[bold] = (above-below)*nominal_scale/2
     for r,row in enumerate(rows):
         for c,value in enumerate(row):
+            bold = r==0 and bold_header
+            key = value,bold
             span = edges[c+1]-edges[c]
-            margin, padding, cell_rule = _cell_insets(style, span, row_h, density, rule, tags)
+            margin, padding, cell_rule = _cell_insets(style, span, row_h, density,
+                rule if border_kind!='none' or header_rule else 0,tags)
             mt, mr, mb, ml = margin
             x,y,w,h = edges[c]+ml,r*row_h+mt,span-mr-ml,row_h-mt-mb
             pt, pr, pb, pl = padding
-            bg = alternate if r%2 and alternate else fill
-            if separated and (not tags or value in forms):
+            bg = header_fill if r==0 and header_fill else alternate if r%2 and alternate else fill
+            if separated and (not tags or key in forms):
                 if bg:
                     ops.extend([_color(bg),_rect(x,y,w,h,radius)+' f'])
-                border(x,y,w,h,radius,cell_rule)
-            if value not in forms:
+                if border_kind=='grid':
+                    ops.extend([_op(stroke_ink,cell_rule,'w'),
+                        _rect(x+cell_rule/2,y+cell_rule/2,w-cell_rule,h-cell_rule,radius-cell_rule/2)+' S'])
+            if key not in forms:
                 continue
-            name,gx,gy,gw,gh,baseline = forms[value]
+            name,gx,gy,gw,gh,baseline = forms[key]
             scale = nominal_scale if font_size is not None else min(12*density,h*.55)/100
             shrink = min(1,(w-pl-pr)/(gw*scale),(h-pt-pb)/(gh*scale))
             if shrink < 1:
@@ -401,12 +452,18 @@ def render(model, path, progress=None):
             elif vertical_align == 'bottom':
                 top = h-pb-gh*scale
             else:
-                top = pt+(h-pt-pb)/2+baseline_offset+(gy-baseline)*scale
+                top = pt+(h-pt-pb)/2+baseline_offsets[bold]+(gy-baseline)*scale
                 top = max(pt,min(h-pb-gh*scale,top))
-            ink = _color(style['text_color']) if style.get('text_color') is not None else _op(tone,'g')
+            color = header_text_color if r==0 and header_text_color else style.get('text_color')
+            ink = _color(color) if color is not None else _op(tone,'g')
             ops.append(_op('q',ink,scale,0,0,scale,x+left-gx*scale,y+top-gy*scale,'cm',name,'Do Q'))
         if progress:
             progress(f'表格已排版 {r+1}/{len(rows)} 行')
+    if separated:
+        if border_kind!='grid':
+            _table_rules(ops,width,height,edges,len(rows),outer,rule,border_kind,border_color,header_rule)
+        elif header_rule:
+            _table_rules(ops,width,height,edges,len(rows),outer,rule,'none',border_color,True)
     content = DecodedStreamObject()
     content.set_data(('\n'.join(ops)+'\n').encode('ascii'))
     page[NameObject('/Contents')] = writer._add_object(content.flate_encode())

@@ -9,6 +9,7 @@ NAMESPACE='https://15100px.menu/ns/text-object/1.0/'
 MAX_SOURCE=524288
 MAX_XMP=2097152
 TABLE_FONT_FAMILIES=('Microsoft YaHei','SimSun','SimHei','Arial','Calibri','Times New Roman')
+TABLE_BORDER_STYLES=('grid','horizontal','three-line','outer','none')
 
 
 def table_cells(rows):
@@ -38,7 +39,8 @@ def table_layout(value):
 
 def table_style(value, columns):
     if not isinstance(value,dict) or set(value)-{'weights','alignments','fill','alternate_fill','padding','radius','mode',
-            'padding_sides','margin','margin_sides','font_family','font_size','text_color','vertical_align'}:
+            'padding_sides','margin','margin_sides','font_family','font_size','text_color','vertical_align',
+            'header','header_fill','header_text_color','header_bold','header_rule','border_style','border_color','border_width'}:
         raise ValueError('表格样式无效')
     for name,valid in (
             ('weights',lambda x:type(x) is int and 1<=x<=100000),
@@ -51,6 +53,16 @@ def table_style(value, columns):
         if fill is not None and (not isinstance(fill,list) or len(fill)!=3 or
                                  any(type(x) is not int or not 0<=x<=255 for x in fill)):
             raise ValueError('表格颜色无效')
+    for key in ('header_fill','header_text_color','border_color'):
+        if key in value:
+            color=value[key]
+            if not isinstance(color,list) or len(color)!=3 or any(type(x) is not int or not 0<=x<=255 for x in color):
+                raise ValueError('表头颜色或边框颜色无效')
+    if any(type(value[key]) is not bool for key in ('header','header_bold','header_rule') if key in value):
+        raise ValueError('表头设置无效')
+    if (value.get('border_style','grid') not in TABLE_BORDER_STYLES or
+            'border_width' in value and (type(value['border_width']) not in (int,float) or not .5<=value['border_width']<=12)):
+        raise ValueError('表格边框样式或粗细无效')
     if (value.get('mode','grid') not in ('grid','tags') or
             value.get('vertical_align','center') not in ('top','center','bottom') or
             any(type(value[key]) is not int or not 0<=value[key]<=15000 for key in ('padding','margin','radius') if key in value)):

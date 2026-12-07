@@ -101,6 +101,13 @@ struct MenuToolsPanel {
     bool tablePaddingPerSide=false,tableMarginPerSide=false,tableTextColorEnabled=false;
     std::array<int,4> tablePaddingSides{},tableMarginSides{};
     std::array<float,3> tableTextColor{.125f,.125f,.125f};
+    bool tableHeader=false,tableHeaderBold=false,tableHeaderRule=false;
+    bool tableHeaderFillEnabled=false,tableHeaderTextEnabled=false,tableBorderColorEnabled=false;
+    std::array<float,3> tableHeaderFill{.88f,.92f,.98f},tableHeaderText{.125f,.125f,.125f},tableBorderColor{.125f,.125f,.125f};
+    enum TableBorder{GridBorder,HorizontalBorder,ThreeLineBorder,OuterBorder,NoBorder};
+    int tableBorderStyle=0;
+    double tableBorderWidth=0.;
+    inline static constexpr const char* tableBorderKeys[]={"grid","horizontal","three-line","outer","none"};
     inline static constexpr const char* tableFontFamilies[]={"","Microsoft YaHei","SimSun","SimHei","Arial","Calibri","Times New Roman"};
     inline static constexpr const wchar_t* tablePostScriptFaces[]={L"MicrosoftYaHei",L"MicrosoftYaHei",L"SimSun",L"SimHei",L"ArialMT",L"Calibri",L"TimesNewRomanPSMT"};
     float tableColumnPointer=0;
@@ -113,6 +120,7 @@ struct MenuToolsPanel {
         std::array<float,4> padding{};
         std::array<float,3> color{};
         int font=0;
+        bool bold=false;
         DWRITE_TEXT_METRICS metrics{};
         FontSampleRaster::DraftLayout glyph;
     };
@@ -878,6 +886,8 @@ struct MenuToolsPanel {
     Json tableStyle()const;
     int tableVerticalAlign()const;
     void drawTableTypography(float scale);
+    void drawTableColorOption(const char* label,const char* id,bool& enabled,float* rgb);
+    void drawTableAppearance(float scale);
     void drawTableSpacing(const char* title,int& uniform,bool& perSide,std::array<int,4>& sides,int defaultValue,float scale);
     std::array<float,9> tableEdges(float width)const;
     void selectTableCell(int index,bool edit);
