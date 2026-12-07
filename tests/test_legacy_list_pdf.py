@@ -3,7 +3,7 @@ from io import BytesIO
 import unittest
 
 from pypdf import PdfReader,PdfWriter
-from pypdf.generic import ArrayObject,DecodedStreamObject,DictionaryObject,NameObject,NumberObject
+from pypdf.generic import ArrayObject,DecodedStreamObject,DictionaryObject,FloatObject,NameObject,NumberObject
 
 from backend import legacy_list_pdf,text_list
 
@@ -32,6 +32,9 @@ def pdf():
     glyph=stream(b'500 0 d0 0 0 300 400 re f')
     font=DictionaryObject({NameObject('/Type'):NameObject('/Font'),NameObject('/Subtype'):NameObject('/Type3'),
         NameObject('/CharProcs'):DictionaryObject({NameObject('/letter'):glyph}),NameObject('/ToUnicode'):stream(cmap),
+        NameObject('/FontBBox'):ArrayObject(map(NumberObject,[0,-400,300,0])),
+        NameObject('/FontMatrix'):ArrayObject(map(FloatObject,[.001,0,0,-.001,0,0])),
+        NameObject('/Encoding'):DictionaryObject({NameObject('/Differences'):ArrayObject([NumberObject(1)]+[NameObject('/letter')]*len(chars))}),
         NameObject('/FirstChar'):NumberObject(1),NameObject('/Widths'):ArrayObject([NumberObject(500)]*len(chars))})
     page[NameObject('/Resources')]=DictionaryObject({NameObject('/Font'):DictionaryObject({NameObject('/List'):writer._add_object(font)})})
     ops=['q BT /List 12 Tf']
@@ -54,6 +57,28 @@ class LegacyVectorListTests(unittest.TestCase):
         self.assertEqual([[r['text'] for r in g] for g in rows],[['8.'],['B A B'],['9.'],['A B A']])
         self.assertEqual([(g[0]['x'],g[0]['y']) for g in rows],[(10,140),(34,140),(10,120),(34,120)])
         self.assertEqual(legacy_list_pdf.reflow(updated,changed,changed),updated)
+
+    def test_added_outline_requires_matching_original_advances_and_pair_positions(self):
+        original=source('8.\tA B\r9.\tB A')
+        changed=source('8.\tAQ AB\r9.\tB A')
+        def physical(font,letters,pairs):
+            self.assertEqual(font,'Example')
+            return {'glyphs':{c:{'width':500,'box':[0,-400,300,0],'path':'0 0 m 300 0 l 0 -400 l h f'} for c in letters},
+                    'pairs':dict.fromkeys(pairs,0)}
+        data=legacy_list_pdf.reflow(pdf(),original,changed,physical)
+        page=PdfReader(BytesIO(data)).pages[0]
+        vector=page['/Resources']['/Font']['/List']
+        self.assertTrue(any(str(key).startswith('/extra') for key in vector['/CharProcs']))
+        self.assertEqual(legacy_list_pdf._words_from_runs(page)[0][1][0]['text'],'AQ AB')
+        self.assertEqual(legacy_list_pdf.reflow(data,changed,changed),data)
+        for mismatch in ('width','pair'):
+            def different(font,letters,pairs):
+                obtained=physical(font,letters,pairs)
+                if mismatch=='width':obtained['glyphs']['A']['width']+=1
+                else:obtained['pairs']['8.']+=1
+                return obtained
+            with self.subTest(mismatch=mismatch),self.assertRaises(ValueError):
+                legacy_list_pdf.reflow(pdf(),original,changed,different)
 
     def test_unverified_source_style_pair_and_new_glyph_are_rejected(self):
         data=pdf();original=source('8.\tA B\r9.\tB A')

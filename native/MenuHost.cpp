@@ -50,6 +50,7 @@ static void requireText(const std::string& text);
 #include "ActivityIndicator.h"
 
 using Json=nlohmann::json;
+#include "LegacyListGlyphs.h"
 #include "DiagnosticHint.h"
 #include "IsolationHintPanel.h"
 #include "PreviewPendingHint.h"
@@ -3120,6 +3121,13 @@ int main() {
     if(argv && argc==2 && std::wstring(argv[1])==L"--self-test-editor-color"){
         LocalFree(argv);
         return editorColorSelfTest()?0:1;
+    }
+    if(argv && argc==2 && std::wstring_view(argv[1])==L"--legacy-list-glyphs"){
+        LocalFree(argv);
+        const HRESULT apartment=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        if(FAILED(apartment))return 2;
+        const int code=LegacyListGlyphs::run();
+        CoUninitialize();return code;
     }
     std::wstring iconPath;DWORD parent=0;POINT testOrigin{100,100};
     for (int i=1;i<argc;++i) {

@@ -120,6 +120,17 @@ public:
         }
         if(directory!=photoshopFonts){photoshopFonts=std::move(directory);draftFaces.clear();}
     }
+    bool outlineFace(const std::wstring& name,const std::filesystem::path& directory,
+                     Ptr<IDWriteFontFace3>& physical,Ptr<IDWriteFactory3>& factory,Ptr<IDWriteTextFormat>& format) {
+        if(!initialize())return false;
+        if(directory!=photoshopFonts){photoshopFonts=directory;draftFaces.clear();}
+        const auto& face=draftFace(name);
+        if(!face.physical || face.family.empty() || FAILED(write->CreateTextFormat(face.family.c_str(),
+            face.collection.Get(),face.weight,face.style,face.stretch,1000.f,L"en-US",format.ReleaseAndGetAddressOf())) ||
+            FAILED(format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)))return false;
+        physical=face.physical;factory=write;
+        return true;
+    }
     enum class Result { pixels, noFace, missingGlyph, unavailable };
     Result render(const std::wstring& name,const std::wstring& sample,UINT width,UINT height,float em,std::vector<unsigned char>& pixels){
         if(!initialize())return Result::unavailable;

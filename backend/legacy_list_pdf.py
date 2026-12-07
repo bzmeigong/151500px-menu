@@ -1,12 +1,16 @@
 """Reflow simple historical lists with the actual vector glyphs and spacing embedded in their PDF."""
+import json
 import math
+from pathlib import Path
 import re
+import subprocess
 from io import BytesIO
 
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import ArrayObject, ByteStringObject, ContentStream, DictionaryObject, FloatObject, NameObject, NumberObject
+from pypdf.generic import ArrayObject, ByteStringObject, ContentStream, DecodedStreamObject, DictionaryObject, FloatObject, NameObject, NumberObject
 
 from . import text_list
+from .paths import ROOT
 
 
 def _require(condition):
@@ -118,15 +122,71 @@ def _list_rows(model):
     return result
 
 
-def reflow(data,source,changed):
+def local_outlines(font,letters,pairs,directory,exe=None):
+    """Read only the exact PostScript face, including Photoshop-private local fonts."""
+    request={'font':font,'letters':''.join(sorted(letters)),'pairs':sorted(pairs),'directory':str(directory)}
+    executable=Path(exe) if exe else ROOT/'native/MenuHost.exe'
+    try:
+        result=subprocess.run([str(executable),'--legacy-list-glyphs'],input=json.dumps(request).encode('ascii'),
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW,timeout=10)
+    except (OSError,subprocess.TimeoutExpired) as error:
+        raise ValueError('本机字体轮廓读取未完成') from error
+    if result.returncode or not 0<len(result.stdout)<=8*1024*1024:
+        raise ValueError('无法核实字形来源、字偶排距或轮廓嵌入权限')
+    value=json.loads(result.stdout)
+    _require(value['font']==font and set(value['glyphs'])==set(letters))
+    return value
+
+
+def _extend_font(font,writer,symbols,items):
+    if not items:return
+    matrix=list(map(float,font['/FontMatrix']))
+    _require(all(abs(a-b)<1e-8 for a,b in zip(matrix,(.001,0,0,-.001,0,0),strict=True)))
+    entries={};code=0
+    for entry in font['/Encoding']['/Differences']:
+        if isinstance(entry,int):code=int(entry)
+        else:entries[code]=entry;code+=1
+    first=int(font['/FirstChar']);widths=font['/Widths']
+    old_box=list(map(float,font['/FontBBox']))
+    box=[min(old_box[0::2]),min(old_box[1::2]),max(old_box[0::2]),max(old_box[1::2])]
+    for ch,glyph in items.items():
+        code=symbols[ch];width=glyph['width'];bounds=glyph['box'];path=glyph['path']
+        _require(code>=first and len(bounds)==4 and all(math.isfinite(v) and abs(v)<=10000 for v in (*bounds,width)))
+        _require(isinstance(path,str) and len(path)<=1000000 and re.fullmatch(r'[-0-9. mlchf*\r\n]+',path))
+        entry=NameObject('/extra'+str(code));proc=DecodedStreamObject()
+        proc.set_data((f'{width:.5f} 0 '+' '.join(f'{v:.5f}' for v in bounds)+' d1\n'+path).encode('ascii'))
+        entries[code]=entry;font['/CharProcs'][entry]=writer._add_object(proc.flate_encode())
+        while len(widths)<=code-first:widths.append(NumberObject(0))
+        widths[code-first]=FloatObject(width)
+        box=[min(box[0],bounds[0]),min(box[1],bounds[1]),max(box[2],bounds[2]),max(box[3],bounds[3])]
+    font[NameObject('/LastChar')]=NumberObject(first+len(widths)-1)
+    font[NameObject('/FontBBox')]=ArrayObject(map(FloatObject,box))
+    differences=ArrayObject();previous=-2
+    for code,name in sorted(entries.items()):
+        if code!=previous+1:differences.append(NumberObject(code))
+        differences.append(name);previous=code
+    font['/Encoding'][NameObject('/Differences')]=differences
+    rows=sorted((code,ch) for ch,code in symbols.items())
+    cmap=['/CIDInit /ProcSet findresource begin','12 dict begin','begincmap',
+          '/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def',
+          '/CMapName /ListVectorUnicode def','/CMapType 2 def','1 begincodespacerange','<00> <FF>','endcodespacerange']
+    for offset in range(0,len(rows),100):
+        block=rows[offset:offset+100];cmap.append(f'{len(block)} beginbfchar')
+        cmap.extend(f'<{code:02X}> <{ord(ch):04X}>' for code,ch in block);cmap.append('endbfchar')
+    cmap.extend(['endcmap','CMapName currentdict /CMap defineresource pop','end','end'])
+    stream=DecodedStreamObject();stream.set_data('\n'.join(cmap).encode('ascii'))
+    font[NameObject('/ToUnicode')]=writer._add_object(stream.flate_encode())
+
+
+def reflow(data,source,changed,glyph_reader=None):
     """Only reuse a page whose original lines, font and spacing can be reconstructed."""
     try:
-        return _reflow(data,source,changed)
+        return _reflow(data,source,changed,glyph_reader)
     except (IndexError,KeyError,TypeError,AttributeError,OverflowError) as error:
         raise ValueError('旧 PDF 的嵌入字体或列表结构不受支持') from error
 
 
-def _reflow(data,source,changed):
+def _reflow(data,source,changed,glyph_reader):
     _require(100<=len(data)<=16*1024*1024 and source['canvas']==changed['canvas'])
     old=source['layer']['text'];new=changed['layer']['text']
     _require({k:v for k,v in old.items() if k not in ('textKey','textStyleRange','paragraphStyleRange')}==
@@ -163,6 +223,29 @@ def _reflow(data,source,changed):
     _require(len(baselines)>=2)
     step=baselines[0]-baselines[1]
     _require(step>0 and all(abs(a-b-step)<.02 for a,b in zip(baselines,baselines[1:])))
+
+    needed_chars=set();needed_pairs=set()
+    for _,mark,body in new_rows:
+        for run in (mark,body):
+            needed_chars.update(run)
+            needed_pairs.update(run[i:i+2] for i in range(len(run)-1) if ' ' not in run[i:i+2])
+    added={}
+    if not needed_chars<=symbols.keys() or not needed_pairs<=pairs.keys():
+        _require(glyph_reader is not None)
+        style=old['textStyleRange'][0]['textStyle']
+        while style.get('baseParentStyle'):
+            parent=style['baseParentStyle'];style={**parent,**{k:v for k,v in style.items() if k!='baseParentStyle'}}
+        _require(not any(style.get(k) for k in ('syntheticBold','syntheticItalic','tracking')))
+        measured=glyph_reader(style['fontPostScriptName'],set(symbols)|needed_chars,set(pairs)|needed_pairs)
+        known=measured['glyphs']
+        _require(all(abs(known[ch]['width']-advances[code])<.03 for ch,code in symbols.items()))
+        _require(all(ch in measured['pairs'] and abs(measured['pairs'][ch]-k)<.03 for ch,k in pairs.items()))
+        _require(needed_pairs<=measured['pairs'].keys())
+        for pair in needed_pairs:pairs.setdefault(pair,measured['pairs'][pair])
+        free=iter(sorted(set(range(1,256))-set(symbols.values())))
+        for ch in sorted(needed_chars-symbols.keys()):
+            code=next(free,None);_require(code is not None)
+            added[ch]=known[ch];symbols[ch]=code;advances[code]=known[ch]['width']
 
     def encoded(text):
         _require(all(ch in symbols for ch in text))
@@ -214,6 +297,8 @@ def _reflow(data,source,changed):
     ops.extend([([],b'ET'),([],b'Q')])
     writer=PdfWriter()
     target=writer.add_page(page)
+    fonts=target['/Resources']['/Font']
+    _extend_font(fonts[next(iter(fonts))],writer,symbols,added)
     target.pop('/StructParents',None)
     stream=ContentStream(None,writer);stream.operations=ops
     target.replace_contents(stream)
