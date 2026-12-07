@@ -2,7 +2,10 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.173';
+const probeVersion = '0.3.174';
+const smartPasteCommand = 'clipboard.smartPaste';
+const clipboardPasteCommands = new Set(['pasteStyle','shape.pasteFill','shape.pasteFillStyle',
+  'shape.pastePaint','shape.pasteStroke','shape.pasteStrokeColor']);
 const session = String(Date.now()) + '-' + Math.random().toString(16).slice(2);
 // Independent read-only mailbox; never enters modal execution or blocks commands.
 let settledInputRead=null;
@@ -212,6 +215,19 @@ function layerReadCheckpoint(poll) {
     await poll();
   };
 }
+function validSmartCopy(request) {
+  const value=request.clipboard_smart_copy,target=value?.target;
+  if(Object.keys(request).sort().join(',')!=='clipboard_smart_copy,expires_at_ms,id,operation,session,token' ||
+      request.operation!=='inspect' || request.session!==session || !/^[0-9a-f]{32}$/.test(request.id) ||
+      !value || typeof value!=='object' || Array.isArray(value))return false;
+  const keys=Object.keys(value).sort().join(',');
+  return !keys || keys==='cache_token,command,target' && typeof value.command==='string' &&
+    /^(copyStyle|shape\.copy(Fill|FillStyle|Paint|Stroke|StrokeColor))$/.test(value.command) &&
+    typeof value.cache_token==='string' && value.cache_token.length<=128 && value.cache_token.startsWith(session+':clipboard:') &&
+    target?.session===session && Number.isSafeInteger(target.document_id) && target.document_id>0 &&
+    Number.isSafeInteger(target.active_layer_id) && target.active_layer_id>0 &&
+    Array.isArray(target.layer_ids) && target.layer_ids.length===1 && target.layer_ids[0]===target.active_layer_id;
+}
 // Rejected packets stay on disk for their owner, but cannot reserve the host.
 async function readCommand(folder) {
   try {
@@ -228,6 +244,11 @@ async function readCommand(folder) {
        typeof command.id!=='string' || command.id.length>128 || seen.has(command.id) ||
        !Number.isFinite(command.expires_at_ms) || command.expires_at_ms>Date.now()+30000)return null;
     if(['set_label','new_document'].includes(command.operation) && !/^[0-9a-f]{32}$/.test(command.id))return null;
+    if(command.clipboard_smart_copy!==undefined && !validSmartCopy(command))return null;
+    if(command.command===smartPasteCommand &&
+        (Object.keys(command).sort().join(',')!=='capture_current,capture_session,command,expires_at_ms,id,operation,session,token' ||
+         command.operation!=='set_label' || command.session!==session ||
+         command.capture_session!==session || command.capture_current!==true))return null;
     return command;
   }catch(_){return null;}
 }
@@ -530,6 +551,7 @@ async function probe(reason) {
       if(!request)return;
     }
     const modifying=['set_label','new_document'].includes(request.operation);
+    const smartCopy=request.clipboard_smart_copy!==undefined,smartPaste=request.command===smartPasteCommand;
     const textReceipt=request.session===session && /^[0-9a-f]{32}$/.test(request.id) &&
       request.operation==='inspect' && request.text_inspect===true && request.text_fast===true && request.text_read_receipt===true
       ?'text-read-'+request.id+'-response.json':null;
@@ -540,10 +562,11 @@ async function probe(reason) {
       catch(_){}
     }
     if(request.expires_at_ms<Date.now()) {
-      if(textReceipt){
+      if(textReceipt || smartCopy){
         const rejected={schema:1,session,id:request.id,probe_version:probeVersion,operation:request.operation,
-          phase:'failed',error:'文字读取开始前已过期，请重新读取文字',not_executed:true,completed_at_ms:Date.now()};
-        await record(folder,textReceipt,rejected);
+          phase:'failed',error:smartCopy?'复制开始前已过期':'文字读取开始前已过期，请重新读取文字',
+          not_executed:true,completed_at_ms:Date.now()};
+        await record(folder,textReceipt||'probe-response.json',rejected);
         seen.add(request.id);lastRequest=request.id;return;
       }
       if(!modifying){await idleRead();return;}
@@ -592,14 +615,26 @@ async function probe(reason) {
       try{await record(folder,'preview-progress-'+request.id+'.json',{id:request.id,session,token,
         serial:++progressSerial,stage,done,total,frame:progressFrame});}catch(_){}
     }
+    let smartPasteOptions=null,smartPasteStarted=false;
     try {
       if(request.stability_run && request.command!=='stability.internal')labels.stability.guard(request.stability_run);
       if(request.capture_current!==undefined) {
         if(request.capture_current!==true || request.capture_session!==session || request.operation!=='set_label' || request.target!==undefined ||
-            !['selectAbove','selectBelow','extendAbove','extendBelow','copyStyle','pasteStyle'].includes(request.command))throw Error('Invalid direct Caps binding');
-        // Keep both fresh captures: bind here, then the existing executor
-        // checks the exact target again inside its modal before any write.
-        const captured=await (['selectAbove','selectBelow','extendAbove','extendBelow'].includes(request.command)?labels.captureSelection():labels.capture());
+            !['selectAbove','selectBelow','extendAbove','extendBelow','copyStyle','pasteStyle',smartPasteCommand].includes(request.command))throw Error('Invalid direct Caps binding');
+        // Smart paste already reads the selection while resolving the command.
+        // The existing modal executor checks the same target before any write.
+        if(smartPaste){
+          smartPasteOptions=await labels.clipboardOptions('paste');
+          const {commands,target}=smartPasteOptions;
+          if(target?.session!==session || !Number.isSafeInteger(target.document_id) || target.document_id<=0 ||
+              !Array.isArray(target.layer_ids) || !target.layer_ids.length ||
+              target.layer_ids.some(id=>!Number.isSafeInteger(id)||id<=0) ||
+              new Set(target.layer_ids).size!==target.layer_ids.length || !target.layer_ids.includes(target.active_layer_id) ||
+              !Array.isArray(commands) || commands.some(command=>!clipboardPasteCommands.has(command)) ||
+              new Set(commands).size!==commands.length)throw Error('未取得有效的粘贴目标或选项');
+        }
+        const captured=smartPasteOptions?smartPasteOptions.target:
+          await (['selectAbove','selectBelow','extendAbove','extendBelow'].includes(request.command)?labels.captureSelection():labels.capture());
         response.captured_target=captured;
         await record(folder,'result-'+request.id+'.json',{...response,phase:'accepted'});
         request={...request,target:captured};
@@ -615,6 +650,8 @@ async function probe(reason) {
       if(request.operation==='inspect'&&request.layer_view_inspect===true)response.layer_view=await labels.inspectLayerView();
       else if(request.operation==='inspect'&&request.layer_move!==undefined)
         response.layer_move=await labels.inspectLayerMove(request.layer_move);
+      else if(request.operation==='inspect'&&request.clipboard_smart_copy!==undefined)
+        response.clipboard_result=await labels.clipboardSmartCopy(request.clipboard_smart_copy,request);
       else if(request.operation==='inspect'&&request.clipboard_options!==undefined)
         response.clipboard_options=await labels.clipboardOptions(request.clipboard_options);
       else if(request.operation==='inspect'&&request.gradient_view_target!==undefined)
@@ -683,7 +720,19 @@ async function probe(reason) {
           await new Promise(resolve=>setTimeout(resolve,textObject?10:40));
         }
       }
-      if (request.operation === 'set_label' && !['shape.legacy.preview','text.object'].includes(request.command)) response.result = await labels.setLabel(request,
+      if(smartPaste){
+        if(!smartPasteOptions || Date.now()>request.expires_at_ms)throw Error('粘贴在执行前已过期');
+        const {commands,target}=smartPasteOptions;
+        if(commands.length===1){
+          const command=commands[0];
+          smartPasteStarted=true;
+          const outcome=await labels.setLabel({...request,command});
+          if(outcome?.verified!==true || outcome.count!==(outcome.cancelled===true?0:target.layer_ids.length)){
+            const error=Error('粘贴回执未通过结果核验');error.resultUnknown=true;throw error;
+          }
+          response.result={...outcome,command,executed:true};
+        }else response.result={verified:true,commands,executed:false,not_executed:true};
+      }else if (request.operation === 'set_label' && !['shape.legacy.preview','text.object'].includes(request.command)) response.result = await labels.setLabel(request,
         (request.command==='shape.preview'||request.command==='layer.frame'&&request.frame_preview===true)?{
           stage:async(name,seq)=>{await executionStage(name,seq);const stage=progressStage(name);if(stage)await previewProgress(stage,0,0,seq);},
           progress:previewProgress,
@@ -704,7 +753,10 @@ async function probe(reason) {
         }:null);
       if (request.operation === 'new_document') response.result = await labels.createDocument(request);
       if(request.stability_run && request.command!=='stability.internal' && request.operation==='set_label')labels.stability.accept(request.stability_run);
-    } catch (error) { response.phase = 'failed'; response.error = String(error); response.result_unknown=!!error.resultUnknown; }
+    } catch (error) {
+      response.phase='failed';response.error=String(error);response.result_unknown=!!error.resultUnknown;
+      if(smartPaste && !smartPasteStarted)response.not_executed=true;
+    }
     // This executes after the awaited modal function (including its finally)
     // returned or rejected. Content rollback can still be unknown independently.
     if(request.operation==='set_label' && ['shape.preview','layer.frame','text.proof'].includes(request.command))
@@ -716,7 +768,8 @@ async function probe(reason) {
       // new selection before confirming completion, so an immediately reopened
       // menu cannot freeze the previous layer. This never repeats a mutation.
       pendingResponse=response;
-      if(response.phase==='completed' && !labels.isShapeTool(request.command)) {
+      if(response.phase==='completed' && !labels.isShapeTool(request.command) &&
+          (!smartPaste || response.result.executed && !response.result.cancelled)) {
         const feedbackStarted=Date.now();
         try {response.layer_context=await updateLayerContext(folder,Date.now(),true,response.result.selection_context);}
         catch(error) {console.log('Selection feedback unavailable',String(error));}
@@ -731,7 +784,7 @@ async function probe(reason) {
     if(['shape.preview','shape.legacy.preview'].includes(request.command))lastHeartbeat=0;
     // Capture gets a quiet period while its write follows; after modification
     // refresh the new selection on the next poll, without an extra 80ms wait.
-    lastWorkAt=modifying?0:Date.now();
+    lastWorkAt=modifying||smartCopy?0:Date.now();
   } catch (error) {
     console.log('Offline file probe error', String(error));
   } finally { running = false; }

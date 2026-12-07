@@ -14,7 +14,8 @@ from urllib.parse import urlparse
 from tornado import web, websocket
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from .photoshop_bridge import ACTIONS, COMMANDS, PhotoshopBridge, load_scripts
-from .uxp_bridge import UxpBridge
+from .uxp_bridge import SMART_CLIPBOARD_VERSION, UxpBridge
+from .uxp_recovery import CLIPBOARD_ACTIONS
 from .layer_labels import LabelPalette
 from .commands import PAINT_CLIPBOARD, command_contracts, validate_command
 from .desktop import Desktop, Tray
@@ -379,70 +380,138 @@ class Application(web.Application):
         if not self.desktop:return
         import time
         from .operation_target import validate_target
-        from .plugins import version
         started=time.perf_counter()
+        desktop=self.desktop
+        choice=None
         async with self.panel_lock:
-            epoch=args.get('menu_epoch',self.desktop.menu_epoch if self.desktop.visible else None)
-            if epoch is not None and (epoch!=self.desktop.menu_epoch or not self.desktop.visible):return
-            owner=await asyncio.to_thread(self.desktop.clipboard_workspace)
-        try:
+            scope_epoch=desktop.menu_epoch
+            epoch=args.get('menu_epoch',scope_epoch if desktop.visible else None)
+            if epoch is not None and (epoch!=scope_epoch or not desktop.visible):return
+            owner=await asyncio.to_thread(desktop.clipboard_workspace)
             if name=='clipboard.choice':
                 choice=getattr(self,'_clipboard_choice',None)
-                self._clipboard_choice=None
                 command=args.get('params',{}).get('command')
-                if (not self.desktop.visible or not choice or choice['owner']!=owner or
-                        choice['epoch']!=epoch or command not in choice['commands']):
-                    logging.info('Clipboard selection ignored: epoch=%s chooser=%s visible=%s',
-                                 epoch,choice['epoch'] if choice else None,self.desktop.visible)
+                if not (desktop.visible and choice and choice['owner']==owner and
+                        choice['epoch']==epoch and command in choice['commands']):
                     return
+                self._clipboard_choice=None
+
+        def require_scope(require_visible=True):
+            if desktop.menu_epoch!=scope_epoch or require_visible and epoch is not None and not desktop.visible:
+                raise TaskCancelled('菜单已重新打开，已取消旧剪贴板操作')
+            try:current_owner=desktop.clipboard_workspace()
+            except RuntimeError as error:raise TaskCancelled(str(error)) from error
+            if current_owner!=owner or desktop.menu_epoch!=scope_epoch:
+                raise TaskCancelled('剪贴板目标工作区已改变')
+
+        def require_publication():
+            if getattr(self,'closing',False):raise TaskCancelled('服务正在退出，未提交剪贴板操作')
+            if getattr(self,'_dialog_tasks',None):raise TaskCancelled('请先关闭图层样式窗口')
+            if getattr(getattr(self,'photoshop_launcher',None),'active',False):
+                raise TaskCancelled('Photoshop 正在启动或结果待确认，未提交剪贴板操作')
+            self.require_uxp_enabled()
+            require_scope()
+
+        async def before_paste(_):
+            async with self.panel_lock:
+                await asyncio.to_thread(require_publication)
+
+        async def finish(message, close=False, layer_context=None, after_legacy=False):
+            async with self.panel_lock:
+                try:await asyncio.to_thread(require_scope,not after_legacy)
+                except TaskCancelled:return
+                if layer_context is not None:desktop.layer_context=layer_context
+                if epoch is not None:
+                    if close:await asyncio.to_thread(desktop.hide_if_epoch,epoch)
+                    elif desktop.hold_active:
+                        await asyncio.to_thread(desktop.hide_if_epoch,epoch,restore=False)
+                await asyncio.to_thread(desktop.clipboard_feedback,owner,message)
+
+        try:
+            details=None
+            target=None
+            layer_context=None
+            if choice:
                 target=choice['target']
-            elif not isinstance(self.bridge,UxpBridge) or version((await asyncio.to_thread(self.bridge._status_snapshot)).get('uxp_version') or '0.0.0')<(0,3,147):
-                command,target=name,None
+                token=choice.get('cache_token')
+                if token:
+                    self.require_uxp_enabled()
+                    if self.operation_lock.locked() or self.bridge.busy:
+                        raise RuntimeError('操作进行中，请完成后再使用剪贴板')
+                    async with self.operation_lock:
+                        await asyncio.to_thread(require_publication)
+                        details=await asyncio.to_thread(self.bridge.copy_clipboard,target['session'],
+                            {'cache_token':token,'command':command,'target':target},require_publication)
             else:
-                self.require_uxp_enabled()
-                if self.operation_lock.locked() or self.bridge.busy:
-                    raise RuntimeError('操作进行中，请完成后再使用剪贴板')
-                copying=name=='copyStyle'
-                inspect_started=time.perf_counter()
-                async with self.operation_lock:
-                    response=await asyncio.to_thread(self.bridge.transport.call,'inspect',
-                        clipboard_options='copy' if copying else 'paste')
-                logging.info('Clipboard %s options completed in %.1fms',name,(time.perf_counter()-inspect_started)*1000)
-                if await asyncio.to_thread(self.desktop.clipboard_workspace)!=owner:
-                    raise RuntimeError('Photoshop 工作区已改变')
-                if epoch is not None and (epoch!=self.desktop.menu_epoch or not self.desktop.visible):return
-                options=response['clipboard_options']
-                allowed=('shape.copyPaint','copyStyle') if copying else ('shape.pastePaint','pasteStyle')
-                prefix='shape.copy' if copying else 'shape.paste'
-                allowed=(*allowed,*(key for key in PAINT_CLIPBOARD if key.startswith(prefix)))
-                commands=list(dict.fromkeys(command for command in options['commands'] if command in allowed))
+                installed,session=await asyncio.to_thread(self.bridge.clipboard_protocol) if isinstance(self.bridge,UxpBridge) else ((0,0,0),None)
+                if installed<(0,3,147):
+                    command=name
+                else:
+                    self.require_uxp_enabled()
+                    if self.operation_lock.locked() or self.bridge.busy:
+                        raise RuntimeError('操作进行中，请完成后再使用剪贴板')
+                    copying=name=='copyStyle'
+                    inspect_started=time.perf_counter()
+                    async with self.operation_lock:
+                        await asyncio.to_thread(require_publication)
+                        if installed>=SMART_CLIPBOARD_VERSION:
+                            if not isinstance(session,str) or not session:raise TaskCancelled('剪贴板会话不可用')
+                            if copying:
+                                details=await asyncio.to_thread(self.bridge.copy_clipboard,session,before_publish=require_publication)
+                            else:
+                                outcome=await self.bridge.paste_clipboard(session,before_paste,require_publication)
+                                details=json.loads(outcome['result'])
+                                details['target']=outcome['target']
+                                if details.get('executed') and not details.get('cancelled'):
+                                    layer_context=dict(self.bridge.layer_context)
+                        else:
+                            response=await asyncio.to_thread(self.bridge.transport.call,'inspect',
+                                clipboard_options='copy' if copying else 'paste')
+                            details=response['clipboard_options']
+                    logging.info('Clipboard %s options completed in %.1fms',name,(time.perf_counter()-inspect_started)*1000)
+
+            if details is not None and not details.get('executed'):
+                commands=list(dict.fromkeys(command for command in details['commands'] if command in CLIPBOARD_ACTIONS[name]))
                 if not commands:
-                    if epoch is not None:await asyncio.to_thread(self.desktop.hide_if_epoch,epoch)
-                    await asyncio.to_thread(self.desktop.clipboard_feedback,owner,
-                        '当前没有可复制的外观或样式' if copying else '当前图层不支持最近复制的内容，或图层已锁定')
+                    await finish('当前没有可复制的外观或样式' if copying else
+                                 '当前图层不支持最近复制的内容，或图层已锁定')
                     return
-                target={**validate_target(options['target']),'session':options['target']['session']}
+                source=details['target']
+                target={**validate_target(source),'session':source['session']}
                 if len(commands)>1:
-                    epoch=await asyncio.to_thread(self.desktop.clipboard_chooser,owner,epoch)
-                    self._clipboard_choice={'owner':owner,'epoch':epoch,'target':target,'commands':commands}
-                    self.desktop._send_menu_event({'type':'clipboard.chooser','epoch':epoch,'copying':copying,'commands':commands})
+                    async with self.panel_lock:
+                        await asyncio.to_thread(require_scope)
+                        chooser_epoch=await asyncio.to_thread(desktop.clipboard_chooser,owner,epoch)
+                        self._clipboard_choice={'owner':owner,'epoch':chooser_epoch,'target':target,'commands':commands,
+                            **({'cache_token':details['cache_token']} if copying and 'cache_token' in details else {})}
+                        desktop._send_menu_event({'type':'clipboard.chooser','epoch':chooser_epoch,'copying':copying,'commands':commands})
                     logging.info('Clipboard %s chooser sent in %.1fms',name,(time.perf_counter()-started)*1000)
                     return
                 command=commands[0]
-                # The native style-only shortcut also works on selections
-                # larger than the shape clipboard's 128-member limit.
                 if command=='pasteStyle' and len(target['layer_ids'])>128:
                     target=None
-            result=await self.dispatch('action.execute',{'name':command,**({'menu_epoch':epoch} if epoch is not None else {})},
-                                       clipboard_context=(owner,target) if target else None)
+
             messages={'shape.copyPaint':'已复制形状外观','copyStyle':'已复制图层样式',
                       'shape.pastePaint':'已粘贴形状外观','pasteStyle':'已粘贴图层样式'}
-            await asyncio.to_thread(self.desktop.clipboard_feedback,owner,
-                result['message'] if result.get('cancelled') else '已'+PAINT_CLIPBOARD[command]['label'] if command in PAINT_CLIPBOARD else messages[command])
+            if details is not None and details.get('executed'):
+                command=details['command']
+                cancelled=details.get('cancelled') is True
+                message='已取消剪贴板操作' if cancelled else (
+                    '已'+PAINT_CLIPBOARD[command]['label'] if command in PAINT_CLIPBOARD else messages[command])
+                await finish(message,close=not cancelled or choice is not None,
+                             layer_context=layer_context)
+            else:
+                await asyncio.to_thread(require_scope)
+                result=await self.dispatch('action.execute',{'name':command,**({'menu_epoch':epoch} if epoch is not None else {})},
+                                           clipboard_context=(owner,target) if target else None)
+                message=result['message'] if result.get('cancelled') else (
+                    '已'+PAINT_CLIPBOARD[command]['label'] if command in PAINT_CLIPBOARD else messages[command])
+                await finish(message,after_legacy=True)
             logging.info('Clipboard %s result delivered in %.1fms',command,(time.perf_counter()-started)*1000)
+        except TaskCancelled as error:
+            await finish(str(error),close=choice is not None)
         except Exception as error:
-            if epoch is not None:await asyncio.to_thread(self.desktop.hide_if_epoch,epoch)
-            await asyncio.to_thread(self.desktop.clipboard_feedback,owner,str(error))
+            await finish(str(error),close=choice is not None)
             raise
 
     async def dispatch(self, action, args, *, clipboard_context=None):

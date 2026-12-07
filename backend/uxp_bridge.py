@@ -10,13 +10,16 @@ import time
 import threading
 from .photoshop_bridge import PhotoshopBridge, worker_deadline
 from .photoshop_com_default import running_application
-from .commands import PAINT_CLIPBOARD, SHAPE_TOOLS
+from .commands import PAINT_CLIPBOARD, SHAPE_TOOLS, validate_command
+from .tasks import TaskCancelled
 from .photoshop_version import MIN_PHOTOSHOP_TEXT, require_version, version_tuple
 from .plugins import version
 from .paths import file_stamp
 from .layer_context import unavailable,validate,fresh
-from .uxp_recovery import PendingUxp,captured_target
+from .uxp_recovery import PendingUxp,captured_target,checked_clipboard_reply
 
+SMART_CLIPBOARD_VERSION = (0, 3, 174)
+SMART_PASTE = 'clipboard.smartPaste'
 DIRECT_CAPS=frozenset(('selectAbove','selectBelow','extendAbove','extendBelow','copyStyle','pasteStyle'))
 
 def compatible(value):
@@ -128,7 +131,7 @@ class UxpTransport:
             self._observation_until=now+.5
             return folder,heartbeat
 
-    def call(self, operation, preview=None, native_preview=None, *, read_trace=None, timeout=None, **payload):
+    def call(self, operation, preview=None, native_preview=None, *, read_trace=None, timeout=None, expected_session=None, before_publish=None, **payload):
         import msvcrt
         if self.pending.value or self.pending.error:raise RuntimeError('上一项 UXP 结果待核对，未提交新请求')
         stamp=file_stamp(self.config)
@@ -204,8 +207,17 @@ class UxpTransport:
                     raise RuntimeError('自动稳定性测试需要实际加载 UXP 0.3.47')
                 if modifying and version(heartbeat.get('probe_version'))<(0,3,8):
                     raise RuntimeError('请更新并重新加载 UXP 0.3.8，以支持结果核对；未提交修改')
-                if 'capture_current' in payload:
-                    if operation!='set_label' or payload['capture_current'] is not True or payload.get('command') not in DIRECT_CAPS or 'target' in payload:
+                smart_paste = payload.get('command') == SMART_PASTE
+                smart_copy = 'clipboard_smart_copy' in payload
+                if smart_copy or smart_paste:
+                    if version(heartbeat.get('probe_version')) < SMART_CLIPBOARD_VERSION:
+                        raise TaskCancelled('剪贴板插件版本已改变，未提交操作')
+                    if smart_copy and (operation != 'inspect' or not isinstance(expected_session,str) or
+                            not expected_session or expected_session != heartbeat.get('session')):
+                        raise TaskCancelled('剪贴板读取会话已改变，未提交操作')
+                if smart_paste or 'capture_current' in payload:
+                    if (operation!='set_label' or payload.get('capture_current') is not True or
+                            not (smart_paste or payload.get('command') in DIRECT_CAPS) or 'target' in payload):
                         raise ValueError('Invalid direct Caps request')
                     if version(heartbeat.get('probe_version'))<(0,3,34) or payload.get('capture_session')!=heartbeat.get('session'):
                         raise RuntimeError('UXP 版本或会话已改变，未提交快捷键操作')
@@ -282,6 +294,7 @@ class UxpTransport:
                 task_deadline=worker_deadline.get()
                 if task_deadline is not None and time.monotonic() >= task_deadline:
                     raise RuntimeError('Photoshop 等待已过期，未提交请求')
+                if before_publish:before_publish()
                 if modifying:self.pending.begin(request,folder,self.task_id)
                 native_exit={'returned':False}
                 if preview is not None:
@@ -291,6 +304,7 @@ class UxpTransport:
                                     and self.pending.execution_has_exited(native_exit['returned']))
                     preview.execution_check=execution_check
                 try:
+                    if modifying and before_publish:before_publish()
                     if input_path is not None:atomic_json(input_path,data)
                     if preview is not None:preview.bind(folder,request)
                     if text_request is not None:
@@ -315,6 +329,9 @@ class UxpTransport:
                     try:
                         response=self.pending.read_result(allow_unknown=True) if modifying else json.loads(response_path.read_text('utf-8-sig'))
                         if response is not None and response.get('id')==identity:
+                            if smart_copy and (response.get('schema')!=1 or
+                                    any(response.get(key)!=request[key] for key in ('session','operation'))):
+                                raise UxpRequestFailed('剪贴板读取回执身份不符')
                             if text_read:
                                 if response.get('schema')!=1 or any(response.get(k)!=request[k] for k in ('session','operation')) or response.get('phase') not in ('completed','failed'):
                                     raise UxpResultUnknown('文字读取回执身份或状态不符，已保留原读取记录')
@@ -602,7 +619,7 @@ class UxpBridge(PhotoshopBridge):
         self._captured_app=target['session']
         return {**target,'instance_binding':target['session']}
 
-    def _execute(self, action):
+    def _execute(self, action, before_publish=None):
         if self.focus_guard:self.focus_guard()
         if not self._captured_target:raise RuntimeError('未固定 UXP 目标')
         direct=self._captured_target.get('capture_current') is True
@@ -613,6 +630,7 @@ class UxpBridge(PhotoshopBridge):
         self.transport.task_id=self._active_task_id
         self._uxp_worker_active=True
         try:
+            if before_publish:payload['before_publish']=before_publish
             response=self.transport.call('set_label',**payload)
             if direct:
                 try:bound=captured_target(response,self._captured_app)
@@ -620,7 +638,12 @@ class UxpBridge(PhotoshopBridge):
             # The plugin captured this selection after the mutation, before its
             # final receipt. Hand it to the desktop before completion feedback;
             # do not reuse the pre-creation cache in a freshly opened menu.
-            if action not in SHAPE_TOOLS or 'layer_context' in response:
+            if action == SMART_PASTE:
+                try:
+                    checked_clipboard_reply('pasteStyle', response['result'], bound)
+                except (KeyError, TypeError, ValueError) as error:
+                    raise UxpResultUnknown('剪贴板原操作回执待核对；不重发') from error
+            if (action not in SHAPE_TOOLS and action != SMART_PASTE) or 'layer_context' in response:
                 context=validate(response.get('layer_context'),self._captured_app)
                 self.layer_context=context if fresh(context) else unavailable()
             elif self.layer_context.get('session')!=self._captured_app or not fresh(self.layer_context):
@@ -630,11 +653,14 @@ class UxpBridge(PhotoshopBridge):
             return json.dumps({**response['result'],**({'captured_target':bound} if direct else {})})
         finally:self._uxp_worker_active=False
 
-    def _prepare_direct_caps(self):
+    def _prepare_direct_caps(self, *, clipboard_session=None):
         if self.focus_guard:self.focus_guard()
         heartbeat=read_heartbeat(self.transport.folder)
-        if version(heartbeat.get('probe_version'))<(0,3,34):return self._capture_target()
+        installed=version(heartbeat.get('probe_version'))
         session=heartbeat.get('session')
+        if clipboard_session is not None and (clipboard_session!=session or installed<SMART_CLIPBOARD_VERSION):
+            raise TaskCancelled('剪贴板会话已改变，未提交粘贴')
+        if installed<(0,3,34):return self._capture_target()
         if not isinstance(session,str) or not session:raise RuntimeError('UXP 会话不可用，未提交操作')
         # No cached layer is treated as a target. The same UXP request will
         # capture, durably record, then revalidate the fresh selection in PS.
@@ -675,6 +701,52 @@ class UxpBridge(PhotoshopBridge):
         if capture_current and action in DIRECT_CAPS:
             return await self._execute_task(action,before_dispatch,capture=self._prepare_direct_caps,result_target=self._direct_caps_result_target)
         return await super().execute(action,before_dispatch,enqueue=False)
+
+    def clipboard_protocol(self):
+        try:
+            _, heartbeat = self._observe_transport()
+            return version(heartbeat.get('probe_version')), heartbeat.get('session')
+        except (OSError, ValueError, RuntimeError):
+            return (0, 0, 0), None
+
+    def copy_clipboard(self, session, selection=None, before_publish=None):
+        if self.execution_guard:self.execution_guard()
+        if self.focus_guard:self.focus_guard()
+        response = self.transport.call('inspect', clipboard_smart_copy={} if selection is None else selection,
+                                       expected_session=session, before_publish=before_publish)
+        details = response.get('clipboard_result')
+        if not isinstance(details, dict) or response.get('session') != session:
+            raise UxpRequestFailed('剪贴板读取回执不完整')
+        target = None
+        if details.get('executed') or details.get('commands'):
+            target = captured_target({'captured_target': details.get('target')},session)
+        checked_clipboard_reply('copyStyle', details, target)
+        if selection is not None and (not details.get('executed') or details.get('command') != selection['command'] or
+                details.get('target') != selection['target']):
+            raise UxpRequestFailed('剪贴板复制回执与原选项或目标不符')
+        if details.get('commands') and (not isinstance(details.get('cache_token'), str) or
+                not details['cache_token'].startswith(session+':clipboard:') or len(details['cache_token'])>128):
+            raise UxpRequestFailed('剪贴板读取回执缺少缓存身份')
+        if details.get('executed') and details.get('shape_clipboard_available') is True:
+            self._paint_clipboard_session=session
+        return details
+
+    async def paste_clipboard(self, session, before_dispatch, before_publish):
+        if self.execution_guard:self.execution_guard()
+        if not isinstance(session,str) or not session:raise TaskCancelled('剪贴板会话不可用，未提交粘贴')
+        return await self._execute_task('pasteStyle', before_dispatch,
+            capture=lambda:self._prepare_direct_caps(clipboard_session=session),
+            execute=lambda _:self._execute(SMART_PASTE, before_publish=before_publish),
+            result_target=self._direct_caps_result_target)
+
+    def _result_message(self, action, result):
+        if action=='pasteStyle':
+            details=json.loads(result)
+            if details.get('executed') is True and not details.get('cancelled'):
+                return validate_command(details['command']).label+'已完成'
+            if details.get('not_executed') is True:
+                return '已读取剪贴板选项' if details.get('commands') else '当前目标无可粘贴的剪贴板内容'
+        return super()._result_message(action, result)
 
     async def execute_frame(self,preview,before_dispatch=None,exit_id=None):
         if self.execution_guard:self.execution_guard()

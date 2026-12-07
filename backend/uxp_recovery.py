@@ -5,7 +5,15 @@ from pathlib import Path
 import re
 import time
 import threading
+from .commands import PAINT_CLIPBOARD
 from .operation_target import validate_target
+
+
+CLIPBOARD_ACTIONS = {
+    'copyStyle': frozenset(('copyStyle', 'shape.copyPaint', *(key for key in PAINT_CLIPBOARD if key.startswith('shape.copy')))),
+    'pasteStyle': frozenset(('pasteStyle', 'shape.pastePaint', *(key for key in PAINT_CLIPBOARD if key.startswith('shape.paste')))),
+}
+
 
 
 def captured_target(response, session):
@@ -14,6 +22,26 @@ def captured_target(response, session):
         raise ValueError('Missing captured target/session')
     return {**validate_target(value),'session':session,'instance_binding':session}
 
+
+def checked_clipboard_reply(name, details, target=None):
+    allowed = CLIPBOARD_ACTIONS[name]
+    if not isinstance(details, dict) or type(details.get('executed', False)) is not bool:
+        raise ValueError('剪贴板执行回执格式无效')
+    if details.get('executed'):
+        command, count = details.get('command'), details.get('count')
+        cancelled = details.get('cancelled', False)
+        if (not isinstance(command, str) or command not in allowed or details.get('verified') is not True or
+                type(count) is not int or type(cancelled) is not bool or not target or
+                count != (0 if cancelled else len(target['layer_ids']))):
+            raise ValueError('剪贴板执行回执未核验')
+        return
+    commands = details.get('commands')
+    if (not isinstance(commands, list) or
+            any(not isinstance(command, str) or command not in allowed for command in commands) or
+            len(commands) != len(set(commands)) or len(commands) == 1 or commands and not target):
+        raise ValueError('剪贴板选项回执格式无效')
+    if name == 'pasteStyle' and (details.get('verified') is not True or details.get('not_executed') is not True):
+        raise ValueError('粘贴选项缺少未执行回执')
 
 class PendingUxp:
     def __init__(self, path, storage):
@@ -47,12 +75,16 @@ class PendingUxp:
             raise ValueError('Invalid thumbnail receipt identity')
         if 'capture_current' in value and value['capture_current'] is not True:
             raise ValueError('Invalid target binding mode')
+        if 'smart_paste' in value and (value['smart_paste'] is not True or value['operation']!='set_label' or
+                value.get('capture_current') is not True):
+            raise ValueError('Invalid clipboard receipt identity')
 
     def begin(self, request, folder, task_id):
         if self.value or self.error:
             raise RuntimeError('上一项 UXP 操作结果待核对，未提交新任务')
         value = {key: request[key] for key in ('id', 'session', 'operation')}
         if request.get('capture_current') is True:value['capture_current']=True
+        if request.get('command')=='clipboard.smartPaste':value['smart_paste']=True
         if request.get('command')=='layer.thumbnail':value['thumbnail']=True
         if request.get('command')=='layer.moveToTarget':value['layer_move_count']=len(request['move']['source_ids'])
         if request.get('command') in ('shape.preview','shape.legacy.preview','layer.frame','text.proof'):value['preview_command']=request['command']
@@ -108,10 +140,19 @@ class PendingUxp:
                     uncertain=True
                     result={**result,'error':'移动结果缺少有效的整树核验，保留原请求'}
             if value.get('capture_current') and result.get('phase')=='completed':
-                try:captured_target(result,value['session'])
+                try:
+                    target=captured_target(result,value['session'])
+                    if value.get('smart_paste'):checked_clipboard_reply('pasteStyle',result.get('result'),target)
                 except ValueError:
                     uncertain=True
-                    result={**result,'error':'UXP 原操作已返回，但固定目标收据不完整；结果待核对'}
+                    error=('粘贴目标或结果收据不完整；结果待核对' if value.get('smart_paste') else
+                           'UXP 原操作已返回，但固定目标收据不完整；结果待核对')
+                    result={**result,'error':error}
+            if value.get('smart_paste') and result.get('phase')=='failed' and (
+                    type(result.get('result_unknown')) is not bool or
+                    'not_executed' in result and result['not_executed'] is not True):
+                uncertain=True
+                result={**result,'error':'粘贴失败缺少可核对的执行状态；结果待核对'}
             if uncertain:
                 if not allow_unknown: return None
                 result = {**result, 'result_unknown':True}

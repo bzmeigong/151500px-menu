@@ -1,0 +1,219 @@
+import asyncio
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from backend.main import Application
+from backend.tasks import TaskCancelled
+from backend.uxp_bridge import SMART_PASTE, UxpBridge, UxpResultUnknown, UxpTransport
+from backend.uxp_recovery import PendingUxp
+
+
+TARGET = {'session':'s', 'document_id':1, 'active_layer_id':2, 'layer_ids':[2]}
+
+
+class SmartClipboardMenuTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        desktop = SimpleNamespace(visible=True, menu_epoch=7, hold_active=False,
+            clipboard_workspace=Mock(return_value=12), clipboard_chooser=Mock(return_value=7),
+            hide_if_epoch=Mock(), clipboard_feedback=Mock(), _send_menu_event=Mock())
+        bridge=object.__new__(UxpBridge)
+        bridge.busy=False
+        bridge.clipboard_protocol=Mock(return_value=((0,3,174),'s'))
+        bridge.copy_clipboard=Mock()
+        bridge.paste_clipboard=AsyncMock()
+        bridge.transport=Mock()
+        self.app=SimpleNamespace(desktop=desktop,bridge=bridge,panel_lock=asyncio.Lock(),
+            operation_lock=asyncio.Lock(),require_uxp_enabled=Mock(),dispatch=AsyncMock())
+        self.desktop=desktop
+        self.bridge=bridge
+
+    async def run_action(self,name='copyStyle',**args):
+        return await Application.clipboard_action(self.app,name,{'menu_epoch':7,**args})
+
+    async def test_direct_copy_closes_only_after_read_result(self):
+        def copy(session, before_publish):
+            self.assertTrue(self.app.operation_lock.locked())
+            self.assertEqual(session,'s')
+            before_publish()
+            self.desktop.hide_if_epoch.assert_not_called()
+            return {'executed':True,'command':'copyStyle','target':TARGET}
+        self.bridge.copy_clipboard.side_effect=copy
+        await self.run_action()
+        self.bridge.copy_clipboard.assert_called_once()
+        self.bridge.transport.call.assert_not_called()
+        self.app.dispatch.assert_not_awaited()
+        self.desktop.clipboard_chooser.assert_not_called()
+        self.desktop.hide_if_epoch.assert_called_once_with(7)
+        self.desktop.clipboard_feedback.assert_called_once_with(12,'已复制图层样式')
+
+    async def test_empty_does_not_take_over_the_existing_menu_read(self):
+        self.bridge.copy_clipboard.return_value={'commands':[],'target':TARGET}
+        await self.run_action()
+        self.desktop.clipboard_chooser.assert_not_called()
+        self.desktop.hide_if_epoch.assert_not_called()
+        self.app.dispatch.assert_not_awaited()
+
+    async def test_cached_ring_selection_uses_exact_option_and_original_target(self):
+        token='s:clipboard:3'
+        commands=['shape.copyFill','copyStyle']
+        self.bridge.copy_clipboard.return_value={'commands':commands,'cache_token':token,'target':TARGET}
+        await self.run_action()
+        self.desktop.clipboard_chooser.assert_called_once_with(12,7)
+        await self.run_action('clipboard.choice',menu_epoch=6,params={'command':'shape.copyFill'})
+        self.assertEqual(self.app._clipboard_choice['cache_token'],token)
+        self.bridge.copy_clipboard.return_value={'executed':True,'command':'shape.copyFill','target':TARGET}
+        await self.run_action('clipboard.choice',params={'command':'shape.copyFill'})
+        await self.run_action('clipboard.choice',params={'command':'shape.copyFill'})
+        self.assertEqual(self.bridge.copy_clipboard.call_count,2)
+        self.assertEqual(self.bridge.copy_clipboard.call_args.args[:2],
+            ('s',{'command':'shape.copyFill','cache_token':token,'target':TARGET}))
+        self.app.dispatch.assert_not_awaited()
+
+    async def test_direct_paste_closes_and_updates_the_original_epoch(self):
+        self.bridge.layer_context={'session':'s','document_id':1}
+        async def paste(session,before_dispatch,before_publish):
+            await before_dispatch(TARGET)
+            before_publish()
+            self.desktop.hide_if_epoch.assert_not_called()
+            return {'target':TARGET,'result':json.dumps({'executed':True,'command':'pasteStyle'})}
+        self.bridge.paste_clipboard.side_effect=paste
+        await self.run_action('pasteStyle')
+        self.desktop.hide_if_epoch.assert_called_once_with(7)
+        self.desktop.clipboard_feedback.assert_called_once_with(12,'已粘贴图层样式')
+        self.assertEqual(self.desktop.layer_context,self.bridge.layer_context)
+        self.app.dispatch.assert_not_awaited()
+
+    async def test_one_smart_paste_preserves_reopened_menu(self):
+        self.bridge.layer_context={'session':'s','document_id':1}
+        async def paste(session,before_dispatch,before_publish):
+            self.assertTrue(self.app.operation_lock.locked())
+            self.assertEqual(session,'s')
+            await before_dispatch(TARGET)
+            before_publish()
+            self.desktop.menu_epoch=8
+            return {'target':TARGET,'result':json.dumps({'executed':True,'command':'pasteStyle'})}
+        self.bridge.paste_clipboard.side_effect=paste
+        await self.run_action('pasteStyle')
+        self.bridge.paste_clipboard.assert_awaited_once()
+        self.bridge.transport.call.assert_not_called()
+        self.desktop.clipboard_feedback.assert_not_called()
+        self.desktop.hide_if_epoch.assert_not_called()
+        self.assertFalse(hasattr(self.desktop,'layer_context'))
+
+    async def test_old_uxp_still_inspects_and_dispatches_the_frozen_target(self):
+        self.bridge.clipboard_protocol.return_value=((0,3,173),'s')
+        self.bridge.transport.call.return_value={'clipboard_options':{'commands':['copyStyle'],'target':TARGET}}
+        self.app.dispatch.return_value={'message':'完成'}
+        await self.run_action()
+        self.bridge.transport.call.assert_called_once_with('inspect',clipboard_options='copy')
+        self.bridge.copy_clipboard.assert_not_called()
+        self.app.dispatch.assert_awaited_once_with('action.execute',{'name':'copyStyle','menu_epoch':7},
+            clipboard_context=(12,TARGET))
+
+    async def test_uncertain_paste_does_not_retry_or_choose_another_path(self):
+        self.bridge.paste_clipboard.side_effect=UxpResultUnknown('待核对')
+        with self.assertRaises(UxpResultUnknown):await self.run_action('pasteStyle')
+        self.bridge.paste_clipboard.assert_awaited_once()
+        self.app.dispatch.assert_not_awaited()
+        self.desktop.clipboard_chooser.assert_not_called()
+
+
+class SmartClipboardMailboxTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root=Path(self.temp.name)
+        with patch.dict(os.environ,{'APPDATA':str(root)}):
+            self.transport=UxpTransport(root/'config.json')
+        self.folder=self.transport.storage/'24/External/com.15100px.menu.offline-probe/PluginData'
+        self.folder.mkdir(parents=True)
+        (self.folder/'probe-last.json').write_text(json.dumps({'session':'s','probe_version':'0.3.174',
+            'photoshop_version':'24.0.1','plugin_time_ms':time()*1000}),'utf-8')
+        self.transport.config.write_text('{"token":"test-only"}','utf-8')
+        self.transport.task_id='b'*32
+        self.destination=self.folder/'probe-request.json'
+
+    def call_paste(self, **kwargs):
+        return self.transport.call('set_label',command=SMART_PASTE,capture_current=True,capture_session='s',**kwargs)
+
+    def publish(self, result=None, *, response_session='s', phase='completed', **fields):
+        def write(source,destination):
+            request=json.loads(source.read_text('utf-8'))
+            self.assertEqual(destination,self.destination)
+            response={key:request[key] for key in ('id','operation')}
+            response.update(schema=1,phase=phase,session=response_session,**fields)
+            if request['operation']=='inspect':
+                self.assertIsNone(self.transport.pending.value)
+                if result is not None:response['clipboard_result']=result
+                receipt=self.folder/'probe-response.json'
+            else:
+                durable=json.loads(self.transport.pending.path.read_bytes())
+                self.assertTrue(durable['smart_paste'])
+                self.assertTrue(durable['capture_current'])
+                self.assertEqual(durable['id'],request['id'])
+                self.assertNotIn('target',request)
+                response['captured_target']=TARGET
+                if result is not None:response['result']=result
+                receipt=self.folder/('result-'+request['id']+'.json')
+            source.replace(destination)
+            receipt.write_text(json.dumps(response),'utf-8')
+        return patch('backend.uxp_bridge.publish_request',side_effect=write)
+
+    def test_copy_uses_one_nonmodifying_request_and_matches_session(self):
+        result={'executed':True,'verified':True,'command':'copyStyle','count':1,'target':TARGET}
+        with self.publish(result) as publish:
+            reply=self.transport.call('inspect',clipboard_smart_copy={},expected_session='s')
+        self.assertEqual(reply['clipboard_result'],result)
+        publish.assert_called_once()
+        self.assertFalse(self.transport.pending.path.exists())
+        with self.publish(result,response_session='foreign'):
+            with self.assertRaisesRegex(RuntimeError,'身份不符'):
+                self.transport.call('inspect',clipboard_smart_copy={},expected_session='s')
+
+    def test_smart_options_are_durable_with_a_known_no_write_result(self):
+        result={'commands':['pasteStyle','shape.pasteFill'],'verified':True,'executed':False,'not_executed':True}
+        with self.publish(result) as publish:
+            reply=self.call_paste()
+        self.assertEqual(reply['result'],result)
+        publish.assert_called_once()
+        restored=PendingUxp(self.transport.pending.path,self.transport.storage)
+        self.assertEqual(restored.read_result()['result'],result)
+
+    def test_expired_menu_after_durable_stage_clears_only_the_unpublished_request(self):
+        def reject():
+            if self.transport.pending.value:
+                raise TaskCancelled('菜单已重新打开')
+        with patch('backend.uxp_bridge.publish_request') as publish:
+            with self.assertRaises(TaskCancelled):self.call_paste(before_publish=reject)
+        publish.assert_not_called()
+        self.assertFalse(self.transport.pending.path.exists())
+        self.assertFalse(self.destination.exists())
+
+    def test_malformed_or_unknown_receipt_cannot_clear_pending_or_resend(self):
+        result={'verified':True,'executed':True,'command':'pasteStyle','count':2}
+        with self.publish(result) as publish:
+            with self.assertRaises(UxpResultUnknown):self.call_paste()
+            with self.assertRaisesRegex(RuntimeError,'待核对'):self.call_paste()
+        publish.assert_called_once()
+        restored=PendingUxp(self.transport.pending.path,self.transport.storage)
+        self.assertTrue(restored.snapshot()['active'])
+        self.assertIsNone(restored.read_result())
+        self.assertTrue(restored.read_result(allow_unknown=True)['result_unknown'])
+
+    def test_only_explicitly_confirmed_pre_execution_failure_can_finish(self):
+        with self.publish(phase='failed',error='粘贴已过期') as publish:
+            with self.assertRaises(UxpResultUnknown):self.call_paste()
+        publish.assert_called_once()
+        pending=self.transport.pending
+        identity=pending.value
+        receipt=self.folder/('result-'+identity['id']+'.json')
+        failed=json.loads(receipt.read_bytes())
+        failed.update(not_executed=True,result_unknown=False)
+        receipt.write_text(json.dumps(failed),'utf-8')
+        self.assertEqual(pending.read_result()['error'],'粘贴已过期')

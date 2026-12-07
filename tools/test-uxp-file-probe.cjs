@@ -7,9 +7,10 @@ async function main() {
     createFile: async name => ({name,write: async text => {
       files.set(name, text); writes.push({name, value: name.endsWith('.jsx')?text:JSON.parse(text)});
     }}),
-    getEntry: async name => ({read: async () => {
-      if (!files.has(name)) throw Error('missing'); return files.get(name);
-    }})
+    getEntry: async name => {
+      if(!files.has(name))throw Error('missing');
+      return {read:async()=>files.get(name)};
+    }
   };
   let tick,dirty,activeTool={classID:"moveTool",isModal:false};
   let now=Date.now();
@@ -17,6 +18,36 @@ async function main() {
   let selection={session:'test',document_id:1,layer_ids:[2],kind:'pixel',mask:15};
   const manifest = JSON.parse(fs.readFileSync('uxp/offline-probe/manifest.json','utf8'));
   let redrawCalls=0,refreshTokens=0,redrawResult='PSMENU_REDRAW_OK';
+  let pasteCommands=['shape.pasteFill'], pasteFault='', copies=0, pastes=0;
+  let clipboardTarget;
+  function clipboardLabels(session) {
+    clipboardTarget={session,document_id:1,active_layer_id:2,layer_ids:[2]};
+    return {isolationID:()=>undefined,interfacePreferences:async()=>({}),selectionContext:()=>selection,
+      selectionContextFresh:async()=>selection,documentTarget:()=>({session:'test',document_ids:[1],active_document_id:1}),
+      isShapeTool:()=>false,
+      clipboardSmartCopy:async value=>{
+        copies++;assert.equal(Object.keys(value).length,0);
+        return {target:clipboardTarget,executed:true,command:'copyStyle',verified:true,count:1};
+      },
+      clipboardOptions:async mode=>{
+        assert.equal(mode,'paste');
+        if(pasteFault==='expiry')now+=6000;
+        return {commands:pasteCommands,target:clipboardTarget};
+      },
+      setLabel:async request=>{
+        pastes++;
+        const accepted=JSON.parse(files.get('result-'+request.id+'.json'));
+        assert.equal(accepted.phase,'accepted');
+        assert.deepEqual(accepted.captured_target,clipboardTarget);
+        assert.equal(request.command,pasteCommands[0]);
+        assert.deepEqual(request.target,clipboardTarget);
+        if(pasteFault==='unknown'){
+          const failure=Error('rollback evidence unavailable');failure.resultUnknown=true;throw failure;
+        }
+        if(pasteFault==='cancel')return {verified:true,count:0,cancelled:true};
+        return {verified:true,count:1};
+      }};
+  }
   const uxp = {host:{version:'24.1.0'},storage: {localFileSystem: {getDataFolder: async () => folder,
     createSessionToken:entry=>{assert.equal(entry.name,'preview-redraw-24.jsx');refreshTokens++;return 'fixed-refresh-session-token';},
     getPluginFolder: async () => ({getEntry:async () => ({read:async () => JSON.stringify(manifest)})})}}};
@@ -26,7 +57,7 @@ async function main() {
       redrawCalls++;assert.equal(descriptors.length,1);const c=descriptors[0];
       assert.equal(c._obj,'AdobeScriptAutomation Scripts');assert.equal(c.javaScript._path,'fixed-refresh-session-token');
       assert.equal(c._options.dialogOptions,'silent');return [{javaScriptMessage:redrawResult}];
-    }}} : name === 'uxp' ? uxp : name === './labels.js' ? (()=>({isolationID:()=>undefined,interfacePreferences:async()=>({}),selectionContext:()=>selection,selectionContextFresh:async()=>selection,documentTarget:()=>({session:'test',document_ids:[1],active_document_id:1})})) : 'test-token',
+    }}} : name === 'uxp' ? uxp : name === './labels.js' ? ((_ps,session)=>clipboardLabels(session)) : 'test-token',
     setInterval: (fn,ms) => { if(ms===16)tick = fn; }, fetch: () => {throw Error('network must not be used');}};
   vm.runInNewContext(source, context);
   await new Promise(resolve => setImmediate(resolve));
@@ -86,7 +117,52 @@ async function main() {
   releaseRead({seq:2});
   const failing=context.boundedPreviewRead(async()=>{throw Error('local read failed');},10);
   assert.equal(await failing(),null);
-  console.log('PASS: network-free startup, optional metadata, token, expiry, operation, duplicate fencing');
+  let serial=1;
+  const smart=async values=>{
+    const id=(serial++).toString(16).padStart(32,'0');
+    await submit({id,session:heartbeat.session,expires_at_ms:now+5000,...values});
+    const response=JSON.parse(files.get('probe-response.json'));
+    return {id,response:response.id===id?response:null,durable:files.get('result-'+id+'.json')};
+  };
+  const badCopy=await smart({clipboard_smart_copy:{target:clipboardTarget}});
+  assert.equal(badCopy.response,null);assert.equal(copies,0);
+  const directCopy=await smart({clipboard_smart_copy:{}});
+  assert.equal(directCopy.response.clipboard_result.command,'copyStyle');
+  assert.equal(directCopy.durable,undefined,'Read-only copy must not consume a durable write slot');
+  assert.equal(copies,1);
+  const copyExpired=await smart({clipboard_smart_copy:{},expires_at_ms:now-1});
+  assert.equal(copyExpired.response.not_executed,true);assert.equal(copyExpired.durable,undefined);
+  assert.equal(copies,1);
+  const paste={operation:'set_label',command:'clipboard.smartPaste',capture_current:true,capture_session:heartbeat.session};
+  const badPaste=await smart({...paste,target:clipboardTarget});
+  assert.equal(badPaste.response,null);assert.equal(badPaste.durable,undefined);
+  pasteCommands=['shape.pasteFill','pasteStyle'];
+  const chooser=await smart(paste);
+  assert.equal(chooser.response.result.not_executed,true);
+  assert.deepEqual(chooser.response.result.commands,pasteCommands);
+  assert.equal(JSON.parse(chooser.durable).phase,'completed');assert.equal(pastes,0);
+  pasteCommands=[];
+  const empty=await smart(paste);
+  assert.equal(empty.response.result.not_executed,true);
+  assert.deepEqual(empty.response.result.commands,[]);assert.equal(pastes,0);
+  pasteCommands=['shape.pasteFill'];
+  const applied=await smart(paste);
+  assert.equal(applied.response.result.executed,true);
+  assert.equal(applied.response.result.command,'shape.pasteFill');assert.equal(pastes,1);
+  pasteFault='expiry';
+  const pasteExpired=await smart(paste);
+  assert.equal(pasteExpired.response.phase,'failed');
+  assert.equal(pasteExpired.response.not_executed,true);
+  assert.equal(pasteExpired.response.result_unknown,false);assert.equal(pastes,1);
+  pasteFault='cancel';
+  const cancelled=await smart(paste);
+  assert.equal(cancelled.response.result.cancelled,true);assert.equal(pastes,2);
+  pasteFault='unknown';
+  const pending=await smart(paste);
+  assert.equal(pending.response.phase,'failed');
+  assert.equal(JSON.parse(pending.durable).result_unknown,true);
+  await tick();assert.equal(pastes,3,'An accepted paste with unknown rollback is never replayed');
+  console.log('PASS: network-free startup, token, expiry, operation and duplicate fencing; smart clipboard receipts');
 }
 async function capabilityMatrix() {
   const manifest=JSON.parse(fs.readFileSync('uxp/offline-probe/manifest.json','utf8'));
