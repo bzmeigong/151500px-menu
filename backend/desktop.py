@@ -709,6 +709,44 @@ class Desktop:
         # remains foreground during the handoff back to Photoshop.
         return self.target
 
+    def layer_move_mark_workspace(self, expected=None):
+        import win32api
+        deadline=time.monotonic()+.5
+        with self.window_lock:
+            owner=self.clipboard_workspace()
+            popup,epoch=self.hwnd,self.menu_epoch
+            scope=(owner,popup,epoch)
+            if (not popup or not self.input_focus or self.menu_tools_active or self.color_editor_active or
+                    (expected and (scope!=expected[:3] or self.visible))):
+                raise RuntimeError('剪切移动的菜单或输入目标已改变')
+            if self.visible:self.hide(restore=False)
+            foreground=self.gui.GetForegroundWindow()
+            if not expected and foreground==popup and self.restore_pending:
+                if not 0<epoch<0x80000000 or self.gui.GetWindow(popup,4)!=owner:
+                    raise RuntimeError('剪切移动的菜单所有者已改变')
+                packet=(epoch<<32)|((win32api.GetTickCount()+500)&0xffffffff)
+                self.gui.PostMessage(popup,0x8029,owner,packet)
+            if not expected:self.input_focus.refresh()
+        while True:
+            with self.window_lock:
+                foreground=self.gui.GetForegroundWindow()
+                if (self.visible or (self.target,self.hwnd,self.menu_epoch)!=scope or
+                        (self._workspace_root(foreground)!=owner and
+                         (expected or foreground!=popup or not self.restore_pending))):
+                    raise RuntimeError('前台窗口或菜单会话已改变，未标记图层')
+                if self._workspace_root(foreground)==owner:
+                    observed=self.input_focus.shortcut_context()
+                    if observed.get('state')=='input':
+                        raise RuntimeError('正在编辑输入框，未标记图层')
+                    if observed.get('state')=='non-input' and observed.get('root')==owner:
+                        self.require_layer_frame(accepted=observed)
+                        ticket=(*scope,observed['focus'],observed['epoch'])
+                        if expected and expected!=ticket:raise RuntimeError('标记期间输入焦点已改变')
+                        return ticket
+            if expected or time.monotonic()>=deadline:
+                raise RuntimeError('未确认 Photoshop 非输入焦点，未标记图层')
+            time.sleep(.012)
+
     @window_transition
     @per_monitor_dpi
     def clipboard_chooser(self, owner, epoch):
