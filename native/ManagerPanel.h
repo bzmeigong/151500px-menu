@@ -164,7 +164,9 @@ class Panel {
         ImGui::TextUnformatted(value.c_str());
         ImGui::PopTextWrapPos();
     }
-    void fieldLine(Label label,const std::string& value){line(std::string(t(label))+"  "+(value.empty()?"—":value));}
+    void fieldLine(Label label,const std::string& value,MenuTextRole role=MenuTextRole::Body){
+        line(std::string(t(label))+"  "+(value.empty()?"—":value),role);
+    }
     void action(Label label,const char* command,bool enabled=true,const Json& args=Json::object()){
         if(button(label,enabled && canAct()))submit(command,args);
     }
@@ -272,6 +274,72 @@ class Panel {
         ImGui::PopID();
     }
 
+    static Label installationStatus(const std::string& status){
+        if(status=="installed")return {"已安装","Installed"};
+        if(status=="missing")return {"未安装","Not installed"};
+        if(status=="invalid" || status=="partial")return {"安装不完整","Installation incomplete"};
+        if(status=="outdated")return {"待更新","Update needed"};
+        if(status=="unsupported")return {"不适用","Unsupported"};
+        return {"尚未核实","Unverified"};
+    }
+    void uxpStatus(bool showDetails){
+        if(!uxp())return;
+        const auto installation=s({"uxp","installation"});
+        auto status=std::string(t(installationStatus(installation)));
+        if(installation=="installed"){
+            const auto version=s({"uxp","version"});
+            if(!version.empty())status+="  "+version;
+            status+="  ";
+            status+=t(flag({"uxp","enabled"})?Label{"已启用","Enabled"}:Label{"已暂停","Paused"});
+        }
+        fieldLine({"UXP 执行插件","UXP execution plugin"},status,MenuTextRole::Control);
+        if(showDetails){
+            line(s({"uxp","plugin_dir"}),MenuTextRole::Secondary);
+            const auto error=s({"uxp","error"});
+            if(!error.empty())line(error,MenuTextRole::Secondary);
+            if(installation=="missing" || installation=="invalid")
+                line(t({"关闭 Photoshop 后可安装内置插件。","Close Photoshop to install the built-in plugin."}),MenuTextRole::Secondary);
+        }
+    }
+    void filterStatus(bool showHosts){
+        const auto installation=s({"filter_install","installation"});
+        fieldLine({"诊断滤镜","Diagnostic filter"},t(installationStatus(installation)),MenuTextRole::Control);
+        const auto phase=s({"filter_install","phase"});
+        if(phase=="waiting")line(t({"保存并关闭 Photoshop 以继续安装。","Save and close Photoshop to continue installation."}),MenuTextRole::Secondary);
+        else if(phase=="permission")line(t({"安装需要管理员授权。","Installation requires administrator approval."}),MenuTextRole::Secondary);
+        else if(phase=="authorizing")line(t({"请在 Windows 授权窗口确认。","Confirm in the Windows approval dialog."}),MenuTextRole::Secondary);
+        else if(phase=="error")line(t({"滤镜安装未完成。","Filter installation did not complete."}),MenuTextRole::Secondary);
+        else if(phase=="disabled")line(t({"已关闭自动安装。","Auto-install is off."}),MenuTextRole::Secondary);
+        if(!showHosts)return;
+        line(s({"filter_install","detail"}),MenuTextRole::Secondary);
+        const auto& hosts=value({"filter_install","hosts"});
+        if(!hosts.is_array())return;
+        for(const auto& host:hosts){
+            const auto path=text(valueAt(host,{"path"}));
+            const auto name=text(valueAt(host,{"name"}));
+            if(name.empty() && path.empty())continue;
+            const auto status=installationStatus(text(valueAt(host,{"installation"})));
+            line((name.empty()?path:name)+"  "+t(status),MenuTextRole::Control);
+            if(!name.empty())line(path,MenuTextRole::Secondary);
+        }
+    }
+    void uxpRecovery(){
+        if(!uxp())return;
+        if(!flag({"photoshop","uxp_recovery","active"})){
+            line(s({"photoshop","uxp_recovery","message"}),MenuTextRole::Secondary);
+            return;
+        }
+        const bool invalid=s({"photoshop","uxp_recovery","state"})=="invalid";
+        line(t(invalid?Label{"UXP 待核对记录异常","UXP recovery record is invalid"}:
+            Label{"UXP 结果待核对","UXP result needs verification"}),MenuTextRole::Control);
+        if(invalid)line(s({"photoshop","uxp_recovery","message"}),MenuTextRole::Secondary);
+        else if(flag({"photoshop","uxp_recovery","execution_exited"}))
+            line(t({"原脚本已退出。","The original script has exited."}),MenuTextRole::Secondary);
+        else if(!flag({"photoshop","uxp_recovery","session_current"}))
+            line(t({"原 UXP 会话当前无法核验。","The original UXP session cannot be verified."}),MenuTextRole::Secondary);
+        line(t({"仅核对原请求，期间暂停插件写入。","Verifies the original request while plugin writes remain paused."}),MenuTextRole::Secondary);
+        action({"核对 UXP 任务结果","Reconcile UXP task result"},"tasks.reconcile");
+    }
     void overview(){
         const bool active=flag({"photoshop","connected"});
         line(t(connected()?Label{"后台在线","Service online"}:Label{"正在连接后台…","Connecting to service…"}),MenuTextRole::Secondary);
@@ -289,8 +357,9 @@ class Panel {
         fieldLine({"执行插件","Execution plugin"},s({"photoshop","uxp_version"}));
         fieldLine({"操作菜单","Action menu"},t(!flag({"settings","enabled"})?Label{"已暂停","Paused"}:
             flag({"menu","ready"})?Label{"已启用","Enabled"}:Label{"准备中","Starting"}));
-        fieldLine({"UXP 执行插件","UXP execution plugin"},s({"uxp","version"}));
-        fieldLine({"诊断滤镜","Diagnostic filter"},s({"filter_install","message"}));
+        uxpStatus(false);
+        filterStatus(false);
+        uxpRecovery();
         navigation(groups[2],2,0);ImGui::SameLine();navigation({"设置快捷键","Set shortcuts"},1,0);
         navigation({"切换 Photoshop 版本","Switch Photoshop version"},2,2);ImGui::SameLine();
         navigation({"查看日志","View logs"},3,4);
@@ -335,6 +404,8 @@ class Panel {
         ImGui::EndDisabled();
     }
     void plugins(){
+        uxpStatus(true);
+        uxpRecovery();
         editField("##photoshop-path",{"Photoshop.exe 完整路径","Full Photoshop.exe path"},photoshopPath);
         action({"安装内置插件","Install built-in plugin"},"uxp.install",idle() && uxp(),{{"photoshop_exe",photoshopPath}});
         const bool enabled=flag({"uxp","enabled"});
@@ -349,11 +420,10 @@ class Panel {
             "uxp.auto",true,{{"enabled",!autoUxp}});
         action(autoFilter?Label{"关闭滤镜自动安装","Turn off filter auto-install"}:Label{"开启滤镜自动安装","Turn on filter auto-install"},
             "filter.auto",true,{{"enabled",!autoFilter}});
-        action({"授权安装滤镜","Authorize filter installation"},"filter.authorize",idle());
+        if(autoFilter && s({"filter_install","phase"})=="permission")
+            action({"授权安装滤镜","Authorize filter installation"},"filter.authorize",idle());
         action({"卸载输入法服务（管理员）","Remove input service (administrator)"},"input.service.remove",idle() && flag({"input_service","registered"}));
-        fieldLine({"UXP 执行插件","UXP execution plugin"},s({"uxp","version"})+"  "+t(enabled?Label{"已启用","Enabled"}:Label{"已暂停","Paused"}));
-        line(s({"uxp","plugin_dir"}),MenuTextRole::Secondary);
-        fieldLine({"诊断滤镜","Diagnostic filter"},s({"filter_install","message"}));
+        filterStatus(true);
     }
     void packages(){
         if(button({"导入离线包","Import offline package"},canAct())){
@@ -386,17 +456,42 @@ class Panel {
         action({"恢复原设置","Restore original default"},"photoshop.com.restore",idle());
         report("##com-report",comDetails);
     }
+    static Label updateStatus(const std::string& phase){
+        if(phase=="checking")return {"正在检查","Checking"};
+        if(phase=="downloading")return {"正在下载","Downloading"};
+        if(phase=="available")return {"有可用更新","Update available"};
+        if(phase=="ready")return {"已下载并核验","Downloaded and verified"};
+        if(phase=="current")return {"已是最新版本","Up to date"};
+        if(phase=="installing")return {"正在退出后台以安装更新","Closing service to install update"};
+        if(phase=="completed")return {"更新完成","Update complete"};
+        if(phase=="rolled-back")return {"已回退上次更新","Update rolled back"};
+        if(phase=="error")return {"更新未完成","Update incomplete"};
+        return {"等待检查","Ready to check"};
+    }
     void updates(){
-        action({"检查应用更新","Check for app updates"},"application.update.check");
-        action({"下载更新","Download update"},"application.update.download",flag({"application_update","available"}));
-        action({"安装更新","Install update"},"application.update.install",idle() && value({"application_update","staged"}).is_object());
+        const auto phase=s({"application_update","phase"});
+        const bool updating=phase=="checking" || phase=="downloading" || phase=="installing";
+        const bool supported=flag({"application_update","supported"});
+        const bool staged=value({"application_update","staged"}).is_object();
+        action({"检查应用更新","Check for app updates"},"application.update.check",!updating);
+        action({"下载更新","Download update"},"application.update.download",!updating && flag({"application_update","available"}));
+        action({"安装更新","Install update"},"application.update.install",
+            !updating && supported && staged && draft.empty() && idle() && !flag({"menu","visible"})
+            && !flag({"photoshop","uxp_recovery","active"}));
         const bool daily=flag({"application_update","auto_check"});
         action(daily?Label{"关闭每日检查","Turn off daily checks"}:Label{"开启每日检查","Turn on daily checks"},
-            "application.update.auto",true,{{"enabled",!daily}});
+            "application.update.auto",phase!="installing",{{"enabled",!daily}});
         fieldLine({"当前版本","Current version"},s({"version"}));
         fieldLine({"可用版本","Available version"},s({"application_update","available_version"}));
-        line(s({"application_update","message"}));
-        line(s({"application_update","error"}));
+        std::string status=t(phase=="ready" && !staged?Label{"需要重新下载","Download needed"}:updateStatus(phase));
+        const auto& progress=value({"application_update","progress"});
+        if(phase=="downloading" && progress.is_number_integer() && progress>=0 && progress<=100)
+            status+="  "+progress.dump()+"%";
+        fieldLine({"更新状态","Update status"},status,MenuTextRole::Control);
+        if(staged && !supported)line(t({"当前启动方式不支持安装更新。","Updates cannot be installed from this launch mode."}),MenuTextRole::Secondary);
+        if(staged && !draft.empty())line(t({"安装前请保存或取消设置改动。","Save or cancel settings changes before installing."}),MenuTextRole::Secondary);
+        if(phase=="error" || phase=="rolled-back")line(s({"application_update","message"}),MenuTextRole::Secondary);
+        line(s({"application_update","error"}),MenuTextRole::Secondary);
     }
     void diagnostics(){
         const Label scopes[]={{"综合检测","Full check"},{"菜单与快捷键","Menu and shortcuts"},{"UXP安装与加载","UXP installation and loading"},
@@ -433,7 +528,7 @@ class Panel {
         const Json* selected=nullptr;
         if(tasks.is_array())for(const auto& task:tasks)if(valueAt(task,{"id"})==taskId){selected=&task;break;}
         action({"取消任务","Cancel task"},"tasks.cancel",selected!=nullptr,{{"id",taskId}});
-        action({"核对 UXP 任务结果","Reconcile UXP task results"},"tasks.reconcile",uxp());
+        uxpRecovery();
         exportReport({"导出任务诊断","Export task diagnostics"},"tasks.list");
         if(selected)report("##task-report",selected->dump(2));
     }
