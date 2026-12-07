@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from backend.uxp_bridge import UxpBridge, UxpResultUnknown, publish_request
+from backend.uxp_bridge import SMART_CLIPBOARD_VERSION, UxpBridge, UxpResultUnknown, publish_request
 from backend.uxp_recovery import PendingUxp
 
 
@@ -221,7 +221,8 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def smart_paste(self):
         heartbeat=self.folder/'probe-last.json'
-        ready=json.loads(heartbeat.read_text('utf-8'));ready['probe_version']='0.3.175'
+        ready=json.loads(heartbeat.read_text('utf-8'))
+        ready['probe_version']='.'.join(map(str,SMART_CLIPBOARD_VERSION))
         heartbeat.write_text(json.dumps(ready),'utf-8')
         return await self.bridge.paste_clipboard('one',None,lambda:None)
 
