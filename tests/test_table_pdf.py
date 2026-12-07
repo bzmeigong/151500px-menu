@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,12 +80,50 @@ class TablePdfTests(unittest.TestCase):
 
     def test_warm_cache_requests_only_missing_cells_and_keeps_font_modes_separate(self):
         shapes=[{'path':'first'},{'path':'second'}]
-        with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(table_pdf,'_worker_glyphs',side_effect=[[shapes[0]], [shapes[1]], [shapes[0]]]) as native:
+        with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(
+                table_pdf,'_request_outlines',side_effect=[[shapes[0]], [shapes[1]], [shapes[0]]]) as native:
             first=table_pdf._glyphs(['𠀀','𠀀'])
             second=table_pdf._glyphs(['𠀀','new'])
             styled=table_pdf._glyphs(['𠀀'],text_family='Microsoft YaHei')
             self.assertEqual(first,[shapes[0],shapes[0]])
             self.assertEqual(second,shapes)
             self.assertEqual(styled,[shapes[0]])
-            self.assertEqual([call.args[1:] for call in native.call_args_list],
-                             [(['𠀀'],None),(['new'],None),(['𠀀'],'Microsoft YaHei')])
+            self.assertEqual([call.args[0] for call in native.call_args_list], [
+                {'cells':['𠀀'],'family':None}, {'cells':['new'],'family':None},
+                {'cells':['𠀀'],'family':'Microsoft YaHei'}])
+            self.assertEqual([call.kwargs['missing_ok'] for call in native.call_args_list], [False,False,True])
+
+    def test_glyph_protocol_checks_metrics_paths_styles_and_missing_face(self):
+        path='0 0 m\n1 1 l\n2 4 6 2 8 0 c\nh\nf*\n'
+        base={'bounds':[0,0,8,4],'advance':9,'baseline':10}
+        table={'cells':['𠀀'],'family':'Microsoft YaHei'}
+        text={'directory':'','lines':[{'text':'A','runs':[{}],'kerns':[]}]}
+        def read(outline, payload=table):
+            return table_pdf._read_glyph_response(json.dumps({'status':0,'outlines':[outline]}),
+                                                 payload,missing_ok=True)
+        self.assertEqual(read({**base,'path':path})[0]['path'],path)
+        self.assertEqual(read({**base,'runs':[{'run':0,'path':path}]},text)[0]['runs'][0]['run'],0)
+        with self.assertRaisesRegex(ValueError,'度量'):
+            read({**base,'bounds':[0,0,float('nan'),4],'path':path})
+        with self.assertRaisesRegex(ValueError,'指令'):
+            read({**base,'path':path+'0 0 0 rg\n'})
+        with self.assertRaisesRegex(ValueError,'样式'):
+            read({**base,'runs':[{'run':1,'path':path}]},text)
+        with patch.object(table_pdf,'_worker_request',return_value=b'{"status":3}'), patch.object(
+                table_pdf.subprocess,'run') as spawn:
+            self.assertIsNone(table_pdf._request_outlines(text,missing_ok=True))
+            spawn.assert_not_called()
+
+    def test_point_cache_binds_exact_styles_spacing_and_host_font_directory(self):
+        first={'text':'AV','runs':[{'font':'ArialMT','tracking':0}],'kerns':[]}
+        spaced={**first,'kerns':[[0,32]]}
+        shape={'bounds':[0,1,2,3]}
+        with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(
+                table_pdf,'_request_outlines',return_value=[shape]) as native:
+            self.assertEqual(table_pdf._point_glyphs([first,first], 'directory-A'), [shape,shape])
+            self.assertEqual(table_pdf._point_glyphs([spaced], 'directory-A'), [shape])
+            self.assertEqual(table_pdf._point_glyphs([first], 'directory-B'), [shape])
+            self.assertEqual(table_pdf._point_glyphs([first], 'directory-A'), [shape])
+        self.assertEqual([call.args[0] for call in native.call_args_list], [
+            {'directory':'directory-A','lines':[first]}, {'directory':'directory-A','lines':[spaced]},
+            {'directory':'directory-B','lines':[first]}])
