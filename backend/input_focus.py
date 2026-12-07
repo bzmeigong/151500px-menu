@@ -17,6 +17,7 @@ class InputFocus(InputLanguage):
         self.menu_origin=None
         self.layer_move_origin=None
         self.mouse_focus=None
+        self.last_choice_release=0
         self.mark_probe=None
         self.verification=None
         self.report={'state':'unknown','tool_reads':0}
@@ -97,6 +98,51 @@ class InputFocus(InputLanguage):
             self.report['last_layer_move_focus']={'epoch':self.native_epoch,'capture':hwnd,'age_ms':now-observed,
                                                  'prior_age_ms':now-prior}
             return {'state':'non-input','root':native['root'],'focus':native['focus'],'epoch':self.native_epoch}
+
+    def own_choice_transition(self,sample,fresh):
+        # A late worker iteration can straddle release. Preserve only the
+        # pre-press UIA origin when both native reads exclude other blockers.
+        root=sample.get('root')
+        captures={row.get('capture',0) for row in (sample,fresh)}
+        if any(not row.get('workspace') or row.get('state')=='input' or row.get('other_blocked',True) or
+               bool(row.get('blocked'))!=bool(row.get('capture')) for row in (sample,fresh)):
+            return False
+        owned=captures-{0}
+        return len(owned)==1 and self.desktop.layer_move_choice_window(next(iter(owned)),root)
+
+    def layer_move_native_focus(self,native,generation,choice):
+        evidence=choice.get('native')
+        names=('root','focus','layout','pid','thread','down','observed','up')
+        if (not isinstance(evidence,dict) or set(evidence)!=set(names) or
+                any(type(evidence[name]) is not int or evidence[name]<=0 for name in names)):
+            return None
+        hwnd,pressed,released=(choice.get(name) for name in ('hwnd','pressed','released'))
+        if any(type(value) is not int or value<=0 for value in (hwnd,pressed,released)):
+            return None
+        scope=self.layer_move_scope(native)
+        if (len(scope[0])!=4 or native.get('state')=='input' or not native.get('workspace') or
+                native.get('blocked') or native.get('capture') or native.get('other_blocked',True) or
+                tuple(evidence[name] for name in names[:5])!=(scope[0][0],scope[1],scope[2],scope[0][1],scope[0][3])):
+            return None
+        try:stamp=self.layer_move_ime_stamp(native)
+        except Exception:return None
+        if stamp is None:return None
+        with self.lock:
+            origin=self.layer_move_origin
+            if (not origin or generation!=(self.native_epoch,self.serial) or origin[:3]!=(scope,generation,stamp) or
+                    self.current['state']!='unknown' or released<=self.last_choice_release):
+                return None
+            prior=origin[3]
+            now=self.tick()
+            if (self.user.GetAsyncKeyState(1)&0x8000 or pressed>=released or
+                    not 0<prior<evidence['down']<=pressed<=evidence['observed']<=evidence['up']<=released<=now or
+                    now-prior>200):
+                return None
+            self.last_choice_release=released
+            self.layer_move_origin=self.mouse_focus=None
+            self.report['last_layer_move_focus']={'epoch':self.native_epoch,'capture':hwnd,'age_ms':now-evidence['observed'],
+                                                 'prior_age_ms':now-prior,'source':'native-choice'}
+            return {'state':'non-input','root':native['root'],'focus':native['focus'],'epoch':self.native_epoch},stamp
 
     def verify_mark_focus(self,root,focus,epoch,*,timeout=2.5):
         # Use the existing UIA worker. Its COM client belongs to that thread.
@@ -252,11 +298,12 @@ class InputFocus(InputLanguage):
             except Exception:pass  # A failed native sample leaves the normal worker to recheck.
             self.refresh()
 
-    def publish(self,state,sample,serial,move_focus=None):
+    def publish(self,state,sample,serial,move_focus=None,own_transition=False):
         with self.lock:
             if serial!=self.serial:return
             self.mouse_focus=None
-            if move_focus is None:self.layer_move_origin=None
+            if move_focus is None:
+                if not own_transition or state!='unknown':self.layer_move_origin=None
             else:
                 capture,tick,stamp=move_focus
                 scope=self.layer_move_scope(sample),(self.native_epoch,serial),stamp
@@ -355,7 +402,7 @@ class InputFocus(InputLanguage):
                     if self.layer_move_scope(fresh)!=key[:3]:
                         with self.lock:self.layer_move_origin=self.mouse_focus=None
                         continue
-                    move_focus=None
+                    move_focus=None;own_transition=False
                     if state=='non-input' and getattr(self.desktop,'layer_move_active',False):
                         row=sample.get('accessibility',{})
                         tool_current=isinstance(tool,dict) and tool.get('isModal') is False and time.monotonic()-tool_observed_at<=2.5
@@ -363,15 +410,17 @@ class InputFocus(InputLanguage):
                             tool_current=0<=time.time()*1000-tool['created_at_ms']<=2500
                         if ((row.get(30003) not in CONTAINERS or tool_current) and
                                 control_state(row,sample.get('pid'),True,tool)=='non-input'):
-                            try:move_focus=self.layer_move_observation(sample,fresh,held)
+                            try:
+                                move_focus=self.layer_move_observation(sample,fresh,held)
+                                if move_focus is None:own_transition=self.own_choice_transition(sample,fresh)
                             except Exception:pass  # This optional proof must never change the general guard.
-                    if sample.get('blocked') or held:state='unknown'
+                    if sample.get('blocked') or held or own_transition:state='unknown'
                     if state=='input':
                         with self.lock:self.menu_origin=None
                     elif state=='unknown' and self.menu_return(fresh,serial):state='non-input'
                     with self.lock:
                         if self.verification and refresh<self.verification[2]:continue
-                    self.publish(state,sample,serial,move_focus)
+                    self.publish(state,sample,serial,move_focus,own_transition)
                     self.complete_verification(state,sample,serial,refresh)
                     if sample.get('state')=='outside' and fresh.get('state')=='outside':
                         delay=2  # The native foreground event wakes the worker immediately on return.

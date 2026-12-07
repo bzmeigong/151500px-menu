@@ -10,9 +10,23 @@ class LayerMovePanel {
     inline static std::wstring caption, reasons[2];
     inline static HFONT font=nullptr;
     inline static int epoch=0,hover=-1,pressed=-1,pixels=0,height=0;
+    struct ChoiceFocus {
+        HWND focus;
+        HKL layout;
+        DWORD pid,thread;
+        bool matches(const ChoiceFocus& other) const {
+            return focus==other.focus && layout==other.layout && pid==other.pid && thread==other.thread;
+        }
+    };
+    struct ChoicePress {
+        ChoiceFocus focus;
+        ULONGLONG down,captured;
+    };
     inline static ULONGLONG pressedAt=0;
+    inline static ChoicePress choicePress{};
     inline static bool allowed[2]={},target=false,submitted=false;
     static constexpr wchar_t name[]=L"PhotoshopMenuLayerMove";
+    static constexpr UINT_PTR choiceCaptureTimer=2;
     static std::wstring wide(const std::string& s){
         const int size=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),int(s.size()),nullptr,0);
         std::wstring result(size,L' ');
@@ -21,6 +35,52 @@ class LayerMovePanel {
     }
     static bool foreground(){
         return IsWindow(owner) && IsWindowEnabled(owner) && GetAncestor(GetForegroundWindow(),GA_ROOTOWNER)==owner;
+    }
+    static bool choiceMouseMessage(HWND hwnd,bool down){
+        INPUT_MESSAGE_SOURCE source{};
+        POINT cursor{};
+        return hwnd==choices && GetCurrentInputMessageSource(&source) && source.deviceType==IMDT_MOUSE &&
+            (source.originId==IMO_HARDWARE || source.originId==IMO_INJECTED) &&
+            bool(GetAsyncKeyState(VK_LBUTTON)&0x8000)==down &&
+            GetCursorPos(&cursor) && WindowFromPoint(cursor)==hwnd;
+    }
+    static ULONGLONG messageTick(){
+        const ULONGLONG now=GetTickCount64();
+        const DWORD elapsed=DWORD(now)-DWORD(GetMessageTime());
+        return elapsed<=200 && elapsed<=now?now-elapsed:0;
+    }
+    static bool sampleChoiceFocus(HWND hwnd,ChoiceFocus& focus,HWND& capture){
+        const HWND front=GetForegroundWindow();
+        if(hwnd!=choices || !foreground() || GetWindow(hwnd,GW_OWNER)!=owner)return false;
+        DWORD pid=0,frontPid=0,focusPid=0;
+        const DWORD thread=GetWindowThreadProcessId(owner,&pid);
+        if(!thread || !pid || GetWindowThreadProcessId(front,&frontPid)!=thread || frontPid!=pid)return false;
+        GUITHREADINFO info{sizeof(info)};
+        if(!GetGUIThreadInfo(thread,&info) || !info.hwndFocus || info.hwndCaret || info.hwndMenuOwner ||
+                info.hwndMoveSize || (info.flags&(GUI_INMENUMODE|GUI_SYSTEMMENUMODE|GUI_POPUPMENUMODE|GUI_INMOVESIZE)) ||
+                GetWindowThreadProcessId(info.hwndFocus,&focusPid)!=thread || focusPid!=pid ||
+                GetAncestor(info.hwndFocus,GA_ROOT)!=owner)return false;
+        wchar_t name[64]{};
+        if(!GetClassNameW(info.hwndFocus,name,64) || lstrcmpiW(name,L"Edit")==0 || lstrcmpiW(name,L"RichEdit20W")==0 ||
+                lstrcmpiW(name,L"RichEdit50W")==0 || lstrcmpiW(name,L"ComboBox")==0)return false;
+        const HKL layout=GetKeyboardLayout(thread);
+        if(!layout || GetForegroundWindow()!=front)return false;
+        focus={info.hwndFocus,layout,pid,thread};
+        capture=info.hwndCapture;
+        return true;
+    }
+    static void observeChoiceCapture(HWND hwnd,bool held){
+        ChoiceFocus focus{};
+        HWND capture=nullptr;
+        if(GetCapture()!=hwnd || !sampleChoiceFocus(hwnd,focus,capture) || GetCapture()!=hwnd ||
+                !choicePress.focus.matches(focus) || (capture && capture!=hwnd)){
+            choicePress={};
+            return;
+        }
+        // The Photoshop thread may not reflect SetCapture immediately. The
+        // owned HWND must still be confirmed there before its capture is released.
+        if(capture==hwnd && held && (GetAsyncKeyState(VK_LBUTTON)&0x8000) && !choicePress.captured)
+            choicePress.captured=GetTickCount64();
     }
     static COLORREF color(ImGuiCol slot){return ImGui::ColorConvertFloat4ToU32(ImGui::GetStyleColorVec4(slot))&0xffffff;}
     static void fill(HDC dc,RECT r,COLORREF ink){
@@ -38,6 +98,8 @@ class LayerMovePanel {
     static void resetInteraction(){
         pressed=hover=-1;
         pressedAt=0;
+        choicePress={};
+        if(choices)KillTimer(choices,choiceCaptureTimer);
         const HWND capture=GetCapture();
         if(capture && (capture==choices || capture==capsule))ReleaseCapture();
     }
@@ -114,34 +176,79 @@ class LayerMovePanel {
         switch(msg){
         case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
         case WM_NCHITTEST:if(hwnd==line)return HTTRANSPARENT;break;
-        case WM_TIMER:layout();return 0;
+        case WM_TIMER:
+            if(hwnd==choices && wp==choiceCaptureTimer){
+                if(choicePress.down && GetTickCount64()-choicePress.down<=100 &&
+                        (GetAsyncKeyState(VK_LBUTTON)&0x8000))observeChoiceCapture(hwnd,true);
+                else KillTimer(hwnd,choiceCaptureTimer);
+                if(!choicePress.down || choicePress.captured)KillTimer(hwnd,choiceCaptureTimer);
+            }else layout();
+            return 0;
         case WM_MOUSEMOVE:
             if(hwnd==choices){TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};TrackMouseEvent(&track);hoverAt(hit(hwnd,p));}
             return 0;
         case WM_MOUSELEAVE:if(hwnd==choices)hoverAt(-1);return 0;
         case WM_LBUTTONDOWN:
             if(foreground() && !submitted){
+                if(pressed>=0){resetInteraction();return 0;}
                 pressedAt=0;
+                choicePress={};
                 pressed=hit(hwnd,p);
-                if(pressed>=0){SetCapture(hwnd);if(hwnd==choices && GetCapture()==hwnd)pressedAt=GetTickCount64();}
+                if(pressed>=0){
+                    HWND capture=nullptr;
+                    if(!GetCapture() && choiceMouseMessage(hwnd,true) &&
+                            sampleChoiceFocus(hwnd,choicePress.focus,capture) && !capture)
+                        choicePress.down=messageTick();
+                    SetCapture(hwnd);
+                    if(hwnd==choices && GetCapture()==hwnd){
+                        pressedAt=GetTickCount64();
+                        if(choicePress.down){
+                            observeChoiceCapture(hwnd,true);
+                            if(choicePress.down && !choicePress.captured)
+                                SetTimer(hwnd,choiceCaptureTimer,USER_TIMER_MINIMUM,nullptr);
+                        }
+                    }
+                }
             }
             return 0;
-        case WM_CAPTURECHANGED:pressed=-1;pressedAt=0;return 0;
+        case WM_CAPTURECHANGED:
+            pressed=-1;pressedAt=0;choicePress={};
+            if(hwnd==choices)KillTimer(hwnd,choiceCaptureTimer);
+            return 0;
         case WM_LBUTTONUP:{
             const int part=hit(hwnd,p);
             const bool fire=part>=0 && part==pressed && !submitted && foreground() && (part==2 || allowed[part]);
             const auto pressedTick=pressedAt;
+            ULONGLONG up=0;
+            if(fire && choicePress.captured && choiceMouseMessage(hwnd,false)){
+                up=messageTick();
+                observeChoiceCapture(hwnd,false);
+            }
+            if(hwnd==choices)KillTimer(hwnd,choiceCaptureTimer);
             const auto releasedTick=hwnd==choices && GetCapture()==hwnd?GetTickCount64():0;
+            const auto proof=choicePress;
             pressed=-1;
             pressedAt=0;
+            choicePress={};
             if(GetCapture()==hwnd)ReleaseCapture();
             if(fire){
                 submitted=true;layout();
                 Json params={{"epoch",epoch}};
                 if(part!=2){
                     params["placement"]=part?"after":"before";params["target_ids"]=targets;
-                    if(pressedTick && releasedTick)params["choice"]={{"hwnd",reinterpret_cast<uintptr_t>(hwnd)},
-                        {"pressed",pressedTick},{"released",releasedTick}};
+                    if(pressedTick && releasedTick){
+                        auto& choice=params["choice"]={{"hwnd",reinterpret_cast<uintptr_t>(hwnd)},
+                            {"pressed",pressedTick},{"released",releasedTick}};
+                        if(!GetCapture() && proof.down && proof.down<=pressedTick && pressedTick<releasedTick &&
+                                pressedTick<=proof.captured && proof.captured<=up && up<=releasedTick &&
+                                releasedTick-proof.down<=200){
+                            choice["native"]={{"root",reinterpret_cast<uintptr_t>(owner)},
+                                {"focus",reinterpret_cast<uintptr_t>(proof.focus.focus)},
+                                {"layout",reinterpret_cast<uintptr_t>(proof.focus.layout)},
+                                {"pid",proof.focus.pid},{"thread",proof.focus.thread},
+                                {"down",proof.down},{"observed",proof.captured},{"up",up}};
+                        }
+                    }
                 }
                 std::cout<<Json{{"type","action"},{"action",part==2?"layer.move.cancel":"layer.move.execute"},{"params",params}}.dump()<<std::endl;
             }else if(hwnd==choices)layout();

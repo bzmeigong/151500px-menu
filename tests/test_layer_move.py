@@ -462,6 +462,29 @@ class CutMoveClickFocusTests(unittest.TestCase):
         self.focus.layer_move_mouse_focus.assert_called_once_with(self.native,(33,11),567,1000,1062)
         self.focus.verify_mark_focus.assert_not_called()
 
+    def test_native_choice_reservation_rechecks_ime_stamp_before_publication(self):
+        choice={'hwnd':567,'pressed':1000,'released':1062,'native':{'observed':1060}}
+        accepted={'state':'non-input',**self.identity}
+        stamp=(11,9,7,4)
+        self.desk.layer_move_choice_window.return_value=True
+        self.focus.layer_move_native_focus.return_value=(accepted,stamp)
+        self.focus.layer_move_ime_stamp.return_value=stamp
+        ticket=self.check(choice=choice)
+        self.assertEqual(ticket[2],stamp)
+        self.assertEqual(self.check(ticket),ticket)
+        self.focus.layer_move_native_focus.assert_called_once_with(self.native,(33,11),choice)
+        self.focus.verify_mark_focus.assert_not_called()
+        self.focus.layer_move_ime_stamp.return_value=(11,9,7,5)
+        with self.assertRaisesRegex(RuntimeError,'输入法状态已改变'):
+            self.check(ticket)
+
+    def test_unverified_native_choice_keeps_old_read_only_fallback(self):
+        self.desk.layer_move_choice_window.return_value=True
+        self.focus.layer_move_native_focus.return_value=None
+        self.focus.layer_move_mouse_focus.return_value=None
+        self.check(choice={'hwnd':567,'pressed':1000,'released':1062,'native':{'observed':1063}})
+        self.focus.verify_mark_focus.assert_called_once_with(120,128,33,timeout=.25)
+
     def test_invalid_choice_and_missing_masked_verdict_keep_read_only_fallback(self):
         choice={'hwnd':567,'pressed':1000,'released':1062}
         self.desk.layer_move_choice_window.return_value=False

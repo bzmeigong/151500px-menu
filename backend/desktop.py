@@ -749,14 +749,24 @@ class Desktop:
             identity,scope,observed,native=sample()
             current=(identity,scope)
             if ticket is not None:
-                if current!=ticket:raise RuntimeError('图层移动确认后的输入焦点已改变')
+                if current!=ticket[:2]:raise RuntimeError('图层移动确认后的输入焦点已改变')
+                if len(ticket)==3 and (focus.layer_move_ime_stamp(native)!=ticket[2] or sample()[:2]!=current):
+                    raise RuntimeError('图层移动确认后的输入法状态已改变')
                 self.require_layer_frame(identity,reserved=True)
-                return current
+                return ticket
             if observed['state']=='non-input':
                 self.require_layer_frame(identity,accepted=observed)
                 return current
             if (isinstance(choice,dict) and all(type(choice.get(k)) is int and choice[k]>0 for k in
                     ('hwnd','pressed','released')) and self.layer_move_choice_window(choice['hwnd'],owner)):
+                native_focus=focus.layer_move_native_focus(native,scope[1],choice) if 'native' in choice else None
+                if native_focus is not None:
+                    accepted,stamp=native_focus
+                    if (accepted=={'state':'non-input',**identity} and focus.layer_move_ime_stamp(native)==stamp and
+                            sample()[:2]==current):
+                        self.require_layer_frame(identity,accepted=accepted)
+                        return (*current,stamp)
+                    raise RuntimeError('图层移动点击后的输入上下文已改变')
                 masked=focus.layer_move_mouse_focus(native,scope[1],choice['hwnd'],choice['pressed'],choice['released'])
                 if masked=={'state':'non-input',**identity} and sample()[:2]==current:
                     self.require_layer_frame(identity,accepted=masked)

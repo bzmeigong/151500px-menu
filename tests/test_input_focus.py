@@ -170,6 +170,68 @@ class InputFocusTests(unittest.TestCase):
         guard.click(100,10,1)
         self.assertIsNone(verify(native,(1,1),1000,1060))
 
+    def test_native_choice_can_cover_a_worker_gap_only_with_same_recent_prepress_origin(self):
+        desktop=SimpleNamespace(layer_move_choice_window=lambda hwnd,root:(hwnd,root)==(22,10))
+        guard=InputFocus(desktop)
+        guard.user=Mock();guard.user.GetAsyncKeyState.return_value=0
+        guard.tick=lambda:1070
+        stamp=(9,31,4,2)
+        guard.layer_move_ime_stamp=Mock(return_value=stamp)
+        native={'root':10,'identity':[10,20,'started',30],'focus':11,'layout':1,
+                'state':'unknown','workspace':True,'capture':0,'blocked':False,'other_blocked':False}
+        held={**native,'capture':22,'blocked':True}
+        click={'hwnd':22,'pressed':1000,'released':1055,'native':
+               {'root':10,'focus':11,'layout':1,'pid':20,'thread':30,'down':998,'observed':1040,'up':1054}}
+
+        def remember(prior=990):
+            guard.publish('non-input',native,0,move_focus=(0,prior,stamp))
+            self.assertTrue(guard.own_choice_transition(held,native))
+            # UIA completed after release and cannot give the normal held proof.
+            guard.publish('unknown',held,0,own_transition=True)
+            self.assertIsNone(guard.mouse_focus)
+            self.assertEqual(guard.shortcut_context()['state'],'unknown')
+
+        verify=lambda event=click, sample=native, generation=(0,0):guard.layer_move_native_focus(sample,generation,event)
+        self.assertIsNone(verify())
+        remember(1001)
+        self.assertIsNone(verify())
+        remember(750)
+        self.assertIsNone(verify())
+        remember()
+        self.assertIsNone(verify(event={**click,'native':{**click['native'],'observed':1055}}))
+        for key in ('root','focus','layout','pid','thread','down','observed','up'):
+            with self.subTest(field=key):
+                invalid={**click,'native':{**click['native'],key:1111}}
+                self.assertIsNone(verify(event=invalid))
+        for field,value in (('state','input'),('blocked',True),('capture',22),('other_blocked',True)):
+            self.assertIsNone(verify(sample={**native,field:value}))
+        self.assertIsNone(verify(generation=(0,1)))
+        guard.layer_move_ime_stamp.return_value=(9,31,5,2)
+        self.assertIsNone(verify())
+        guard.layer_move_ime_stamp.return_value=stamp
+        guard.user.GetAsyncKeyState.return_value=0x8000
+        self.assertIsNone(verify())
+        guard.user.GetAsyncKeyState.return_value=0
+        self.assertEqual(verify(),({'state':'non-input','root':10,'focus':11,'epoch':0},stamp))
+        self.assertEqual(guard.shortcut_context()['state'],'unknown')
+        remember()
+        self.assertIsNone(verify(),'a new worker publication cannot reconsume an earlier release')
+
+    def test_native_choice_origin_is_cleared_on_input_foreign_capture_or_other_blocker(self):
+        desktop=SimpleNamespace(layer_move_choice_window=lambda hwnd,root:(hwnd,root)==(22,10))
+        guard=InputFocus(desktop)
+        native={'root':10,'focus':11,'state':'unknown','workspace':True,'capture':0,'blocked':False,
+                'other_blocked':False}
+        held={**native,'capture':22,'blocked':True}
+        for invalid in ({**held,'capture':23},{**held,'other_blocked':True},{**held,'state':'input'},native):
+            guard.publish('non-input',native,0,move_focus=(0,990,(9,31)))
+            self.assertFalse(guard.own_choice_transition(invalid,native))
+            guard.publish('unknown',invalid,0)
+            self.assertIsNone(guard.layer_move_origin)
+        guard.publish('non-input',native,0,move_focus=(0,990,(9,31)))
+        guard.click(11,10,1)
+        self.assertIsNone(guard.layer_move_origin)
+
     def test_move_ime_stamp_checks_native_owner_and_canvas_revision_without_messages(self):
         import os
         ime=Mock();ime.snapshot.return_value=(7,0,False,None);ime.report={}
