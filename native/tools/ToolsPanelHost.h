@@ -183,6 +183,7 @@ struct MenuToolsPanel {
     std::map<std::string,std::array<char,80>> compositionFields;
     std::set<std::string> invalidComposition;
     Json styleLibrary=Json::object();
+    std::string selectedStylePreset;
     char styleName[193]{};
     int stylePresetKind=0;
     std::string stylePresetError;
@@ -647,6 +648,7 @@ struct MenuToolsPanel {
                 traceTypeset("opened");
                 loadViewSettings(event.value("view_settings",Json::object()));
                 styleLibrary=event.value("style_library",Json::object());
+                selectedStylePreset.clear();
                 tablePresetLibrary=event.value("table_presets",Json::object());
                 for(const auto& item:tablePresetLibrary.items())requireText(item.key());
             }
@@ -667,7 +669,10 @@ struct MenuToolsPanel {
                         tablePresetError=event.value("message","表格预设保存失败");
                         requireText(tablePresetError);
                     }
-                }else if(event.value("ok",false)){styleLibrary=event.at("styles");styleName[0]='\0';stylePresetError.clear();}
+                }else if(event.value("ok",false)){
+                    styleLibrary=event.at("styles");selectedStylePreset=event.value("selected_style",std::string());
+                    std::snprintf(styleName,sizeof(styleName),"%s",selectedStylePreset.c_str());stylePresetError.clear();
+                }
                 else stylePresetError=event.value("message","排版预设保存失败");
             }
             return;

@@ -109,8 +109,9 @@ class MenuTools:
 
     async def preferences(self,args):
         epoch=args.get('menu_epoch');value=args.get('params')
+        style_actions=({'style_name','style'},{'style_name','style_op'},{'style_name','style_op','new_name'})
         if (type(epoch) is not int or epoch!=self.epoch or
-                not isinstance(value,dict) or set(value) not in ({'view_settings'},{'style_name','style'},{'table_preset'})):
+                not isinstance(value,dict) or set(value) not in ({'view_settings'},{'table_preset'},*style_actions)):
             raise ValueError('排版设置会话已改变')
         desktop=self.app.desktop
         if not desktop.visible or not desktop.typeset_open or desktop.menu_epoch!=epoch:
@@ -131,12 +132,23 @@ class MenuTools:
                 raise ValueError(message) from error
             desktop.event({**event,'ok':True,'table_presets':presets,'selected':selected})
             return {'table_presets':presets,'selected':selected}
+        styles_file=self.app.runtime/'typeset-styles.json'
         try:
-            styles=typeset_settings.save_style(self.app.runtime/'typeset-styles.json',value['style_name'],value['style'])
+            if 'style' in value:
+                styles=typeset_settings.save_style(styles_file,value['style_name'],value['style'])
+                selected=typeset_settings.style_name(value['style_name'])
+            elif value['style_op']=='rename' and 'new_name' in value:
+                selected=typeset_settings.style_name(value['new_name'])
+                styles=typeset_settings.edit_style(styles_file,value['style_name'],rename_to=selected)
+            elif value['style_op']=='delete' and 'new_name' not in value:
+                styles=typeset_settings.edit_style(styles_file,value['style_name'])
+                selected=''
+            else:
+                raise ValueError('无效的样式预设操作')
         except ValueError as error:
             desktop.event({'type':'menu.tools.styles','epoch':epoch,'ok':False,'message':str(error)})
             raise
-        desktop.event({'type':'menu.tools.styles','epoch':epoch,'ok':True,'styles':styles})
+        desktop.event({'type':'menu.tools.styles','epoch':epoch,'ok':True,'styles':styles,'selected_style':selected})
         return {'styles':styles}
 
     async def request(self,args):

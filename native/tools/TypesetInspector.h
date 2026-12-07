@@ -126,16 +126,21 @@ inline Json MenuToolsPanel::captureStylePreset(bool paragraph)const {
 
 inline void MenuToolsPanel::drawStylePresets(float scale){
     if(!scopedStyles || !MenuControls::section("样式预设",false))return;
-    const char* kinds[]={"字符","段落"};
-    MenuControls::segments("##preset-kind",kinds,stylePresetKind,scale);
-    const char* kind=stylePresetKind?"paragraph":"character";
+    const char* kinds[]={"字符","段落","组合"};
+    const char* keys[]={"character","paragraph","combined"};
+    if(MenuControls::segments("##preset-kind",kinds,stylePresetKind,scale)){
+        selectedStylePreset.clear();styleName[0]='\0';stylePresetError.clear();
+    }
+    const char* kind=keys[stylePresetKind];
     std::vector<std::pair<std::string,std::string>> rows;
     for(const auto& [name,entry]:styleLibrary.items())if(entry.value("kind",std::string())==kind)rows.emplace_back(name,name);
     const int selected=MenuControls::listChoice("##saved-styles","应用已保存样式",rows,&presetFilter,nullptr,nullptr,{},scale,
         "暂无已保存样式","搜索样式");
     if(selected>=0){
+        selectedStylePreset=rows[selected].second;
+        std::snprintf(styleName,sizeof(styleName),"%s",selectedStylePreset.c_str());
         checkpointDraft();
-        for(const auto& [key,value]:styleLibrary.at(rows[selected].second).at("values").items()){
+        for(const auto& [key,value]:styleLibrary.at(selectedStylePreset).at("values").items()){
             if((key=="color" && !textRgb) || (eastAsianParagraphProperty(key) && !eastAsianParagraphSupported) ||
                (paragraphProperty(key) && key!="spaceBefore" && key!="spaceAfter" &&
                 ((!paragraphIndentsSupported && key!="align") || !paragraphAlignmentSupported || listParagraphsManaged())))continue;
@@ -145,15 +150,29 @@ inline void MenuToolsPanel::drawStylePresets(float scale){
     }
     MenuControls::input("##style-name","样式名称",styleName,sizeof(styleName));
     ImGui::BeginDisabled(!styleName[0]);
-    if(MenuControls::button("保存当前样式",scale)){
-        const auto fields=captureStylePreset(stylePresetKind!=0);
-        if(fields.empty())stylePresetError="当前范围没有统一的可保存样式";
+    if(MenuControls::button(styleLibrary.contains(styleName)?"覆盖预设":"保存当前样式",scale)){
+        Json fields;
+        if(stylePresetKind==2){
+            auto character=captureStylePreset(false);
+            const auto paragraph=captureStylePreset(true);
+            if(!character.empty() && !paragraph.empty()){character.update(paragraph);fields=std::move(character);}
+        }else fields=captureStylePreset(stylePresetKind==1);
+        if(fields.empty())stylePresetError=stylePresetKind==2?
+            "当前范围需有统一的字符和段落样式":"当前范围没有统一的可保存样式";
         else{
             stylePresetError.clear();
             sendMenuTool("menu.tools.preferences",Json{{"style_name",styleName},{"style",Json{{"kind",kind},{"values",fields}}}});
         }
     }
     ImGui::EndDisabled();
+    if(!selectedStylePreset.empty() && styleLibrary.contains(selectedStylePreset)){
+        ImGui::BeginDisabled(!styleName[0] || selectedStylePreset==styleName);
+        if(MenuControls::button("重命名",scale))
+            sendMenuTool("menu.tools.preferences",Json{{"style_op","rename"},{"style_name",selectedStylePreset},{"new_name",styleName}});
+        ImGui::EndDisabled();ImGui::SameLine();
+        if(MenuControls::button("删除预设",scale))
+            sendMenuTool("menu.tools.preferences",Json{{"style_op","delete"},{"style_name",selectedStylePreset}});
+    }
     if(!stylePresetError.empty()){MenuTextStyle note(MenuTextRole::Secondary);ImGui::TextWrapped("%s",stylePresetError.c_str());}
 }
 

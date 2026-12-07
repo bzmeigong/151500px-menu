@@ -63,11 +63,13 @@ def save(path,value):
 
 def validate_style(entry):
     from .text_tools import CHARACTER_STYLES,PARAGRAPH_STYLES,typography
-    if not isinstance(entry,dict) or set(entry)!={'kind','values'} or entry['kind'] not in ('character','paragraph'):
+    if not isinstance(entry,dict) or set(entry)!={'kind','values'} or entry['kind'] not in ('character','paragraph','combined'):
         raise ValueError('排版预设格式无效')
     values=typography(entry['values'])
-    fields=CHARACTER_STYLES if entry['kind']=='character' else PARAGRAPH_STYLES
-    if set(values)-set(fields):raise ValueError('排版预设包含其他范围的属性')
+    fields={'character':CHARACTER_STYLES,'paragraph':PARAGRAPH_STYLES,'combined':(*CHARACTER_STYLES,*PARAGRAPH_STYLES)}
+    if set(values)-set(fields[entry['kind']]):raise ValueError('排版预设包含其他范围的属性')
+    if entry['kind']=='combined' and (not set(values).intersection(CHARACTER_STYLES) or not set(values).intersection(PARAGRAPH_STYLES)):
+        raise ValueError('组合预设需要可保存的字符和段落属性')
     return {'kind':entry['kind'],'values':values}
 
 
@@ -80,13 +82,33 @@ def load_styles(path):
     except (OSError,ValueError):return {}
 
 
-def save_style(path,name,entry):
+def style_name(name):
     if not isinstance(name,str) or not 1<=len(name.strip())<=48 or any(ord(c)<32 for c in name):
         raise ValueError('请输入 1 至 48 个字符的样式名称')
+    return name.strip()
+
+
+def save_style(path,name,entry):
+    name=style_name(name)
     styles=load_styles(path)
-    name=name.strip()
     if name not in styles and len(styles)>=64:raise ValueError('排版预设最多可保存 64 个')
     styles[name]=validate_style(entry)
+    atomic_json(path,styles)
+    return styles
+
+
+def edit_style(path, name, *, rename_to=None):
+    styles=load_styles(path)
+    name=style_name(name)
+    if name not in styles:
+        raise ValueError('样式预设已改变，请重新选择')
+    if rename_to is not None:
+        replacement=style_name(rename_to)
+        if replacement!=name and replacement in styles:
+            raise ValueError('已有同名预设，请输入其他名称')
+        styles={(replacement if key==name else key):entry for key,entry in styles.items()}
+    else:
+        styles.pop(name)
     atomic_json(path,styles)
     return styles
 

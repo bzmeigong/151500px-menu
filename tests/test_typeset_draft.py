@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from backend.text_tools import mapped_parameters, style_ranges, summarize_ranges, typography, validate_style_scope
-from backend.typeset_settings import DEFAULTS, load, load_styles, save, save_style
+from backend.typeset_settings import DEFAULTS, edit_style, load, load_styles, save, save_style
 
 
 class TypesetDraftTests(unittest.TestCase):
@@ -22,6 +22,25 @@ class TypesetDraftTests(unittest.TestCase):
             self.assertNotIn('draft',json.loads(view.read_text('utf-8')))
             with self.assertRaises(ValueError):
                 save_style(styles,'范围',{'kind':'character','values':{'size':14,'range':[0,1]}})
+
+    def test_combined_preset_roundtrip_rename_overwrite_and_delete_preserve_old_kinds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'typeset-styles.json'
+            character={'kind':'character','values':{'size':12}}
+            paragraph={'kind':'paragraph','values':{'align':'center','spaceBefore':7}}
+            combined={'kind':'combined','values':{**character['values'],**paragraph['values']}}
+            save_style(path,'旧字符',character)
+            save_style(path,'旧段落',paragraph)
+            save_style(path,'组合',combined)
+            with self.assertRaises(ValueError):edit_style(path,'组合',rename_to='旧字符')
+            styles=edit_style(path,'组合',rename_to='组合新名')
+            self.assertEqual(styles['组合新名'],combined)
+            updated={**combined,'values':{**combined['values'],'size':16}}
+            save_style(path,'组合新名',updated)
+            self.assertEqual(load_styles(path)['组合新名'],updated)
+            self.assertEqual(edit_style(path,'组合新名'),{'旧字符':character,'旧段落':paragraph})
+            with self.assertRaises(ValueError):save_style(path,'单一',{'kind':'combined','values':character['values']})
+            with self.assertRaises(ValueError):save_style(path,'带范围',{'kind':'combined','values':{**combined['values'],'range':[0,1]}})
 
     def test_legacy_view_settings_preserve_saved_new_text_defaults(self):
         with tempfile.TemporaryDirectory() as folder:
