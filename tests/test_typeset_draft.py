@@ -24,7 +24,7 @@ class TypesetDraftTests(unittest.TestCase):
                 save_style(styles,'范围',{'kind':'character','values':{'size':14,'range':[0,1]}})
 
     def test_legacy_view_settings_preserve_saved_new_text_defaults(self):
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+        with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'typeset-view.json'
             view={**DEFAULTS,'zoom':2}
             style={'font':'Example-Bold','family':'Example','size':18.25}

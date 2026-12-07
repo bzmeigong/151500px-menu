@@ -2698,8 +2698,12 @@ struct MenuToolsPanel {
         const auto& io=ImGui::GetIO();
         const bool active=scopedStyles && state && ImGui::GetActiveID()==id && !composingText() &&
             !(GImGui->CurrentItemFlags&ImGuiItemFlags_Disabled);
-        const int first=active?start+std::min(state->GetSelectionStart(),state->GetSelectionEnd()):std::min(selectionStart,selectionEnd);
-        const int last=active?start+std::max(state->GetSelectionStart(),state->GetSelectionEnd()):std::max(selectionStart,selectionEnd);
+        // STB can leave two equal selection endpoints at the old click while the caret advances.
+        const int anchor=active?start+(state->HasSelection()?state->GetSelectionStart():state->GetCursorPos()):
+            (selectionStart==selectionEnd?cursorPos:selectionStart);
+        const int extent=active?start+(state->HasSelection()?state->GetSelectionEnd():state->GetCursorPos()):
+            (selectionStart==selectionEnd?cursorPos:selectionEnd);
+        const int first=std::min(anchor,extent),last=std::max(anchor,extent);
         const bool ctrl=active && io.KeyCtrl && !io.KeyShift && !io.KeyAlt && !io.KeySuper;
         const bool shift=active && io.KeyShift && !io.KeyCtrl && !io.KeyAlt && !io.KeySuper;
         const auto pressed=[&](ImGuiKey k){return ImGui::IsKeyPressed(k,ImGuiInputFlags_None,id);};
@@ -2719,6 +2723,7 @@ struct MenuToolsPanel {
         if(richPaste){
             expected=before;expected.replace(first,last-first,clip.text);
         }
+        const bool structuralEdit=indentCommand!=0 || ImGui::IsKeyPressed(ImGuiKey_Tab,ImGuiInputFlags_None,ImGuiKeyOwner_Any);
         const bool edited=drawInput();
         const bool focused=ImGui::IsItemActive();
         if(copy && !copied.text.empty()){
@@ -2733,7 +2738,7 @@ struct MenuToolsPanel {
             const auto newText=group>=0?std::string_view(groupBuffer.data()):std::string_view(draft);
             const int at=first-start,added=int(newText.size())-int(oldText.size());
             const bool typing=focused && first==last && at>=0 && size_t(at)<=oldText.size() && added>0 &&
-                !copy && !paste && !io.KeyCtrl && !io.KeyAlt && !io.KeySuper &&
+                !copy && !paste && !structuralEdit && !io.KeyCtrl && !io.KeyAlt && !io.KeySuper &&
                 newText.substr(0,at)==oldText.substr(0,at) && newText.substr(at+added)==oldText.substr(at) &&
                 newText.substr(at,added).find_first_of("\r\n\t")==std::string_view::npos;
             const double now=ImGui::GetTime();
@@ -2754,7 +2759,8 @@ struct MenuToolsPanel {
                 const size_t bytes=strnlen(clipboard,sizeof(draft));
                 if(bytes<sizeof(draft))text.assign(clipboard,bytes);
             }
-            const int lo=std::min(selectionStart,selectionEnd),hi=std::max(selectionStart,selectionEnd);
+            const int lo=selectionStart==selectionEnd?cursorPos:std::min(selectionStart,selectionEnd);
+            const int hi=selectionStart==selectionEnd?cursorPos:std::max(selectionStart,selectionEnd);
             const bool rich=clip.sequence && clip.sequence==GetClipboardSequenceNumber() && text==clip.text && !clip.characters.empty();
             std::string normalized;
             for(size_t i=0;i<text.size();++i){

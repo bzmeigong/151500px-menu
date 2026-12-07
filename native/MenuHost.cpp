@@ -4909,10 +4909,20 @@ int main() {
                         const auto undoBeforeGroupTyping=editor.undoDrafts.size();
                         io.AddInputCharactersUTF8("X");boxFrame();boxFrame();
                         io.AddInputCharactersUTF8("Y");boxFrame();boxFrame();
-                        if(editor.undoDrafts.size()!=undoBeforeGroupTyping+1)throw std::runtime_error("A continuous split-field edit must have one undo checkpoint");
+                        if(editor.undoDrafts.size()!=undoBeforeGroupTyping+1)throw std::runtime_error("Continuous split typing undo mismatch: "+Json{
+                            {"before",undoBeforeGroupTyping},{"after",editor.undoDrafts.size()},{"caret",editor.cursorPos},
+                            {"typingCaret",editor.typingCaret},{"typingWidget",editor.typingWidget},{"active",ImGui::GetActiveID()},
+                            {"first",editor.selectionStart},{"last",editor.selectionEnd},{"draft",editor.draft}}.dump());
                         if(!editor.groupFieldActive || std::string(editor.draft).rfind("Text ",0)!=0 || std::string(editor.draft)!="Text frXYame contents")
                             throw std::runtime_error("Typing in the second canvas group changed the wrong range");
                         const auto groupedText=std::string(editor.draft);
+                        io.AddKeyEvent(ImGuiKey_Enter,true);boxFrame();
+                        io.AddKeyEvent(ImGuiKey_Enter,false);boxFrame();
+                        if(editor.undoDrafts.size()!=undoBeforeGroupTyping+2 || std::string(editor.draft)!="Text frXY\name contents")
+                            throw std::runtime_error("A group line break must start a separate undo step");
+                        editor.restoreDraft(false);ImGui::ClearActiveID();editor.focusGroupAfterPaste=1;boxFrame();boxFrame();
+                        if(editor.draft!=groupedText || !editor.groupFieldActive)
+                            throw std::runtime_error("Undoing a structural edit must retain the preceding typed cluster and range");
                         const int secondEnd=editor.groupFields[1][1];
                         editor.replaceSplitFields({{0,4},{5,6},{6,secondEnd}});
                         boxFrame();boxFrame();
