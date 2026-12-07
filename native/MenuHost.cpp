@@ -5124,6 +5124,13 @@ int main() {
                             if(sample.clipboardSelection(8,8,9)!=std::array<int,2>{9,9} ||
                                sample.clipboardSelection(10,8,8)!=std::array<int,2>{8,10})
                                 throw std::runtime_error("Paste destination does not follow the insertion caret or reversed selection");
+                            if(!sample.splitDraftBlockReason())throw std::runtime_error("Older host enabled unverified style split");
+                            sample.splitTypographySupported=true;
+                            if(sample.splitDraftBlockReason() || sample.textParams().at("typography_runs").size()!=2)
+                                throw std::runtime_error("Mixed draft split must submit both style ranges");
+                            sample.draftListChanged=true;
+                            if(!sample.splitDraftBlockReason())throw std::runtime_error("Unapplied list edits enabled split");
+                            sample.draftListChanged=false;
                             const auto mixed=sample.clipboardStyles(0,7);
                             sample.checkpointDraft();
                             sample.replaceGroupText(1,"A甲😀B");sample.changedText();

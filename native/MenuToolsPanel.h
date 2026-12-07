@@ -3149,9 +3149,13 @@ struct MenuToolsPanel {
         return mode=="typeset" && !newText && !vectorObject && !tablePlaced && textTab!=3 && textTab!=6 &&
             !draftListChanged && !listParagraphsManaged();
     }
-    bool splitDraftSupported()const{
-        return kerningEdits.empty() && !draftListChanged && sourceBoxSize==draftBoxSize && draftBoxOffset==0 &&
-            fontCandidate.empty() && fontPreview.empty() && (splitTypographySupported || !hasStyles());
+    const char* splitDraftBlockReason()const{
+        if(!fontCandidate.empty() || !fontPreview.empty())return "请先确认或移开字体试用";
+        if(!kerningEdits.empty())return "请先应用手动字偶间距，再拆分";
+        if(draftListChanged)return "请先应用列表改动，再拆分";
+        if(sourceBoxSize!=draftBoxSize || draftBoxOffset!=0)return "请先应用文字框尺寸或位置，再拆分";
+        if(!splitTypographySupported && hasStyles())return "当前执行插件不支持带样式拆分，请更新插件";
+        return nullptr;
     }
     void drawTypesetAction(float scale,bool available,bool alignRight=false){
         if(revision.empty())return;
@@ -3159,18 +3163,19 @@ struct MenuToolsPanel {
         const bool splitWithTable=table && textTab==3 && !tableObject;
         const bool combined=table && !tableObject && (draft!=sourceDisplay || hasStyles() || draftListChanged || (resultKind=="replace" && resultValue!=sourceDisplay));
         const bool original=offersOriginalTextWrite();
+        const char* splitBlock=split?splitDraftBlockReason():nullptr;
         const char* label=table?(combined?"应用文字和表格":tableObject?"更新表格":"创建独立表格"):
             split?(vectorObject?"拆成多个智能对象":"拆成多个文字层"):original?"写回原文字层":vectorObject?"更新矢量智能对象":"生成矢量智能对象";
         const bool toolPreviewReady=!table || !usesCanvasResult() || (!textDirty && !planId.empty());
         const bool eligible=available && !pending && directTextTool<0 && toolPreviewReady && !splitWithTable && (table?(canWriteTable(available) && (!combined || (!vectorObject && !planId.empty() && resultKind=="replace"))):
-            split?(!vectorObject || objectSplitSupported) && splitDraftSupported() && !planId.empty() && resultKind=="split":
+            split?(!vectorObject || objectSplitSupported) && !splitBlock && !planId.empty() && resultKind=="split":
             fontCandidate.empty() && fontPreview.empty() && canWriteText() && !planId.empty() && resultKind=="replace" &&
                 (kerningEdits.empty() || textTab==0));
         const char* reason=!available?"当前 Photoshop 目标不可用":pending?"正在处理上一项请求":
             splitWithTable?"请返回编辑文字模式，或撤下待创建的表格":!fontCandidate.empty() || !fontPreview.empty()?"请先确认或移开字体试用":
             !table && !draft[0]?"正文不能为空":table && !tablePlaced?"请先将表格放入画布":
             table && !canWriteTable(available)?"请检查表格尺寸并输入有效内容":
-            split && vectorObject && !objectSplitSupported?"此文字对象需要核对可拆分的文字源":split && !splitDraftSupported()?"请先确认字体试用，或写回字偶、列表及文字框改动":planId.empty()?"等待预览结果计算完成":
+            split && vectorObject && !objectSplitSupported?"此文字对象需要核对可拆分的文字源":splitBlock?splitBlock:planId.empty()?"等待预览结果计算完成":
             "请检查当前草稿和预览结果";
         if(original){
             ImGui::BeginDisabled(!eligible);
@@ -3414,7 +3419,7 @@ struct MenuToolsPanel {
         }
         ImGui::EndDisabled();
         if(textTab==3) {
-            ImGui::BeginDisabled((vectorObject && !objectSplitSupported) || !splitDraftSupported() || planId.empty() || resultKind!="split" || pending);
+            ImGui::BeginDisabled((vectorObject && !objectSplitSupported) || splitDraftBlockReason() || planId.empty() || resultKind!="split" || pending);
             if(MenuControls::button("拆成多个图层",scale))submit("text.apply",Json{{"revision",revision},{"plan_id",planId}});
             ImGui::EndDisabled();
         }
