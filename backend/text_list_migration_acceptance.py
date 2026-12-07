@@ -101,12 +101,12 @@ async def run(test):
     raw=previous['layer']['text'];length=len(raw['textKey'].encode('utf-16-le'))//2
     params=prepare_list_update({'object_source':previous,'list_xmp':previous['layer']['xmp']},
         {'revision':before['revision'],'value':raw['textKey'],'count':0,'origins':list(range(length+1)),
-         'object_source':previous,'object_render':digest})
+         'object_source':previous,'object_render':digest},migrate_legacy=True)
     def guard():
         test.check()
         if test.report['text_fixture']!=fixture:raise ValueError('Wrong migration owner')
     write=await test.step('legacy-native-update',lambda:test.app.bridge.execute_text_object(
-        before['target'],params,before_dispatch=test.before_dispatch,_fixture_guard=guard))
+        before['target'],params,before_dispatch=test.before_dispatch,_fixture_guard=guard,_migrate_legacy=True))
     result=json.loads(write['result'])
     if not result.get('verified') or result.get('count')!=1:raise RuntimeError('Missing native confirmation')
     after=await read()
