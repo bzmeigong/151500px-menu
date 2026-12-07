@@ -392,3 +392,71 @@ for (const options of [{restoreLayer: false}, {restoreSaved: false}, {history: [
     assert.equal(partial.undos, 1);
 }
 console.log('In-place vector prototype: single export; full history or foreign fixture rejected; unknown restore stops.');
+
+{
+    const inline = source.slice(source.indexOf('    function cropReceipt('), source.indexOf('    function finalMetadata('));
+    const id = 'a'.repeat(32), nonce = 'b'.repeat(32), digest = 'c'.repeat(64), prior = 'd'.repeat(64);
+    const root = '/reservation', reply = root + '/text-object-crop-response-' + id + '.txt';
+    function exercise(kind, beforeRender = prior) {
+        const files = new Map();
+        let now = 1000, marker;
+        const context = {
+            folder:root, request:{id,session:'ps',operation:'set_label',token:'t',native_hash_nonce:nonce},
+            prepared:beforeRender?{before_render:beforeRender}:{}, source:{schema:1},
+            pdf:{exists:true,length:180}, nativeTimes:{}, identityConflict:false,
+            Date:class { getTime(){return now;} }, $:{sleep(ms){now+=ms;}},
+            encode:JSON.stringify, proofStamp:()=>kind==='changed-during-crop'?'different':'before'
+        };
+        context.File = class {
+            constructor(location){this.location=location;this.name=path.posix.basename(location);}
+            get exists(){return files.has(this.location);}
+            get length(){return files.get(this.location)?.length||0;}
+            open(mode){return mode==='w'||this.exists;}
+            write(data){files.set(this.location,data);}
+            read(){return files.get(this.location);}
+            close(){}
+            rename(name){
+                const target=path.posix.join(path.posix.dirname(this.location),name);
+                if (files.has(target))return false;
+                const raw=files.get(this.location);
+                files.set(target,raw);
+                files.delete(this.location);
+                marker=JSON.parse(raw);
+                if (kind!=='timeout'){
+                    const fields=[id,nonce,'180','240',digest,beforeRender||'-','9'];
+                    if (kind==='wrong-id')fields[0]='f'.repeat(32);
+                    if (kind==='wrong-old-digest')fields[5]=digest;
+                    if (kind==='collision'||kind==='failed')fields.splice(3,4,kind);
+                    if (kind==='late')now+=5001;
+                    files.set(reply,fields.join('|'));
+                    if (kind!=='wrong-size')context.pdf.length=240;
+                }
+                return true;
+            }
+        };
+        if (kind==='existing')files.set(reply,'original-evidence');
+        const funcs=vm.runInNewContext(inline+';({cropReceipt,useStagedPdf})',context);
+        const rendered={pdf_size:180,bounds:[1,2,10,20],finished_ms:1000,stamp:'before',
+            retained_history:[1,2],font_fallbacks:[],export_ms:4,render_ms:8};
+        return {run:()=>funcs.useStagedPdf(funcs.cropReceipt(rendered)),context,files,marker:()=>marker};
+    }
+    for (const before of [prior,null]){
+        const fixture=exercise('ready',before);
+        assert.deepEqual(fixture.run(),[1,2]);
+        assert.deepEqual(fixture.marker(),{schema:1,id,session:'ps',operation:'set_label',token:'t',
+            nonce,size:180,bounds:[1,2,10,20]});
+        assert.deepEqual(fixture.context.pdfBounds,[1,2,10,20]);
+        assert.equal(fixture.context.nativeTimes.compact_ms,9);
+    }
+    for(const [kind,error,unknown] of [
+        ['wrong-id',/不符/,true],['existing',/已经存在/,true],['collision',/不符/,true],
+        ['wrong-old-digest',/无效/,false],['wrong-size',/尺寸不符/,false],['late',/已失效/,false],
+        ['failed',/校验失败/,false],['timeout',/有效期/,false],['changed-during-crop',/原文档/,false]
+    ]){
+        const fixture=exercise(kind);
+        assert.throws(fixture.run,error,kind);
+        assert.equal(fixture.context.identityConflict,unknown,kind);
+        assert.equal(fixture.context.pdfBounds,undefined,kind);
+        if(kind==='existing')assert.equal(fixture.files.get(reply),'original-evidence');
+    }
+}

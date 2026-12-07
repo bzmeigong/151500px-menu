@@ -328,3 +328,92 @@ class TextObjectFlowTests(unittest.IsolatedAsyncioTestCase):
             await tools.vector({'revision':'r','plan_id':preview['plan_id']},menu_guard=guard)
         guard.assert_awaited_once();app.desktop.focus_search_result.assert_called_once_with(keep_menu=True)
         app.bridge.execute_text_object.assert_awaited_once();self.assertEqual(app.bridge.execute_text_object.call_args.args[1]['value'],'two')
+
+class InlineNativePdfTests(unittest.TestCase):
+    def test_one_call_crops_and_leases_current_and_original_pdfs_until_com_exits(self):
+        import hashlib
+        import tempfile
+        import time
+        from io import BytesIO
+        from unittest.mock import Mock, patch
+        from pypdf import PdfReader, PdfWriter
+        from backend import text_object
+        from backend.text_object_native import invoke
+
+        model=SOURCE
+        canvas=model['canvas']
+        scale=72/canvas['resolution']
+        document=PdfWriter()
+        document.add_blank_page(canvas['width']*scale,canvas['height']*scale)
+        output=BytesIO()
+        document.write(output)
+        data=output.getvalue()
+        identity={'id':'6'*32,'session':'session','operation':'set_label','token':'token'}
+        args={**identity,'command':'text.object'}
+        before=hashlib.sha256(data).hexdigest()
+        crop=[4,5,44,55]
+        for expected in (before,'f'*64):
+            with self.subTest(original_matches=expected==before), tempfile.TemporaryDirectory() as temporary:
+                folder=Path(temporary)
+                pdf=folder/('text-object-'+identity['id']+'.pdf')
+                original=folder/('text-object-before-'+identity['id']+'.pdf')
+                prepared={**identity,'phase':'prepared','prepared':{'before_render':expected}}
+                def run(script):
+                    payload,_=json.JSONDecoder().raw_decode(script.split('var request=',1)[1])
+                    self.assertEqual(payload['render_stage'],'inline')
+                    nonce=payload['native_hash_nonce']
+                    self.assertRegex(nonce,r'^[a-f0-9]{32}$')
+                    pdf.write_bytes(data);original.write_bytes(data)
+                    marker=folder/('text-object-crop-request-'+identity['id']+'.json')
+                    reply=folder/('text-object-crop-response-'+identity['id']+'.txt')
+                    temporary_marker=marker.with_suffix('.tmp')
+                    temporary_marker.write_text(json.dumps({**identity,'schema':1,'nonce':nonce,
+                        'size':len(data),'bounds':crop}),'ascii')
+                    temporary_marker.rename(marker)
+                    deadline=time.monotonic()+2
+                    while not reply.is_file() and time.monotonic()<deadline:
+                        time.sleep(.01)
+                    fields=reply.read_text('ascii').split('|')
+                    self.assertEqual(fields[:3],[identity['id'],nonce,str(len(data))])
+                    if expected!=before:
+                        self.assertEqual(fields[3:],['failed'])
+                        self.assertEqual(pdf.read_bytes(),data)
+                        return 'preflight rejected'
+                    result=pdf.read_bytes()
+                    self.assertEqual(int(fields[3]),len(result))
+                    self.assertEqual(fields[4],hashlib.sha256(result).hexdigest())
+                    self.assertEqual(fields[5],before)
+                    self.assertNotEqual(result,data)
+                    page=PdfReader(BytesIO(result),strict=True).pages[0]
+                    self.assertAlmostEqual(float(page.mediabox.width),40*scale)
+                    self.assertAlmostEqual(float(page.mediabox.height),50*scale)
+                    for leased in (pdf,original):
+                        with self.assertRaises(PermissionError):leased.open('wb')
+                    return 'placed'
+
+                application=Mock()
+                application.DoJavaScript.side_effect=run
+                with patch.dict('os.environ',{'PX_MENU_NATIVE_PDF_INLINE_TRIAL':'1'}):
+                    terminal=invoke(application,folder,args,prepared,model,text_object.write('',model))
+                application.DoJavaScript.assert_called_once()
+                self.assertEqual(terminal,'placed' if expected==before else 'preflight rejected')
+                for leased in (pdf,original):
+                    with leased.open('ab'):
+                        pass
+
+    def test_no_replay_when_a_single_com_invocation_loses_its_reply(self):
+        import tempfile
+        from unittest.mock import Mock, patch
+        from backend import text_object
+        from backend.text_object_native import invoke
+
+        identity={'id':'7'*32,'session':'session','operation':'set_label','token':'token'}
+        prepared={**identity,'phase':'prepared','prepared':{}}
+        application=Mock()
+        application.DoJavaScript.side_effect=RuntimeError('unknown COM exit')
+        with tempfile.TemporaryDirectory() as temporary, patch.dict('os.environ',{'PX_MENU_NATIVE_PDF_INLINE_TRIAL':'1'}):
+            folder=Path(temporary)
+            with self.assertRaisesRegex(RuntimeError,'unknown COM exit'):
+                invoke(application,folder,{**identity,'command':'text.object'},prepared,SOURCE,text_object.write('',SOURCE))
+            self.assertEqual(list(folder.iterdir()),[])
+        application.DoJavaScript.assert_called_once()

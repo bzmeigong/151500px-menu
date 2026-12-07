@@ -3,7 +3,7 @@
     var request=__PS_MENU_TEXT_OBJECT_REQUEST__,s=stringIDToTypeID,c=charIDToTypeID;
     var prepared=request.prepared,source=request.source,doc=null,anchor=null,work=null,historyId=null,changed=false,result,colorType,colorValue,documentsBefore=null,dialogs=null,identityConflict=false;
     var proof=request.object_proof===true,scale=request.proof_scale||1,proofUnknown=false,fontFallbacks=[];
-    var preparingPdf=request.render_stage==='prepare',placingPdf=request.render_stage==='place';
+    var preparingPdf=request.render_stage==='prepare',placingPdf=request.render_stage==='place',inlinePdf=request.render_stage==='inline';
     var externalTable=source.schema===3&&prepared.external_table===true;
     var externalText=source.schema===1&&prepared.external_text_bounds instanceof Array;
     var externalPdf=externalTable||externalText;
@@ -66,7 +66,7 @@
     }
     function backendRenderHash(file,suffix){
         var nonce=request.native_hash_nonce;
-        if(!(placingPdf||externalPdf||splitSources)||typeof nonce!=='string'||!/^[a-f0-9]{32}$/.test(nonce))return null;
+        if(!(placingPdf||inlinePdf||externalPdf||splitSources)||typeof nonce!=='string'||!/^[a-f0-9]{32}$/.test(nonce))return null;
         var size=file.length;
         if(size<100||size>16777216)throw Error('Invalid embedded PDF size');
         var prefix=folder+'/text-object-';
@@ -94,6 +94,56 @@
         if(!/^[a-f0-9]{64}$/.test(result[3])||
            file.length!==size)throw Error('Embedded PDF changed during verification');
         return result[3];
+    }
+    function cropReceipt(rendered){
+        var nonce=request.native_hash_nonce,prefix=folder+'/text-object-crop-';
+        var marker=new File(prefix+'request-'+request.id+'.json'),
+            staging=new File(prefix+'request-'+request.id+'.tmp'),
+            answer=new File(prefix+'response-'+request.id+'.txt');
+        if(marker.exists||staging.exists||answer.exists){identityConflict=true;throw Error('原生 PDF 裁切凭据已经存在');}
+        var data={schema:1,id:request.id,session:request.session,operation:request.operation,token:request.token,
+            nonce:nonce,size:rendered.pdf_size,bounds:rendered.bounds};
+        staging.encoding='UTF-8';
+        if(!staging.open('w'))throw Error('无法写入 PDF 裁切请求');
+        try{staging.write(encode(data));}finally{staging.close();}
+        if(!staging.rename(marker.name))throw Error('无法发布 PDF 裁切请求');
+        var waits=0;
+        while(!answer.exists&&new Date().getTime()-rendered.finished_ms<=5000&&waits++<1000)$.sleep(5);
+        if(!answer.exists)throw Error('PDF 裁切未在原确认有效期内完成');
+        answer.encoding='UTF-8';
+        if(answer.length>512||!answer.open('r'))throw Error('无法读取 PDF 裁切凭据');
+        var response;
+        try{response=answer.read().split('|');}finally{answer.close();}
+        if(response[0]!==request.id||response[1]!==nonce||response[2]!==String(rendered.pdf_size)||
+           response[3]==='collision'){
+            identityConflict=true;throw Error('PDF 裁切凭据与本次请求不符');
+        }
+        if(response.length===4&&response[3]==='failed')throw Error('PDF 裁切或原始内容校验失败');
+        if(response.length!==7||!/^[0-9]{3,8}$/.test(response[3])||!/^[a-f0-9]{64}$/.test(response[4])||
+           response[5]!==String(prepared.before_render||'-')||!/^[0-9]{1,5}$/.test(response[6]))
+            throw Error('无效的 PDF 裁切凭据');
+        var now=new Date().getTime(),size=Number(response[3]);
+        if(now<rendered.finished_ms-1000||now-rendered.finished_ms>5000)
+            throw Error('PDF 已生成，但原确认已失效');
+        if(size<100||size>16777216||!pdf.exists||pdf.length!==size)throw Error('已裁切 PDF 尺寸不符');
+        rendered.pdf_size=size;
+        rendered.compact_ms=Number(response[6]);
+        return rendered;
+    }
+    function checkCurrentRender(){
+        var currentPdf=exportRender('before-current');
+        if(pdfBytes(currentPdf)!==pdfBytes(renderFile('before')))throw Error('Vector content changed outside this tool; original object was not updated');
+        if(!currentPdf.remove())throw Error('Cannot clean the current vector readback');
+    }
+    function useStagedPdf(staged){
+        if(source.schema!==1||!pdf.exists||pdf.length!==staged.pdf_size||proofStamp(!!staged.retained_history)!==staged.stamp)
+            throw Error('原文档或生成的 PDF 已改变，请重新确认');
+        pdfBounds=staged.bounds;
+        fontFallbacks=staged.font_fallbacks;
+        nativeTimes.export_ms=staged.export_ms;
+        nativeTimes.render_ms=staged.render_ms;
+        nativeTimes.compact_ms=staged.compact_ms;
+        return staged.retained_history;
     }
     function finalMetadata(){
         var started=new Date().getTime();
@@ -814,7 +864,7 @@
         checkSourceLayout(actualText,raw);
         if(Math.abs(actualText.textClickPoint.horizontal._value-click.horizontal._value)>.00001||Math.abs(actualText.textClickPoint.vertical._value-click.vertical._value)>.00001)throw Error('Text anchor readback mismatch');
         pdfBounds=compactBounds(copy);
-        saveSourcePdf(layers,copy,preparingPdf?null:pdfBounds);
+        saveSourcePdf(layers,copy,(preparingPdf||inlinePdf)?null:pdfBounds);
     }
     function historyAt(index){
         var r=new ActionReference();r.putIndex(s('historyState'),index);return executeActionGet(r).getInteger(s('ID'));
@@ -991,6 +1041,17 @@
         if(!/^[0-9a-f]{32}$/.test(request.id))throw Error('Invalid text object identity');
         if(receipt.exists||proofFile.exists||pdf.exists&&!placingPdf&&!externalPdf&&source.renderer!=='list-v1'||new File(folder+'/legacy-result-'+request.id+'.tmp').exists||renderFile('before').exists!==!!(placingPdf&&prepared.before_render)||renderFile('before-current').exists||renderFile('render').exists||renderFile('rollback').exists||new File(folder+'/text-object-final-'+request.id+'.json').exists){identityConflict=true;throw Error('Text object identity already used; preserve original unknown');}
         if(request.command!=='text.object'||!source||(source.schema!==1&&source.schema!==3&&!(source.schema===2&&source.renderer==='list-v1'))||!prepared)throw Error('Invalid text object command');
+        if(inlinePdf){
+            if(proof||splitSources||externalPdf||source.schema!==1||prepared.legacy_vector_trial||
+               !/^[a-f0-9]{32}$/.test(request.native_hash_nonce||''))throw Error('无效的原生 PDF 合并请求');
+            if(new File(folder+'/text-object-crop-request-'+request.id+'.json').exists||
+               new File(folder+'/text-object-crop-request-'+request.id+'.tmp').exists||
+               new File(folder+'/text-object-crop-response-'+request.id+'.txt').exists||
+               new File(folder+'/text-object-crop-response-'+request.id+'.tmp').exists||
+               new File(folder+'/text-object-'+request.id+'.crop.tmp').exists){
+                identityConflict=true;throw Error('原生 PDF 裁切凭据已经存在');
+            }
+        }
         if(source.schema===3&&!externalTable)throw Error('缺少外部表格 PDF');
         if(sha256('abc')!=='ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')throw Error('SHA256 self-check failed');
         target(true);doc=app.activeDocument;anchor=doc.activeLayer;historyId=currentHistoryId();documentsBefore=documents();
@@ -1010,12 +1071,9 @@
            prepared.before_render&&request.rendered.original_sha256!==prepared.before_render))throw Error('Vector PDF digest missing');
         if(prepared.before_render){
             var readbackStarted=new Date().getTime();
-            if(preparingPdf)exportRender('before');
-            else if(placingPdf){
-                var currentPdf=exportRender('before-current');
-                if(pdfBytes(currentPdf)!==pdfBytes(renderFile('before')))throw Error('Vector content changed outside this tool; original object was not updated');
-                if(!currentPdf.remove())throw Error('Cannot clean the current vector readback');
-            }else if(renderHash('before')!==prepared.before_render)throw Error('Vector content changed outside this tool; original object was not updated');
+            if(preparingPdf||inlinePdf)exportRender('before');
+            else if(placingPdf)checkCurrentRender();
+            else if(renderHash('before')!==prepared.before_render)throw Error('Vector content changed outside this tool; original object was not updated');
             nativeTimes.original_readback_ms=new Date().getTime()-readbackStarted;
         }
         if(prepared.kind==='text'||splitSources){
@@ -1037,15 +1095,7 @@
             if(splitSources){
                 prepareSplitPdfs();
             }else if(placingPdf){
-                var staged=request.rendered;
-                if(source.schema!==1||!pdf.exists||pdf.length!==staged.pdf_size||proofStamp(!!staged.retained_history)!==staged.stamp)
-                    throw Error('原文档或生成的 PDF 已改变，请重新确认');
-                pdfBounds=staged.bounds;
-                retainedHistory=staged.retained_history;
-                fontFallbacks=staged.font_fallbacks;
-                nativeTimes.export_ms=staged.export_ms;
-                nativeTimes.render_ms=staged.render_ms;
-                nativeTimes.compact_ms=staged.compact_ms;
+                retainedHistory=useStagedPdf(request.rendered);
             }else{
                 var stamp=externalPdf?null:currentSourceStamp(),renderStarted=new Date().getTime();
                 if(inPlaceFixture||stamp)retainedHistory=renderInPlace(stamp);
@@ -1057,14 +1107,21 @@
                     work.close(SaveOptions.DONOTSAVECHANGES);work=null;app.activeDocument=doc;target();
                     if(encode(documents())!==encode(documentsBefore))throw Error('Source document cleanup mismatch');
                 }
-                if(preparingPdf){
+                if(preparingPdf||inlinePdf){
                     if(!pdf.exists||pdf.length<100||pdf.length>16777216)throw Error('PDF 导出结果无效');
                     var rendered={schema:1,id:request.id,session:request.session,operation:request.operation,token:request.token,
                         phase:'rendered',bounds:pdfBounds,retained_history:retainedHistory,stamp:proofStamp(!!retainedHistory),
                         font_fallbacks:fontFallbacks,pdf_size:pdf.length,finished_ms:new Date().getTime(),
                         export_ms:nativeTimes.export_ms,render_ms:new Date().getTime()-renderStarted};
-                    app.displayDialogs=dialogs;
-                    return encode(rendered);
+                    if(preparingPdf){
+                        app.displayDialogs=dialogs;
+                        return encode(rendered);
+                    }
+                    rendered=cropReceipt(rendered);
+                    target();
+                    if(prepared.before_render)checkCurrentRender();
+                    retainedHistory=useStagedPdf(rendered);
+                    nativeTimes.com_round_trips=1;
                 }
             }
             if(currentHistoryId()!==historyId||metadata()!==prepared.before_xmp||prepared.before_text&&encode(rawText())!==encode(prepared.before_text))throw Error('Original changed during source generation');

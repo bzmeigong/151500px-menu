@@ -4,6 +4,7 @@ import hashlib
 import json
 from io import BytesIO
 import logging
+import os
 from pathlib import Path
 import re
 import secrets
@@ -163,6 +164,78 @@ def hash_worker(folder, identity, nonce, suffix='render'):
         worker.join()
 
 
+def _crop_and_lease(pdf, canvas, bounds, size, handles):
+    if bounds is not None:
+        crop=text_object.page_bounds(bounds,canvas)
+        with ExitStack() as exported:
+            data=_locked_pdf_bytes(pdf,exported,size)
+            compact=crop_pdf(data,crop,canvas)
+        temporary=pdf.with_suffix('.crop.tmp')
+        with temporary.open('xb') as stream:stream.write(compact)
+        temporary.replace(pdf)
+        size=len(compact)
+    return size,locked_pdf_digest(pdf,handles,size)
+
+
+def _crop_inside_call(folder, identity, nonce, stop, canvas, original_digest):
+    """Read the native export and hold both PDF leases until COM returns."""
+    request_id=identity['id']
+    request=folder/f'text-object-crop-request-{request_id}.json'
+    response=folder/f'text-object-crop-response-{request_id}.txt'
+    staging=response.with_suffix('.tmp')
+    while not request.is_file():
+        if stop.wait(.005):return
+    expected={**identity,'schema':1,'nonce':nonce}
+    try:
+        if stop.is_set() or response.exists() or staging.exists() or request.stat().st_size>4096:return
+        value=json.loads(request.read_text('utf-8-sig'))
+        size=value.get('size')
+        if (set(value)!=set(expected)|{'size','bounds'} or any(value[k]!=v for k,v in expected.items()) or
+                type(size) is not int or not 100<=size<=16777216):
+            return
+    except (TypeError,ValueError,OSError,AttributeError):
+        return
+
+    with ExitStack() as handles:
+        original='-'
+        try:
+            started=time.monotonic()
+            if original_digest:
+                original=locked_pdf_digest(folder/f'text-object-before-{request_id}.pdf',handles)
+                if original!=original_digest:raise ValueError('嵌入 PDF 原稿校验不一致')
+            pdf=folder/f'text-object-{request_id}.pdf'
+            final_size,digest=_crop_and_lease(pdf,canvas,value['bounds'],size,handles)
+            payload=f'{final_size}|{digest}|{original}|{round((time.monotonic()-started)*1000)}'
+        except FileExistsError:
+            payload='collision'
+        except Exception as error:
+            logging.warning('Native PDF crop request=%s error=%s code=%s',
+                            request_id,type(error).__name__,getattr(error,'winerror',None))
+            payload='failed'
+        if stop.is_set():return
+        try:
+            with staging.open('x',encoding='ascii') as stream:
+                stream.write(f'{request_id}|{nonce}|{size}|{payload}')
+            # Unlike replace(), Windows rename preserves a pre-existing receipt.
+            staging.rename(response)
+        except OSError:
+            return
+        stop.wait()
+
+
+@contextmanager
+def crop_worker(folder, identity, nonce, canvas, original_digest):
+    stop=Event()
+    worker=Thread(target=_crop_inside_call,args=(folder,identity,nonce,stop,canvas,original_digest),
+                  name='photoshop-pdf-crop',daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join()
+
+
 def invoke(application,folder,request,prepared,model,xmp,progress=None):
     from pywintypes import error as WindowsFileError
 
@@ -210,6 +283,15 @@ def invoke(application,folder,request,prepared,model,xmp,progress=None):
             return run({**value,'native_hash_nonce':nonce})
     if progress:progress('正在生成文字 PDF')
     if model['schema']!=1 or request.get('object_proof') is True:return run(value)
+    if os.environ.get('PX_MENU_NATIVE_PDF_INLINE_TRIAL')=='1' and not value['prepared'].get('legacy_vector_trial'):
+        nonce=secrets.token_hex(16)
+        original_digest=value['prepared'].get('before_render')
+        with ExitStack() as handles:
+            handles.enter_context(crop_worker(folder,identity,nonce,model['canvas'],original_digest))
+            handles.enter_context(hash_worker(folder,identity,nonce))
+            if original_digest:
+                handles.enter_context(hash_worker(folder,identity,nonce,'rollback'))
+            return run({**value,'render_stage':'inline','native_hash_nonce':nonce})
     receipt=run({**value,'render_stage':'prepare'})
     rendered=json.loads(receipt)
     if rendered.get('schema')!=1 or any(rendered.get(key)!=expected for key,expected in identity.items()):
@@ -247,14 +329,8 @@ def invoke(application,folder,request,prepared,model,xmp,progress=None):
                 with replacement.open('xb') as stream:stream.write(generated)
                 replacement.replace(pdf)
                 rendered.update(pdf_size=len(generated),bounds=None,font_fallbacks=[])
-            if rendered['bounds'] is not None:
-                bounds=text_object.page_bounds(rendered['bounds'],model['canvas'])
-                compact=crop_pdf(pdf.read_bytes(),bounds,model['canvas'])
-                temporary=pdf.with_suffix('.crop.tmp')
-                with temporary.open('xb') as stream:stream.write(compact)
-                temporary.replace(pdf)
-                rendered['pdf_size']=len(compact)
-            rendered['pdf_sha256']=locked_pdf_digest(pdf,handles,rendered['pdf_size'])
+            rendered['pdf_size'],rendered['pdf_sha256']=_crop_and_lease(
+                pdf,model['canvas'],rendered['bounds'],rendered['pdf_size'],handles)
         except FileExistsError:
             raise
         except (OSError,ValueError,PyPdfError,WindowsFileError) as error:
