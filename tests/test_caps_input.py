@@ -274,7 +274,9 @@ class CapsInputTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as folder:
    d=self.ready(folder);request=d.menu_context_pending;d.menu_context_active=request
    d.clipboard_workspace=Mock(return_value=120);d.menu_context_canceller=Mock();d.hide=Mock()
+   d._activate_held_menu=Mock()
    self.assertEqual(d.clipboard_chooser.__wrapped__.__wrapped__(d,120,7),7)
+   d._activate_held_menu.assert_called_once()
    self.assertIsNone(d.menu_context_pending)
    d._cancel_closed_menu_context();d.menu_context_canceller.assert_called_once_with(request)
    d._close_completed_menu();d.hide.assert_not_called();d._menu_message.assert_not_called()

@@ -381,9 +381,10 @@ class Application(web.Application):
         from .operation_target import validate_target
         from .plugins import version
         started=time.perf_counter()
-        epoch=args.get('menu_epoch',self.desktop.menu_epoch if self.desktop.visible else None)
-        if epoch is not None and (epoch!=self.desktop.menu_epoch or not self.desktop.visible):return
-        owner=await asyncio.to_thread(self.desktop.clipboard_workspace)
+        async with self.panel_lock:
+            epoch=args.get('menu_epoch',self.desktop.menu_epoch if self.desktop.visible else None)
+            if epoch is not None and (epoch!=self.desktop.menu_epoch or not self.desktop.visible):return
+            owner=await asyncio.to_thread(self.desktop.clipboard_workspace)
         try:
             if name=='clipboard.choice':
                 choice=getattr(self,'_clipboard_choice',None)

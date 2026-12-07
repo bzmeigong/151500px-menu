@@ -35,7 +35,9 @@ class MenuFocusTests(unittest.TestCase):
              patch('win32api.GetCursorPos',return_value=(500,500)), \
              patch('win32api.GetMonitorInfo',return_value={'Work':(0,0,1000,1000)}), \
              patch('win32api.MonitorFromPoint',return_value=1):
-            desktop._open(hold=True)
+            desktop._open(hold=True,activate=False)
+            self.assertEqual(foreground[0],4)
+            self.assertTrue(desktop.gui.SetWindowPos.call_args.args[-1]&0x10)
             # The production SWP_SHOWWINDOW path has completed before any UXP
             # publication; the layer worker owns sharing retries, never open().
             desktop.gui.SetWindowPos.assert_called_once()
@@ -43,6 +45,7 @@ class MenuFocusTests(unittest.TestCase):
             self.assertTrue(desktop.menu_context_pending['unpublished'])
             self.assertEqual(desktop.target,1)
             self.assertEqual(desktop.gui.SetWindowLong.call_args.args[2],1)
+            foreground[0]=2  # A later intentional pin activated this owned popup.
             visible.remove(4)  # PS hides/replaces the original floating editor.
             self.assertTrue(desktop._scope())
             desktop.hide(restore=False)
@@ -259,7 +262,7 @@ class MenuFocusTests(unittest.TestCase):
         desktop.visible = False
         desktop.open = Mock(return_value={'message':'opened'})
         desktop.hold_begin()
-        desktop.open.assert_called_once_with(hold=True)
+        desktop.open.assert_called_once_with(hold=True,origin=None,activate=False)
         self.assertTrue(desktop.hold_active)
 
     def test_hold_release_is_once_and_hidden_menu_does_not_execute(self):
@@ -283,8 +286,12 @@ class MenuFocusTests(unittest.TestCase):
             desktop.visible = True
             return {'message':'opened'}
         desktop.open = Mock(side_effect=opened)
-        desktop.gui = SimpleNamespace(SendMessageTimeout=Mock(return_value=(1,1)))
+        desktop.target=1
+        desktop._workspace_root=lambda hwnd:hwnd
+        desktop.gui=SimpleNamespace(SendMessageTimeout=Mock(return_value=(1,1)),
+            GetWindow=Mock(return_value=1),GetForegroundWindow=Mock(return_value=1),SetForegroundWindow=Mock())
         desktop.hold_pin()
+        desktop.gui.SetForegroundWindow.assert_called_once_with(2)
         desktop.open.assert_not_called()
         self.assertFalse(desktop.hold_active)
         desktop.gui.SendMessageTimeout.assert_called_once_with(2, 0x8010, 1, 0, 2, 500)
@@ -303,7 +310,7 @@ class MenuFocusTests(unittest.TestCase):
     def test_deferred_begin_keeps_the_original_physical_press_position(self):
         desktop=Desktop('http://localhost',lambda action:None);desktop.open=Mock(return_value={'message':'opened'})
         desktop.hold_begin(cursor=[-400,200])
-        desktop.open.assert_called_once_with(hold=True,origin=[-400,200])
+        desktop.open.assert_called_once_with(hold=True,origin=[-400,200],activate=False)
 
     def test_hold_release_after_focus_change_cancels_without_execution(self):
         desktop = Desktop('http://localhost', lambda action:None)
@@ -382,7 +389,7 @@ class MenuFocusTests(unittest.TestCase):
         desktop.open = Mock(side_effect=reopen)
         desktop.hold_begin()
         self.assertTrue(desktop.visible and desktop.hold_active)
-        desktop.open.assert_called_once_with(hold=True)
+        desktop.open.assert_called_once_with(hold=True,origin=None,activate=False)
 
     def test_close_never_restores_over_another_application(self):
         desktop = Desktop('http://localhost', lambda action:None)

@@ -14,7 +14,7 @@ int main() {
     emit(HoldBegin);emit(HoldPin);expected.push_back(HoldBegin);expected.push_back(HoldPin);
     emit(HoldBegin);emit(HoldReveal);emit(HoldRelease);expected.push_back(HoldBegin);expected.push_back(HoldRelease);
     emit(HoldBegin);Sleep(280);emit(CopyStyle);emit(HoldCancel);
-    expected.push_back(HoldBegin);expected.push_back(HoldCancel);expected.push_back(CopyStyle);
+    expected.push_back(HoldBegin);expected.push_back(CopyStyle);
     closing.store(true);SetEvent(available);writer.join();CloseHandle(write);
     std::string body;char buffer[4096];DWORD count=0;
     while(ReadFile(read,buffer,sizeof(buffer),&count,nullptr) && count)body.append(buffer,count);

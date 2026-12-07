@@ -806,6 +806,7 @@ class Desktop:
         if not self.visible:
             self._open(hold=True,origin=self._clipboard_anchor(owner),keyboard_anchor=True,clipboard_only=True)
         self.hold_active=False
+        self._activate_held_menu()
         self.clipboard_epoch=self.menu_epoch
         self.menu_context_pending=None
         self.layer_wake.set()
@@ -1322,9 +1323,8 @@ class Desktop:
         if ime_changed and self.input_language:self.input_language.activity()
 
     @per_monitor_dpi
-    def open(self, context=False, hold=False, origin=None, keyboard_anchor=False):
-        if keyboard_anchor:return self._open(context,hold,origin,keyboard_anchor=True)
-        return self._open(context, hold, origin) if origin is not None else self._open(context, hold)
+    def open(self, context=False, hold=False, origin=None, keyboard_anchor=False, *, activate=True):
+        return self._open(context,hold,origin,keyboard_anchor=keyboard_anchor,activate=activate)
 
     def begin_stability_menu(self, pid, check, observe_busy=False):
         """Owned read-only inspection; production popup/context path, no input injection."""
@@ -1394,7 +1394,7 @@ class Desktop:
             logging.debug('Document caption unavailable', exc_info=True)
 
     @window_transition
-    def _open(self, context=False, hold=False, origin=None, _inspection=None, keyboard_anchor=False, clipboard_only=False):
+    def _open(self, context=False, hold=False, origin=None, _inspection=None, keyboard_anchor=False, clipboard_only=False, *, activate=True):
         open_started = time.perf_counter()
         import win32api
         import win32con as c
@@ -1520,9 +1520,10 @@ class Desktop:
             buffer=ctypes.create_string_buffer(payload)
             packet=CopyData(0x53485045,len(payload)+1,ctypes.cast(buffer,ctypes.c_void_p))
             self._menu_message(self.hwnd,0x4a,0,ctypes.addressof(packet))
-        show_popup(self.gui, self.hwnd, root, bounds, activate=not bool(_inspection))
+        activate=activate and not bool(_inspection)
+        show_popup(self.gui,self.hwnd,root,bounds,activate=activate)
         try:
-            if not _inspection:self.gui.SetForegroundWindow(self.hwnd)
+            if activate:self.gui.SetForegroundWindow(self.hwnd)
         except Exception:
             pass
         self._native_config()
@@ -1736,11 +1737,19 @@ class Desktop:
         from .native_commands import open_new_dialog
         return open_new_dialog(self.gui, root)
 
+    def _activate_held_menu(self):
+        # Only a deliberate pin or chooser takes focus. A chord may cancel
+        # the transient popup before Windows would deliver its activation.
+        if (self.visible and self.gui.GetWindow(self.hwnd,4)==self.target and
+                self._workspace_root(self.gui.GetForegroundWindow())==self.target):
+            try:self.gui.SetForegroundWindow(self.hwnd)
+            except Exception:logging.debug('Windows declined Caps activation',exc_info=True)
+
     @window_transition
     def hold_begin(self, cursor=None):
         if self.visible:
             self.hide()
-        result = self.open(hold=True,origin=cursor) if cursor is not None else self.open(hold=True)
+        result=self.open(hold=True,origin=cursor,activate=False)
         self.hold_active = True
         return result
 
@@ -1769,6 +1778,7 @@ class Desktop:
             return self.hide(restore=False)
         self.hold_active = False
         self._menu_message(self.hwnd, 0x8010, 1, 0)
+        self._activate_held_menu()
         return {"message": "操作菜单已固定"}
 
     @window_transition

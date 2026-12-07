@@ -373,12 +373,11 @@ struct InvocationGate {
         if(e.action==HoldCancel){bool close=active && shown;active=false;return close?std::vector<HookEvent>{e}:std::vector<HookEvent>{};}
         if(directCommand(e.action)){
             bool close=active && shown;active=false;
-            if(close){
-                // Clipboard and cut-move own the handoff from this popup.
-                // Closing first can strand its HWND when activation arrives late.
-                const bool takesPopup=e.action==CopyStyle || e.action==PasteStyle || e.action==CutMove;
+            // The command owns the transient popup for these routes.
+            // Only a physical Caps tap may turn it into a pinned window.
+            if(close && e.action!=CopyStyle && e.action!=PasteStyle && e.action!=CutMove){
                 HookEvent transition{};
-                transition.action=takesPopup?HoldPin:HoldCancel;
+                transition.action=HoldCancel;
                 return {transition,e};
             }
         }
@@ -1640,11 +1639,11 @@ static int selfTest() {
         check(gate.feed(begin).empty());auto tap=gate.feed(up);
         check(tap.size()==2 && tap[0].action==HoldBegin && tap[0].cursor.x==-400 && tap[1].action==HoldPin);
         gate.feed(begin);check(gate.due() && gate.wait()==0 && gate.reveal().action==HoldBegin && !gate.due());
-        auto selected=gate.feed(command);check(selected.size()==2 && selected[0].action==HoldPin && selected[1].action==CopyStyle);
+        auto selected=gate.feed(command);check(selected.size()==1 && selected[0].action==CopyStyle);
         gate.feed(begin);gate.reveal();command.action=PasteStyle;
-        selected=gate.feed(command);check(selected.size()==2 && selected[0].action==HoldPin && selected[1].action==PasteStyle);
+        selected=gate.feed(command);check(selected.size()==1 && selected[0].action==PasteStyle);
         gate.feed(begin);gate.reveal();command.action=CutMove;
-        selected=gate.feed(command);check(selected.size()==2 && selected[0].action==HoldPin && selected[1].action==CutMove);
+        selected=gate.feed(command);check(selected.size()==1 && selected[0].action==CutMove);
         HookEvent cancelled{};cancelled.action=HoldCancel;
         check(gate.feed(cancelled).empty());
         gate.feed(begin);gate.reveal();command.action=EditStyle;
