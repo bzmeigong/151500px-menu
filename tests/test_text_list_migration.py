@@ -1,4 +1,6 @@
 import copy
+import json
+from runpy import run_path
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,6 +34,33 @@ class LegacyMigrationTests(unittest.TestCase):
         new_table={'revision':'r','cells':[['表格']]}
         self.assertEqual(prepare_list_update(snapshot,new_table),new_table)
         self.assertEqual(raw['textKey'],'9.\tA😀a')
+
+    def test_low_then_normal_run_both_dpis_with_separate_restoration(self):
+        driver=run_path(str(Path(__file__).resolve().parents[1]/'tools/verify-list-v1-migration.py'))
+        self.assertEqual(driver['PROFILES'],[('low',72),('low',300),('normal',72),('normal',300)])
+        baseline=[15,32]
+        state=list(baseline);calls=[]
+        def outer(action):
+            calls.append(action)
+            if action=='low':state[:]=[12,0x4000]
+            if action=='restore':state[:]=baseline
+            return list(state)
+        with TemporaryDirectory() as tmp:
+            for mode,dpi in driver['PROFILES']:
+                path=Path(tmp)/mode/str(dpi)/'resources.json'
+                with driver['resource_profile'](mode,baseline,path,outer) as verify:
+                    verify()
+                    self.assertEqual(state,[12,0x4000] if mode=='low' else baseline)
+                self.assertEqual(json.loads(path.read_text('utf-8'))['final'],baseline)
+            self.assertEqual(calls.count('low'),2)
+            self.assertEqual(calls.count('restore'),2)
+            path=Path(tmp)/'interrupted.json'
+            with self.assertRaisesRegex(RuntimeError,'fixture failed'):
+                with driver['resource_profile']('low',baseline,path,outer):raise RuntimeError('fixture failed')
+            self.assertEqual(state,baseline)
+            self.assertEqual(json.loads(path.read_text('utf-8'))['state'],'restored')
+            with self.assertRaisesRegex(RuntimeError,'Original normal resources changed'):
+                with driver['resource_profile']('normal',[127,32],path,outer):self.fail('Stale baseline accepted')
 
     def test_unknown_fixture_rejected_before_metadata_or_host_access(self):
         with TemporaryDirectory() as folder:
