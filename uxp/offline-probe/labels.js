@@ -176,8 +176,8 @@ module.exports = function createLabels(ps, session, options={}) {
   // on every read. Reorder/delete/undo simply fall back to the original scan.
   const positionHints=new Map(),positionHintLimit=2048;
   let nativeHintsRetryAt=0;
-  // Modal creation and Caps transactions use topology by default. Only the
-  // move observer requests names and locks. Section ends are structural records.
+  // Modal creation and Caps transactions use topology by default. Cut move
+  // can request names and locks. Section ends are structural records.
   async function creationTree(doc,{minimum=1,clipping=false,moveInfo=false}={}) {
     const target=[{_ref:'document',_id:doc.id}];
     const [n,bg]=await ps.action.batchPlay(['numberOfLayers','hasBackgroundLayer'].map(key=>({_obj:'get',
@@ -2046,9 +2046,9 @@ function createLayerMove(ps,session,capture,readNativeTree) {
     return {byId,children};
   }
 
-  async function snapshot(doc,{clipping=false,preferNative=true,moveInfo=false}={}) {
+  async function snapshot(doc,{minimum=32,clipping=false,preferNative=true,moveInfo=false}={}) {
     let native;
-    if(preferNative)try{native=await readNativeTree(doc,{minimum:moveInfo?1:32,clipping,moveInfo});}catch(_){}
+    if(preferNative)try{native=await readNativeTree(doc,{minimum,clipping,moveInfo});}catch(_){}
     if(!native)return domSnapshot(doc,clipping);
     const byId=new Map(),children=new Map([[null,[]]]);
     for(const row of native.rows){
@@ -2073,8 +2073,7 @@ function createLayerMove(ps,session,capture,readNativeTree) {
         collections.set(entry.parent,layers);
       }
       const layer=collections.get(entry.parent)[entry.index];
-      if(layer?.id!==entry.id || (layer.kind===ps.constants.LayerKind.GROUP)!==tree.children.has(entry.id))
-        throw Error('移动前图层树已改变');
+      if(layer?.id!==entry.id)throw Error('移动前图层树已改变');
       entry.layer=layer;
       return layer;
     }
@@ -2106,7 +2105,7 @@ function createLayerMove(ps,session,capture,readNativeTree) {
     const ordered=tree.children.get(parent).filter(id=>targetSet.has(id));
     const top=tree.byId.get(ordered[0]),bottom=tree.byId.get(ordered.at(-1));
     const afterReason=reason || (attributes(bottom).isBackgroundLayer?'不能移动到背景层下方':'');
-    return {roots,parent,top,bottom,info:{source_ids:roots.map(e=>e.id),target,
+    return {roots,parent,top,bottom,resolve,info:{source_ids:roots.map(e=>e.id),target,
       target_name:String(attributes(top).name || '').slice(0,100),can_before:!reason,can_after:!afterReason,
       reason_before:reason,reason_after:afterReason}};
   }
@@ -2122,7 +2121,7 @@ function createLayerMove(ps,session,capture,readNativeTree) {
         if(query.mode==='target')return {changed_document:true};
         throw Error('读取期间文档已改变');
       }
-      const tree=await snapshot(doc,{moveInfo:true});
+      const tree=await snapshot(doc,{minimum:1,moveInfo:true});
       result=plan(doc,tree,query.mode==='mark'?current.layer_ids:query.source_ids,current).info;
     } catch(error) {failure=error;}
     const latest=await capture();
@@ -2146,10 +2145,12 @@ function createLayerMove(ps,session,capture,readNativeTree) {
       check();
       const current=await capture();
       if(!matches(current,request.target))throw Error('移动目标已改变');
-      const doc=ps.app.activeDocument,before=await snapshot(doc,{clipping:true});
-      // Resolve and verify all source, target and ancestor DOM objects now.
-      // Moving the first source changes indices; later moves use these references.
-      const {roots,parent,top,bottom,info}=plan(doc,before,p.source_ids,current);
+      const doc=ps.app.activeDocument;
+      if(doc.id!==current.document_id)throw Error('移动目标已改变');
+      // Inside the modal transaction the batched descriptors contain current
+      // locks, topology and clipping flags. Older hosts use a complete DOM tree.
+      const before=await snapshot(doc,{clipping:true,moveInfo:true});
+      const {roots,parent,top,bottom,resolve,info}=plan(doc,before,p.source_ids,current);
       const above=p.placement==='before',reason=above?info.reason_before:info.reason_after;
       if(reason)throw Error(reason);
       const anchor=above?top:bottom,moving=new Set(roots.map(e=>e.id)),expected=new Map();
@@ -2175,6 +2176,15 @@ function createLayerMove(ps,session,capture,readNativeTree) {
         return now.size===links.size && [...links].every(([id,base])=>now.has(id) && now.get(id)===base);
       };
       if(!preservesClipping(before,expected))throw Error('移动会改变剪贴关系，请一并标记剪贴层和底层');
+      // Resolve the actual move references before the first move changes any index.
+      // Ancestors need only an exact ID and the indexed child collection.
+      const bind=entry=>{
+        const layer=resolve(entry);
+        if(before.native && (layer.kind===ps.constants.LayerKind.GROUP)!==before.children.has(entry.id))
+          throw Error('移动前图层树已改变');
+        return layer;
+      };
+      const anchorLayer=bind(anchor),movingLayers=(above?roots:[...roots].reverse()).map(bind);
       const equalTree=(tree,order)=>tree.children.size===order.size && [...order].every(([id,ids])=>same(tree.children.get(id),ids));
       if(!matches(current,await capture()))throw Error('移动前选区已改变');
       check();
@@ -2182,9 +2192,9 @@ function createLayerMove(ps,session,capture,readNativeTree) {
       const history=await context.hostControl.suspendHistory({documentID:doc.id,name:'剪切移动图层'});
       uncertain=true;
       try {
-        for(const entry of above?roots:[...roots].reverse()){
+        for(const layer of movingLayers){
           check();
-          await entry.layer.move(anchor.layer,above?ps.constants.ElementPlacement.PLACEBEFORE:ps.constants.ElementPlacement.PLACEAFTER);
+          await layer.move(anchorLayer,above?ps.constants.ElementPlacement.PLACEBEFORE:ps.constants.ElementPlacement.PLACEAFTER);
         }
         check();
         const afterTree=await snapshot(doc,{clipping:true,preferNative:before.native===true});
