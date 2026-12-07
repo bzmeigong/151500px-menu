@@ -25,6 +25,46 @@ class ObservationCacheTests(unittest.TestCase):
             self.assertEqual(discover.call_count,2)
         with patch('backend.uxp_bridge.time.monotonic',return_value=101):
             with self.assertRaisesRegex(RuntimeError,'多个'):self.transport.observe()
+    def test_publication_reuses_only_current_sole_host_and_live_session(self):
+        session='1796649891361-a'
+        self.host('24',session=session)
+        with patch('backend.uxp_bridge.single_photoshop_identity',return_value=(31,1796649800000)) as host, \
+             patch.object(self.transport,'_discover',wraps=self.transport._discover) as discover:
+            self.assertEqual(self.transport.menu_binding()[1]['session'],session)
+            self.assertEqual(self.transport.menu_binding()[1]['session'],session)
+            self.assertEqual(discover.call_count,1)
+            self.host('24',session='1796649891400-b')
+            with self.assertRaisesRegex(RuntimeError,'会话'):
+                self.transport.menu_binding()
+            self.assertEqual(self.transport.menu_binding()[1]['session'],'1796649891400-b')
+            self.assertEqual(discover.call_count,2)
+            self.host('25',session='1796649891500-c')
+            host.return_value=None
+            with self.assertRaisesRegex(RuntimeError,'多个'):
+                self.transport.menu_binding()
+            self.assertEqual(discover.call_count,3)
+
+    def test_main_transport_uses_one_heartbeat_before_pending_write(self):
+        from backend.uxp_bridge import read_heartbeat
+        from unittest.mock import Mock
+        session='1796649891361-a'
+        self.host('24',session=session)
+        self.transport.config.write_text('{"token":"private"}','utf-8')
+        original=read_heartbeat(self.folder)
+        original['probe_version']='0.3.173'
+        (self.folder/'probe-last.json').write_text(json.dumps(original),'utf-8')
+        with patch('backend.uxp_bridge.single_photoshop_identity',return_value=(31,1796649800000)), \
+             patch('backend.uxp_bridge.read_heartbeat',wraps=read_heartbeat) as heartbeat:
+            self.transport.menu_binding()
+            heartbeat.reset_mock()
+            fail=Mock(side_effect=RuntimeError('stop before pending'))
+            with patch.object(self.transport.pending,'begin',fail):
+                with self.assertRaisesRegex(RuntimeError,'stop before pending'):
+                    self.transport.call('set_label',command='label',color='red',
+                                        target={'session':session,'document_id':1,'active_layer_id':2,'layer_ids':[2]})
+            heartbeat.assert_called_once_with(self.folder)
+            self.assertFalse((self.folder/'probe-request.json').exists())
+
     def test_binding_reads_new_session_and_rejects_expired_lease(self):
         with patch('backend.uxp_bridge.time.monotonic',return_value=100):
             self.transport.observe();self.host('24',session='new')

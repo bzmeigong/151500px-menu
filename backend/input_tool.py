@@ -5,9 +5,11 @@ import secrets
 import time
 import threading
 import hashlib
+from contextlib import nullcontext
 from datetime import datetime
 from .settings import atomic_json
-from .uxp_bridge import publish_request
+from .plugin_data_watcher import PluginDataWatcher
+from .uxp_bridge import UxpTransport,publish_request
 
 def previous_tool_producer_exited(session,identity):
     """Legacy records lack a PID: require a newer, sole, pinned PS process."""
@@ -77,7 +79,7 @@ class ToolObservation:
             if path.stat().st_size>2048:return False
             value=json.loads(path.read_bytes())
             proof=value.get('settled_read')
-            token=json.loads(self.transport.config.read_text('utf-8-sig'))['token']
+            token=self.transport.token() if isinstance(self.transport,UxpTransport) else json.loads(self.transport.config.read_text('utf-8-sig'))['token']
             return (type(value.get('schema')) is int and value['schema']==1 and value.get('session')==request['session'] and
                     value.get('token')==token and isinstance(proof,dict) and proof.get('id')==request['id'] and
                     type(proof.get('completed_at_ms')) in (int,float) and math.isfinite(proof['completed_at_ms']) and
@@ -184,7 +186,7 @@ class ToolObservation:
             path=folder/'input-tool-event.json'
             if path.stat().st_size>2048:return None
             value=json.loads(path.read_text('utf-8'))
-            token=json.loads(self.transport.config.read_text('utf-8-sig'))['token']
+            token=self.transport.token() if isinstance(self.transport,UxpTransport) else json.loads(self.transport.config.read_text('utf-8-sig'))['token']
             stamp=value.get('created_at_ms')
             if (type(value.get('schema')) is int and value['schema']==1 and value.get('session')==heartbeat['session'] and value.get('token')==token and
                 type(value.get('sequence')) is int and value['sequence']>0 and value.get('state') in ('enter','exit') and
@@ -212,7 +214,7 @@ class ToolObservation:
                 self._state_value=json.loads(path.read_text('utf-8'))
                 self._state_key=key
             value=self._state_value
-            token=json.loads(self.transport.config.read_text('utf-8-sig'))['token']
+            token=self.transport.token() if isinstance(self.transport,UxpTransport) else json.loads(self.transport.config.read_text('utf-8-sig'))['token']
             stamp=value.get('created_at_ms')
             tool=value.get('tool')
             valid=(type(value.get('schema')) is int and value['schema']==1 and value.get('session')==heartbeat['session'] and
@@ -294,7 +296,7 @@ class ToolObservation:
         if tuple(int(v) for v in heartbeat['probe_version'].split('.'))<(0,3,66):
             if publish and not self.path.exists():self.retry_after=time.monotonic()+1
             raise ToolReadError('executor-too-old','ENG工具编辑状态需要UXP0.3.66；未尝试切换')
-        token=json.loads(self.transport.config.read_text('utf-8-sig'))['token']
+        token=self.transport.token() if isinstance(self.transport,UxpTransport) else json.loads(self.transport.config.read_text('utf-8-sig'))['token']
         request=None
         if self.path.exists():
             if self.path.stat().st_size>2048:raise ToolReadError('pending-invalid','ENG原观察身份损坏，未重发')
@@ -338,36 +340,37 @@ class ToolObservation:
             request={**request,'publication':'published'}
             atomic_json(self.path,request)
         if request['session']!=heartbeat['session']:raise ToolReadError('pending-session-changed','ENG观察会话变化；保留原身份，不重发')
-        deadline=time.monotonic()+.5
-        first=True
-        while first or wait and time.monotonic()<deadline:
-            first=False
-            try:
-                path=folder/'input-tool-response.json'
-                if path.stat().st_size>4096:raise ToolReadError('response-too-large','ENG工具观察记录超限，未切换')
-                value=json.loads(path.read_text('utf-8'))
-                if isinstance(value,dict) and all(value.get(k)==v for k,v in {'schema':1,'id':request['id'],'session':request['session'],'token':token}.items()):
-                    if value.get('phase') not in ('completed','failed'):raise ToolReadError('response-invalid','ENG观察终态无效')
-                    stamp=value.get('completed_at_ms')
-                    if type(stamp) not in (int,float) or not math.isfinite(stamp) or stamp>time.time()*1000+250:
-                        raise ToolReadError('response-time-invalid','ENG观察终态时间无效，保留原身份')
-                    if self.transport.observe()[1]['session']!=request['session']:raise ToolReadError('pending-session-changed','ENG观察会话变化')
-                    if value['phase']=='completed' and (not isinstance(value.get('classID'),str) or
-                        not value['classID'].isascii() or not value['classID'].isidentifier() or
-                        not 1<=len(value['classID'])<=80 or type(value.get('isModal')) is not bool):
-                        raise ToolReadError('response-fields-invalid','ENG观察终态字段无效，保留原身份')
-                    failure=host_failure(value) if value['phase']=='failed' else {'reason':'tool-state-stale'} if time.time()*1000-stamp>500 else None
-                    if failure:
-                        atomic_json(self.path.with_name('input-tool-last-failure.json'),{'request':request,'failure':failure,'completed_at_ms':stamp})
-                    self.path.unlink()
-                    self.recheck_generation+=1
-                    if failure:
-                        self.retry_after=time.monotonic()+.2
-                        raise ToolReadError(failure['reason'],'ENG工具状态失败／失鲜，未切换',failure)
-                    self.retry_after=None
-                    return {'classID':value['classID'],'isModal':value['isModal']}
-            except (FileNotFoundError,PermissionError,json.JSONDecodeError):pass
-            if wait:time.sleep(.01)
+        with PluginDataWatcher(folder) if wait else nullcontext() as changes:
+            deadline=time.monotonic()+.5
+            first=True
+            while first or wait and time.monotonic()<deadline:
+                first=False
+                try:
+                    path=folder/'input-tool-response.json'
+                    if path.stat().st_size>4096:raise ToolReadError('response-too-large','ENG工具观察记录超限，未切换')
+                    value=json.loads(path.read_text('utf-8'))
+                    if isinstance(value,dict) and all(value.get(k)==v for k,v in {'schema':1,'id':request['id'],'session':request['session'],'token':token}.items()):
+                        if value.get('phase') not in ('completed','failed'):raise ToolReadError('response-invalid','ENG观察终态无效')
+                        stamp=value.get('completed_at_ms')
+                        if type(stamp) not in (int,float) or not math.isfinite(stamp) or stamp>time.time()*1000+250:
+                            raise ToolReadError('response-time-invalid','ENG观察终态时间无效，保留原身份')
+                        if self.transport.observe()[1]['session']!=request['session']:raise ToolReadError('pending-session-changed','ENG观察会话变化')
+                        if value['phase']=='completed' and (not isinstance(value.get('classID'),str) or
+                            not value['classID'].isascii() or not value['classID'].isidentifier() or
+                            not 1<=len(value['classID'])<=80 or type(value.get('isModal')) is not bool):
+                            raise ToolReadError('response-fields-invalid','ENG观察终态字段无效，保留原身份')
+                        failure=host_failure(value) if value['phase']=='failed' else {'reason':'tool-state-stale'} if time.time()*1000-stamp>500 else None
+                        if failure:
+                            atomic_json(self.path.with_name('input-tool-last-failure.json'),{'request':request,'failure':failure,'completed_at_ms':stamp})
+                        self.path.unlink()
+                        self.recheck_generation+=1
+                        if failure:
+                            self.retry_after=time.monotonic()+.2
+                            raise ToolReadError(failure['reason'],'ENG工具状态失败／失鲜，未切换',failure)
+                        self.retry_after=None
+                        return {'classID':value['classID'],'isModal':value['isModal']}
+                except (FileNotFoundError,PermissionError,json.JSONDecodeError):pass
+                if changes is not None:changes.wait(min(.025,max(0,deadline-time.monotonic())))
         if identity and self.settled_read(request,folder,heartbeat) and self.retire_previous(request,folder,heartbeat,identity):
             self.retry_after=time.monotonic()
             return None

@@ -1155,6 +1155,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             if isinstance(app.bridge,UxpBridge):app.bridge.document_guard=app.desktop.require_home
             if isinstance(app.bridge,UxpBridge):
                 app.desktop.layer_context_provider=app.bridge.read_layer_context
+                app.desktop.layer_context_watch_folder=lambda:app.bridge.layer_context_folder
                 app.desktop.input_language_busy=lambda:app.bridge.busy or app.operation_lock.locked() or app.photoshop_launcher.active
                 app.desktop.thumbnail_allowed=lambda:app.uxp.enabled and not app.updating and not app.bridge.busy and not (
                     app.operation_lock.locked() or app.panel_lock.locked() or app.stability.active or app.photoshop_launcher.active)

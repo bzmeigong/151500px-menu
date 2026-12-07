@@ -1,6 +1,7 @@
 """Production UXP execution using private local files; no COM write fallback."""
 import asyncio
 import copy
+from contextlib import ExitStack
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ from .tasks import TaskCancelled
 from .photoshop_version import MIN_PHOTOSHOP_TEXT, require_version, version_tuple
 from .plugins import version
 from .paths import file_stamp
+from .plugin_data_watcher import PluginDataWatcher
 from .layer_context import unavailable,validate,fresh
 from .uxp_recovery import PendingUxp,captured_target,checked_clipboard_reply
 
@@ -79,6 +81,33 @@ def publish_request(temporary, destination):
         if temporary.exists():temporary.unlink()
         raise
 
+def single_photoshop_identity():
+    # Cached location is only valid while the same sole Photoshop process is
+    # active. Keep full discovery for hosts on which this cannot be verified.
+    from .uxp_management import photoshop_process_ids
+    import win32api
+    import win32process
+    from pywintypes import error as WindowsError
+    try:
+        pids=photoshop_process_ids()
+        if len(pids)!=1:return None
+        process=win32api.OpenProcess(0x1000,False,pids[0])
+        try:
+            return pids[0],int(win32process.GetProcessTimes(process)['CreationTime'].timestamp()*1000)
+        finally:
+            process.Close()
+    except (OSError,ValueError,RuntimeError,WindowsError):
+        return None
+
+
+def live_plugin(heartbeat):
+    if not isinstance(heartbeat,dict):return False
+    if not compatible(heartbeat.get('probe_version')) or not 0<=time.time()*1000-heartbeat.get('plugin_time_ms',0)<15000:
+        return False
+    require_version(heartbeat.get('photoshop_version'))
+    return True
+
+
 class UxpTransport:
     def __init__(self, config):
         self.config=Path(config)
@@ -87,6 +116,8 @@ class UxpTransport:
         self.task_id=None
         self.response_timeout=120
         self._token_cache=None
+        self._publication_cache=None
+        self._publication_lock=threading.Lock()
         self._observation_lock=threading.Lock()
         self._observation_binding=None
         self._observation_until=0
@@ -101,10 +132,7 @@ class UxpTransport:
         for folder in self.storage.glob('*/External/com.15100px.menu.offline-probe/PluginData'):
             try:
                 heartbeat=read_heartbeat(folder)
-                age=time.time()*1000-heartbeat.get('plugin_time_ms',0)
-                if compatible(heartbeat.get('probe_version')) and 0<=age<15000:
-                    require_version(heartbeat.get('photoshop_version'))
-                    candidates.append((folder,heartbeat))
+                if live_plugin(heartbeat):candidates.append((folder,heartbeat))
             except (OSError,ValueError,TypeError):pass
         if len(candidates)>1:
             raise RuntimeError('检测到多个 Photoshop UXP 实例，请仅保留一个实例运行')
@@ -132,26 +160,61 @@ class UxpTransport:
             self._observation_until=now+.5
             return folder,heartbeat
 
-    def call(self, operation, preview=None, native_preview=None, *, read_trace=None, timeout=None, expected_session=None, before_publish=None, **payload):
-        import msvcrt
-        if self.pending.value or self.pending.error:raise RuntimeError('上一项 UXP 结果待核对，未提交新请求')
+    def token(self):
         stamp=file_stamp(self.config)
         cached=self._token_cache
         if cached is None or cached[0]!=stamp:
             cached=stamp,json.loads(self.config.read_text('utf-8-sig'))['token']
             self._token_cache=cached
-        token=cached[1]
-        folder,heartbeat=self._discover()
-        with (folder/'transport.lock').open('a+b') as lease:
+        return cached[1]
+
+    def _publication(self):
+        host=single_photoshop_identity()
+        with self._publication_lock:
+            cached=self._publication_cache
+            if cached and cached[0]==host and cached[1].is_dir():
+                # A following heartbeat read can take place under the file
+                # lease, so a modifying call reads it only once on this path.
+                return cached[1],None,cached[2]
+            self._publication_cache=None
+            folder,heartbeat=self._discover()
+            session=heartbeat.get('session','')
+            started=session.split('-',1)[0] if isinstance(session,str) else ''
+            if host and started.isdigit() and len(started)==13 and int(started)>=host[1]:
+                self._publication_cache=host,folder,session
+            return folder,heartbeat,None
+
+    def _publication_heartbeat(self, folder, session):
+        try:
+            heartbeat=read_heartbeat(folder)
+            if live_plugin(heartbeat) and (session is None or heartbeat.get('session')==session):
+                return heartbeat
+        except (OSError,TypeError,ValueError):
+            pass
+        with self._publication_lock:
+            if self._publication_cache and self._publication_cache[1:]==(folder,session):
+                self._publication_cache=None
+        raise RuntimeError('Photoshop UXP 会话未就绪或已改变；未发布请求')
+
+    def menu_binding(self):
+        folder,heartbeat,session=self._publication()
+        return folder,heartbeat if heartbeat is not None else self._publication_heartbeat(folder,session)
+
+    def call(self, operation, preview=None, native_preview=None, *, read_trace=None, timeout=None, expected_session=None, before_publish=None, **payload):
+        import msvcrt
+        if self.pending.value or self.pending.error:raise RuntimeError('上一项 UXP 结果待核对，未提交新请求')
+        token=self.token()
+        folder,heartbeat,cached_session=self._publication()
+        with (folder/'transport.lock').open('a+b') as lease, ExitStack() as resources:
             lease.seek(0);lease.write(b'0');lease.flush();lease.seek(0)
             try:msvcrt.locking(lease.fileno(),msvcrt.LK_NBLCK,1)
             except OSError:raise RuntimeError('UXP 正在执行其他请求，未排队') from None
             try:
-                # Writes require a fresh session check after taking the transport lock.
-                if operation in ('set_label','new_document'):
-                    heartbeat=read_heartbeat(folder)
-                if not compatible(heartbeat.get('probe_version')) or time.time()*1000-heartbeat.get('plugin_time_ms',0)>15000:
-                    raise RuntimeError('UXP 未就绪，请正常启动 Photoshop 并加载 0.3.x 插件')
+                # Read the cached session under the lease. A cold write also
+                # rechecks the session after the initial discovery.
+                if cached_session is not None or operation in ('set_label','new_document'):
+                    session=cached_session if heartbeat is None else heartbeat.get('session')
+                    heartbeat=self._publication_heartbeat(folder,session)
                 identity=secrets.token_hex(16)
                 modifying=operation in ('set_label','new_document')
                 if ('layer_move' in payload or payload.get('command')=='layer.moveToTarget') and version(heartbeat.get('probe_version'))<(0,3,169):
@@ -306,6 +369,7 @@ class UxpTransport:
                         return bool(current and all(current.get(k)==request[k] for k in ('id','session','operation'))
                                     and self.pending.execution_has_exited(native_exit['returned']))
                     preview.execution_check=execution_check
+                changes=resources.enter_context(PluginDataWatcher(folder))
                 try:
                     if modifying and before_publish:before_publish()
                     if input_path is not None:atomic_json(input_path,data)
@@ -395,7 +459,8 @@ class UxpTransport:
                             current=json.loads((folder/'probe-last.json').read_text('utf-8-sig'))
                             if current.get('session')!=request['session']:raise UxpResultUnknown('PS会话已改变，'+operation_name+'结果待核对；不重发')
                         except (OSError,ValueError):pass
-                    time.sleep(.008)
+                    remaining=.025 if deadline is None else max(0,deadline-time.monotonic())
+                    changes.wait(min(.025,remaining))
                 if text_read:
                     from .settings import atomic_json
                     atomic_json(folder/('text-read-'+identity+'-unknown.json'),{
@@ -445,6 +510,7 @@ class UxpBridge(PhotoshopBridge):
         self.document_guard=None
         self.transport=UxpTransport(config or Path(task_history).parent/'uxp-config.json')
         self.layer_context=unavailable()
+        self.layer_context_folder=None
         self._reconcile_lock=asyncio.Lock()
         self._recovery_feedback=''
         if self.transport.pending.value or self.transport.pending.error:
@@ -521,11 +587,15 @@ class UxpBridge(PhotoshopBridge):
         try:return await super()._execute_task(*args,**kwargs)
         finally:await self.reconcile_result()
 
+    def _transport_token(self):
+        if isinstance(self.transport,UxpTransport):return self.transport.token()
+        return json.loads(self.transport.config.read_text('utf-8-sig'))['token']
+
     def request_menu_context(self, epoch):
-        folder=self.transport.folder
-        heartbeat=read_heartbeat(folder)
+        if isinstance(self.transport,UxpTransport):folder,heartbeat=self.transport.menu_binding()
+        else:folder,heartbeat=self._observe_transport()
         if version(heartbeat.get('probe_version'))<(0,3,14):return None
-        token=json.loads(self.transport.config.read_text('utf-8-sig'))['token']
+        token=self._transport_token()
         # New plugins publish basic eligibility before optional paint metadata.
         # Allow a slow host to finish this read-only request without relaxing
         # snapshot freshness, request identity, or any mutation target checks.
@@ -547,7 +617,7 @@ class UxpBridge(PhotoshopBridge):
     def cancel_menu_context(self, request):
         # Read-only observation cancellation, never an operation cancellation.
         # Called by the layer monitor, outside the window/keyboard lock.
-        token=json.loads(self.transport.config.read_text('utf-8-sig'))['token']
+        token=self._transport_token()
         value={'id':request['id'],'session':request['session'],'token':token}
         folder=request['folder'];temporary=folder/(request['id']+'.cancel-menu.tmp')
         try:
@@ -560,7 +630,9 @@ class UxpBridge(PhotoshopBridge):
         # Called by the desktop monitor, never by the low-level hook or open().
         try:
             folder,heartbeat=self._observe_transport()
+            self.layer_context_folder=folder
         except (OSError,ValueError,RuntimeError,KeyError,TypeError):
+            self.layer_context_folder=None
             self.layer_context=unavailable()
             return self.layer_context
         try:

@@ -18,6 +18,7 @@ from .window_icons import WindowIcons, TRAY_ICON_PATH, TRAY_UPDATE_ICON_PATH
 from .version import APP_VERSION
 from .settings import DEFAULTS, chord, ALIASES, MODIFIERS
 from .paths import ROOT, runtime_dir, overlay_command
+from .plugin_data_watcher import PluginDataSignal
 from .panel_context import PanelContext, panel_flags
 from .layer_context import fresh
 
@@ -258,7 +259,8 @@ class Desktop:
         self.input_focus = None
         self.layer_context_provider=None
         self.layer_monitor=None
-        self.layer_wake=threading.Event()
+        self.layer_wake=PluginDataSignal()
+        self.layer_context_watch_folder=None
         self.window_wake=threading.Event()
         self.status_changed=None
         self.photoshop_foreground=False
@@ -1099,29 +1101,37 @@ class Desktop:
         # lookup must not leave the next menu with old selection eligibility.
         from .layer_context import unavailable
         last_tip=None
-        while not self.stop.is_set():
-            delay=.04
-            try:
-                if self.visible or self._is_photoshop(self.gui.GetForegroundWindow()):
-                    self.layer_context=self.layer_context_provider()
-                else:
+        try:
+            while not self.stop.is_set():
+                self.layer_wake.clear()
+                delay=.04
+                try:
+                    if self.visible or self._is_photoshop(self.gui.GetForegroundWindow()):
+                        self.layer_context=self.layer_context_provider()
+                    else:
+                        self.layer_context=unavailable()
+                        delay=2
+                    self._observe_text_thumbnail()
+                    isolation=self.layer_context.get('isolation_id')
+                    owner=self._workspace_root(self.gui.GetForegroundWindow()) if isolation else 0
+                    tip=(owner,isolation) if owner and not self.visible else (0,None)
+                    if tip!=last_tip:
+                        self._send_menu_event({'type':'isolation.tip','owner':tip[0],'id':tip[1] or ''})
+                        last_tip=tip
+                    self._cancel_closed_menu_context()
+                    self._publish_menu_context()
+                    pending=self.menu_context_pending
+                    folder=pending.get('folder') if pending and self.visible else None
+                    if folder is None and getattr(self,'layer_move_active',False) and self.layer_context_watch_folder:
+                        folder=self.layer_context_watch_folder()
+                    self.layer_wake.follow(folder)
+                    self._finish_menu_context()
+                except Exception:
                     self.layer_context=unavailable()
-                    delay=2
-                self._observe_text_thumbnail()
-                isolation=self.layer_context.get('isolation_id')
-                owner=self._workspace_root(self.gui.GetForegroundWindow()) if isolation else 0
-                tip=(owner,isolation) if owner and not self.visible else (0,None)
-                if tip!=last_tip:
-                    self._send_menu_event({'type':'isolation.tip','owner':tip[0],'id':tip[1] or ''})
-                    last_tip=tip
-                self._cancel_closed_menu_context()
-                self._publish_menu_context()
-                self._finish_menu_context()
-            except Exception:
-                self.layer_context=unavailable()
-                logging.exception('Layer cache monitor failed')
-            self.layer_wake.wait(delay)
-            self.layer_wake.clear()
+                    logging.exception('Layer cache monitor failed')
+                self.layer_wake.wait(delay)
+        finally:
+            self.layer_wake.follow(None)
 
     @staticmethod
     def _thumbnail_tick():

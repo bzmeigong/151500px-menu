@@ -146,3 +146,38 @@ class PluginDataWatcher:
                 notification.close()
             except (OSError, WindowsError):
                 _LOG.debug('Could not release directory notification', exc_info=True)
+
+
+class PluginDataSignal:
+    """A local wake signal which may also follow a live PluginData folder."""
+
+    def __init__(self):
+        self._event = threading.Event()
+        self._folder = None
+        self._watcher = None
+
+    def follow(self, folder):
+        # Only the monitoring thread changes the folder. Producers may signal
+        # concurrently, and closing an old watcher is safe during those calls.
+        if self._folder == folder:
+            return
+        watcher = self._watcher
+        self._watcher = PluginDataWatcher(folder) if folder is not None else None
+        self._folder = folder
+        if watcher is not None:
+            watcher.close()
+
+    def set(self):
+        self._event.set()
+        watcher = self._watcher
+        if watcher is not None:
+            watcher.wake()
+
+    def clear(self):
+        self._event.clear()
+
+    def wait(self, timeout):
+        watcher = self._watcher
+        if watcher is None:
+            return self._event.wait(timeout)
+        return self._event.is_set() or watcher.wait(timeout)
