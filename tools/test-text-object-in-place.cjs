@@ -90,6 +90,25 @@ const name = '151500px text acceptance ' + 'a'.repeat(32) + ' 72';
         const sameUnit = structuredClone(expected);
         sameUnit.textStyleRange[0].textStyle.size._value += 1e-10;
         assert.throws(() => verify(sameUnit), /at 0 size/);
+        const ratioReadback = structuredClone(actual);
+        const ratio = ratioReadback.paragraphStyleRange[1].paragraphStyle;
+        assert.equal(ratio.autoLeadingPercentage,1.35);
+        for (const observed of [Math.fround(1.35),1.35000002384186]) {
+            ratio.autoLeadingPercentage = observed;
+            assert.doesNotThrow(() => verify(ratioReadback));
+        }
+        const bits = new Uint32Array(new Float32Array([1.35]).buffer);
+        for (const drift of [-1,1]) {
+            ratio.autoLeadingPercentage = new Float32Array(new Uint32Array([bits[0]+drift]).buffer)[0];
+            assert.throws(() => verify(ratioReadback), /at 27 autoLeadingPercentage actual=/);
+        }
+        for (const wrong of [1.350000024,1.36,'1.35']) {
+            ratio.autoLeadingPercentage=wrong;
+            assert.throws(() => verify(ratioReadback), /at 27 autoLeadingPercentage actual=/);
+        }
+        const nearDefault=structuredClone(actual);
+        nearDefault.paragraphStyleRange[0].paragraphStyle.autoLeadingPercentage=1.200000001;
+        assert.throws(() => verify(nearDefault), /at 0 autoLeadingPercentage actual=/);
         const wrongFont = structuredClone(actual);
         wrongFont.textStyleRange[0].textStyle.fontPostScriptName = 'UnexpectedFont';
         assert.throws(() => verify(wrongFont), /fontPostScriptName/);

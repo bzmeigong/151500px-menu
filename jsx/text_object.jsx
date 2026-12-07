@@ -228,16 +228,26 @@
             var points=a._unit==='pointsUnit'?a._value:b._value,pixels=a._unit==='pixelsUnit'?a._value:b._value;
             var exact=points*dpi/72;
             if(pixels===exact)return true;
-            // Photoshop may store the converted pixel length as a 32-bit float.
-            // Accept only its nearest representable value, with ties rounded to even.
+            return pixels===nearestSingle(exact);
+        }
+        function nearestSingle(exact){
+            // Photoshop stores selected typography values as IEEE binary32, rounded to nearest-even.
             var magnitude=Math.abs(exact);
-            if(!isFinite(magnitude)||magnitude<Math.pow(2,-126)||magnitude>=Math.pow(2,128))return false;
+            if(!isFinite(magnitude)||magnitude<Math.pow(2,-126)||magnitude>=Math.pow(2,128))return null;
             var exponent=Math.floor(Math.log(magnitude)/Math.LN2);
             if(Math.pow(2,exponent)>magnitude)exponent--;
             else if(Math.pow(2,exponent+1)<=magnitude)exponent++;
             var step=Math.pow(2,exponent-23),count=magnitude/step,lower=Math.floor(count),fraction=count-lower;
             if(fraction>.5||(fraction===.5&&lower%2))lower++;
-            return pixels===(exact<0?-1:1)*lower*step;
+            return (exact<0?-1:1)*lower*step;
+        }
+        function sameLeadingRatio(actualRatio,wantedRatio){
+            if(actualRatio===undefined||wantedRatio===undefined)return actualRatio===wantedRatio;
+            if(typeof actualRatio!=='number'||typeof wantedRatio!=='number'||!isFinite(actualRatio)||!isFinite(wantedRatio))return false;
+            if(actualRatio===wantedRatio)return true;
+            var rounded=nearestSingle(wantedRatio);
+            // ExtendScript can serialize the host double with 15 significant digits.
+            return rounded!==null&&(actualRatio===rounded||actualRatio===Number(rounded.toPrecision(15)));
         }
         var keys=['textStyleRange','paragraphStyleRange'];
         for(var k=0;k<keys.length;k++){
@@ -260,8 +270,11 @@
                         else if(o[fieldName]===undefined)o[fieldName]=defaults[fieldName];
                     }
                 }
+                var leadingRatio;
+                if(k===1){leadingRatio=o.autoLeadingPercentage;delete o.autoLeadingPercentage;}
                 if(k===1&&o.textComposerEngine&&o.textComposerEngine._value==='textOptycaComposer'&&
                     o.directionType&&o.directionType._value==='dirLeftToRight'){
+                    if(leadingRatio===undefined)leadingRatio=optycaDefaults.autoLeadingPercentage;
                     for(var fieldName in optycaDefaults)if(optycaDefaults.hasOwnProperty(fieldName)&&near(o[fieldName],optycaDefaults[fieldName]))delete o[fieldName];
                 }
                 var keys=k===0?['baselineShift']:['startIndent','endIndent','firstLineIndent','spaceBefore','spaceAfter'];
@@ -287,7 +300,7 @@
                 var kernless=encode(o);
                 if(kern)o.autoKern=kern;
                 delete o.fontPostScriptName;
-                return {complete:complete,kerning:kern?kern._value:null,kernless:kernless,font:font,fontless:encode(o),available:available,fields:fields,dimensions:dimensions};
+                return {complete:complete,kerning:kern?kern._value:null,kernless:kernless,font:font,fontless:encode(o),available:available,fields:fields,dimensions:dimensions,leadingRatio:leadingRatio};
             }
             var left=[],right=[],j;for(j=0;j<a.length;j++)left.push(effective(a,j));for(j=0;j<b.length;j++)right.push(effective(b,j));
             var dimensionAi=-1,dimensionBi=-1;
@@ -295,6 +308,12 @@
                 while(ai<a.length-1&&offset>=a[ai].to)ai++;
                 while(bi<b.length-1&&offset>=b[bi].to)bi++;
                 var spanA=left[ai],spanB=right[bi],text=wanted.textKey;
+                if(k===1&&(dimensionAi!==ai||dimensionBi!==bi)){
+                    dimensionAi=ai;dimensionBi=bi;
+                    if(!sameLeadingRatio(spanA.leadingRatio,spanB.leadingRatio))
+                        throw Error('Text source style readback mismatch: '+field+' at '+offset+' autoLeadingPercentage actual='+
+                            dimensionLabel(spanA.leadingRatio)+' expected='+dimensionLabel(spanB.leadingRatio));
+                }
                 if(k===0&&(dimensionAi!==ai||dimensionBi!==bi)){
                     dimensionAi=ai;dimensionBi=bi;
                     for(var dimension in spanA.dimensions)if(spanA.dimensions.hasOwnProperty(dimension)){
