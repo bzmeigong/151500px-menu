@@ -82,15 +82,20 @@ class PointTextPdfTests(unittest.TestCase):
         raw['textStyleRange'] = [
             {'from':0,'to':2,'textStyle':{**style,'autoKern':'manual'}},
             {'from':2,'to':7,'textStyle':variant},
-            {'from':7,'to':9,'textStyle':style},
+            {'from':7,'to':9,'textStyle':{**style,'autoKern':'manual'}},
         ]
         raw['paragraphStyleRange'][0]['to'] = 9
-        raw['kerningRange'] = [{'_obj':'kerningRange','from':1,'to':2,'kerning':-85}]
+        raw['kerningRange'] = [
+            {'_obj':'kerningRange','from':0,'to':1,'kerning':0},
+            {'_obj':'kerningRange','from':1,'to':2,'kerning':-85},
+            {'_obj':'kerningRange','from':7,'to':8,'kerning':0},
+        ]
         self.assertIsNone(point_text_pdf.layout(model,extended=False))
         plan = point_text_pdf.layout(model,extended=True)
         first, second = plan.lines
         self.assertEqual(first.shape['text'],'AV 中𠀀')
         self.assertEqual(first.shape['kerns'],[[0,-85]])
+        self.assertEqual(second.shape['kerns'],[])
         self.assertEqual([(run['from'],run['to']) for run in first.shape['runs']],[(0,2),(2,6)])
         self.assertEqual(first.shape['runs'][1]['font'],'CustomDisplay-BoldItalic')
         self.assertEqual(first.shape['runs'][1]['tracking'],23)
@@ -121,7 +126,8 @@ class PointTextPdfTests(unittest.TestCase):
         for key, value in (
                 ('orientation','vertical'), ('textKey','العربية'), ('textKey','A\ufe00'),
                 ('textShape',[{'char':'box'}]), ('warp',{'warpStyle':'warpArc'}),
-                ('kerningRange',[{'_obj':'kerningRange','from':0,'to':1,'kerning':20}])):
+                ('kerningRange',[{'_obj':'kerningRange','from':0,'to':1,'kerning':20}]),
+                ('kerningRange',[{'_obj':'kerningRange','from':5,'to':6,'kerning':20}])):
             candidate=copy.deepcopy(model)
             candidate['layer']['text'][key]=value
             self.assertIsNone(point_text_pdf.layout(candidate,extended=True))

@@ -210,8 +210,9 @@ def _read_style(style, paragraph, density):
     return PointStyle(font, size, leading, tracking, locale, rgb, kerning)
 
 
-def _manual_pairs(raw, offset_to_character):
+def _manual_pairs(raw, character_offsets):
     text = raw['textKey']
+    offset_to_character = {offset: index for index, offset in enumerate(character_offsets)}
     result, touched = {}, set()
     end = 0
     for row in raw.get('kerningRange', []):
@@ -221,12 +222,21 @@ def _manual_pairs(raw, offset_to_character):
                 type(kern) is not int or not -1000 <= kern <= 1000):
             raise ValueError('Invalid manual pair range')
         for pos in range(offset_to_character[lo], offset_to_character[hi]):
-            # Photoshop stores the right character, with manual mode on the pair.
-            if not pos or '\r' in text[pos-1:pos+1] or any(ord(c) > 0xffff for c in text[pos-1:pos+1]):
+            # Photoshop stores the right character and may record a zero
+            # entry at the start of a line, where there is no preceding glyph.
+            right = character_offsets[pos]
+            if not pos or text[pos-1]=='\r' or text[pos]=='\r':
+                if kern:
+                    raise ValueError('Unsupported manual spacing at a line break')
+                touched.update(range(right, character_offsets[pos+1]))
+                if pos and text[pos]=='\r':
+                    touched.update(range(character_offsets[pos-1], right))
+                continue
+            if any(ord(c) > 0xffff for c in text[pos-1:pos+1]):
                 raise ValueError('Unsupported manual spacing boundary')
-            left = lo + pos - offset_to_character[lo] - 1
+            left = character_offsets[pos-1]
             result[left] = kern
-            touched.update((left, left+1))
+            touched.update((left, right))
         end = hi
     return result, touched
 
@@ -244,8 +254,7 @@ def _native_layout(model):
     if not 0 < length <= 20000:
         return None
     offsets = set(character_offsets) | {length+1}
-    reverse = {offset: index for index, offset in enumerate(character_offsets)}
-    pairs, manual_positions = _manual_pairs(raw, reverse)
+    pairs, manual_positions = _manual_pairs(raw, character_offsets)
     styles = list(_ranges(raw, 'textStyle', offsets))
     paragraphs = list(_ranges(raw, 'paragraphStyle', offsets))
     density = canvas['resolution']/72
