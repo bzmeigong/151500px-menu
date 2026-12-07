@@ -78,6 +78,18 @@ def draft_path(runtime, target, snapshot):
     return Path(runtime) / 'gradient-drafts' / (hashlib.sha256(key).hexdigest() + '.json')
 
 
+def effect_gradient_base(snapshot, target):
+    if snapshot.get('available') is not True or snapshot.get('target') != target:
+        raise RuntimeError('当前图层没有可编辑的单个叠加渐变，或需要重新加载新版 UXP')
+    base = parameters({'revision':snapshot.get('revision'), 'fill':snapshot.get('gradient'),
+                       'stroke':{'kind':'solid','enabled':False,'width':0,'rgb':[0,0,0]}})
+    if base['fill']['kind'] != 'gradient' or not base['fill']['enabled'] or not base['fill'].get('options'):
+        raise RuntimeError('叠加渐变描述符不完整')
+    if not isinstance(snapshot.get('color'), dict):
+        raise RuntimeError('叠加渐变颜色模式无法核对')
+    return base
+
+
 def checked_draft(base, draft):
     value = parameters(draft)
     if value['revision'] != base['revision'] or value.get('mask') != base.get('mask'):
@@ -159,6 +171,7 @@ class GradientEditor:
         self.draft_dirty = False
         self.phase = 'closed'
         self.message = ''
+        self.effect_target = False
         self.live = False
         self.tint = ''
         self.legacy_preview = False
@@ -668,26 +681,37 @@ class GradientEditor:
         if any(target.get(key) != value for key, value in self.target.items()):
             raise RuntimeError('渐变目标已改变，本次未修改')
 
-    async def open(self, args):
+    async def open(self, args, *, effect=False):
         app = self.app
         if self.lock.locked() or self.process and self.process.returncode is None or self.reader and not self.reader.done():
             raise RuntimeError('请先完成已打开的渐变窗口')
         async with self.lock:
             desktop = app.desktop
             epoch = args.get('menu_epoch')
-            if not desktop or type(epoch) is not int or not desktop.visible or epoch != desktop.menu_epoch or not desktop.color_editor_active:
-                raise RuntimeError('请从当前图层的 Caps 颜色面板打开渐变')
+            if (not desktop or type(epoch) is not int or not desktop.visible or epoch != desktop.menu_epoch or
+                    not effect and not desktop.color_editor_active):
+                raise RuntimeError('请从当前图层菜单打开渐变')
             await asyncio.to_thread(desktop.require_action_focus)
             snapshot = desktop.menu_layer_context or {}
             source = snapshot.get('shape_editor', {})
             request = args.get('params', {})
+            if effect:
+                if request or not desktop.panel_context or desktop.panel_context.current.get('kind') != 'layers':
+                    raise RuntimeError('请从 Photoshop 图层面板菜单打开叠加渐变')
+                ids = snapshot.get('layer_ids', [])
+                if (not fresh(snapshot) or len(ids) != 1 or snapshot.get('locked') or snapshot.get('background')):
+                    raise RuntimeError('请选择一个未锁定的 Photoshop 图层')
+                frozen = {key:snapshot.get(key) for key in ('session','document_id','layer_ids')}
+                frozen['active_layer_id'] = ids[0]
+                validate_target(frozen)
+                request = {'channel':'fill','draft':None,'preview':False}
             if not isinstance(request, dict) or set(request) != {'channel','draft','preview'}:
                 raise ValueError('渐变窗口入口参数不完整')
             channel = request['channel']
             if channel not in ('fill', 'stroke') or type(request['preview']) is not bool:
                 raise ValueError('无效的渐变通道')
             paint = parameters(request['draft']) if request['draft'] is not None else None
-            if ((paint or source).get(channel, {}).get('kind') != 'gradient' or
+            if not effect and ((paint or source).get(channel, {}).get('kind') != 'gradient' or
                     paint and (paint.get('mask_batch') or paint['revision'] != source.get('revision'))):
                 raise ValueError('Caps 渐变状态已改变，请重新打开')
             panel_hint = dict(desktop.panel_context.current)
@@ -712,7 +736,7 @@ class GradientEditor:
                     if proof.get('verified') is not True or proof.get('cancelled'):
                         raise RuntimeError('Caps 调整结果未确认，渐变编辑未打开')
             if (not desktop.visible or desktop.menu_epoch != epoch or desktop.target != owner or
-                    not desktop.color_editor_active or desktop.preview_input_guard):
+                    not effect and not desktop.color_editor_active or desktop.preview_input_guard):
                 raise RuntimeError('菜单或 Photoshop 工作区已改变')
             await asyncio.to_thread(desktop.require_action_focus)
             require_available(app)
@@ -724,15 +748,23 @@ class GradientEditor:
                 self.theme = status.get('ui_theme') or 'dark-gray'
                 self.font = status.get('ui_font_size') or 'small'
                 await self.show_loading(desktop, epoch, warmup)
-                result = await asyncio.to_thread(app.bridge.transport.call, 'inspect', shape_inspect=True, gradient_details=True)
-                target = result.get('gradient_target', {})
-                shape = result.get('shape_editor', {})
-                base = metadata(shape)
-                validate_target(target)
-                if (not base.get('available') or not shape.get('baseline') or
-                    any(target.get(key) != snapshot.get(key) for key in ('session', 'document_id', 'layer_ids')) or
-                    base[channel]['kind'] != 'gradient' or 'options' not in base[channel]):
-                    raise RuntimeError('当前目标没有可编辑的渐变，或需要重新加载新版 UXP')
+                if effect:
+                    result = await asyncio.to_thread(app.bridge.transport.call, 'inspect', effect_gradient_target=frozen)
+                    target = frozen
+                    observed = result.get('effect_gradient', {})
+                    base = effect_gradient_base(observed, target)
+                    baseline = json.dumps({'effect_gradient':base['fill'],'color':observed['color']},sort_keys=True)
+                    shape = {**observed,'baseline':baseline}
+                else:
+                    result = await asyncio.to_thread(app.bridge.transport.call, 'inspect', shape_inspect=True, gradient_details=True)
+                    target = result.get('gradient_target', {})
+                    shape = result.get('shape_editor', {})
+                    base = metadata(shape)
+                    validate_target(target)
+                    if (not base.get('available') or not shape.get('baseline') or
+                        any(target.get(key) != snapshot.get(key) for key in ('session', 'document_id', 'layer_ids')) or
+                        base[channel]['kind'] != 'gradient' or 'options' not in base[channel]):
+                        raise RuntimeError('当前目标没有可编辑的渐变，或需要重新加载新版 UXP')
                 if desktop.menu_epoch != epoch or desktop.target != owner:
                     raise RuntimeError('菜单或 Photoshop 工作区已改变')
                 await asyncio.to_thread(desktop.require_action_focus)
@@ -743,9 +775,10 @@ class GradientEditor:
                 self.path = draft_path(app.runtime, target, shape)
                 self.draft = await asyncio.to_thread(load_draft, self.path, self.base)
                 self.target, self.owner, self.panel_hint, self.channel = target, owner, panel_hint, channel
+                self.effect_target = effect
                 self.compared_preview = None
                 self.compare_release_pending = False
-                self.live = base['live_preview']
+                self.live = base.get('live_preview') is True
                 self.legacy_preview = base.get('preview_engine') == 'legacy-com'
                 self.vector = base.get('vector') is True
                 self.view = None
@@ -755,6 +788,7 @@ class GradientEditor:
                 self.overlay_tool = None
                 self.tint = getattr(desktop,'settings',{}).get('gradient_layer_tint','')
                 self.title = ' · '.join(str(shape.get(key, ''))[:256] for key in ('document_name', 'layer_name'))
+                if effect:self.title += ' · 叠加渐变'
                 self.phase = 'editing'
                 self.message = '已恢复上次草稿' if self.draft != self.base else ''
                 try:
@@ -894,8 +928,13 @@ class GradientEditor:
         async def before_dispatch(target):
             await asyncio.to_thread(self.require_target, target)
         try:
-            await self.app.broadcast({'type': 'operation', 'busy': True, 'action': 'shape.paint'})
-            result = await self.app.bridge.execute_shape(value, frozen_target=self.target, focus_guard=self.require_focus, before_dispatch=before_dispatch)
+            action = 'gradient.effect' if self.effect_target else 'shape.paint'
+            await self.app.broadcast({'type': 'operation', 'busy': True, 'action': action})
+            routing = {'frozen_target':self.target,'focus_guard':self.require_focus,'before_dispatch':before_dispatch}
+            if self.effect_target:
+                result = await self.app.bridge.execute_gradient_effect(value['revision'],value['fill'],**routing)
+            else:
+                result = await self.app.bridge.execute_shape(value,**routing)
             await self.finished(result)
         except Exception as error:
             await self.failed(error)

@@ -219,6 +219,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
   const effectOptionKeys={style:'type',angle:'angle',scale:'scale',reverse:'reverse',
     dither:'dither',align:'align',offset_x:'offset',offset_y:'offset'};
   const effectStopKeys={colors:['color','type','location','midpoint'],transparency:['opacity','location','midpoint']};
+  const hasUnit=(value,unit)=>value===undefined || value?._unit===unit && Number.isFinite(value._value);
   function overlayPaint(effects) {
     const effect=effects?.gradientFill;
     if(effects?._obj!=='layerEffects' || effects.masterFXSwitch===false ||
@@ -226,6 +227,9 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       effect.enabled!==true || effect.present===false || effect.gradient?._obj!=='gradientClassEvent' ||
       effect.gradient.gradientForm?._value!=='customStops')return null;
     try {
+      if(!hasUnit(effect.angle,'angleUnit') || !hasUnit(effect.scale,'percentUnit') ||
+        !hasUnit(effect.offset?.horizontal,'percentUnit') || !hasUnit(effect.offset?.vertical,'percentUnit') ||
+        (effect.gradient.transparency || []).some(stop=>!hasUnit(stop?.opacity,'percentUnit')))return null;
       const raw={...effect,_obj:'gradientLayer'},basic=paint(raw);
       if(!basic)return null;
       const result={...gradientDetail(basic,raw),enabled:true};
@@ -271,6 +275,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     effectObservation={revision,signature:state.signature,target:valueKey(expected)};
     let documentPath='';try {if(typeof state.doc.path==='string')documentPath=state.doc.path;}catch(_){}
     return {available:true,revision,gradient:state.gradient,target:expected,
+      color:documentColor(state.doc),
       document_path:documentPath,document_name:state.doc.name,layer_name:state.anchor.name};
   }
   function patchEffect(original,value,before) {
@@ -319,7 +324,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
         cached.target!==valueKey(expected))throw Error('叠加渐变已改变，请重新打开编辑器');
       if(!current())throw Error('叠加渐变请求已取消或过期');
       const next=patchEffect(before.effects,value.gradient,before.gradient);
-      if(valueKey(next)===valueKey(before.effects))return {verified:true,count:0,placement_moves:0};
+      if(valueKey(next)===valueKey(before.effects))return {verified:true,count:0,placement_moves:0,target:expected};
       const verified=overlayPaint(next);
       if(!samePaint(verified,value.gradient) || protectedEffect(before.effects)!==protectedEffect(next))
         throw Error('叠加渐变含有无法保留的样式数据');
@@ -339,7 +344,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
         uncertain=true;historyOpen=false;
         await context.hostControl.resumeHistory(history,true);
         uncertain=false;effectObservation=null;
-        return {verified:true,count:1,placement_moves:0};
+        return {verified:true,count:1,placement_moves:0,target:expected};
       } catch(error) {
         if(historyOpen) {
           uncertain=true;

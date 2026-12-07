@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from backend.gradient_acceptance import MAKE_GRADIENT
 from backend.gradient_editor import GradientEditor, VIEW_SCRIPT, checked_draft, checked_view, draft_path, load_draft
 from backend.settings import DEFAULTS, DEFAULT_GRADIENT_TINT, validate
+from backend.uxp_recovery import PendingUxp
 
 BASE = {
     'revision':'initial:1',
@@ -126,6 +127,67 @@ class GradientInputRegistrationTests(unittest.TestCase):
 
 
 class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_overlay_opens_fixed_target_and_only_applies_through_the_effect_transaction(self):
+        with tempfile.TemporaryDirectory() as root:
+            target={'session':'s','document_id':7,'active_layer_id':9,'layer_ids':[9]}
+            snapshot={'revision':'effect-1','available':True,'target':target,
+                      'gradient':deepcopy(BASE['fill']),'color':{'mode':'RGBColor','depth':8,'profile':None}}
+            bridge=SimpleNamespace(transport=SimpleNamespace(call=Mock(return_value={'effect_gradient':snapshot})),
+                _status_snapshot=lambda:{},busy=False,execute_shape=AsyncMock(),execute_gradient_effect=AsyncMock(
+                    return_value={'result':json.dumps({'verified':True})}))
+            desktop=SimpleNamespace(visible=True,menu_epoch=6,target=75,color_editor_active=False,
+                menu_layer_context={**target,'plugin_time_ms':time.time()*1000},
+                panel_context=SimpleNamespace(current={'kind':'layers'}),preview_input_guard=False,
+                require_action_focus=Mock(),hide_if_epoch=Mock())
+            app=SimpleNamespace(desktop=desktop,operation_lock=asyncio.Lock(),runtime=root,bridge=bridge,
+                                dispatch=AsyncMock(),broadcast=AsyncMock())
+            editor=GradientEditor(app)
+            editor.prepare_window=AsyncMock(return_value=(SimpleNamespace(stdin=Mock()),99))
+            editor.show_loading=AsyncMock()
+            editor.start_window=AsyncMock()
+            editor.require_focus=Mock()
+            editor.in_scope=Mock(return_value=True)
+            with patch('backend.gradient_editor.require_available'):
+                await editor.open({'menu_epoch':6},effect=True)
+                bridge.transport.call.assert_called_once_with('inspect',effect_gradient_target=target)
+                self.assertFalse(editor.live)
+                self.assertFalse(editor.legacy_preview)
+                self.assertEqual(editor.channel,'fill')
+                draft=deepcopy(editor.base)
+                draft['fill']['options']['angle']=70
+                await editor.request('gradient.update',{'draft':draft,'pointerReleased':True})
+                bridge.execute_gradient_effect.assert_not_awaited()
+                self.assertTrue(editor.path.is_file())
+                await editor.request('gradient.apply',{'draft':draft})
+                await editor.task
+            bridge.execute_gradient_effect.assert_awaited_once()
+            call=bridge.execute_gradient_effect.await_args
+            self.assertEqual(call.args,('effect-1',draft['fill']))
+            self.assertEqual(call.kwargs['frozen_target'],target)
+            bridge.execute_shape.assert_not_awaited()
+            app.dispatch.assert_not_awaited()
+            self.assertFalse(editor.path.exists())
+            self.assertFalse(app.operation_lock.locked())
+
+    def test_gradient_overlay_journal_refuses_incomplete_or_wrong_target_receipts(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder=Path(root)/'com.15100px.menu.offline-probe'/'PluginData'
+            folder.mkdir(parents=True)
+            journal=Path(root)/'pending.json'
+            target={'session':'s','document_id':7,'active_layer_id':9,'layer_ids':[9]}
+            record={'id':'a'*32,'session':'s','operation':'set_label'}
+            PendingUxp(journal,root).begin({**record,'command':'gradient.effect','target':target},folder,'b'*32)
+            pending=PendingUxp(journal,root)
+            path=folder/('result-'+record['id']+'.json')
+            completed={**record,'phase':'completed','schema':1}
+            proof={'verified':True,'count':1,'placement_moves':0,'target':target}
+            for bad in ({},{**proof,'target':{**target,'document_id':20}},{**proof,'count':True}):
+                path.write_text(json.dumps({**completed,'result':bad}),'utf-8')
+                self.assertIsNone(pending.read_result())
+                self.assertTrue(pending.read_result(allow_unknown=True)['result_unknown'])
+            path.write_text(json.dumps({**completed,'result':proof}),'utf-8')
+            self.assertEqual(pending.read_result()['result'],proof)
+
     async def test_cancel_invalidates_view_update_already_waiting_for_the_editor(self):
         editor = GradientEditor(SimpleNamespace())
         editor.phase = 'editing'

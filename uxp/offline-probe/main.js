@@ -241,7 +241,8 @@ async function readCommand(folder) {
     if(!command)return null;
     const move=command.operation==='set_label' && command.command==='layer.moveToTarget' ||
       command.operation==='inspect' && command.layer_move!==undefined;
-    const limit=move?32768:command.operation==='set_label' && command.command==='gradient.pasteLayers'?16384:4096;
+    const largeGradient=command.operation==='set_label' && ['gradient.pasteLayers','gradient.effect'].includes(command.command);
+    const limit=move?32768:largeGradient?16384:4096;
     if(raw.length>limit)return null;
     if(command.token!==token || command.session && command.session!==session ||
        !['inspect','capture','set_label','new_document'].includes(command.operation) ||

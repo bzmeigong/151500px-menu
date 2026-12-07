@@ -69,9 +69,9 @@ async function main() {
   const ready=fixture(),before=clone(ready.native()),observed=await ready.read();
   assert.equal(observed.available,true);
   assert.deepEqual(ready.events,[]);
-  assert.deepEqual(await ready.write(observed),{verified:true,count:0,placement_moves:0});
+  assert.deepEqual(await ready.write(observed),{verified:true,count:0,placement_moves:0,target:ready.target});
   assert.deepEqual(ready.events,[]);
-  assert.deepEqual(await ready.write(observed,edit(observed)),{verified:true,count:1,placement_moves:0});
+  assert.deepEqual(await ready.write(observed,edit(observed)),{verified:true,count:1,placement_moves:0,target:ready.target});
   assert.deepEqual(ready.events,['suspend','set','commit']);
   const after=clone(ready.native()),oldEffect=before.layerEffects.gradientFill,newEffect=after.layerEffects.gradientFill;
   assert.deepEqual(newEffect.mode,oldEffect.mode);assert.deepEqual(newEffect.opacity,oldEffect.opacity);
@@ -85,6 +85,7 @@ async function main() {
   for(const mutate of [f=>{f.native().layerEffects.gradientFillMulti=[{}];},
     f=>{f.native().layerEffects.gradientFill.enabled=false;},f=>{f.native().layerFXVisible=false;},
     f=>{delete f.native().layerEffects.gradientFill;},
+    f=>{f.native().layerEffects.gradientFill.scale._unit='pixelsUnit';},
     f=>{f.native().layerEffects.gradientFill.gradient.gradientForm._value='colorNoise';}]){
     const f=fixture();mutate(f);assert.deepEqual(await f.read(),{available:false});assert.deepEqual(f.events,[]);
   }

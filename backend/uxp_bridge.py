@@ -355,6 +355,7 @@ class UxpTransport:
                 encoded=json.dumps(request,ensure_ascii=False)
                 limit=16384 if (operation=='set_label' and payload.get('command')=='gradient.pasteLayers' and
                                 version(heartbeat.get('probe_version'))>=(0,3,145)) else 4096
+                if payload.get('command')=='gradient.effect':limit=16384
                 if 'layer_move' in payload or payload.get('command')=='layer.moveToTarget':limit=32768
                 if len(encoded.encode('utf-8'))>limit:raise ValueError('UXP 请求超出本地协议长度，未提交操作')
                 temporary=folder/(identity+'.tmp')
@@ -1284,6 +1285,26 @@ class UxpBridge(PhotoshopBridge):
             capture=(lambda:self._bind_batch_mask_target(frozen_target)) if params.get('mask_batch') else (lambda:self._bind_menu_target(frozen_target,**({'focus_guard':focus_guard} if focus_guard else {})))
         if _stability_run:capture=lambda:self._capture_stability(_stability_run)
         return await self._execute_task('shape.paint',before_dispatch,capture=capture,execute=write,interactive=preview is not None)
+
+    async def execute_gradient_effect(self, revision, gradient, *, frozen_target, focus_guard, before_dispatch):
+        from .shape_paint import paint
+        gradient=paint(gradient)
+        if (not isinstance(revision,str) or not revision.startswith('effect-') or len(revision)>128 or
+                gradient['kind']!='gradient' or gradient['enabled'] is not True):
+            raise ValueError('无效的叠加渐变草稿')
+        if self.execution_guard:self.execution_guard()
+        def write(action):
+            focus_guard()
+            self.transport.task_id=self._active_task_id;self._uxp_worker_active=True
+            try:
+                response=self.transport.call('set_label',command=action,target=self._captured_target,
+                                             effect_gradient={'revision':revision,'gradient':gradient})
+                value=validate(response.get('layer_context'),self._captured_app)
+                self.layer_context=value if fresh(value) else unavailable()
+                return json.dumps(response['result'])
+            finally:self._uxp_worker_active=False
+        return await self._execute_task('gradient.effect',before_dispatch,
+                                        capture=lambda:self._bind_menu_target(frozen_target,focus_guard=focus_guard),execute=write)
 
     async def execute_gradient_paste(self, clipboard, before_dispatch):
         if self.execution_guard:self.execution_guard()
