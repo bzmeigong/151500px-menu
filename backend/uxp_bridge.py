@@ -848,8 +848,8 @@ class UxpBridge(PhotoshopBridge):
                             else:
                                 pdf=None
                         else:
-                            from .text_object_render import render
-                            pdf=render(model,folder,request['id'])
+                            from .text_object_render import render as render_list_pdf
+                            pdf=render_list_pdf(model,folder,request['id'])
                         if pdf:
                             prepared.update(render_started_ms=started,render_finished_ms=int(time.time()*1000))
                 except FileExistsError:

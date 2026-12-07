@@ -494,6 +494,29 @@ class UxpDiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'23.3.0'):_ = self.transport.folder
 
 class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_split_callback_compares_the_captured_render_digest(self):
+        from tests.test_text_object import SOURCE
+        digest='a'*64
+        params={'revision':'r','breaks':[5,9],'object_source':SOURCE,'object_render':digest}
+        folder=Path(self.temp.name)
+        request={'id':'split-test','session':'test','operation':'set_label','token':'fixture'}
+        for observed in ('b'*64,digest):
+            with self.subTest(observed=observed):
+                def dispatch(operation,**options):
+                    if operation=='capture':return {'target':self.target}
+                    value=options['native_preview'](folder,request,{'prepared':{'before_render':observed,'before_xmp':''}})
+                    if observed!=digest:
+                        rejected=json.loads(value)
+                        self.assertTrue(rejected['execution_exit']['not_started'])
+                        self.assertIn('显示身份',rejected['error'])
+                    return {'result':{'verified':True}}
+                self.bridge.transport.call.side_effect=dispatch
+                with patch('backend.uxp_bridge.running_application',return_value=Mock()), \
+                     patch('backend.text_object.split_sources',return_value=[{},{}]), \
+                     patch('backend.text_object_native.invoke') as invoke:
+                    await self.bridge.execute_text_object(self.target,params)
+                    self.assertEqual(invoke.call_count,int(observed==digest))
+
     async def test_owned_text_fixture_can_use_host_guard_without_weakening_menu_focus(self):
         params={'revision':'r','find':'old','replacement':'new'}
         self.bridge.focus_guard=Mock(side_effect=RuntimeError('Photoshop is not in the foreground'))
