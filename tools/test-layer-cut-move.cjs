@@ -4,7 +4,7 @@ const createLabels=require('../uxp/offline-probe/labels.js');
 function fixture(large=false) {
   const doc={id:70,activeLayers:[]};
   const state={histories:0,commits:0,rollbacks:0,failMove:false,failRollback:false,
-    nativeReads:0,domWalks:0,domLookups:0,moves:0,nativeInfo:new Map()};
+    nativeReads:0,domWalks:0,domLookups:0,moves:0,placements:[],nativeInfo:new Map()};
   const byId=new Map(),children=new Map();
   function setChildren(owner,layers=[]){
     children.set(owner,layers);
@@ -26,12 +26,16 @@ function fixture(large=false) {
     if(group)setChildren(layer);
     layer.move=async function(anchor,where){
       state.moves++;
+      state.placements.push([this.id,anchor.id,where]);
       if(state.failMove)return;
+      const escapesGroup=state.oldGroupTail && where==='after' && children.has(this) &&
+        anchor.parent && anchor.parent!==this.parent && children.get(anchor.parent).at(-1)===anchor;
+      const destination=escapesGroup?anchor.parent:anchor;
       const from=children.get(this.parent||doc);
       from.splice(from.indexOf(this),1);
-      this.parent=anchor.parent;
+      this.parent=destination.parent;
       const to=children.get(this.parent||doc);
-      to.splice(to.indexOf(anchor)+(where==='after'?1:0),0,this);
+      to.splice(to.indexOf(destination)+(where==='after'?1:0),0,this);
       if(state.changeClipOnMove)byId.get(state.changeClipOnMove).isClippingMask=true;
     };
     children.get(parent||doc).push(layer);byId.set(id,layer);
@@ -249,14 +253,24 @@ async function main(){
   assert.equal(f.state.histories,0);
   assert.equal(f.state.moves,0);
 
-  f=fixture(true);f.state.staleClipAtRead=2;
-  assert.equal((await f.run([2],[8],'after')).verified,true);
-  assert.deepEqual(f.order(6),[7,8,2]);
-  assert.deepEqual(f.order(2),[3,4,5]);
-  assert.equal(f.state.moves,1);
-  assert.equal(f.state.commits,1);
-  assert.equal(f.state.rollbacks,0);
-  assert.ok(f.state.domWalks>0,'A stale native group clipping flag requires an independent DOM read');
+  for(const large of [false,true]){
+    f=fixture(large);f.state.oldGroupTail=true;
+    if(large)f.state.staleClipAtRead=2;
+    assert.equal((await f.run([2],[8],'after')).verified,true);
+    assert.deepEqual(f.order(6),[7,8,2]);
+    assert.deepEqual(f.order(2),[3,4,5]);
+    assert.deepEqual(f.state.placements,[[2,8,'before'],[2,8,'after']]);
+    assert.equal(f.state.histories,1);
+    assert.equal(f.state.commits,1);
+    assert.equal(f.state.rollbacks,0);
+    assert.ok(f.state.domWalks>0,'A stale native group clipping flag requires an independent DOM read');
+  }
+  f=fixture();f.state.oldGroupTail=true;f.state.failMove=true;
+  await assert.rejects(f.run([2],[8],'after'),error=>!error.resultUnknown && /入组时/.test(error.message));
+  assert.deepEqual(f.state.placements,[[2,8,'before']]);
+  assert.deepEqual(f.order(6),[7,8]);
+  assert.equal(f.state.rollbacks,1);
+  assert.equal(f.state.commits,0);
 
   f=fixture(true);f.state.changeClipOnMove=1148;f.state.noLateIndexes=true;
   await assert.rejects(f.run([1001],[7]),error=>!error.resultUnknown && /读回/.test(error.message));
