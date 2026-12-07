@@ -103,13 +103,14 @@ module.exports = function createLabels(ps, session, options={}) {
   let nativeHintsRetryAt=0;
   // Modal creation and Caps transactions call this reader. Read scalars, never
   // pixels, effects or names. Section ends are structural records, not layers.
-  async function creationTree(doc) {
+  async function creationTree(doc,{minimum=1}={}) {
     const target=[{_ref:'document',_id:doc.id}];
     const [n,bg]=await ps.action.batchPlay(['numberOfLayers','hasBackgroundLayer'].map(key=>({_obj:'get',
       _target:[{_ref:'property',_property:key},...target],_options:{dialogOptions:'dontDisplay'}})),{});
     const count=n && n.numberOfLayers;
     if(!Number.isInteger(count)||count<1||count>4096)throw Error('Native tree range unavailable');
     const background=typeof bg?.hasBackgroundLayer==='boolean'?bg.hasBackgroundLayer:!!doc.layers[doc.layers.length-1].isBackgroundLayer,first=background?0:1,total=count+(background?1:0);
+    if(total<minimum)return null;
     const [result]=await ps.action.batchPlay([{_obj:'multiGet',_target:{_ref:target},
       extendedReference:[['layerID','parentLayerID','layerSection','itemIndex'],{_obj:'layer',index:first,count:total}],
       options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'dontDisplay'}}],{});
