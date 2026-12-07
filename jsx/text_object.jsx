@@ -125,6 +125,8 @@
         var now=new Date().getTime(),size=Number(response[3]);
         if(now<rendered.finished_ms-1000||now-rendered.finished_ms>5000)
             throw Error('PDF 已生成，但原确认已失效');
+        // The backend replaces the path atomically; ExtendScript caches metadata on the old File.
+        pdf=new File(pdf.fsName);
         if(size<100||size>16777216||!pdf.exists||pdf.length!==size)throw Error('已裁切 PDF 尺寸不符');
         rendered.pdf_size=size;
         rendered.compact_ms=Number(response[6]);
@@ -1142,6 +1144,9 @@
             }
             nativeTimes.placement_ms=new Date().getTime()-placementStarted;
             result.native_timing=nativeTimes;
+            var legacyRoute=prepared.legacy_list_route;
+            if(result.verified===true&&(legacyRoute==='native-list-v1'||legacyRoute==='edge-list-v1'))
+                result.legacy_list_route=legacyRoute;
             if(externalPdf){
                 result.source_workspace='external';
                 nativeTimes.render_ms=prepared.render_finished_ms-prepared.render_started_ms;

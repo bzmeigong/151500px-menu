@@ -15,6 +15,157 @@ static std::string shortcut(const std::string& raw) {
     }
     return result;
 }
+static void acceptGradientWindowEvent(const Json& event,const std::string& type) {
+    if(type=="gradient.offer" || type=="gradient.loading"){
+        if(!gradientOwner.alive() || !gradientOwner.usable() || !IsWindowVisible(gradientAnchor)){
+            DestroyWindow(window);return;
+        }
+        const auto epoch=event.at("epoch").get<LPARAM>();
+        if(type=="gradient.offer" && !SendMessageW(gradientAnchor,WM_APP+36,0,epoch))return;
+        if(type=="gradient.loading" && gradientLoadingEpoch==epoch && IsWindowVisible(window)){
+            SetWindowLongPtrW(window,GWLP_HWNDPARENT,0);
+            gradientAwaitingPointer=false;return;
+        }
+        gradientLoadingEpoch=epoch;
+        gradientAwaitingPointer=type=="gradient.offer";
+        if(gradientAwaitingPointer){
+            gradientPanel.offeredPaint=event.value("paint",Json());
+            if(gradientPanel.offeredPaint.is_object() && !gradientPanel.offeredPaint.contains("opacity_stops"))
+                gradientPanel.offeredPaint["opacity_stops"]=Json::array();
+            gradientPanel.refreshBar=true;
+        }
+        // The invitation belongs to Caps until the pointer enters it.
+        SetWindowLongPtrW(window,GWLP_HWNDPARENT,gradientAwaitingPointer?reinterpret_cast<LONG_PTR>(gradientAnchor):0);
+        const auto nextTheme=event.value("theme",uiTheme),nextFont=event.value("font",uiFontSize);
+        if(knownTheme(nextTheme))uiTheme=nextTheme;
+        if(nextFont=="small" || nextFont=="medium" || nextFont=="large")uiFontSize=nextFont;
+        theme();
+        HWND workspace=gradientOwner.hwnd;
+        const HWND active=GetForegroundWindow();
+        if(gradientOwner.foreground(active) && GradientNavigation::windowClass(active,L"OWL.DocumentWindow"))workspace=active;
+        const auto dpi=UINT(std::lround(96*ImGui_ImplWin32_GetDpiScaleForHwnd(workspace)));
+        const auto frame=gradientOfferFrame(workspace,dpi);
+        if(!SetWindowPos(window,HWND_TOP,frame.left,frame.top,frame.right-frame.left,frame.bottom-frame.top,SWP_NOACTIVATE) ||
+           !updateGradientDockRegion(false) || !SetTimer(window,gradientOwnerTimer,80,nullptr)){
+            DestroyWindow(window);return;
+        }
+        ShowWindow(window,SW_SHOWNOACTIVATE);
+        POINT cursor{};GetCursorPos(&cursor);
+        gradientPointerWasOutside=WindowFromPoint(cursor)!=window;
+    }else if(type=="gradient.open"){
+        if(gradientOwner.hwnd){
+            const HWND foreground=GetForegroundWindow();
+            if(!gradientOwner.alive() || !gradientOwner.usable() ||
+               (foreground!=gradientAnchor && !gradientOwner.foreground(foreground)) ||
+               !SetTimer(window,gradientOwnerTimer,80,nullptr)){
+                DestroyWindow(window);return;
+            }
+        }
+        gradientPanel.open(event);
+        gradientFocusRecovery={};
+        if(gradientOwner.hwnd && !SetPropW(window,GradientNavigation::ownerProperty,gradientOwner.hwnd)){
+            failGradientOverlay("画布输入保护未能启动");return;
+        }
+        const auto tint=event.value("layer_tint",std::string());
+        if(tint.size()==7 && tint[0]=='#' && std::all_of(tint.begin()+1,tint.end(),[](unsigned char c){return std::isxdigit(c);})){
+            const auto rgb=std::stoul(tint.substr(1),nullptr,16);
+            gradientLayerColor=RGB((rgb>>16)&255,(rgb>>8)&255,rgb&255);
+        }
+        gradientCanvas.vector=event.value("vector",false);
+        gradientCanvas.legacyPreview=event.value("legacy_preview",false);
+        const auto nextTheme=event.value("theme",uiTheme),nextFont=event.value("font",uiFontSize);
+        if(knownTheme(nextTheme))uiTheme=nextTheme;
+        if(nextFont=="small" || nextFont=="medium" || nextFont=="large")uiFontSize=nextFont;
+        theme();
+        if(!gradientLoadingEpoch && !updateGradientDockRegion(true)){failGradientOverlay("渐变叠加窗口无法显示");return;}
+        ShowWindow(window,SW_SHOWNOACTIVATE);
+        startGradientOverlay();
+    }else if(type=="gradient.css.clipboard"){
+        const HWND front=GetForegroundWindow();
+        gradientPanel.receiveCssClipboard(event,front==window || gradientOwner.foreground(front) ||
+            (front && GetAncestor(front,GA_ROOTOWNER)==window));
+    }else if(type=="gradient.clipboard"){
+        gradientPanel.clipboard=event.at("paint");
+        gradientPanel.clipboardPending=false;
+        gradientPanel.message=event.value("message","");
+    }else if(type=="gradient.state"){
+        const bool dismissed=gradientPanel.dismissRequested;
+        gradientPanel.receive(event);
+        if(!gradientPanel.editable())gradientLayerTint.hide();
+        if(gradientPanel.phase=="error")gradientRefreshAt=gradientNavigationUntil=gradientViewRetryUntil=0;
+        if(gradientPanel.phase=="closed" || gradientPanel.phase=="closing")DestroyWindow(window);
+        else if(dismissed && gradientPanel.phase=="error" && !IsWindowVisible(window)){
+            ShowWindow(window,SW_SHOWNOACTIVATE);
+        }
+    }else if(type=="gradient.layer"){
+        gradientLayerVerifiedUntil=event.at("verified")==true?GetTickCount64()+850:0;
+        if(!gradientLayerVerifiedUntil)gradientLayerTint.hide();
+    }else if(type=="gradient.focus" && gradientPanel.overlay){
+        gradientFocusing=event.at("active").get<bool>();
+        invalidateGradientView();
+    }else if(type=="gradient.view" && event.at("serial")==gradientViewSerial){
+        gradientPanel.viewWaiting=false;
+        const bool passive=std::exchange(gradientPassiveView,false);
+        if(event.value("tracking",false))return;
+        if(gradientOwner.hidden || gradientPanel.terminal || (gradientRefreshAt && !gradientPanel.overlay))return;
+        if(event.value("tool_changed",false)){cancelGradientEditor();return;}
+        const auto& view=event.at("view");
+        const auto now=GetTickCount64();
+        const bool retry=view.is_null() && event.value("retry",false) && now<gradientViewRetryUntil;
+        GradientCanvasPanel::View updated;
+        if(!view.is_null() && updated.bind(view,gradientOwner.hwnd) &&
+            gradientCanvas.create(window,gradientPanel)){
+            gradientCanvas.updateView(updated);
+            const bool entering=!gradientPanel.overlay;
+            const auto& clip=updated.clip;
+            const UINT dpi=std::lround(updated.dpi*96);
+            const auto work=gradientWorkArea(clip);
+            auto next=GradientPanel::dockBounds(clip,dpi,work);
+            RECT current{};GetWindowRect(window,&current);
+            if(gradientDockMoved)positionGradientDock(next,{current.left,current.top},work);
+            if(next.top<work.top || next.right>work.right || next.bottom>work.bottom){
+                failGradientOverlay("画布空间不足，请扩大 Photoshop 工作区后重新打开渐变");return;
+            }
+            gradientLoadingEpoch=0;
+            if(!EqualRect(&current,&next)){
+                const bool resize=current.right-current.left!=next.right-next.left || current.bottom-current.top!=next.bottom-next.top;
+                if(resize){
+                    gradientFramePresented=false;setOpacity(0.f);
+                    if(!updateGradientDockRegion(true)){failGradientOverlay("画布叠加窗口无法显示");return;}
+                }
+                if(!SetWindowPos(window,HWND_TOP,next.left,next.top,next.right-next.left,next.bottom-next.top,
+                    SWP_NOACTIVATE|(entering?0:SWP_NOZORDER)|(resize?0:SWP_NOSIZE))){
+                    failGradientOverlay("画布叠加窗口无法显示");return;
+                }
+            }
+            gradientPanel.overlay=true;
+            if(!SetPropW(window,GradientNavigation::imageProperty,updated.image)){
+                cancelGradientEditor();return;
+            }
+            gradientGeometryCheck=gradientViewDirty=false;
+            gradientPanel.message="空格平移，Z 缩放，R 旋转视图，Esc 退出";
+        }else if(passive && !gradientViewDirty && gradientCanvas.view.current()){
+            // A foreground refresh can race a transient Photoshop focus
+            // change. The checked geometry remains sufficient to draw.
+            gradientPanel.message="空格平移，Z 缩放，R 旋转视图，Esc 退出";
+        }else{
+            if(gradientPanel.overlay){
+                gradientViewDirty=true;
+                gradientCanvas.hide();
+            }
+            if(retry){
+                gradientRefreshAt=now+250;
+                gradientPanel.message="等待 Photoshop 更新画布位置";
+            }else if(gradientPanel.overlay){
+                gradientRefreshAt=0;
+                gradientPanel.message="画布位置暂不可用，请操作画布重试或按 Esc 退出";
+            }else{
+                failGradientOverlay(event.value("message",std::string("当前画布窗口无法安全对齐")));
+            }
+        }
+    }
+}
+
 static void accept(const Json& event) {
     std::string type=event.value("type","");
     if(type=="pattern.thumbnails"){
@@ -34,157 +185,7 @@ static void accept(const Json& event) {
         if(!gradientWindow)sharedGradientOffer.queueOffer(event);
         return;
     }
-    if(gradientWindow){
-        if(type=="gradient.offer" || type=="gradient.loading"){
-            if(!gradientOwner.alive() || !gradientOwner.usable() || !IsWindowVisible(gradientAnchor)){
-                DestroyWindow(window);return;
-            }
-            const auto epoch=event.at("epoch").get<LPARAM>();
-            if(type=="gradient.offer" && !SendMessageW(gradientAnchor,WM_APP+36,0,epoch))return;
-            if(type=="gradient.loading" && gradientLoadingEpoch==epoch && IsWindowVisible(window)){
-                SetWindowLongPtrW(window,GWLP_HWNDPARENT,0);
-                gradientAwaitingPointer=false;return;
-            }
-            gradientLoadingEpoch=epoch;
-            gradientAwaitingPointer=type=="gradient.offer";
-            if(gradientAwaitingPointer){
-                gradientPanel.offeredPaint=event.value("paint",Json());
-                if(gradientPanel.offeredPaint.is_object() && !gradientPanel.offeredPaint.contains("opacity_stops"))
-                    gradientPanel.offeredPaint["opacity_stops"]=Json::array();
-                gradientPanel.refreshBar=true;
-            }
-            // The invitation belongs to Caps until the pointer enters it.
-            SetWindowLongPtrW(window,GWLP_HWNDPARENT,gradientAwaitingPointer?reinterpret_cast<LONG_PTR>(gradientAnchor):0);
-            const auto nextTheme=event.value("theme",uiTheme),nextFont=event.value("font",uiFontSize);
-            if(knownTheme(nextTheme))uiTheme=nextTheme;
-            if(nextFont=="small" || nextFont=="medium" || nextFont=="large")uiFontSize=nextFont;
-            theme();
-            HWND workspace=gradientOwner.hwnd;
-            const HWND active=GetForegroundWindow();
-            if(gradientOwner.foreground(active) && GradientNavigation::windowClass(active,L"OWL.DocumentWindow"))workspace=active;
-            const auto dpi=UINT(std::lround(96*ImGui_ImplWin32_GetDpiScaleForHwnd(workspace)));
-            const auto frame=gradientOfferFrame(workspace,dpi);
-            if(!SetWindowPos(window,HWND_TOP,frame.left,frame.top,frame.right-frame.left,frame.bottom-frame.top,SWP_NOACTIVATE) ||
-               !updateGradientDockRegion(false) || !SetTimer(window,gradientOwnerTimer,80,nullptr)){
-                DestroyWindow(window);return;
-            }
-            ShowWindow(window,SW_SHOWNOACTIVATE);
-            POINT cursor{};GetCursorPos(&cursor);
-            gradientPointerWasOutside=WindowFromPoint(cursor)!=window;
-        }else if(type=="gradient.open"){
-            if(gradientOwner.hwnd){
-                const HWND foreground=GetForegroundWindow();
-                if(!gradientOwner.alive() || !gradientOwner.usable() ||
-                   (foreground!=gradientAnchor && !gradientOwner.foreground(foreground)) ||
-                   !SetTimer(window,gradientOwnerTimer,80,nullptr)){
-                    DestroyWindow(window);return;
-                }
-            }
-            gradientPanel.open(event);
-            gradientFocusRecovery={};
-            if(gradientOwner.hwnd && !SetPropW(window,GradientNavigation::ownerProperty,gradientOwner.hwnd)){
-                failGradientOverlay("画布输入保护未能启动");return;
-            }
-            const auto tint=event.value("layer_tint",std::string());
-            if(tint.size()==7 && tint[0]=='#' && std::all_of(tint.begin()+1,tint.end(),[](unsigned char c){return std::isxdigit(c);})){
-                const auto rgb=std::stoul(tint.substr(1),nullptr,16);
-                gradientLayerColor=RGB((rgb>>16)&255,(rgb>>8)&255,rgb&255);
-            }
-            gradientCanvas.vector=event.value("vector",false);
-            gradientCanvas.legacyPreview=event.value("legacy_preview",false);
-            const auto nextTheme=event.value("theme",uiTheme),nextFont=event.value("font",uiFontSize);
-            if(knownTheme(nextTheme))uiTheme=nextTheme;
-            if(nextFont=="small" || nextFont=="medium" || nextFont=="large")uiFontSize=nextFont;
-            theme();
-            if(!gradientLoadingEpoch && !updateGradientDockRegion(true)){failGradientOverlay("渐变叠加窗口无法显示");return;}
-            ShowWindow(window,SW_SHOWNOACTIVATE);
-            startGradientOverlay();
-        }else if(type=="gradient.css.clipboard"){
-            const HWND front=GetForegroundWindow();
-            gradientPanel.receiveCssClipboard(event,front==window || gradientOwner.foreground(front) ||
-                (front && GetAncestor(front,GA_ROOTOWNER)==window));
-        }else if(type=="gradient.clipboard"){
-            gradientPanel.clipboard=event.at("paint");
-            gradientPanel.clipboardPending=false;
-            gradientPanel.message=event.value("message","");
-        }else if(type=="gradient.state"){
-            const bool dismissed=gradientPanel.dismissRequested;
-            gradientPanel.receive(event);
-            if(!gradientPanel.editable())gradientLayerTint.hide();
-            if(gradientPanel.phase=="error")gradientRefreshAt=gradientNavigationUntil=gradientViewRetryUntil=0;
-            if(gradientPanel.phase=="closed" || gradientPanel.phase=="closing")DestroyWindow(window);
-            else if(dismissed && gradientPanel.phase=="error" && !IsWindowVisible(window)){
-                ShowWindow(window,SW_SHOWNOACTIVATE);
-            }
-        }else if(type=="gradient.layer"){
-            gradientLayerVerifiedUntil=event.at("verified")==true?GetTickCount64()+850:0;
-            if(!gradientLayerVerifiedUntil)gradientLayerTint.hide();
-        }else if(type=="gradient.focus" && gradientPanel.overlay){
-            gradientFocusing=event.at("active").get<bool>();
-            invalidateGradientView();
-        }else if(type=="gradient.view" && event.at("serial")==gradientViewSerial){
-            gradientPanel.viewWaiting=false;
-            const bool passive=std::exchange(gradientPassiveView,false);
-            if(event.value("tracking",false))return;
-            if(gradientOwner.hidden || gradientPanel.terminal || (gradientRefreshAt && !gradientPanel.overlay))return;
-            if(event.value("tool_changed",false)){cancelGradientEditor();return;}
-            const auto& view=event.at("view");
-            const auto now=GetTickCount64();
-            const bool retry=view.is_null() && event.value("retry",false) && now<gradientViewRetryUntil;
-            GradientCanvasPanel::View updated;
-            if(!view.is_null() && updated.bind(view,gradientOwner.hwnd) &&
-                gradientCanvas.create(window,gradientPanel)){
-                gradientCanvas.updateView(updated);
-                const bool entering=!gradientPanel.overlay;
-                const auto& clip=updated.clip;
-                const UINT dpi=std::lround(updated.dpi*96);
-                const auto work=gradientWorkArea(clip);
-                auto next=GradientPanel::dockBounds(clip,dpi,work);
-                RECT current{};GetWindowRect(window,&current);
-                if(gradientDockMoved)positionGradientDock(next,{current.left,current.top},work);
-                if(next.top<work.top || next.right>work.right || next.bottom>work.bottom){
-                    failGradientOverlay("画布空间不足，请扩大 Photoshop 工作区后重新打开渐变");return;
-                }
-                gradientLoadingEpoch=0;
-                if(!EqualRect(&current,&next)){
-                    const bool resize=current.right-current.left!=next.right-next.left || current.bottom-current.top!=next.bottom-next.top;
-                    if(resize){
-                        gradientFramePresented=false;setOpacity(0.f);
-                        if(!updateGradientDockRegion(true)){failGradientOverlay("画布叠加窗口无法显示");return;}
-                    }
-                    if(!SetWindowPos(window,HWND_TOP,next.left,next.top,next.right-next.left,next.bottom-next.top,
-                        SWP_NOACTIVATE|(entering?0:SWP_NOZORDER)|(resize?0:SWP_NOSIZE))){
-                        failGradientOverlay("画布叠加窗口无法显示");return;
-                    }
-                }
-                gradientPanel.overlay=true;
-                if(!SetPropW(window,GradientNavigation::imageProperty,updated.image)){
-                    cancelGradientEditor();return;
-                }
-                gradientGeometryCheck=gradientViewDirty=false;
-                gradientPanel.message="空格平移，Z 缩放，R 旋转视图，Esc 退出";
-            }else if(passive && !gradientViewDirty && gradientCanvas.view.current()){
-                // A foreground refresh can race a transient Photoshop focus
-                // change. The checked geometry remains sufficient to draw.
-                gradientPanel.message="空格平移，Z 缩放，R 旋转视图，Esc 退出";
-            }else{
-                if(gradientPanel.overlay){
-                    gradientViewDirty=true;
-                    gradientCanvas.hide();
-                }
-                if(retry){
-                    gradientRefreshAt=now+250;
-                    gradientPanel.message="等待 Photoshop 更新画布位置";
-                }else if(gradientPanel.overlay){
-                    gradientRefreshAt=0;
-                    gradientPanel.message="画布位置暂不可用，请操作画布重试或按 Esc 退出";
-                }else{
-                    failGradientOverlay(event.value("message",std::string("当前画布窗口无法安全对齐")));
-                }
-            }
-        }
-        return;
-    }
+    if(gradientWindow){acceptGradientWindowEvent(event,type);return;}
     if(type=="gradient.open.failed"){
         if(event.value("epoch",LPARAM(0))==menuEpoch){
             if(shapeDirectGradient && shapeHoverMode==1){shapePanelOpen=false;gradientOfferFailed=true;}

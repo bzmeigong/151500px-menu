@@ -276,7 +276,7 @@ def _native_layout(model):
         if (align not in _ANCHOR or _value(paragraph, 'directionType') != 'dirLeftToRight' or
                 leading_mode not in (None, 'leadingAbove', 'leadingBelow') or
                 _value(paragraph, 'burasagari') not in (None, 'burasagariNone') or
-                paragraph.get('mojiKumiName') not in (None, '', 'Photoshop6MojiKumiSet2') or
+                _value(paragraph, 'mojiKumiName') not in (None, '', 'Photoshop6MojiKumiSet2') or
                 any(_value(paragraph, k) for k in ('firstLineIndent', 'startIndent','endIndent',
                                                   'spaceBefore','spaceAfter','hangingRoman'))):
             return None
@@ -312,13 +312,14 @@ def _native_layout(model):
 
 
 def layout(model, *, extended=None):
-    if extended is None:
-        extended = os.environ.get('PX_MENU_DIRECTWRITE_POINT_TRIAL') == '1'
-    if extended:
+    use_native = os.environ.get('PX_MENU_DIRECTWRITE_POINT_TRIAL') == '1' if extended is None else extended
+    if use_native:
         try:
-            return _native_layout(model)
+            plan = _native_layout(model)
         except (KeyError, StopIteration, TypeError, ValueError, OverflowError):
-            return None
+            plan = None
+        if plan is not None or extended is True:
+            return plan
     return _simple_layout(model)
 
 
@@ -371,7 +372,12 @@ def _render_points(model, plan, path, previous, progress, directory):
 
 def render(model, plan, path, previous=None, progress=None, *, directory=None):
     if isinstance(plan, PointPlan):
-        return _render_points(model, plan, path, previous, progress, directory)
+        bounds = _render_points(model, plan, path, previous, progress, directory)
+        if bounds is not None:
+            return bounds
+        plan = _simple_layout(model)
+        if plan is None:
+            return None
     return _render_simple(model, plan, path, previous, progress)
 
 

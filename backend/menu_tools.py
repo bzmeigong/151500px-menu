@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from .operation_target import validate_target
-from .layer_context import fresh
+from .layer_context import fresh, validate
 from .layer_search import LayerSearch, require_available
 from .text_tools import TextTools
 from . import text_canvas,typeset_settings
@@ -195,10 +195,22 @@ class MenuTools:
                     raise ValueError('请双击可编辑文字或文字源的缩略图')
                 await self.search.focus(params,menu_guard=guard)
                 await guard()
-                context=dict(self.app.desktop.layer_context)
-                if (not fresh(context) or context.get('session')!=search['session'] or
-                        context.get('document_id')!=row['document_id'] or context.get('layer_ids')!=[row['layer_id']] or context.get('locked')):
-                    raise ValueError('文字选择已改变或仍锁定')
+                desktop=self.app.desktop
+                target={'session':search['session'],'document_id':row['document_id'],'layer_ids':[row['layer_id']]}
+                def matches(context):
+                    return (fresh(context) and context.get('locked') is False and
+                            all(context.get(key)==value for key,value in target.items()))
+
+                context=dict(desktop.layer_context)
+                if not matches(context):
+                    # The selection transaction can return before its deferred context.
+                    response=await asyncio.to_thread(self.app.bridge.transport.call,'inspect',
+                        expected_session=target['session'],layer_selection=True)
+                    await guard()
+                    context=validate(response.get('layer_context'),target['session'])
+                    if not matches(context):
+                        raise ValueError('文字选择已改变或仍锁定')
+                    desktop.layer_context=dict(context)
                 if row['type']=='smart-object':
                     verified=await self.text.read({},fast=True)
                     if not verified.get('vector_object') or any(verified['target'].get(key)!=context.get(key) for key in ('session','document_id','layer_ids')):

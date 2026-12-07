@@ -617,6 +617,7 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
         model=render.call_args.args[0]
         self.assertEqual((model['schema'],model['renderer'],model['layer']['xmp']),(2,'list-v1',tag))
         self.assertEqual(text_object.read(invoke.call_args.args[5]),model)
+        self.assertEqual(invoke.call_args.args[3]['prepared']['legacy_list_route'],'edge-list-v1')
         self.assertEqual(render.call_args.args[2],ident['id'])
         with self.assertRaisesRegex(ValueError,'隔离文档'):
             await self.bridge.execute_text_object(self.target,args,_migrate_legacy=True)
@@ -654,6 +655,7 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text_object.read(xmp),migrated)
         self.assertEqual(model,migrated)
         self.assertEqual(ready['prepared']['vector_pdf_sha256'],DIGESTS[72][2])
+        self.assertEqual(ready['prepared']['legacy_list_route'],'native-list-v1')
         self.assertEqual((fixture/('text-object-'+request['id']+'.pdf')).read_bytes(),assets['source.pdf'])
 
     async def test_native_only_fixture_reuses_the_exact_historical_page_before_one_placement(self):
@@ -733,6 +735,7 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(response['not_executed'])
             self.assertFalse(response['result_unknown'])
             self.assertTrue(response['execution_exit']['not_started'])
+            self.assertEqual(response['legacy_list_route'],'legacy-list-v1-not-executed')
             self.assertEqual(response['id'],ident)
             self.assertEqual(json.loads((folder/('legacy-result-'+ident+'.json')).read_text('utf-8')),response)
             self.assertFalse((folder/('text-object-'+ident+'.pdf')).exists())
