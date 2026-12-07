@@ -85,6 +85,41 @@ class HistoricalMixedListTests(TestCase):
         with self.assertRaises(ValueError):
             mixed.write_page(page,[('Z',style,10,20)],faces,{('Test',True):font_key})
 
+    def test_authored_latin_clusters_are_line_break_units(self):
+        self.assertEqual(mixed.latin_clusters('Cafe\u0301 a\u0300'),['C','a','f','e\u0301',' ','a\u0300'])
+        self.assertEqual(mixed.display('〈e\u0301〉'),'〈é〉')
+        for unsupported in ('\u0301a','e\u0301\u0301','x\u0301','中\u0301'):
+            with self.subTest(text=unsupported),self.assertRaises(ValueError):
+                mixed.latin_clusters(unsupported)
+        face=mixed.Style('Example',12,14,(0,0,0))
+        cells=[mixed.Cell(c,10,face) for c in mixed.latin_clusters('e\u0301 中')]
+        with patch.object(mixed,'line_breaks',return_value={2,3}) as breaks:
+            lines=mixed.wrap(cells,20)
+        breaks.assert_called_once_with('é 中')
+        self.assertEqual([[v.ch for v in line] for line in lines],[['e\u0301',' '],['中']])
+
+    def test_marked_pdf_cluster_requires_exactly_one_matching_drawn_glyph(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import ByteStringObject, ContentStream, TextStringObject
+        for logical,count in [('e\u0301',1),('a\u0301',1),('e\u0301',2)]:
+            reader=PdfReader(io.BytesIO(pdf()))
+            writer=PdfWriter(clone_from=reader);page=writer.pages[0]
+            f=next(iter(page['/Resources']['/Font'].values())).get_object()
+            chars=f['/ToUnicode'];replacement=DecodedStreamObject()
+            replacement.set_data(chars.get_data().replace(b'<0041>',b'<00E9>'))
+            f[NameObject('/ToUnicode')]=writer._add_object(replacement)
+            content=ContentStream(page.get_contents(),writer)
+            ops=content.operations
+            i=next(i for i,(_,op) in enumerate(ops) if op==b'Tj')
+            args=[ByteStringObject(bytes([5]))];op=b'Tj';props=mixed.DictionaryObject({NameObject('/ActualText'):TextStringObject(logical)})
+            ops[i:i+1]=[([NameObject('/Span'),props],b'BDC')]+[(args,op)]*count+[([],b'EMC')]
+            content.operations=ops;page.replace_contents(content)
+            data=io.BytesIO();writer.write(data)
+            if logical=='e\u0301' and count==1:
+                self.assertEqual(mixed.read_page(data.getvalue())[1][0][0],logical)
+            else:
+                with self.assertRaises(ValueError):mixed.read_page(data.getvalue())
+
     def test_original_page_rejects_partial_clip_and_text_position_change(self):
         reader=PdfReader(io.BytesIO(pdf()))
         page=reader.pages[0]

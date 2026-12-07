@@ -92,7 +92,7 @@ inline json glyphOutline(IDWriteFontFace3& face,UINT16 id,const DWRITE_FONT_METR
         {"path",outline.path()+(outline.alternate?"f*\n":"f\n")}};
 }
 
-inline json unicodeRuns(const json& chunks,IDWriteFontFace3& face,IDWriteFactory3& factory,
+inline json unicodeRuns(const json& chunks,bool kerning,IDWriteFontFace3& face,IDWriteFactory3& factory,
                         IDWriteTextFormat& format,const DWRITE_FONT_METRICS& metrics){
     if(!chunks.is_array()||chunks.size()>1024)throw std::runtime_error("unsupported run count");
     json glyphs=json::object(),positions=json::array();
@@ -118,6 +118,12 @@ inline json unicodeRuns(const json& chunks,IDWriteFontFace3& face,IDWriteFactory
         ComPtr<IDWriteTextLayout> layout;
         if(FAILED(factory.CreateTextLayout(text.data(),static_cast<UINT32>(text.size()),&format,25000000.f,4000.f,layout.GetAddressOf())))
             throw std::runtime_error("layout unavailable");
+        if(kerning){
+            ComPtr<IDWriteTextLayout1> shaped;
+            DWRITE_TEXT_RANGE range{0,static_cast<UINT32>(text.size())};
+            if(FAILED(layout.As(&shaped))||FAILED(shaped->SetPairKerning(TRUE,range)))
+                throw std::runtime_error("font pair kerning unavailable");
+        }
         PairRun capture(face);
         if(FAILED(layout->Draw(nullptr,&capture,0,0))||capture.glyphs!=expected)
             throw std::runtime_error("substitution or complex shaping needs a different renderer");
@@ -137,7 +143,7 @@ inline json unicodeRuns(const json& chunks,IDWriteFontFace3& face,IDWriteFactory
     if(FAILED(face.TryGetFontTable(DWRITE_MAKE_OPENTYPE_TAG('g','l','y','f'),&sfnt,&tableSize,&tableContext,&hasGlyf)))
         throw std::runtime_error("font outline identity unavailable");
     if(tableContext)face.ReleaseFontTable(tableContext);
-    return {{"glyphs",glyphs},{"positions",positions},{"em",metrics.designUnitsPerEm},{"ascent",metrics.ascent},
+    return {{"glyphs",glyphs},{"positions",positions},{"pair_kerning",kerning},{"em",metrics.designUnitsPerEm},{"ascent",metrics.ascent},
             {"descent",metrics.descent},{"file",std::filesystem::path(path).u8string()},{"face_index",face.GetIndex()},{"truetype",bool(hasGlyf)}};
 }
 
@@ -158,7 +164,7 @@ inline json read(const json& request){
     if(rights&0x0302)throw std::runtime_error("font does not permit subset vector embedding");
     DWRITE_FONT_METRICS metrics{};static_cast<IDWriteFontFace*>(face.Get())->GetMetrics(&metrics);
     if(request.contains("unicode_runs")){
-        auto reply=unicodeRuns(request.at("unicode_runs"),*face.Get(),*factory.Get(),*format.Get(),metrics);
+        auto reply=unicodeRuns(request.at("unicode_runs"),request.value("pair_kerning",false),*face.Get(),*factory.Get(),*format.Get(),metrics);
         reply["font"]=name;reply["cap_height"]=metrics.capHeight;return reply;
     }
     const auto letters=request.at("letters").get<std::string>();

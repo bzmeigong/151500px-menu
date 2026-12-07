@@ -62,6 +62,27 @@ def inherited(value):
     return {**inherited(value['baseParentStyle']), **value}
 
 
+def latin_clusters(text):
+    """Keep an authored Latin accent and its base together for line breaking."""
+    clusters=[]
+    for ch in text:
+        if unicodedata.combining(ch):
+            require(clusters and len(clusters[-1])==1 and clusters[-1].isascii() and clusters[-1].isalpha())
+            cluster=clusters[-1]+ch
+            glyph=unicodedata.normalize('NFC',cluster)
+            require(len(glyph)==1 and 0xc0<=ord(glyph)<=0x24f and unicodedata.normalize('NFD',glyph)==cluster)
+            clusters[-1]=cluster
+        else:
+            clusters.append(ch)
+    return clusters
+
+
+def display(text):
+    # Keep all other encodings, including canonically equivalent CJK punctuation.
+    if len(text)<2:return text
+    return re.sub(r'[A-Za-z][\u0300-\u036f]',lambda pair:unicodedata.normalize('NFC',pair[0]),text)
+
+
 def rows(model):
     canvas = model['canvas']
     dpi = canvas['resolution']
@@ -75,9 +96,10 @@ def rows(model):
     trans = raw.get('transform', {})
     require(all(abs(trans.get(k,v)-v)<1e-6 for k,v in [('xx',1),('yy',1),('xy',0),('yx',0)]))
     text = raw['textKey']
-    # Keep one glyph per logical character until contextual and vertical runs
-    # can independently prove their source glyphs and cluster boundaries.
-    require(all(c in '\r\t' or 0x20<=ord(c)<=0x7e or 0x3000<=ord(c)<=0x303f or
+    # Decomposed Latin accents require proof that the original font and PDF
+    # drew one canonical glyph for the same two authored characters.
+    require(all(c in '\r\t' or 0x20<=ord(c)<=0x7e or 0xc0<=ord(c)<=0x24f and len(unicodedata.normalize('NFD',c))==2 or
+                0x300<=ord(c)<=0x36f or 0x3000<=ord(c)<=0x303f or
                 0x3400<=ord(c)<=0x9fff or 0xff01<=ord(c)<=0xff60 or
                 0x2000<=ord(c)<=0x2bff and unicodedata.category(c)[0] in ('P','S') for c in text))
     lines = []
@@ -125,19 +147,20 @@ def rows(model):
     return lines
 
 
-def directwrite(parts,directory,exe):
+def directwrite(parts,directory,exe,canonical=False):
     require(len(parts)<=32)
     faces={}
     for font,values in parts.items():
         chunks=list(dict.fromkeys(values))
-        request={'font':font,'directory':str(directory),'unicode_runs':[[ord(ch) for ch in v] for v in chunks]}
+        request={'font':font,'directory':str(directory),'unicode_runs':[[ord(ch) for ch in display(v)] for v in chunks]}
+        if canonical:request['pair_kerning']=True
         payload=json.dumps(request).encode('ascii')
         require(len(payload)<=65536)
         proc=subprocess.run([str(exe),'--legacy-list-glyphs'],input=payload,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                             creationflags=subprocess.CREATE_NO_WINDOW,timeout=10)
         require(not proc.returncode and 0<len(proc.stdout)<=32*1024*1024)
         data=json.loads(proc.stdout)
-        require(data['font']==font and len(data['positions'])==len(chunks))
+        require(data['font']==font and len(data['positions'])==len(chunks) and (not canonical or data.get('pair_kerning') is True))
         data['positions']=dict(zip(chunks,data['positions'],strict=True))
         faces[font]=data
     return faces
@@ -167,7 +190,7 @@ def position(model,paragraphs,faces,strut):
     def cells(run):
         if not run.text:return []
         widths=faces[run.style.font]['positions'][run.text]
-        return [Cell(char,w*glyph_size(run.style.em)/1000+run.style.tracking,run.style) for char,w in zip(run.text,widths,strict=True)]
+        return [Cell(char,w*glyph_size(run.style.em)/1000+run.style.tracking,run.style) for char,w in zip(latin_clusters(run.text),widths,strict=True)]
     def linebox(face,em,leading):
         ceilhalf=lambda x:math.floor(x+.5)
         a=ceilhalf(em*face['ascent']/face['em']);d=ceilhalf(em*face['descent']/face['em'])
@@ -240,7 +263,7 @@ def line_breaks(text):
 
 def wrap(cells, available):
     require(available>0)
-    breaks=line_breaks(''.join(c.ch for c in cells))
+    breaks=line_breaks(''.join(display(c.ch) for c in cells))
     result=[];start=0
     while start<len(cells):
         total=0;last=None;end=start
@@ -304,7 +327,7 @@ def read_page(data):
     # Axis-aligned PDF CTM and text line/current matrices. Td moves the
     # line origin, independently of how many glyphs the preceding Tj showed.
     m=(1.,1.,0.,0.);stack=[];rgb=(0.,0.,0.);font=None;size=None;cells=[]
-    sx=sy=1.;skew=x=y=px=0.
+    sx=sy=1.;skew=x=y=px=0.;marked=[]
     for args,op in content.operations:
         if op==b'q':stack.append((m,rgb))
         elif op==b'Q':m,rgb=stack.pop()
@@ -322,6 +345,16 @@ def read_page(data):
                     and state.get('/BM','/Normal')=='/Normal')
         elif op==b'rg':rgb=tuple(map(float,args))
         elif op==b'g':rgb=(float(args[0]),)*3
+        elif op in (b'BDC',b'BMC'):
+            require(len(marked)<64)
+            actual=args[1].get('/ActualText') if op==b'BDC' and isinstance(args[1],dict) else None
+            if actual is not None:
+                require(isinstance(actual,str) and len(actual)==2 and latin_clusters(actual)==[actual]
+                        and all(scope is None for scope in marked))
+            marked.append([actual,False] if actual is not None else None)
+        elif op==b'EMC':
+            scope=marked.pop()
+            require(scope is None or scope[1])
         elif op==b'Tf':font,size=args[0],float(args[1])
         elif op==b'Tm':
             sx,b,skew,sy,x,y=map(float,args);require(b==0 and sx and sy);px=x
@@ -336,11 +369,15 @@ def read_page(data):
                 require(len(raw)%count==0)
                 for i in range(0,len(raw),count):
                     code=int.from_bytes(raw[i:i+count],'big');ch=cmap[code]
+                    scope=next((v for v in reversed(marked) if v is not None),None)
+                    if scope is not None:
+                        require(not scope[1] and ch==display(scope[0]))
+                        ch=scope[0];scope[1]=True
                     w=widths.get(code,default);require(w is not None)
                     cells.append((ch,font,abs(size*sx*m[0])/.75,rgb,(m[0]*px+m[2])/.75,(height-m[1]*y-m[3])/.75,skew*m[0]/(sy*m[1])))
                     px+=w*size*sx/1000
-        else:require(op in (b'BT',b'ET',b'BDC',b'EMC',b'W',b'W*',b'n',b'RG',b'G'))
-    require(cells and len(cells)<=20000 and not stack)
+        else:require(op in (b'BT',b'ET',b'W',b'W*',b'n',b'RG',b'G'))
+    require(cells and len(cells)<=20000 and not stack and not marked)
     return page,cells
 
 
@@ -398,7 +435,7 @@ def write_page(page,positions,faces,mapping):
     symbols={}
     for font_index,((name,bold),key) in enumerate(mapping.items()):
         font=page['/Resources']['/Font'][key];face=faces[name];resource=NameObject('/L'+str(font_index))
-        characters={ch for ch,s,_,_ in positions if (s.font,s.bold)==(name,bold)}
+        characters={display(ch) for ch,s,_,_ in positions if (s.font,s.bold)==(name,bold)}
         if face['truetype'] and not bold:
             fonts[resource]=embed_truetype(writer,face)
             symbols[name,bold]=(resource,{ch:f'{ord(ch):04X}' for ch in characters})
@@ -419,7 +456,12 @@ def write_page(page,positions,faces,mapping):
     for ch,sty,x,y in positions:
         font,cmap=symbols[sty.font,sty.bold];r,g,b=sty.rgb
         skew='.25' if sty.italic else '0'
-        ops.append(f'{r:.4f} {g:.4f} {b:.4f} rg BT {font} {glyph_size(sty.em):.6f} Tf 1 0 {skew} -1 {x:.5f} {y:.5f} Tm <{cmap[ch]}> Tj ET')
+        if len(ch)>1:
+            actual='FEFF'+ch.encode('utf-16-be').hex().upper()
+            ops.append(f'/Span <</ActualText <{actual}>>> BDC')
+        glyph=cmap[display(ch)]
+        ops.append(f'{r:.4f} {g:.4f} {b:.4f} rg BT {font} {glyph_size(sty.em):.6f} Tf 1 0 {skew} -1 {x:.5f} {y:.5f} Tm <{glyph}> Tj ET')
+        if len(ch)>1:ops.append('EMC')
     ops.append('Q');p[NameObject('/Contents')]=pdf_stream(writer,'\n'.join(ops).encode('ascii'))
     out=BytesIO();writer.write(out);require(out.tell()<=16*1024*1024)
     return out.getvalue()
@@ -445,7 +487,14 @@ def _reflow(data,previous,changed,directory,exe):
         for paragraphs in (source_rows,new_rows):
             for level,mark,spans,_,_ in paragraphs:
                 for span in [mark,*spans]:parts[span.style.font].append(span.text or ' ')
-        faces=directwrite(parts,directory,exe)
+        canonical=any(any(0xc0<=ord(ch)<=0x24f or unicodedata.combining(ch) for ch in v) for values in parts.values() for v in values)
+        if canonical:
+            for paragraphs in (source_rows,new_rows):
+                for _,marker,spans,_,_ in paragraphs:
+                    # Match Chromium's auto-kerning at ordinary display sizes.
+                    # Letter-spaced and small text need an independent proof.
+                    require(all(s.style.em>=20 and s.style.tracking==0 for s in [marker,*spans]))
+        faces=directwrite(parts,directory,exe,canonical)
         page,observed=read_page(data)
         canvas=previous['canvas']
         require(abs(float(page.mediabox.width)-canvas['width']*72/canvas['resolution'])<1
@@ -471,6 +520,10 @@ def _reflow(data,previous,changed,directory,exe):
             def translate(items):
                 return [(c,style,x,y+shift) for c,style,x,y in items]
             first=translate(first);final=translate(final)
+        # A different font or a cluster absent from this embedded source may
+        # use multiple glyphs. Keep those edits on the published renderer.
+        known={(ch,style.font,style.bold,style.italic) for ch,style,_,_ in first if len(ch)>1}
+        require(all(len(ch)==1 or (ch,style.font,style.bold,style.italic) in known for ch,style,_,_ in final))
         mapping=source_faces(first,observed,page,faces)
         require(all((style.font,style.bold) in mapping for _,style,_,_ in final))
         return write_page(page,final,faces,mapping)
