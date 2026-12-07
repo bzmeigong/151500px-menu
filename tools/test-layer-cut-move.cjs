@@ -200,6 +200,8 @@ async function main(){
   const baseline=f.order(19);
   f.state.noLateIndexes=true;
   Object.defineProperty(f.byId.get(1149),'kind',{get(){throw Error('Unrelated DOM layer is inaccessible');}});
+  for(const key of ['kind','isBackgroundLayer','allLocked','positionLocked'])
+    Object.defineProperty(f.byId.get(20),key,{get:unavailable});
   f.select([7]);
   const target=await f.api.inspectLayerMove({mode:'target',source_ids:[1001,1000],session:'session',document_id:70});
   assert.deepEqual(target.source_ids,[1000,1001]);
@@ -227,10 +229,19 @@ async function main(){
   assert.equal(f.state.nativeReads,1);
   assert.ok(f.state.domWalks>=13,'A missing native clipping flag requires the full DOM tree');
 
-  f=fixture(true);f.byId.get(20).positionLocked=true;
+  f=fixture(true);
+  Object.defineProperty(f.byId.get(20),'positionLocked',{get:unavailable});
+  f.state.nativeInfo.set(20,{layerLocking:{protectAll:false,protectPosition:true}});
   await assert.rejects(f.run([1001],[7]),/锁/);
   assert.equal(f.state.histories,0);
   assert.equal(f.state.domWalks,0);
+  assert.equal(f.state.domLookups,0);
+
+  f=fixture(true);f.byId.get(20).positionLocked=true;
+  f.state.nativeInfo.set(20,{layerLocking:{protectAll:false}});
+  await assert.rejects(f.run([1001],[7]),/锁/);
+  assert.equal(f.state.histories,0);
+  assert.ok(f.state.domWalks>=13,'Incomplete native preflight locks require the full DOM tree');
 
   f=fixture(true);f.state.staleNative=[7,8];
   await assert.rejects(f.run([1001],[7]),/图层树已改变/);
