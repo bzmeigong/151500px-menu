@@ -7,7 +7,14 @@ import stat
 
 LEGACY_FILES = ('manifest.json', 'main.js', 'labels.js')
 MODULES = ('src/layer-context.js', 'src/search.js', 'src/core.js', 'src/labels-sort.js',
-           'src/shape-gradient.js', 'src/clipboard.js', 'src/layer-view.js')
+           'src/shape-gradient.js', 'src/clipboard.js', 'src/layer-view.js', 'src/text.js', 'src/table.js')
+MODULE_DEPENDENCIES = {
+    'src/search.js': ('src/layer-context.js',),
+    'src/labels-sort.js': ('src/core.js',),
+    'src/shape-gradient.js': ('src/core.js',),
+    'src/clipboard.js': ('src/core.js',),
+    'src/text.js': ('src/table.js',),
+}
 FILES = (*LEGACY_FILES, *MODULES)
 OWNED = (*FILES, 'probe-config.js')
 
@@ -29,11 +36,12 @@ def check_module_paths(folder):
 @lru_cache(maxsize=24)
 def _source_files(labels, stamp):
     # Existing 0.3.x installations have a standalone labels.js. A modular
-    # driver declares every owned module as a top-level import in this file.
+    # driver declares its entry modules as top-level imports in this file.
     with labels.open('rb') as stream:
         required = {name.decode('ascii') for name in re.findall(rb"require\('\./(src/[a-z-]+\.js)'\)", stream.read(2048))}
     if required.difference(MODULES):
         raise ValueError('UXP 执行入口引用了未登记的模块')
+    required.update(dependency for name in tuple(required) for dependency in MODULE_DEPENDENCIES.get(name, ()))
     return (*LEGACY_FILES, *(name for name in MODULES if name in required))
 
 

@@ -1,5 +1,5 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const source=fs.readFileSync('uxp/offline-probe/labels.js','utf8');
+const createTextTools=require('../uxp/offline-probe/src/text.js');
 const clone=value=>JSON.parse(JSON.stringify(value));
 {
  const renderer=fs.readFileSync('jsx/text_object.jsx','utf8');
@@ -114,8 +114,7 @@ const context={ps,session:'s',capture:async()=>clone(target),options:{
   savedProof={id,doc:doc.id,row:clone(row),layers:clone(doc.layers||[])};
  }
 }};
-vm.createContext(context);vm.runInContext(source.slice(source.lastIndexOf('function createTextTools('))+'\nthis.tools=createTextTools(ps,session,capture,null,options);',context);
-const tools=context.tools;
+const tools=createTextTools(context.ps,context.session,context.capture,null,context.options);
 async function request(find,replacement){const read=await tools.read();return {target:read.target,text:{revision:read.revision,find,replacement},expires_at_ms:Date.now()+5000};}
 (async()=>{
  ps.constants={DocumentMode:{RGB:'rgb'},BitsPerChannelType:{EIGHT:8}};

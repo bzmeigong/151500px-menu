@@ -1,5 +1,6 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const source=fs.readFileSync('uxp/offline-probe/labels.js','utf8'),clone=value=>JSON.parse(JSON.stringify(value));
+const createTextTools=require('../uxp/offline-probe/src/text.js'),createTableTools=require('../uxp/offline-probe/src/table.js');
+const source=fs.readFileSync(require.resolve('../uxp/offline-probe/src/text.js'),'utf8'),clone=value=>JSON.parse(JSON.stringify(value));
 let layers,active=11,serial=100,rollbackFail=false,failSet=false,history=0,commits=0,before,compactStyles=false,wrapWidth=0,materializeParagraphs=false,wrongParagraph=false,blankPrefixBounds=false,hiddenBoundsUnavailable=false,pointBounds=false,opacityRestoreFail=false,opacityWriteFail=false,baselineReadUnit='pixelsUnit',wrongBaseline=false;
 const ink=(text,ranges=[])=>{let points=[],y=0,x=0,offset=0;for(const char of text){if(char==='\r'){y+=10;x=0;}else{const advance=wrapWidth&&char!==' '?2:1;if(wrapWidth&&x+advance>wrapWidth){x=0;y+=10;}const baseline=ranges.find(r=>r.from<=offset&&r.to>offset)?.textStyle.baselineShift;const shift=(baseline?._value||0)*(baseline?._unit==='pointsUnit'?ps.app.activeDocument.resolution/72:1);if(char!==' ')points.push([x,y-shift]);x+=advance;}offset+=char.length;}return {_obj:'boundingBox',...Object.fromEntries(['left','top','right','bottom'].map((key,index)=>[key,{_unit:'pixelsUnit',_value:points.length?(index===0?Math.min(...points.map(p=>p[0])):index===1?Math.min(...points.map(p=>p[1])):index===2?Math.max(...points.map(p=>p[0]))+1:Math.max(...points.map(p=>p[1]))+5):0}]))};};
 const original={layerID:11,parentLayerID:7,name:'source',layerKind:3,layerLocking:{protectAll:false},visible:true,opacity:255,group:false,textKey:{_obj:'textLayer',textKey:'AA\rBB\rCC',
@@ -29,11 +30,10 @@ const ps={app:{activeDocument:{id:1,width:400,height:400,resolution:72}},core:{g
 })}};
 Object.defineProperty(ps.app.activeDocument,'activeLayers',{get:()=>[{id:active,opacity:layers.find(l=>l.layerID===active).opacity*100/255}]});
 ps.constants={DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8}};
-const context={ps,session:'s',capture,tree};vm.createContext(context);vm.runInContext(source.slice(source.lastIndexOf('function createTextTools('))+'\nthis.tools=createTextTools(ps,session,capture,tree);',context);
-const tools=context.tools;
+const tools=createTextTools(ps,'s',capture,tree);
 async function request(breaks=[3,6,8]){const read=await tools.read();return {target:read.target,text:{revision:read.revision,breaks},expires_at_ms:Date.now()+5000};}
 // Check exact reconstruction separately from in-document edit and split comparisons.
-const roundTripContext={ps};
+const roundTripContext={ps,createTableTools,module:{}};
 vm.createContext(roundTripContext);
 const instrumented=source.slice(source.lastIndexOf('function createTextTools('))
   .replace('return {read,canvas,replace,split,prepareObject','return {stylesMatch,reconstructedEqual,read,canvas,replace,split,prepareObject');
