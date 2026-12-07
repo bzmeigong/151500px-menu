@@ -99,6 +99,8 @@ def _read_glyph_response(raw, payload, *, missing_ok):
     if status:
         message = value.get('message')
         raise RuntimeError(f'字形排版失败 {message[:500]}' if isinstance(message, str) else '字形排版失败')
+    if value.get('bold', False) is not payload.get('bold', False):
+        raise ValueError('字形组件返回的字重与请求不符')
     return _validate_outlines(value.get('outlines'), payload)
 
 
@@ -164,8 +166,9 @@ def _request_wpf(payload):
         return _read_glyph_response(_worker_request(payload,wpf=True), payload, missing_ok=bool(family))
     except (Empty, OSError, ValueError):
         _stop_glyph_worker()
-    options = ['--text-glyphs', family] if family else ['--table-glyphs']
-    result = subprocess.run([str(_WPF_TOOL), *options], input=_request_bytes(payload['cells']),
+    bold = payload.get('bold') is True
+    options = ['--table-glyphs-daemon'] if bold else ['--text-glyphs', family] if family else ['--table-glyphs']
+    result = subprocess.run([str(_WPF_TOOL), *options], input=_request_bytes(payload if bold else payload['cells']),
                             capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
     if family and result.returncode == 3:
         return None
@@ -173,6 +176,8 @@ def _request_wpf(payload):
         raise ValueError('表格字形排版失败 ' + result.stderr.decode('utf-8','replace')[:500])
     if len(result.stdout) > _MAX_GLYPH_RESPONSE:
         raise ValueError('表格字形响应超出大小限制')
+    if bold:
+        return _read_glyph_response(result.stdout, payload, missing_ok=bool(family))
     return _validate_outlines([json.loads(row) for row in result.stdout.splitlines()], payload)
 
 
@@ -255,14 +260,22 @@ def _cell_insets(style, width, height, density, rule, tags):
     return (top,right,bottom,left),tuple(max(cell_rule,n) for n in content),cell_rule
 
 
-def _glyphs(cells, *, text_family=None, try_directwrite=False):
+def _glyphs(cells, *, text_family=None, try_directwrite=False, bold=False):
+    if type(bold) is not bool:
+        raise ValueError('表格字重无效')
     if not cells:
         return []
 
     def cached(engine, reader):
-        keys = [(engine, text_family, cell) for cell in cells]
-        return _cached_glyphs(keys, lambda items: reader(
-            {'family': text_family, 'cells': [cell for _, _, cell in items]}))
+        keys = [(engine, text_family, bold, cell) for cell in cells]
+
+        def request(items):
+            payload = {'family': text_family, 'cells': [cell for _, _, _, cell in items]}
+            if bold:
+                payload['bold'] = True
+            return reader(payload)
+
+        return _cached_glyphs(keys, request)
 
     if try_directwrite:
         try:

@@ -238,14 +238,15 @@ class Outlines {
     FontSampleRaster lookup;
     ComPtr<IDWriteFontFallback> noFallback;
 
-    ComPtr<IDWriteTextFormat> format(const std::wstring& family, float size, const wchar_t* locale) {
+    ComPtr<IDWriteTextFormat> format(const std::wstring& family, float size, const wchar_t* locale,
+                                      DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL) {
         ComPtr<IDWriteTextFormat> result;
-        check(write->CreateTextFormat(family.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        check(write->CreateTextFormat(family.c_str(), nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL, size, locale, result.GetAddressOf()), "Font format unavailable");
         return result;
     }
 
-    FaceReference tableFace(const std::wstring& family) {
+    FaceReference tableFace(const std::wstring& family, DWRITE_FONT_WEIGHT weight) {
         ComPtr<IDWriteFontCollection> system;
         ComPtr<IDWriteFontFamily> found;
         ComPtr<IDWriteFont> face;
@@ -257,8 +258,11 @@ class Outlines {
         check(system->FindFamilyName(family.c_str(), &index, &exists), "Font family lookup failed");
         if (!exists) throw Unsupported("The selected table family is not installed");
         check(system->GetFontFamily(index, found.GetAddressOf()), "Font family unavailable");
-        check(found->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+        check(found->GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL,
             DWRITE_FONT_STYLE_NORMAL, face.GetAddressOf()), "Table font face unavailable");
+        if (weight == DWRITE_FONT_WEIGHT_BOLD && face->GetWeight() < weight &&
+            !(face->GetSimulations() & DWRITE_FONT_SIMULATIONS_BOLD))
+            throw Unsupported("The selected family has no usable bold face");
         check(face->CreateFontFace(physical.GetAddressOf()), "Table font face unavailable");
         return faceReference(physical.Get());
     }
@@ -290,13 +294,14 @@ class Outlines {
         return renderer.result(lines.front().baseline, metrics.widthIncludingTrailingWhitespace);
     }
 
-    json table(const json& cells, const json& familyValue) {
+    json table(const json& cells, const json& familyValue, bool bold) {
         if (!cells.is_array() || cells.size() > 96) throw std::invalid_argument("Invalid table cells");
         const bool explicitFamily = !familyValue.is_null();
         const auto family = explicitFamily ? wide(familyValue.get<std::string>()) : L"Microsoft YaHei";
         if (family.empty() || family.size() > 256) throw std::invalid_argument("Invalid table font family");
-        const auto expected = explicitFamily ? tableFace(family) : FaceReference{};
-        const auto base = format(family, 100, L"zh-CN");
+        const auto weight = bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+        const auto expected = explicitFamily ? tableFace(family, weight) : FaceReference{};
+        const auto base = format(family, 100, L"zh-CN", weight);
         json results = json::array();
         size_t bytes = 0;
         for (const auto& cell : cells) {
@@ -426,7 +431,8 @@ public:
     }
 
     json read(const json& request) {
-        if (request.contains("cells")) return table(request.at("cells"), request.at("family"));
+        if (request.contains("cells")) return table(request.at("cells"), request.at("family"), request.value("bold", false));
+        if (request.contains("bold")) throw std::invalid_argument("Table weight applies to cell requests");
         const auto& lines = request.at("lines");
         if (!lines.is_array() || lines.empty() || lines.size() > 96) throw std::invalid_argument("Invalid point text request");
         const auto directory = std::filesystem::u8path(request.at("directory").get<std::string>());
@@ -444,8 +450,11 @@ public:
 
 std::string reply(Outlines& shaper, const std::string& line) {
     try {
-        auto outlines = shaper.read(json::parse(line));
-        auto value = json{{"status", 0}, {"outlines", std::move(outlines)}}.dump();
+        const auto request = json::parse(line);
+        auto outlines = shaper.read(request);
+        json response{{"status", 0}, {"outlines", std::move(outlines)}};
+        if (request.value("bold", false)) response["bold"] = true;
+        auto value = response.dump();
         if (value.size() >= maxResponse) throw Unsupported("Glyph response exceeds the size limit");
         return value;
     } catch (const Unsupported& e) {
