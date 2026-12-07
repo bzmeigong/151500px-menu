@@ -4,6 +4,7 @@ import hashlib
 import json
 from io import BytesIO
 import logging
+import re
 import secrets
 from threading import Event, Thread
 import time
@@ -44,7 +45,7 @@ def crop_pdf(source,bounds,canvas):
     return data
 
 
-def locked_pdf_digest(path, handles, expected_size=None):
+def _locked_pdf_bytes(path, handles, expected_size=None):
     from win32con import FILE_SHARE_READ, GENERIC_READ, OPEN_EXISTING
     from win32file import CreateFile, GetFileSize, ReadFile
 
@@ -58,7 +59,53 @@ def locked_pdf_digest(path, handles, expected_size=None):
     _,data=ReadFile(handle,size)
     if len(data)!=size or not data.startswith(b'%PDF-'):
         raise ValueError('Photoshop PDF 导出格式不一致')
-    return hashlib.sha256(data).hexdigest()
+    return data
+
+
+def locked_pdf_digest(path, handles, expected_size=None):
+    return hashlib.sha256(_locked_pdf_bytes(path,handles,expected_size)).hexdigest()
+
+
+def _embedded_payload_digest(data):
+    """Hash the entire PS-encoded PDF except its document IDs and creation clocks."""
+    reader=PdfReader(BytesIO(data),strict=True)
+    if reader.is_encrypted or len(reader.pages)!=1:
+        raise ValueError('分组 PDF 不是可核对的单页矢量文件')
+    root=reader.trailer['/Root']
+    metadata_ref=root.raw_get('/Metadata')
+    metadata=metadata_ref.get_object()
+    if metadata.get('/Subtype')!='/XML' or '/Filter' in metadata:
+        raise ValueError('分组 PDF 元数据编码无法核对')
+    xmp=metadata.get_data()
+    start=reader.xref[metadata_ref.generation][metadata_ref.idnum]
+    xmp_start=data.index(xmp,start)
+    if not xmp or xmp_start-start>512 or not data[xmp_start+len(xmp):].lstrip(b'\r\n').startswith(b'endstream'):
+        raise ValueError('分组 PDF 的 XMP 对象边界不匹配')
+    def mask_unique(block,pattern):
+        def replace(match):
+            return match[1]+b'0'*len(match[2])+match[3]
+        masked,count=re.subn(pattern,replace,block)
+        if count!=1:raise ValueError('分组 PDF 的时间或文件标识字段不明确')
+        return masked
+    masked=xmp
+    for tag in (b'xmp:CreateDate',b'xmp:ModifyDate',b'xmp:MetadataDate'):
+        masked=mask_unique(masked,rb'(<'+tag+rb'>)([0-9:T.+Z-]{19,35})(</'+tag+rb'>)')
+    for tag in (b'xmpMM:DocumentID',b'xmpMM:InstanceID'):
+        masked=mask_unique(masked,rb'(<'+tag+rb'>uuid:)([0-9a-fA-F-]{36})(</'+tag+rb'>)')
+    info_ref=reader.trailer.raw_get('/Info')
+    info_start=reader.xref[info_ref.generation][info_ref.idnum]
+    info_end=data.index(b'endobj',info_start)
+    info=data[info_start:info_end]
+    for key in (b'CreationDate',b'ModDate'):
+        info=mask_unique(info,rb'(/'+key+rb'\(D:)([0-9\x27+Z-]{14,24})(\))')
+    trailer_start=data.rindex(b'trailer',0,data.rindex(b'startxref'))
+    trailer=mask_unique(data[trailer_start:],rb'(/ID\[<)([a-fA-F0-9]{32}><[a-fA-F0-9]{32})(>\])')
+    # Fixed-length masks keep offsets and the entire xref table in the hash.
+    result=bytearray(data)
+    result[xmp_start:xmp_start+len(xmp)]=masked
+    result[info_start:info_end]=info
+    result[trailer_start:]=trailer
+    return hashlib.sha256(result).hexdigest()
 
 
 def _hash_placed_pdf(folder, identity, nonce, stop, suffix='render'):
@@ -66,30 +113,41 @@ def _hash_placed_pdf(folder, identity, nonce, stop, suffix='render'):
     # The COM caller is blocked until that step returns, so hash on a separate
     # local thread and hold the read-only file lease until COM exits.
     request_id=identity['id']
-    prefix='text-object-hash-' if suffix=='render' else f'text-object-{suffix}-hash-'
-    request=folder/(prefix+'request-'+request_id+'.json')
-    response=folder/(prefix+'response-'+request_id+'.txt')
+    suffixes=(suffix,) if isinstance(suffix,str) else suffix
+    references={}
     try:
-        while not stop.wait(.004):
-            if not request.is_file():continue
-            if request.stat().st_size>4096 or response.exists():return
-            value=json.loads(request.read_text('utf-8-sig'))
-            expected={**identity,'schema':1,'nonce':nonce}
-            size=value.get('size')
-            if (set(value)!=set(expected)|{'size'} or any(value[k]!=v for k,v in expected.items()) or
-                    type(size) is not int or not 100<=size<=16777216):
-                return
-            with ExitStack() as handles:
-                digest=locked_pdf_digest(folder/(f'text-object-{suffix}-'+request_id+'.pdf'),handles,size)
+        with ExitStack() as handles:
+            for stage in suffixes:
+                prefix='text-object-hash-' if stage=='render' else f'text-object-{stage}-hash-'
+                request=folder/(prefix+'request-'+request_id+'.json')
+                response=folder/(prefix+'response-'+request_id+'.txt')
+                while not request.is_file():
+                    if stop.wait(.005):return
+                if request.stat().st_size>4096 or response.exists():return
+                value=json.loads(request.read_text('utf-8-sig'))
+                expected={**identity,'schema':1,'nonce':nonce}
+                size=value.get('size')
+                if (set(value)!=set(expected)|{'size'} or any(value[k]!=v for k,v in expected.items()) or
+                        type(size) is not int or not 100<=size<=16777216):
+                    return
+                data=_locked_pdf_bytes(folder/(f'text-object-{stage}-{request_id}.pdf'),handles,size)
+                digest=hashlib.sha256(data).hexdigest()
+                if stage.startswith(('reference-','render-')):
+                    kind,index=stage.split('-')
+                    try:
+                        content=_embedded_payload_digest(data)
+                        if kind=='reference':references[index]=content
+                        elif references.get(index)!=content:digest='mismatch'
+                    except (KeyError,ValueError,PyPdfError):
+                        digest='unverifiable'
                 temporary=response.with_suffix('.tmp')
                 with temporary.open('x',encoding='ascii') as stream:
                     stream.write(f'{request_id}|{nonce}|{size}|{digest}')
                 temporary.replace(response)
-                stop.wait()
-            return
+            stop.wait()
     except Exception as error:
         logging.warning('Placed PDF digest worker request=%s stage=%s error=%s code=%s',
-                        request_id,suffix,type(error).__name__,getattr(error,'winerror',None))
+                        request_id,stage,type(error).__name__,getattr(error,'winerror',None))
 
 
 @contextmanager
@@ -118,7 +176,14 @@ def invoke(application,folder,request,prepared,model,xmp,progress=None):
     identity={key:request[key] for key in ('id','session','operation','token')}
     if 'split_sources' in request:
         if progress:progress('正在生成分组文字 PDF')
-        return run(value)
+        count=len(request['split_sources'])
+        if not 2<=count<=64:raise ValueError('文字对象分组数量无效')
+        stages=['before']
+        for i in range(count):stages.extend((f'group-{i}',f'reference-{i}'))
+        stages.extend(['before-split',*(f'render-{i}' for i in range(count))])
+        nonce=secrets.token_hex(16)
+        with hash_worker(folder,identity,nonce,stages),hash_worker(folder,identity,nonce,'rollback'):
+            return run({**value,'native_hash_nonce':nonce})
     if prepared['prepared'].get('render_finished_ms') is not None or model['schema']==3 or prepared['prepared'].get('external_text_bounds'):
         label='表格' if model['schema']==3 else '文字'
         pdf=folder/('text-object-'+request['id']+'.pdf')

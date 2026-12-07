@@ -66,7 +66,7 @@
     }
     function backendRenderHash(file,suffix){
         var nonce=request.native_hash_nonce;
-        if(!(placingPdf||externalPdf)||typeof nonce!=='string'||!/^[a-f0-9]{32}$/.test(nonce))return null;
+        if(!(placingPdf||externalPdf||splitSources)||typeof nonce!=='string'||!/^[a-f0-9]{32}$/.test(nonce))return null;
         var size=file.length;
         if(size<100||size>16777216)throw Error('Invalid embedded PDF size');
         var prefix=folder+'/text-object-';
@@ -89,6 +89,8 @@
         try{result=answer.read().split('|');}finally{answer.close();}
         if(result.length!==4||result[0]!==request.id||result[1]!==nonce||result[2]!==String(size))
             throw Error('Embedded PDF verification identity mismatch');
+        if(splitSources&&result[3]==='mismatch')throw Error('分组置入的矢量 PDF 与隔离参考不一致');
+        if(splitSources&&result[3]==='unverifiable')throw Error('分组嵌入 PDF 的内容无法核对');
         if(!/^[a-f0-9]{64}$/.test(result[3])||
            file.length!==size)throw Error('Embedded PDF changed during verification');
         return result[3];
@@ -111,7 +113,7 @@
         else meta.deleteProperty(ns,'pageBounds');
         request.xmp=meta.serialize();
         if(splitSources){
-            if(digest!==splitSources[splitIndex].digest)throw Error('分组嵌入 PDF 与生成文件不一致');
+            if(nativeTimes.embedded_hash!=='backend')throw Error('分组对象缺少嵌入内容核验凭据');
             splitFinal.push({id:doc.activeLayer.id,xmp:request.xmp});
         }else publishFinal({xmp:request.xmp});
     }
@@ -597,13 +599,23 @@
         var stamp=proofStamp(true);
         for(var i=0;i<splitSources.length;i++){
             var group=splitSources[i];source=group.source;pdf=renderFile('group-'+i);
-            if(pdf.exists||renderFile('render-'+i).exists){identityConflict=true;throw Error('分组文件身份已被占用');}
+            if(pdf.exists||renderFile('render-'+i).exists||renderFile('reference-'+i).exists){identityConflict=true;throw Error('分组文件身份已被占用');}
             var canvas=source.canvas;
             work=app.documents.add(UnitValue(canvas.width,'px'),UnitValue(canvas.height,'px'),canvas.resolution,
                 '文字分组 '+request.id+' '+(i+1),NewDocumentMode.RGB,DocumentFill.TRANSPARENT,1,BitsPerChannelType.EIGHT,canvas.profile);
             if(contains(documentsBefore,work.id))throw Error('分组测量文档身份不明');
             renderSource(false);
-            group.bounds=pdfBounds;group.fallbacks=fontFallbacks;group.digest=sha256(pdfBytes(pdf));
+            group.bounds=pdfBounds;group.fallbacks=fontFallbacks;
+            if(!backendRenderHash(pdf,'group-'+i))throw Error('分组生成文件未锁定');
+            group.lockedSize=pdf.length;
+            // Photoshop rewrites vector PDF bytes on import. Build the expected
+            // embedded contents from this same locked file in the owned workspace.
+            var place=new ActionDescriptor();place.putPath(c('null'),pdf);
+            place.putEnumerated(c('FTcs'),c('QCSt'),c('Qcsa'));place.putInteger(s('crop'),2);
+            executeAction(c('Plc '),place,DialogModes.NO);
+            var placed=object(property('smartObject')).smartObject;
+            if(app.activeDocument.id!==work.id||placed.linked!==false||placed.placed._value!=='vectorData'||
+               !backendRenderHash(exportRender('reference-'+i),'reference-'+i))throw Error('分组参考必须是已核验的嵌入矢量对象');
             work.close(SaveOptions.DONOTSAVECHANGES);work=null;app.activeDocument=doc;target();
         }
         if(proofStamp(true)!==stamp||renderHash('before-split')!==prepared.before_render)throw Error('分组渲染期间原对象已改变');
@@ -614,7 +626,7 @@
             doc.activeLayer=anchor;target();
             var group=splitSources[i];splitIndex=i;source=group.source;
             pdf=renderFile('group-'+i);pdfBounds=group.bounds;fontFallbacks=group.fallbacks;
-            if(group.digest!==sha256(pdfBytes(pdf)))throw Error('分组 PDF 在置入前已改变');
+            if(!pdf.exists||pdf.length!==group.lockedSize)throw Error('分组 PDF 在置入前已改变');
             request.xmp=group.xmp;prepared.source_sha256=group.source_sha256;
             withCanvasSelection();
             var layer=doc.activeLayer,key=embeddedId(layer);

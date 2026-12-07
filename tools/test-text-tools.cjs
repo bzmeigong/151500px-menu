@@ -43,10 +43,10 @@ const clone=value=>JSON.parse(JSON.stringify(value));
   const doc={id:1,typename:'Document',layers:[]};
   const anchor={id:9,parent:doc,content:'original',remove(){doc.layers.splice(doc.layers.indexOf(anchor),1);}};
   doc.layers=[{id:3},anchor,{id:14}];doc.activeLayer=anchor;
-  const parts=[{source:{},xmp:'first',source_sha256:'a',digest:'one'},{source:{},xmp:'second',source_sha256:'b',digest:'two'}];
+  const parts=[{source:{},xmp:'first',source_sha256:'a',lockedSize:100},{source:{},xmp:'second',source_sha256:'b',lockedSize:101}];
   let selected,final;
   const env={doc,anchor,splitSources:parts,splitFinal:[],prepared:{},request:{},splitIndex:-1,near:(a,b)=>JSON.stringify(a)===JSON.stringify(b),
-   renderFile:()=>parts[env.splitIndex].digest,sha256:v=>v,pdfBytes:v=>v,embeddedId:l=>l.content,
+   renderFile:()=>({exists:true,length:parts[env.splitIndex].lockedSize}),embeddedId:l=>l.content,
    target:()=>assert.equal(doc.activeLayer.id,anchor.id),
    withCanvasSelection:()=>{
     const i=env.splitIndex,layer={id:10+i,content:fault==='linked'?'original':'independent-'+i};
