@@ -139,3 +139,35 @@ class HistoricalPublicUpdateTests(unittest.TestCase):
         self.assertIsNone(text_list.read(xml))
         self.assertIsNone(text_list.layout(xml))
         self.assertTrue(text_list.legacy_vector(result[0]))
+
+    def test_trial_prepares_a_renumbered_page_using_already_proven_vector_glyphs(self):
+        from io import BytesIO
+        from pypdf import PdfReader
+        from backend.legacy_list_pdf import _words_from_runs
+        from tests.test_legacy_list_pdf import pdf,source
+
+        data=pdf()
+        previous=source('8.\tA B\r9.\tB A')
+        final_text='9.\tB A'
+        planned=source(final_text)
+        planned['schema']=1
+        planned.pop('renderer')
+        options={**text_list.read(previous['layer']['xmp']),'start':9}
+        authored=text_list.write(previous['layer']['xmp'],options)
+        prepared={**self.prepared,'source':planned,'before_render':hashlib.sha256(data).hexdigest()}
+        raw=previous['layer']['text']['textKey']
+        params={'revision':'r','value':final_text,'count':1,'origins':list(range(raw.index('9.'),len(raw)+1)),
+                'list_xmp':authored}
+        app=self.application(data)
+        with patch.object(update,'local_outlines',side_effect=AssertionError('every new glyph is already embedded')):
+            model,result=update.candidate(app,self.folder,self.request,prepared,previous,params,allow_list_change=True)
+        page=PdfReader(BytesIO(result),strict=True).pages[0]
+        rows=_words_from_runs(page)[0]
+        self.assertEqual([[(row['text'],row['x'],row['y']) for row in group] for group in rows],
+                         [[('9.',10,140)],[('B A',34,140)]])
+        self.assertEqual((page.mediabox.width,page.mediabox.height),(200,160))
+        self.assertEqual(model['layer']['text']['textKey'],final_text)
+        self.assertEqual(text_list.read(model['layer']['xmp']),options)
+        self.assertTrue(text_list.legacy_vector(model))
+        self.assertNotEqual(result,data)
+        app.DoJavaScript.assert_called_once()
