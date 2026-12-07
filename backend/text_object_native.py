@@ -233,13 +233,13 @@ def invoke(application,folder,request,prepared,model,xmp,progress=None):
             if type(size) is not int or not 100<=size<=16777216 or pdf.stat().st_size!=size:
                 raise ValueError('Photoshop PDF 导出大小不一致')
             if value['prepared'].get('legacy_vector_trial'):
-                from .legacy_list_pdf import local_outlines,reflow
+                from .legacy_list_pdf import local_outlines,render_verified
                 if not original_digest:raise ValueError('历史对象缺少可核对的原始 PDF')
                 original_model=text_object.read(value['prepared']['before_xmp'])
                 def read_font(font,letters,pairs):
                     directory=Path(application.Path)/'Required/PDFL/Resource/Fonts'
                     return local_outlines(font,letters,pairs,directory)
-                generated=reflow(original.read_bytes(),original_model,model,read_font)
+                generated=render_verified(original.read_bytes(),original_model,model,original_digest,read_font)
                 replacement=pdf.with_suffix('.legacy.tmp')
                 with replacement.open('xb') as stream:stream.write(generated)
                 replacement.replace(pdf)

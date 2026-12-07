@@ -1,4 +1,5 @@
 """Reflow simple historical lists with the actual vector glyphs and spacing embedded in their PDF."""
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -138,14 +139,40 @@ def local_outlines(font,letters,pairs,directory,exe=None):
     return value
 
 
+def _outline(commands):
+    # Skia writes the last straight edge explicitly before closing. DirectWrite
+    # may let the close operator draw that edge. Both describe the same contour.
+    result=[];start=None
+    for row in commands.strip().splitlines():
+        tokens=row.split()
+        if not tokens:continue
+        op=tokens[-1]
+        if op in ('d0','d1'):
+            _require(not result)
+            continue
+        _require(op in ('m','l','c','h','f','f*'))
+        coords=tuple(round(float(value),2) for value in tokens[:-1])
+        _require(len(coords)=={'m':2,'l':2,'c':6}.get(op,0) and all(math.isfinite(v) for v in coords))
+        if op=='m':start=coords
+        if op=='h' and result and result[-1]==('l',start):result.pop()
+        if op in ('f','f*') and not result:continue
+        result.append((op,coords))
+    return result
+
+
+def _encoding(font):
+    result={};code=0
+    for entry in font['/Encoding']['/Differences']:
+        if isinstance(entry,int):code=int(entry)
+        else:result[code]=entry;code+=1
+    return result
+
+
 def _extend_font(font,writer,symbols,items):
     if not items:return
     matrix=list(map(float,font['/FontMatrix']))
     _require(all(abs(a-b)<1e-8 for a,b in zip(matrix,(.001,0,0,-.001,0,0),strict=True)))
-    entries={};code=0
-    for entry in font['/Encoding']['/Differences']:
-        if isinstance(entry,int):code=int(entry)
-        else:entries[code]=entry;code+=1
+    entries=_encoding(font)
     first=int(font['/FirstChar']);widths=font['/Widths']
     old_box=list(map(float,font['/FontBBox']))
     box=[min(old_box[0::2]),min(old_box[1::2]),max(old_box[0::2]),max(old_box[1::2])]
@@ -176,6 +203,27 @@ def _extend_font(font,writer,symbols,items):
     cmap.extend(['endcmap','CMapName currentdict /CMap defineresource pop','end','end'])
     stream=DecodedStreamObject();stream.set_data('\n'.join(cmap).encode('ascii'))
     font[NameObject('/ToUnicode')]=writer._add_object(stream.flate_encode())
+
+
+def render_verified(data,source,changed,digest,glyph_reader=None):
+    """Reuse the authenticated embedded page for a source-envelope-only migration."""
+    _require(100<=len(data)<=16*1024*1024 and hashlib.sha256(data).hexdigest()==digest)
+    layer=source['layer'];target=changed['layer'];old_xml=layer['xmp'];new_xml=target['xmp']
+    if (source.get('schema')==2 and source.get('renderer')=='list-v1' and text_list.legacy_vector(changed)
+            and source['canvas']==changed['canvas'] and layer['name']==target['name']
+            and layer['text']==target['text'] and text_list.read(old_xml)==text_list.read(new_xml)):
+        # Only accept the identical XML plus the metadata that this migration
+        # itself would produce. User or foreign metadata is never discarded.
+        if text_list.mark_vector(old_xml)!=new_xml:
+            from .text_tools import prepare_list_update
+            value=layer['text']['textKey']
+            params=prepare_list_update({'object_source':source,'list_xmp':old_xml},
+                {'value':value,'origins':list(range(len(value.encode('utf-16-le'))//2+1))},migrate_legacy=True)
+            _require(text_list.mark_vector(params.get('list_xmp',old_xml))==new_xml)
+        reader=PdfReader(BytesIO(data),strict=True)
+        _require(not reader.is_encrypted and len(reader.pages)==1)
+        return data
+    return reflow(data,source,changed,glyph_reader)
 
 
 def reflow(data,source,changed,glyph_reader=None):
@@ -239,6 +287,11 @@ def _reflow(data,source,changed,glyph_reader):
         measured=glyph_reader(style['fontPostScriptName'],set(symbols)|needed_chars,set(pairs)|needed_pairs)
         known=measured['glyphs']
         _require(all(abs(known[ch]['width']-advances[code])<.03 for ch,code in symbols.items()))
+        font=next(iter(page['/Resources']['/Font'].values())).get_object()
+        encoding=_encoding(font)
+        for ch,code in symbols.items():
+            proc=font['/CharProcs'][encoding[code]].get_data()
+            _require(len(proc)<=1000000 and _outline(proc.decode('ascii'))==_outline(known[ch]['path']))
         _require(all(ch in measured['pairs'] and abs(measured['pairs'][ch]-k)<.03 for ch,k in pairs.items()))
         _require(needed_pairs<=measured['pairs'].keys())
         for pair in needed_pairs:pairs.setdefault(pair,measured['pairs'][pair])
