@@ -56,13 +56,21 @@ def embedded_page(application,folder,request,prepared):
     return data
 
 
-def candidate(application,folder,request,prepared,previous,params):
+def candidate(application,folder,request,prepared,previous,params,*,allow_list_change=False):
     raw=previous['layer']
-    if params.get('list_xmp',raw['xmp'])!=raw['xmp']:return None
+    authored=params.get('list_xmp',raw['xmp'])
+    options_changed=authored!=raw['xmp']
+    if options_changed and not allow_list_change:return None
     changed=prepared['source']
     # The ordinary UXP text plan and original XML remain authoritative. If the
     # original list cannot supply hanging indent metadata, retain the old renderer.
     try:
+        if options_changed:
+            options=text_list.read(authored)
+            if authored!=text_list.write(raw['xmp'],options):return None
+            # The bridge has already mapped the authored text and validated
+            # origins. Rebuild only the saved list metadata from that draft.
+            params={**params,'list_options':options}
         plan=prepare_list_update({'object_source':previous,'list_xmp':raw['xmp']},params,migrate_legacy=True)
         xml=text_list.mark_vector(plan.get('list_xmp',raw['xmp']))
         model={**changed,'layer':{**changed['layer'],'xmp':xml}}

@@ -607,6 +607,97 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ready['prepared']['vector_pdf_sha256'],DIGESTS[72][2])
         self.assertEqual((fixture/('text-object-'+request['id']+'.pdf')).read_bytes(),assets['source.pdf'])
 
+    async def test_native_only_fixture_reuses_the_exact_historical_page_before_one_placement(self):
+        from copy import deepcopy
+        from backend import text_object,text_list
+        from backend.legacy_mixed_acceptance import DIGESTS,locked_assets
+        root=Path(__file__).resolve().parents[1]/'tools/fixtures/list-v1-mixed'
+        folder=Path(self.temp.name)
+        for dpi in (72,300):
+            with self.subTest(dpi=dpi):
+                assets=locked_assets(root,dpi)
+                original=json.loads(assets['source.json'])
+                digest=DIGESTS[dpi][2]
+                before=text_object.write('',original).replace('</rdf:Description>',
+                    f'<pxText:render xmlns:pxText="{text_object.NAMESPACE}">{digest}</pxText:render></rdf:Description>')
+                planned=deepcopy(original);planned.pop('renderer');planned['schema']=1
+                text=original['layer']['text']['textKey']
+                params={'revision':'r','value':text,'count':0,'origins':list(range(len(text.encode('utf-16-le'))//2+1)),
+                        'object_render':digest,'object_source':original}
+                ident=f'{dpi:032x}'
+                request={'id':ident,'session':'test','operation':'set_label','token':'t','command':'text.object',
+                         'target':self.target,'expires_at_ms':int(time.time()*1000)+10000}
+                app=Mock()
+                def export(script):
+                    self.assertIn('placedLayerExportContents',script)
+                    self.assertNotIn('placedLayerReplaceContents',script)
+                    data=assets['source.pdf']
+                    (folder/('text-object-native-source-'+ident+'.pdf')).write_bytes(data)
+                    return ident+'|'+str(len(data))
+                app.DoJavaScript.side_effect=export
+                def dispatch(operation,**options):
+                    if operation=='capture':return {'target':self.target}
+                    self.assertEqual(options['native_preview'](folder,request,{'prepared':{
+                        'kind':'smart-object','before_render':digest,'before_xmp':before,'source':planned}}),'placed')
+                    return {'result':{'verified':True}}
+                self.bridge.transport.call.side_effect=dispatch
+                with patch('backend.uxp_bridge.running_application',return_value=app), \
+                     patch('backend.text_object_render.render') as edge, \
+                     patch('backend.text_object_native.invoke',return_value='placed') as place:
+                    await self.bridge.execute_text_object(self.target,params,_fixture_guard=lambda:None,_require_native_list=True)
+                edge.assert_not_called();app.DoJavaScript.assert_called_once();place.assert_called_once()
+                _,_,used,prepared,saved,xml=place.call_args.args
+                self.assertEqual(used['id'],ident)
+                self.assertEqual(text_object.read(before),original)
+                self.assertEqual(text_object.read(xml),saved)
+                self.assertEqual(saved['schema'],1)
+                self.assertEqual(saved['layer']['text'],original['layer']['text'])
+                self.assertTrue(text_list.legacy_vector(saved))
+                self.assertIsNotNone(text_list.layout(saved['layer']['xmp']))
+                self.assertEqual(prepared['prepared']['vector_pdf_sha256'],digest)
+                self.assertEqual((folder/('text-object-'+ident+'.pdf')).read_bytes(),assets['source.pdf'])
+
+    async def test_native_only_trial_stops_before_placement_when_equivalence_cannot_be_proved(self):
+        from copy import deepcopy
+        from backend import text_list,text_object
+        from tests.test_text_object import SOURCE
+        original=deepcopy(SOURCE);original.update(schema=2,renderer='list-v1')
+        planned=deepcopy(SOURCE)
+        digest='a'*64
+        before=text_object.write('',original).replace('</rdf:Description>',
+            f'<pxText:render xmlns:pxText="{text_object.NAMESPACE}">{digest}</pxText:render></rdf:Description>')
+        text=planned['layer']['text']['textKey']
+        params={'revision':'r','value':text,'count':0,'origins':list(range(len(text.encode('utf-16-le'))//2+1)),
+                'object_render':digest,'object_source':original}
+        folder=Path(self.temp.name)
+        ident='1'*32
+        request={'id':ident,'session':'test','operation':'set_label','token':'t','command':'text.object',
+                 'target':self.target,'expires_at_ms':int(time.time()*1000)+10000}
+        with self.assertRaisesRegex(ValueError,'隔离列表'):
+            await self.bridge.execute_text_object(self.target,params,_require_native_list=True)
+
+        def dispatch(operation,**options):
+            if operation=='capture':return {'target':self.target}
+            response=json.loads(options['native_preview'](folder,request,{'prepared':{
+                'kind':'smart-object','before_render':digest,'before_xmp':before,'source':planned}}))
+            self.assertEqual(response['phase'],'failed')
+            self.assertTrue(response['not_executed'])
+            self.assertFalse(response['result_unknown'])
+            self.assertTrue(response['execution_exit']['not_started'])
+            self.assertEqual(response['id'],ident)
+            self.assertEqual(json.loads((folder/('legacy-result-'+ident+'.json')).read_text('utf-8')),response)
+            self.assertFalse((folder/('text-object-'+ident+'.pdf')).exists())
+            return {'result':{'verified':False}}
+        self.bridge.transport.call.side_effect=dispatch
+        with patch.dict('os.environ',{'PX_MENU_LIST_V1_NATIVE_TRIAL':'1'}), \
+             patch('backend.uxp_bridge.running_application',return_value=Mock()), \
+             patch('backend.legacy_list_update.candidate',return_value=None) as check, \
+             patch('backend.text_object_render.render') as edge, \
+             patch('backend.text_object_native.invoke') as place:
+            await self.bridge.execute_text_object(self.target,params)
+        check.assert_called_once();edge.assert_not_called();place.assert_not_called()
+        self.assertTrue(check.call_args.kwargs['allow_list_change'])
+
     async def test_published_control_checks_prepared_source_inside_the_reserved_operation(self):
         from copy import deepcopy
         from hashlib import sha256

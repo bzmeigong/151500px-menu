@@ -1026,7 +1026,7 @@ class UxpBridge(PhotoshopBridge):
             if proof_frame:proof_frame[0].close()
             raise
 
-    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,_published_list_control=None,progress=None):
+    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,_published_list_control=None,_require_native_list=False,progress=None):
         from .text_tools import replace_parameters,split_parameters
         from . import text_list,text_object
         params=dict(params);existing=params.pop('object_source',None);render=params.pop('object_render',None)
@@ -1070,6 +1070,10 @@ class UxpBridge(PhotoshopBridge):
             from .legacy_mixed_acceptance import verify_dispatch
             verify_dispatch(existing,render,params)
         legacy_list=historical and not _migrate_legacy
+        if _require_native_list and (_fixture_guard is None or not legacy_list or _published_list_control is not None):
+            raise ValueError('旧版原生排版验收需要已核验的隔离列表')
+        native_list_required=legacy_list and _published_list_control is None and (
+            _require_native_list or _fixture_guard is None and os.environ.get('PX_MENU_LIST_V1_NATIVE_TRIAL')=='1')
         if _published_list_control is not None:
             from .text_list_migration_acceptance import PublishedListControl
             if type(_published_list_control) is not PublishedListControl or _fixture_guard is None or not legacy_list:
@@ -1120,12 +1124,13 @@ class UxpBridge(PhotoshopBridge):
                             raise ValueError('旧版文字对象或插件身份不匹配，请更新插件并重新读取')
                         if model['layer']['xmp']!=dispatch.get('list_xmp',existing['layer']['xmp']):
                             raise ValueError('旧版列表信息已改变，请重新读取')
-                        if (legacy_list and _fixture_guard is None and
+                        if legacy_list and (native_list_required or _fixture_guard is None and
                                 params.get('list_xmp',existing['layer']['xmp'])==existing['layer']['xmp']):
                             from .legacy_list_update import candidate
                             public_started=int(time.time()*1000)
                             if public_started>request['expires_at_ms']:raise ValueError('历史文字对象确认已过期')
-                            native_list=candidate(application,folder,request,prepared,existing,params)
+                            native_list=candidate(application,folder,request,prepared,existing,params,
+                                                  allow_list_change=native_list_required)
                         if native_list is not None:
                             model,content=native_list
                             output=folder/('text-object-'+request['id']+'.pdf')
@@ -1133,6 +1138,8 @@ class UxpBridge(PhotoshopBridge):
                             prepared.update(source=model,vector_pdf_sha256=hashlib.sha256(content).hexdigest(),
                                 render_started_ms=public_started,render_finished_ms=int(time.time()*1000),
                                 external_text_bounds=[0,0,round(model['canvas']['width']),round(model['canvas']['height'])])
+                        elif native_list_required:
+                            raise ValueError('当前历史列表未能核验原生排版，旧文字源已保留')
                         elif legacy_list:
                             model={**model,'schema':2,'renderer':'list-v1',
                                    'layer':{**model['layer'],'xmp':params.get('list_xmp',existing['layer']['xmp'])}}
