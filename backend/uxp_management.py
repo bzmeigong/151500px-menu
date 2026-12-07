@@ -14,11 +14,10 @@ from .paths import file_stamp
 from .photoshop_version import MIN_PHOTOSHOP_TEXT, check_install_hosts, installed_paths
 from .plugins import version, MAX_PACKAGE
 from .language import read_language, localized_manifest, plugin_name
+from .uxp_files import FILES, LEGACY_FILES, MODULES, OWNED, module_extras, prune_module_directory, script_files, source_files
 from .uxp_registration import UxpRegistration
 
 PLUGIN_ID = 'com.15100px.menu.offline-probe'
-FILES = ('manifest.json', 'main.js', 'labels.js')
-OWNED = (*FILES, 'probe-config.js')
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -35,7 +34,7 @@ def _status_manifest(folder, stamps, previous):
 
 
 def status_manifest(folder, previous=False):
-    return _status_manifest(folder, tuple(file_stamp(folder/name) for name in FILES), previous)
+    return _status_manifest(folder, tuple(file_stamp(folder/name) for name in source_files(folder)), previous)
 
 def validate(folder, *, allow_previous_floor=False):
     folder = Path(folder)
@@ -50,7 +49,7 @@ def validate(folder, *, allow_previous_floor=False):
         raise ValueError('UXP 插件启动方式或 API 不兼容')
     if data.get('requiredPermissions')!={'localFileSystem':'plugin'}:
         raise ValueError('离线插件只能请求本地插件文件权限')
-    for name in FILES:
+    for name in source_files(folder):
         content = (folder/name).read_bytes()
         if not content: raise ValueError('插件文件为空：'+name)
         content.decode('utf-8-sig')
@@ -110,7 +109,7 @@ class UxpManager:
             receipt=json.loads((self.runtime/'offline-install.json').read_text('utf-8'))
             if receipt['plugin_version']!=manifest['version']:
                 return False
-            files=[*(self.plugin/name for name in OWNED),self.config]
+            files=[*(self.plugin/name for name in (*source_files(self.plugin),'probe-config.js')),self.config]
             return all(receipt['owned'][str(path)]==file_hash(path) for path in files)
         except (OSError,ValueError,KeyError,TypeError):
             return False
@@ -135,8 +134,10 @@ class UxpManager:
                 result['language_pending']=data!=localized_manifest(data,language)
                 def observed_digest(path):
                     return _status_digest(path,file_stamp(path))
+                installed_scripts=script_files(self.plugin)
                 result['matches_builtin']=(localized_manifest(data,language)==localized_manifest(builtin,language)
-                                          and all(observed_digest(self.plugin/n)==observed_digest(self.builtin/n) for n in ('main.js','labels.js')))
+                                          and installed_scripts==script_files(self.builtin)
+                                          and all(observed_digest(self.plugin/n)==observed_digest(self.builtin/n) for n in installed_scripts))
                 token=json.loads(self.config.read_text('utf-8-sig'))['token']
                 if (self.plugin/'probe-config.js').read_text('utf-8-sig').strip() != 'module.exports = '+json.dumps(token)+';':
                     result['error']='插件凭据与当前后台不一致，请关闭 PS 后重新安装内置插件'
@@ -160,13 +161,15 @@ class UxpManager:
         wanted=validate(self.builtin)
         data['host']['minVersion']=MIN_PHOTOSHOP_TEXT
         language=read_language(self.runtime)
+        installed_scripts=script_files(self.plugin)
         if (localized_manifest(data,language)!=localized_manifest(wanted,language) or
-                any(digest(self.plugin/n)!=digest(self.builtin/n) for n in ('main.js','labels.js'))):
+                installed_scripts!=script_files(self.builtin) or
+                any(digest(self.plugin/n)!=digest(self.builtin/n) for n in installed_scripts)):
             raise RuntimeError('运行脚本或清单有其他变化，请正常关闭PS后安装')
         backup=self.snapshot()
         try:
             atomic_json(self.plugin/'manifest.json',data)
-            state=self.state();state.update(history=state['history']+[backup],owned={n:digest(self.plugin/n) for n in OWNED})
+            state=self.state();state.update(history=state['history']+[backup],owned={n:digest(self.plugin/n) for n in (*source_files(self.plugin),'probe-config.js')})
             atomic_json(self.state_path,state);self.sync_receipt()
             if (self.runtime/'offline-install.json').exists():
                 receipt=json.loads((self.runtime/'offline-install.json').read_text('utf-8'))
@@ -193,17 +196,23 @@ class UxpManager:
         token=uuid.uuid4().hex;folder=self.root/'staging'/token
         try:
             with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-                if len(archive.infolist())!=4 or set(archive.namelist())!={*FILES,'package.json'}:
-                    raise ValueError('UXP ZIP 必须只包含 manifest.json、main.js、labels.js 和 package.json')
+                entries=archive.namelist()
+                names=set(entries)
+                if len(entries)!=len(names) or names not in ({*FILES,'package.json'},{*LEGACY_FILES,'package.json'}):
+                    raise ValueError('UXP ZIP 包含未知路径、重复文件或不完整的模块清单')
                 if sum(i.file_size for i in archive.infolist())>MAX_PACKAGE:raise ValueError('解压后的更新包过大')
                 folder.mkdir(parents=True)
                 for info in archive.infolist():
                     if (info.external_attr>>16)&0o170000==0o120000:raise ValueError('更新包不能含符号链接')
-                    (folder/info.filename).write_bytes(archive.read(info))
+                    target=folder/info.filename
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    target.write_bytes(archive.read(info))
             metadata=json.loads((folder/'package.json').read_text('utf-8'))
-            if metadata.get('id')!=PLUGIN_ID or metadata.get('api_version')!=1 or set(metadata.get('sha256',{}))!=set(FILES):
+            files=source_files(folder)
+            if (metadata.get('id')!=PLUGIN_ID or metadata.get('api_version')!=1 or names!={*files,'package.json'}
+                    or set(metadata.get('sha256',{}))!=set(files)):
                 raise ValueError('UXP 更新包协议或文件清单不兼容')
-            if any(digest(folder/n)!=metadata['sha256'][n] for n in FILES):raise ValueError('UXP 更新包 SHA256 校验失败')
+            if any(digest(folder/n)!=metadata['sha256'][n] for n in files):raise ValueError('UXP 更新包 SHA256 校验失败')
             data=validate(folder)
             current=self.status()
             if current['version'] and version(data['version'])<version(current['version']):raise ValueError('不能安装更低版本，请使用回退')
@@ -217,13 +226,14 @@ class UxpManager:
         if not isinstance(token,str) or len(token)!=32 or any(c not in '0123456789abcdef' for c in token):raise ValueError('无效更新包标识')
         source=self.root/'staging'/token
         metadata=json.loads((source/'package.json').read_text('utf-8'))
-        if set(metadata['sha256'])!=set(FILES) or any(digest(source/n)!=metadata['sha256'][n] for n in FILES):
+        files=source_files(source)
+        if set(metadata['sha256'])!=set(files) or any(digest(source/n)!=metadata['sha256'][n] for n in files):
             raise ValueError('预览后的更新包已改变，请重新导入')
         return source
 
     def assert_owned(self):
         if not self.plugin.exists():return
-        extras=[p.name for p in self.plugin.iterdir() if p.name not in OWNED]
+        extras=[p.name for p in self.plugin.iterdir() if p.name not in (*OWNED,'src')]+module_extras(self.plugin)
         if extras:raise RuntimeError('插件目录含非管理文件，已保留：'+', '.join(extras))
         manifest_path=self.plugin/'manifest.json'
         manifest=json.loads(manifest_path.read_text('utf-8-sig')) if manifest_path.exists() else None
@@ -238,7 +248,8 @@ class UxpManager:
             # Adopt only an identical built-in installation with our credentials.
             current=self.status()
             if not current['matches_builtin'] or current['error']:raise RuntimeError('无法确认插件文件归属，请保留并手动检查')
-        changed=any((self.plugin/n).exists() and digest(self.plugin/n)!=wanted for n,wanted in tracked.items())
+        changed=(any(n in OWNED and (self.plugin/n).exists() and digest(self.plugin/n)!=wanted for n,wanted in tracked.items()) or
+                 any(n not in tracked and (self.plugin/n).exists() for n in MODULES) and bool(tracked))
         if changed and not self.matches_installer_receipt(manifest,digest):
             raise RuntimeError('插件文件被外部修改，已保留；请检查后再更新')
 
@@ -247,7 +258,10 @@ class UxpManager:
         token=uuid.uuid4().hex;folder=self.root/'backups'/token;folder.mkdir(parents=True)
         present=[]
         for n in OWNED:
-            if (self.plugin/n).exists():shutil.copy2(self.plugin/n,folder/n);present.append(n)
+            if (self.plugin/n).exists():
+                target=folder/n
+                target.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copy2(self.plugin/n,target);present.append(n)
         for n in ('uxp-config.json','offline-install.json'):
             if (self.runtime/n).exists():shutil.copy2(self.runtime/n,folder/n);present.append(n)
         if raw is not None:(folder/'PS-index-recovery.json').write_bytes(raw)
@@ -263,6 +277,7 @@ class UxpManager:
             if name in data['present']:
                 target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(folder/name,target)
             elif target.exists():target.unlink()
+        prune_module_directory(self.plugin)
         if self.plugin.exists() and not any(self.plugin.iterdir()):self.plugin.rmdir()
         atomic_json(self.state_path,data['state'])
         if plan is not None:self.registration.commit(plan)
@@ -292,13 +307,19 @@ class UxpManager:
                 if not isinstance(credential,str) or len(credential)<32:raise ValueError('原有凭据无效，已保留')
             self.plugin.mkdir(parents=True,exist_ok=True)
             # Photoshop is closed; manifest is published last.
-            for name in ('main.js','labels.js'):shutil.copy2(source/name,self.plugin/name)
+            scripts=script_files(source)
+            for name in scripts:
+                target=self.plugin/name
+                target.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copy2(source/name,target)
+            for name in set(MODULES)-set(scripts):(self.plugin/name).unlink(missing_ok=True)
+            prune_module_directory(self.plugin)
             (self.plugin/'probe-config.js').write_text('module.exports = '+json.dumps(credential)+';\n','utf-8')
             if not self.config.exists():atomic_json(self.config,{'token':credential,'protocol_version':1})
             localized=localized_manifest(data,read_language(self.runtime))
             if localized==data:shutil.copy2(source/'manifest.json',self.plugin/'manifest.json')
             else:atomic_json(self.plugin/'manifest.json',localized)
-            state=self.state();state.update(enabled=True,history=state['history']+[backup],owned={n:digest(self.plugin/n) for n in OWNED})
+            state=self.state();state.update(enabled=True,history=state['history']+[backup],owned={n:digest(self.plugin/n) for n in (*source_files(source),'probe-config.js')})
             atomic_json(self.state_path,state);self.sync_receipt()
             self.registration.commit(plan)
         except Exception:self.restore(backup,registration=False);raise
@@ -313,7 +334,7 @@ class UxpManager:
         try:
             data=validate(self.plugin)
             atomic_json(self.plugin/'manifest.json',localized_manifest(data,read_language(self.runtime)))
-            state=self.state();state.update(history=state['history']+[backup],owned={n:digest(self.plugin/n) for n in OWNED})
+            state=self.state();state.update(history=state['history']+[backup],owned={n:digest(self.plugin/n) for n in (*source_files(self.plugin),'probe-config.js')})
             atomic_json(self.state_path,state);self.sync_receipt()
             self.registration.commit(plan)
         except Exception:self.restore(backup,registration=False);raise
@@ -327,6 +348,7 @@ class UxpManager:
             for name in OWNED:
                 file=self.plugin/name
                 if file.exists():file.unlink()
+            prune_module_directory(self.plugin)
             if self.plugin.exists():self.plugin.rmdir()
             state=self.state();state.update(enabled=False,owned={},history=state['history']+[backup])
             atomic_json(self.state_path,state);self.sync_receipt()
@@ -375,8 +397,8 @@ class UxpManager:
         return self.export_source(self.builtin)
 
     def export_source(self, source):
-        validate(source);buffer=io.BytesIO()
+        validate(source);buffer=io.BytesIO();files=source_files(source)
         with zipfile.ZipFile(buffer,'w',zipfile.ZIP_DEFLATED) as archive:
-            for n in FILES:archive.write(source/n,n)
-            archive.writestr('package.json',json.dumps({'id':PLUGIN_ID,'api_version':1,'sha256':{n:digest(source/n) for n in FILES}},indent=2))
+            for n in files:archive.write(source/n,n)
+            archive.writestr('package.json',json.dumps({'id':PLUGIN_ID,'api_version':1,'sha256':{n:digest(source/n) for n in files}},indent=2))
         return buffer.getvalue()

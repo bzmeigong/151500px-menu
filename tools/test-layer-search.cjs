@@ -1,5 +1,6 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const source=fs.readFileSync(require.resolve('../uxp/offline-probe/labels.js'),'utf8');
+const createLayerSearch=require('../uxp/offline-probe/src/search.js');
+const searchImplementation=fs.readFileSync(require.resolve('../uxp/offline-probe/src/search.js'),'utf8');
 let activeDoc=1,selected=[11,12],active=12,writes=0,failSelect=false,failRestore=false,badList=false;let pixelBounds={left:0,top:0,right:2,bottom:1};
 const row=(id,name,kind=1,extra={})=>({layerID:id,name,layerKind:kind,parentLayerID:0,layerSection:{_value:'layerSectionContent'},...extra});
 let docs=[{id:1,title:'原稿.psd',rows:[row(11,'重名'),row(12,'重名',3)]},{id:2,title:'目标.psd',rows:[row(21,'重名',4,{hasVectorMask:true}),row(22,'填充',4)]}];
@@ -8,6 +9,7 @@ const ps={core:{executeAsModal:async fn=>fn({isCancelled:false})},action:{batchP
   const ref=c._target?._ref||c._target,docRef=ref.find(r=>r._ref==='document'),doc=docRef?docs.find((d,i)=>docRef._id?d.id===docRef._id:i+1===docRef._index):docs.find(d=>d.id===activeDoc);
   if(c._obj==='get'){
     assert.equal(c._options.dialogOptions,'silent');
+    if(ref[0]._property==='numberOfDocuments')return {numberOfDocuments:docs.length};
     if(!doc)return {_obj:'error'};
     return {[ref[0]._property]:({documentID:doc.id,title:doc.title,numberOfLayers:doc.rows.length,hasBackgroundLayer:false,mode:{_value:'RGBColor'},boundsNoEffects:pixelBounds,bounds:pixelBounds})[ref[0]._property]};
   }
@@ -26,17 +28,11 @@ const ps={core:{executeAsModal:async fn=>fn({isCancelled:false})},action:{batchP
   }
   throw Error('Unexpected command '+c._obj);
 })}};
-const start=source.lastIndexOf('function createLayerSearch(');
-const end=source.indexOf('\nfunction createTextTools(',start);
-assert(start>=0 && end>start,'Read-only layer search implementation could not be isolated');
-const searchImplementation=source.slice(start,end);
-const context={ps,capture,session:'s',nativeDocumentCount:async()=>docs.length};
-vm.createContext(context);vm.runInContext(searchImplementation+'\nthis.search=createLayerSearch(ps,session,capture);',context);
-const search=context.search,query={name:'重名',document:'',type:'all'};
+const search=createLayerSearch(ps,'s',capture),query={name:'重名',document:'',type:'all'};
 (async()=>{
   let checks=0;
   const result=await search.search(query,async()=>checks++);
-  assert.equal(result.items.length,3);assert.equal(checks,12);assert.equal(writes,0);
+  assert.equal(result.items.length,3);assert.equal(checks,16);assert.equal(writes,0);
   assert.deepEqual(Array.from(result.items,r=>r.type),['pixel','text','shape']);
   let disposed=0;const original=JSON.stringify(await capture());
   const tile={width:2,height:1,components:4,componentSize:8,getData:async()=>new Uint8Array([255,0,0,255,0,255,0,128]),dispose:()=>disposed++};

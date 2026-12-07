@@ -12,7 +12,17 @@ function Protect-Text([string]$Text) {
 $plugin=Join-Path $env:APPDATA 'Adobe\UXP\Plugins\External\com.15100px.menu.offline-probe_PS'
 $report=[ordered]@{schema=1;read_only=$true;at=(Get-Date).ToString('o');windows=[Environment]::OSVersion.Version.ToString();plugin_path=(Protect-Text $plugin);plugin_exists=(Test-Path -LiteralPath $plugin -PathType Container)}
 $files=@()
-foreach($name in @('manifest.json','main.js','labels.js')) {
+$names=@('manifest.json','main.js','labels.js')
+$src=Join-Path $plugin 'src'
+if(Test-Path -LiteralPath $src -PathType Container) {
+    $moduleDir=Get-Item -LiteralPath $src
+    if(-not ($moduleDir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        $names+=@(Get-ChildItem -LiteralPath $src -Filter '*.js' -File |
+            Where-Object {-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)} |
+            Sort-Object Name | ForEach-Object {'src/'+$_.Name})
+    }
+}
+foreach($name in $names) {
     $path=Join-Path $plugin $name
     if(Test-Path -LiteralPath $path -PathType Leaf) {
         $file=Get-Item -LiteralPath $path

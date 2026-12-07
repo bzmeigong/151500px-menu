@@ -8,6 +8,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from backend.version import APP_VERSION
 from backend.uxp_management import UxpManager
+from backend.uxp_files import FILES
 from backend.filter_install import NATIVE, RECEIVER, REVISIONS, digest
 from PyInstaller.archive.readers import CArchiveReader
 import win32api
@@ -25,7 +26,7 @@ info=win32api.GetFileVersionInfo(str(exe),'\\')
 assert (info['FileVersionMS'],info['FileVersionLS'])==((parts[0]<<16)|parts[1],parts[2]<<16)
 archive=CArchiveReader(str(exe));names={n.replace(chr(92),'/'):n for n in archive.toc}
 resources={n for n in names if n.startswith('uxp/offline-probe/')}
-assert resources=={'uxp/offline-probe/'+n for n in ('manifest.json','main.js','labels.js')},resources
+assert resources=={'uxp/offline-probe/'+n for n in FILES},resources
 for n in resources:assert archive.extract(names[n])==(ROOT/n).read_bytes()
 for folder, files in [('bin', NATIVE), ('uxp', RECEIVER)]:
     for filename in files:

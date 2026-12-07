@@ -3,11 +3,20 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
+import sys
 from urllib.request import Request,urlopen
 from tornado.httpclient import HTTPRequest
 from tornado.websocket import websocket_connect
 
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+from backend.uxp_files import source_files
+
+
+def owned_hashes(plugin):
+    return {n:hashlib.sha256((plugin/n).read_bytes()).hexdigest() for n in (*source_files(plugin),'probe-config.js')}
+
+
 async def main():
     ws=await websocket_connect(HTTPRequest('ws://127.0.0.1:15151/websocket',headers={'Origin':'http://127.0.0.1:15151'}))
     results=[]
@@ -19,7 +28,7 @@ async def main():
     try:
         status=await request('status');config=Path(status['data_dir'])/'uxp-config.json'
         credential=config.read_bytes();plugin=Path(status['uxp']['plugin_dir'])
-        before={n:hashlib.sha256((plugin/n).read_bytes()).hexdigest() for n in ('manifest.json','main.js','labels.js','probe-config.js')}
+        before=owned_hashes(plugin)
         await request('uxp.install')
         await request('uxp.disable')
         assert not (await request('status'))['uxp']['enabled']
@@ -37,7 +46,7 @@ async def main():
         await request('uxp.rollback')
         assert (await request('status'))['uxp']['installed']
         assert config.read_bytes()==credential
-        assert {n:hashlib.sha256((plugin/n).read_bytes()).hexdigest() for n in before}==before
+        assert owned_hashes(plugin)==before
         report={'entry':status['service'],'results':results,'export_import':True,'plugin_files_restored':True,'credentials_preserved':True,'scope':'Actual installed service and real plugin deployment folder with Photoshop closed; PS loading/execution checked separately.'}
         (ROOT/'.runtime/uxp-management-live-0.4.72.json').write_text(json.dumps(report,indent=2),'utf-8')
         print(json.dumps({'version':status['version'],'install_update_disable_enable_rollback_uninstall':True,'plugin_files_restored':True,'credentials_preserved':True}))

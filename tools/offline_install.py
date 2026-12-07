@@ -8,10 +8,9 @@ import time
 from backend.version import APP_VERSION
 from backend.paths import application_data_root
 from backend.photoshop_version import MIN_PHOTOSHOP_TEXT
-from backend.uxp_management import validate as validate_uxp
-
-PLUGIN_ID = 'com.15100px.menu.offline-probe'
-PLUGIN_FILES = ('manifest.json', 'main.js', 'labels.js', 'probe-config.js')
+from backend.uxp_management import PLUGIN_ID, validate as validate_uxp
+from backend.uxp_files import (LEGACY_FILES, MODULES, check_module_paths, module_extras,
+                               prune_module_directory, script_files, source_files)
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -19,7 +18,7 @@ def digest(path):
 def verify_payload(payload):
     payload=Path(payload)
     hashes=json.loads((payload/'SHA256.json').read_text('utf-8'))
-    expected={'151500px-menu.exe', 'plugin/manifest.json', 'plugin/main.js', 'plugin/labels.js'}
+    expected={'151500px-menu.exe', *('plugin/'+name for name in source_files(payload/'plugin'))}
     if set(hashes)!=expected:raise RuntimeError('Unexpected package contents')
     for relative,wanted in hashes.items():
         if digest(payload/relative)!=wanted:raise RuntimeError('Package checksum mismatch: '+relative)
@@ -37,9 +36,11 @@ class OfflineInstall:
         self.shortcuts = list(shortcuts or [])
         self.files = [self.root/'app/151500px-menu.exe', self.root/'app/OfflineSetup.exe',
                       self.root/'uxp-config.json', self.receipt,
-                      *(self.plugin/name for name in PLUGIN_FILES), *self.shortcuts]
+                      *(self.plugin/name for name in (*LEGACY_FILES,'probe-config.js')), *self.shortcuts,
+                      *(self.plugin/name for name in MODULES)]
 
     def snapshot(self):
+        check_module_paths(self.plugin)
         backup = self.root / 'install-backups' / (str(time.time_ns())+'-'+secrets.token_hex(3))
         backup.mkdir(parents=True)
         present=[]
@@ -54,12 +55,15 @@ class OfflineInstall:
         if backup.parent != (self.root/'install-backups').resolve():
             raise RuntimeError('Backup path is outside this installation')
         data=json.loads((backup/'snapshot.json').read_text('utf-8'))
-        if data['files'] != [str(p) for p in self.files]:
+        files=[str(p) for p in self.files]
+        if data['files'] not in (files,files[:-len(MODULES)]):
             raise RuntimeError('Backup belongs to a different installation')
+        check_module_paths(self.plugin)
         for i,path in enumerate(self.files):
             if i in data['present']:
                 path.parent.mkdir(parents=True,exist_ok=True); shutil.copy2(backup/str(i),path)
             elif path.is_file():path.unlink()
+        prune_module_directory(self.plugin)
 
     def plugin_is_current(self,payload,allow_min_version_change=False):
         try:
@@ -69,8 +73,9 @@ class OfflineInstall:
             wanted=json.loads((Path(payload)/'plugin/manifest.json').read_text('utf-8-sig'))
             current=json.loads((self.plugin/'manifest.json').read_text('utf-8-sig'))
             if allow_min_version_change:current['host']['minVersion']=wanted['host']['minVersion']
-            return token==config['token'] and current==wanted and all(
-                digest(self.plugin/name)==digest(Path(payload)/'plugin'/name) for name in ('main.js','labels.js'))
+            scripts=script_files(Path(payload)/'plugin')
+            return token==config['token'] and current==wanted and script_files(self.plugin)==scripts and all(
+                digest(self.plugin/name)==digest(Path(payload)/'plugin'/name) for name in scripts)
         except (OSError,ValueError,KeyError):return False
 
     def install(self, payload, setup, make_shortcuts=lambda:None, preserve_plugin=False):
@@ -80,6 +85,17 @@ class OfflineInstall:
             installed=json.loads((self.plugin/'manifest.json').read_text('utf-8-sig'))
             if installed.get('id')!=PLUGIN_ID:raise RuntimeError('Plugin directory belongs to a different plugin; preserved')
         if preserve_plugin and not self.plugin_is_current(payload,True):raise RuntimeError('Running plugin differs from package; close Photoshop first')
+        modules=module_extras(self.plugin)
+        if modules:raise RuntimeError('Plugin module directory contains unmanaged files; preserved: '+', '.join(modules))
+        if not preserve_plugin:
+            tracked=json.loads(self.receipt.read_text('utf-8'))['owned'] if self.receipt.exists() else {}
+            managed=self.root/'uxp-management/state.json'
+            owned=json.loads(managed.read_text('utf-8')).get('owned',{}) if managed.exists() else {}
+            for name in MODULES:
+                installed=self.plugin/name
+                new=payload/'plugin'/name
+                if installed.exists() and digest(installed) not in {tracked.get(str(installed)),owned.get(name),digest(new) if new.exists() else None}:
+                    raise RuntimeError('Plugin module modified or unmanaged; preserved: '+name)
         config=self.root/'uxp-config.json'
         token=secrets.token_hex(32)
         if config.exists():
@@ -93,7 +109,13 @@ class OfflineInstall:
             shutil.copy2(payload/'151500px-menu.exe',self.files[0])
             shutil.copy2(setup,self.files[1])
             if not preserve_plugin:
-                for name in PLUGIN_FILES[:-1]:shutil.copy2(payload/'plugin'/name,self.plugin/name)
+                names=source_files(payload/'plugin')
+                for name in (*names[1:],names[0]):
+                    target=self.plugin/name
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copy2(payload/'plugin'/name,target)
+                for name in set(MODULES)-set(names):(self.plugin/name).unlink(missing_ok=True)
+                prune_module_directory(self.plugin)
                 (self.plugin/'probe-config.js').write_text('module.exports = '+json.dumps(token)+';\n','utf-8')
                 config.write_text(json.dumps({'token':token,'protocol_version':1}), 'utf-8')
             elif digest(self.plugin/'manifest.json')!=digest(payload/'plugin/manifest.json'):
@@ -112,6 +134,7 @@ class OfflineInstall:
         return {'executable':str(self.files[0]), 'backup':str(backup), 'version':APP_VERSION}
 
     def uninstall(self):
+        check_module_paths(self.plugin)
         receipt=json.loads(self.receipt.read_text('utf-8'))
         allowed={str(p):p for p in self.files if p!=self.receipt}
         for path,wanted in receipt['owned'].items():
@@ -125,6 +148,7 @@ class OfflineInstall:
                 # Retain credentials, settings, task history and all backup folders.
                 if file!=self.root/'uxp-config.json' and file.exists():file.unlink()
             self.receipt.unlink()
+            prune_module_directory(self.plugin)
         except Exception:
             self.restore(backup);raise
         return {'backup':str(backup), 'user_data_preserved':True}

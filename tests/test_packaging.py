@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from backend.paths import ROOT, resource_root, runtime_dir, overlay_command
+from backend.uxp_files import FILES, MODULES, source_files
 
 
 class PackagingTests(unittest.TestCase):
@@ -11,6 +12,10 @@ class PackagingTests(unittest.TestCase):
         spec=(ROOT/'151500px-menu.spec').read_text('utf-8')
         for name in ('manifest.json','main.js','labels.js'):
             self.assertIn('uxp/offline-probe/'+name,spec)
+        self.assertIn('for name in MODULES',spec)
+        self.assertEqual(source_files(ROOT/'uxp/offline-probe'),FILES)
+        self.assertEqual(set(MODULES),{str(path.relative_to(ROOT/'uxp/offline-probe')).replace('\\','/')
+                                      for path in (ROOT/'uxp/offline-probe/src').glob('*.js')})
         self.assertNotIn('probe-config.js',spec)
         self.assertNotIn('uxp-config.json',spec)
 

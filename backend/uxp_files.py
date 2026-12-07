@@ -1,0 +1,59 @@
+"""Fixed UXP payload layouts shared by the freezer, manager and installer."""
+from functools import lru_cache
+from pathlib import Path
+import stat
+
+
+LEGACY_FILES = ('manifest.json', 'main.js', 'labels.js')
+MODULES = ('src/layer-context.js', 'src/search.js')
+FILES = (*LEGACY_FILES, *MODULES)
+OWNED = (*FILES, 'probe-config.js')
+
+
+def check_module_paths(folder):
+    """Do not follow a linked module directory or overwrite a linked file."""
+    folder = Path(folder)
+    for path in (folder/'src', *(folder/name for name in MODULES)):
+        try:
+            entry = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(entry.st_mode) or getattr(entry, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError('插件模块路径不能包含链接：'+path.name)
+        if not (stat.S_ISDIR(entry.st_mode) if path.name == 'src' else stat.S_ISREG(entry.st_mode)):
+            raise ValueError('无效的插件模块路径：'+path.name)
+
+
+@lru_cache(maxsize=24)
+def _source_files(labels, stamp):
+    # Existing 0.3.x installations have a standalone labels.js. A modular
+    # driver always declares its local imports at the beginning of this file.
+    with labels.open('rb') as stream:
+        modular = b"require('./src/" in stream.read(2048)
+    return FILES if modular else LEGACY_FILES
+
+
+def source_files(folder):
+    folder = Path(folder)
+    check_module_paths(folder)
+    labels = folder/'labels.js'
+    current = labels.stat()
+    return _source_files(labels, (current.st_mtime_ns, current.st_ctime_ns, current.st_size, current.st_ino))
+
+
+def script_files(folder):
+    return source_files(folder)[1:]
+
+
+def module_extras(folder):
+    check_module_paths(folder)
+    folder = Path(folder)
+    source = folder/'src'
+    return [p.relative_to(folder).as_posix() for p in source.iterdir()
+            if p.relative_to(folder).as_posix() not in MODULES] if source.exists() else []
+
+
+def prune_module_directory(folder):
+    source = Path(folder)/'src'
+    if source.is_dir() and not any(source.iterdir()):
+        source.rmdir()
