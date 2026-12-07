@@ -572,6 +572,41 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError,'隔离文档'):
             await self.bridge.execute_text_object(self.target,args,_migrate_legacy=True)
 
+    async def test_certified_public_list_uses_one_reserved_native_placement(self):
+        from copy import deepcopy
+        from backend import text_object,text_list
+        from backend.legacy_mixed_acceptance import DIGESTS,locked_assets
+        assets=locked_assets(Path(__file__).resolve().parents[1]/'tools/fixtures/list-v1-mixed',72)
+        source=json.loads(assets['source.json']);value=source['layer']['text']['textKey']
+        before=text_object.write('',source).replace('</rdf:Description>',
+            '<pxText:render xmlns:pxText="'+text_object.NAMESPACE+'">'+DIGESTS[72][2]+'</pxText:render></rdf:Description>')
+        planned=deepcopy(source);planned.pop('renderer');planned['schema']=1
+        migrated=deepcopy(planned);migrated['layer']['xmp']=text_list.mark_vector(source['layer']['xmp'])
+        fixture=Path(self.temp.name)
+        params={'revision':'r','value':value,'count':0,'origins':list(range(len(value)+1)),
+                'object_render':DIGESTS[72][2],'object_source':source}
+        request={'id':'1'*32,'session':'test','operation':'set_label','token':'t','command':'text.object',
+                 'target':self.target,'expires_at_ms':int(time.time()*1000)+4000}
+        def dispatch(operation,**options):
+            if operation=='capture':return {'target':self.target}
+            result=options['native_preview'](fixture,request,{'prepared':{
+                'kind':'smart-object','before_render':DIGESTS[72][2],'before_xmp':before,'source':planned}})
+            self.assertEqual(result,'verified')
+            return {'result':{'verified':True}}
+        self.bridge.transport.call.side_effect=dispatch
+        with patch('backend.uxp_bridge.running_application',return_value=Mock()), \
+             patch('backend.legacy_list_update.candidate',return_value=(migrated,assets['source.pdf'])) as check, \
+             patch('backend.text_object_render.render') as published, \
+             patch('backend.text_object_native.invoke',return_value='verified') as invoke:
+            await self.bridge.execute_text_object(self.target,params)
+        check.assert_called_once();published.assert_not_called();invoke.assert_called_once()
+        _,_,actual,ready,model,xmp=invoke.call_args.args
+        self.assertEqual(actual['id'],request['id'])
+        self.assertEqual(text_object.read(xmp),migrated)
+        self.assertEqual(model,migrated)
+        self.assertEqual(ready['prepared']['vector_pdf_sha256'],DIGESTS[72][2])
+        self.assertEqual((fixture/('text-object-'+request['id']+'.pdf')).read_bytes(),assets['source.pdf'])
+
     async def test_published_control_checks_prepared_source_inside_the_reserved_operation(self):
         from copy import deepcopy
         from hashlib import sha256

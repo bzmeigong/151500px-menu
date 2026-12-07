@@ -856,7 +856,7 @@ class UxpBridge(PhotoshopBridge):
                     # A native invocation that loses its COM receipt must remain unknown.
                     return invoke(application,folder,{**request,'split_sources':groups},ready,existing,prepared['before_xmp'],progress=progress)
                 try:
-                    prepared=ready['prepared'];model=prepared['source']
+                    prepared=ready['prepared'];model=prepared['source'];native_list=None;public_started=None
                     if 'text_edit' in params and (prepared.get('kind')!='new-table' or
                             prepared.get('text_update',{}).get('text',{}).get('textKey')!=params['text_edit'].get('value')):
                         raise ValueError('执行插件未确认文字和表格的合并写入，请更新插件')
@@ -868,7 +868,20 @@ class UxpBridge(PhotoshopBridge):
                             raise ValueError('旧版文字对象或插件身份不匹配，请更新插件并重新读取')
                         if model['layer']['xmp']!=dispatch.get('list_xmp',existing['layer']['xmp']):
                             raise ValueError('旧版列表信息已改变，请重新读取')
-                        if legacy_list:
+                        if (legacy_list and _fixture_guard is None and
+                                params.get('list_xmp',existing['layer']['xmp'])==existing['layer']['xmp']):
+                            from .legacy_list_update import candidate
+                            public_started=int(time.time()*1000)
+                            if public_started>request['expires_at_ms']:raise ValueError('历史文字对象确认已过期')
+                            native_list=candidate(application,folder,request,prepared,existing,params)
+                        if native_list is not None:
+                            model,content=native_list
+                            output=folder/('text-object-'+request['id']+'.pdf')
+                            with output.open('xb') as handle:handle.write(content)
+                            prepared.update(source=model,vector_pdf_sha256=hashlib.sha256(content).hexdigest(),
+                                render_started_ms=public_started,render_finished_ms=int(time.time()*1000),
+                                external_text_bounds=[0,0,round(model['canvas']['width']),round(model['canvas']['height'])])
+                        elif legacy_list:
                             model={**model,'schema':2,'renderer':'list-v1',
                                    'layer':{**model['layer'],'xmp':params.get('list_xmp',existing['layer']['xmp'])}}
                             if existing['schema']==1:
@@ -905,8 +918,8 @@ class UxpBridge(PhotoshopBridge):
                     point_plan = (point_text_pdf.layout(model) if model['schema']==1 and not historical and in_place_fixture is None
                                   and not edit.get('previous_fallbacks') else None)
                     if model['schema']==2 and not legacy_list:raise ValueError('旧版文字对象显示身份未确认')
-                    if point_plan or legacy_list or model['schema']==3:
-                        started=int(time.time()*1000)
+                    if point_plan or (legacy_list and native_list is None) or model['schema']==3:
+                        started=public_started if public_started is not None else int(time.time()*1000)
                         if started>request['expires_at_ms']:raise ValueError('智能文字对象在开始排版前已过期；未提交修改')
                         pdf=folder/('text-object-'+request['id']+'.pdf')
                         if model['schema']==3:

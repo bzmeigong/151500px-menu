@@ -209,8 +209,8 @@ def render_verified(data,source,changed,digest,glyph_reader=None,mixed_renderer=
     """Reuse the authenticated embedded page for a source-envelope-only migration."""
     _require(100<=len(data)<=16*1024*1024 and hashlib.sha256(data).hexdigest()==digest)
     layer=source['layer'];target=changed['layer'];old_xml=layer['xmp'];new_xml=target['xmp']
-    if (source.get('schema')==2 and source.get('renderer')=='list-v1' and text_list.legacy_vector(changed)
-            and source['canvas']==changed['canvas'] and layer['name']==target['name']
+    if ((source.get('schema')==2 and source.get('renderer')=='list-v1' or text_list.legacy_vector(source))
+            and text_list.legacy_vector(changed) and source['canvas']==changed['canvas']
             and layer['text']==target['text'] and text_list.read(old_xml)==text_list.read(new_xml)):
         # Only accept the identical XML plus the metadata that this migration
         # itself would produce. User or foreign metadata is never discarded.
