@@ -357,8 +357,11 @@ int main(int argc,char** argv) {
         check(GetKeyboardLayout(0)==layout,"held Z changed keyboard layout");
         std::puts("Held Z: initial down, 32 repeats and release delivered with canvas IMM/TSF protection");
         SetFocus(edit);
-        check(SUCCEEDED(keyboard->GetValue(&value)) && value.vt==VT_I4 && value.lVal==0 &&
-            !policyTsf,"edit focus did not restore the TSF compartment");VariantClear(&value);
+        check(SUCCEEDED(keyboard->GetValue(&value)) && value.vt==VT_I4 && value.lVal==0,
+            "edit focus did not restore the TSF compartment value");VariantClear(&value);
+        check(!tsf.context && !tsf.keyboard && !focusCount && !policyRestoreFailed,
+            "edit focus retained transient TSF or IMM ownership");
+        check(tsf.watching(),"edit focus dropped the policy's thread subscription");
         check(!(SendMessageW(control,controlMessage,(12345<<8)|5,0)&0x300),"policy TSF fixture did not release");
         VariantClear(&prior);VariantClear(&value);keyboard->Release();compartments->Release();manager->SetFocus(nullptr);document->Pop(TF_POPF_ALL);text->Release();document->Release();manager->Deactivate();manager->Release();CoUninitialize();
         // Focus policy: synchronous IMM detach in WM_SETFOCUS, no lease, no
@@ -394,7 +397,11 @@ int main(int argc,char** argv) {
         }
         SetFocus(policyCanvas);
         check(associated(policyCanvas)==nullptr && focusCount==1,"canvas refocus not disabled");
+        // Some IMEs synchronously deliver WM_IME_SETCONTEXT during fixture setup.
+        // Stage the reassociation, then exercise the independent language-change edge.
+        changing=true;
         ImmAssociateContext(policyCanvas,policyCanvasContext);
+        changing=false;
         check(associated(policyCanvas)==policyCanvasContext,"policy reapply precondition");
         SendMessageW(policyCanvas,WM_INPUTLANGCHANGE,0,reinterpret_cast<LPARAM>(layout));
         check(associated(policyCanvas)==nullptr && focusCount==1,"input language change did not reapply policy");
@@ -414,7 +421,7 @@ int main(int argc,char** argv) {
         check(restoreFocus(PolicyRestoreForeground) && GetFocus()==policyCanvas &&
               associated(policyCanvas)==policyCanvasContext,"same-focus activation precondition");
         CWPSTRUCT activation{0,WA_CLICKACTIVE,WM_ACTIVATE,fixture};
-        compositionActive=true;
+        compositionTick=GetTickCount64();compositionActive=true;
         observeMessage(activation);
         check(associated(policyCanvas)==policyCanvasContext,"activation detached an active composition");
         compositionActive=false;
@@ -468,7 +475,7 @@ int main(int argc,char** argv) {
             SetFocus(edit);check(!frameKeyboard(HC_ACTION,'F',1),"Shift+F taken in edit");
             check(SetKeyboardState(originalKeys)!=0,"fixture keyboard restore failed");
             SetFocus(edit);check(!frameNonInput() && !frameKeyboard(HC_ACTION,'F',1),"F input was swallowed");SetFocus(policyCanvas);
-            compositionActive=true;check(!frameNonInput(),"composition eligible for F");compositionActive=false;
+            compositionTick=GetTickCount64();compositionActive=true;check(!frameNonInput(),"composition eligible for F");compositionActive=false;
             WNDCLASSW paletteClass{};paletteClass.lpfnWndProc=DefWindowProcW;paletteClass.hInstance=module;paletteClass.lpszClassName=L"OWL.Palette";RegisterClassW(&paletteClass);
             const auto palette=CreateWindowW(L"OWL.Palette",L"",WS_CHILD|WS_VISIBLE,0,0,200,200,fixture,nullptr,module,nullptr);
             const auto list=CreateWindowW(L"PSViewC",L"",WS_CHILD|WS_VISIBLE,0,0,100,100,palette,nullptr,module,nullptr);
@@ -517,7 +524,7 @@ int main(int argc,char** argv) {
         check(canvasSawContext && associated(policyCanvas)==policyForeignContext && canvasTextEditing && focusCount==0,
               "type-tool click did not restore before PS handled it");
         check((canvasStatus()>>32&1) && (canvasStatus()>>35&1)==0,"canvas editing state bits");
-        compositionActive=true;
+        compositionTick=GetTickCount64();compositionActive=true;
         SendMessageW(policyCanvas,WM_KEYDOWN,VK_ESCAPE,0);canvasPump();
         check(canvasTextEditing && associated(policyCanvas)==policyForeignContext,"Esc with an active composition left editing");
         compositionActive=false;

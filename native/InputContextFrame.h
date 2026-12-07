@@ -37,7 +37,11 @@ static bool frameLayerList(HWND window) {
     return cachedLayerResult=identifyFrameLayerList(window);
 }
 static void frameInputChanged(const CWPSTRUCT& event) {
-    if(event.message==WM_NCDESTROY && event.hwnd==cachedLayerWindow)cachedLayerWindow=nullptr;
+    // The Layers signature also depends on sibling controls. A rebuilt palette
+    // must be classified again even when Photoshop reuses the same list HWND.
+    if(event.message==WM_CREATE || event.message==WM_DESTROY || event.message==WM_NCDESTROY ||
+       (event.message==WM_PARENTNOTIFY && (LOWORD(event.wParam)==WM_CREATE || LOWORD(event.wParam)==WM_DESTROY)))
+        cachedLayerWindow=nullptr;
     if(event.hwnd==control)return;
     if(event.message==WM_KEYDOWN && event.wParam!='F'){
         frameLayerClick=nullptr;
