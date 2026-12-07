@@ -116,6 +116,14 @@ class LegacyMigrationTests(unittest.TestCase):
             self.assertEqual(control.write(out,source,pins[1]),pins[2])
             self.assertEqual(sha256(out.read_bytes()).hexdigest(),pins[2])
             with self.assertRaises(FileExistsError):control.write(out,source,pins[1])
+            copy_name=source['layer']['name']+' copy'
+            bound=PublishedListControl(assets,72,source,pins[1],layer_name=copy_name)
+            duplicate={**source,'layer':{**source['layer'],'name':copy_name}}
+            bound.verify_prepared(duplicate,pins[1])
+            with self.assertRaises(ValueError):bound.verify_prepared(source,pins[1])
+            with self.assertRaises(ValueError):bound.verify(duplicate,pins[1])
+            with self.assertRaises(ValueError):
+                bound.verify_prepared({**duplicate,'canvas':{**source['canvas'],'width':10}},pins[1])
             swapped=Path(folder)/'published-72.pdf'
             swapped.write_bytes((assets/'published-300.pdf').read_bytes())
             with self.assertRaises(ValueError):PublishedListControl(swapped.parent,72,source,pins[1])

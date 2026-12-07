@@ -26,9 +26,13 @@ PUBLISHED = {
 
 
 class PublishedListControl:
-    def __init__(self,directory,dpi,source,prior):
+    def __init__(self,directory,dpi,source,prior,*,layer_name=None):
         self.dpi=dpi
         self.verify(source,prior)
+        # A duplicated PS layer keeps its own display name in the prepared source.
+        # Bind that one field to the selected fixture layer; pin all other bytes.
+        prepared=source if layer_name is None else {**source,'layer':{**source['layer'],'name':layer_name}}
+        self.prepared_sha256=hashlib.sha256(text_object.source(prepared)).hexdigest()
         size=PUBLISHED[dpi][3]
         with (directory/f'published-{dpi}.pdf').open('rb') as handle:
             self.pdf=handle.read(size+1)
@@ -40,8 +44,13 @@ class PublishedListControl:
         if source['canvas']['resolution']!=self.dpi or (digest,prior)!=PUBLISHED[self.dpi][:2]:
             raise ValueError('预渲染对照的排版源或原 PDF 身份不一致')
 
+    def verify_prepared(self,source,prior):
+        if (prior!=PUBLISHED[self.dpi][1] or
+                hashlib.sha256(text_object.source(source)).hexdigest()!=self.prepared_sha256):
+            raise ValueError('预渲染对照的目标图层或排版源发生变化')
+
     def write(self,output,source,prior):
-        self.verify(source,prior)
+        self.verify_prepared(source,prior)
         with output.open('xb') as handle:handle.write(self.pdf)
         return PUBLISHED[self.dpi][2]
 
@@ -132,7 +141,6 @@ async def run(test):
     fixed=test.app.runtime/'acceptance-fixtures'/'list-v1'/FIXTURES[dpi][0]
     if fixed.stat().st_size>2000000:raise ValueError('Unexpected fixture size')
     previous,digest=fixture_source(fixed,dpi)
-    published=PublishedListControl(fixed.parent,dpi,previous,digest) if prerender else None
     name='151500px text acceptance '+test.report['run_id']+' '+str(dpi)
     work=native_test_files(test.report['run_id']);psd=work/(name+'.psd')
     reopen=not control or prerender
@@ -174,7 +182,7 @@ async def run(test):
                 if(d.fullName.fsName!==dest.fsName||app.activeDocument.id!==d.id||!d.saved||d.activeLayer.id!==chosenId)
                     throw Error('Saved fixture selection was not preserved on reopen');
             }
-            return {document_id:d.id,layer_id:chosenId,original:original,documents:ids,tool:tool,
+            return {document_id:d.id,layer_id:chosenId,layer_name:d.activeLayer.name,original:original,documents:ids,tool:tool,
                 opened_layer:initialLayer,reopened:reopen,saved_at_start:d.saved};
         }catch(e){
             if(d&&app.documents.length&&d.id===app.activeDocument.id){
@@ -185,6 +193,7 @@ async def run(test):
             throw e;
         }"""))
     test.report['text_fixture']=fixture;await test.save()
+    published=PublishedListControl(fixed.parent,dpi,previous,digest,layer_name=fixture['layer_name']) if prerender else None
     owned=owned_document(fixture['document_id'],[name+'.psd'])
     async def read():return (await test.test_read(text_inspect=True))['text']
     before=await read()
@@ -222,7 +231,7 @@ async def run(test):
     test.report['legacy_source_comparison']={'mode':'published-prerender' if prerender else 'published-control' if control else 'migration',
         'before_schema':previous['schema'],'after_schema':migrated['schema'],'before_render':digest,'after_render':render_after}
     if published:
-        published.verify(migrated,digest)
+        published.verify_prepared(migrated,digest)
         test.report['legacy_source_comparison'].update(canonical_source_sha256=PUBLISHED[dpi][0],locked_input_sha256=PUBLISHED[dpi][2])
     if published and appearance:
         # Photoshop can re-encode an embedded PDF. Compare XMP with a fresh export of the
