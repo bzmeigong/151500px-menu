@@ -86,6 +86,15 @@ class LegacyMigrationTests(unittest.TestCase):
         self.assertEqual(sent,{'id':ident,'action':'stability.start','args':{'profile':'text-object-list-v1-72'}})
         wire.write_message.assert_awaited_once()
 
+    def test_saved_state_and_target_mismatch_remain_independent_undo_failures(self):
+        from backend.text_list_migration_acceptance import undo_differences
+        before={'history':777,'history_count':2,'saved':True,'layer':7,'selected':[7],'layers':'same tree'}
+        undone={**before,'history_count':3,'saved':False,'layer':8,'selected':[8]}
+        diff=undo_differences(before,undone)
+        self.assertEqual(diff,{'saved':{'before':True,'after':False},'layer':{'before':7,'after':8},
+                               'selected':{'before':[7],'after':[8]}})
+        self.assertEqual(undo_differences(before,{**before,'history_count':3}),{})
+
     def test_unknown_fixture_rejected_before_metadata_or_host_access(self):
         with TemporaryDirectory() as folder:
             f=Path(folder)/'low.psd';f.write_bytes(b'8BPS user file')
