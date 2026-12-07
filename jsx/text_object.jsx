@@ -213,6 +213,32 @@
             leadingType:{_enum:'leadingType',_value:'leadingBelow'},
             preferredKinsokuOrder:{_enum:'preferredKinsokuOrder',_value:'pushIn'},textEveryLineComposer:true
         };
+        function dimensionLabel(value){return value===undefined?'missing':encode(value);}
+        function sameDimension(a,b){
+            if(a===undefined||b===undefined||typeof a==='number'||typeof b==='number')return a===b;
+            function supported(v){
+                if(!v||(v._unit!=='pointsUnit'&&v._unit!=='pixelsUnit')||typeof v._value!=='number'||!isFinite(v._value))return false;
+                for(var key in v)if(v.hasOwnProperty(key)&&key!=='_unit'&&key!=='_value')return false;
+                return true;
+            }
+            if(!supported(a)||!supported(b))return false;
+            if(a._unit===b._unit)return a._value===b._value;
+            var dpi=source.canvas.resolution;
+            if(typeof dpi!=='number'||!isFinite(dpi)||dpi<=0)return false;
+            var points=a._unit==='pointsUnit'?a._value:b._value,pixels=a._unit==='pixelsUnit'?a._value:b._value;
+            var exact=points*dpi/72;
+            if(pixels===exact)return true;
+            // Photoshop may store the converted pixel length as a 32-bit float.
+            // Accept only its nearest representable value, with ties rounded to even.
+            var magnitude=Math.abs(exact);
+            if(!isFinite(magnitude)||magnitude<Math.pow(2,-126)||magnitude>=Math.pow(2,128))return false;
+            var exponent=Math.floor(Math.log(magnitude)/Math.LN2);
+            if(Math.pow(2,exponent)>magnitude)exponent--;
+            else if(Math.pow(2,exponent+1)<=magnitude)exponent++;
+            var step=Math.pow(2,exponent-23),count=magnitude/step,lower=Math.floor(count),fraction=count-lower;
+            if(fraction>.5||(fraction===.5&&lower%2))lower++;
+            return pixels===(exact<0?-1:1)*lower*step;
+        }
         var keys=['textStyleRange','paragraphStyleRange'];
         for(var k=0;k<keys.length;k++){
             var field=k===0?'textStyle':'paragraphStyle',a=actual[keys[k]],b=wanted[keys[k]],ai=0,bi=0;
@@ -247,6 +273,8 @@
                 }
                 if(k===1)for(var key in o)if(o.hasOwnProperty(key)&&/^justification(?:Word|Letter|Glyph)(?:Minimum|Desired|Maximum)$/.test(key)&&typeof o[key]==='number')
                     o[key]=Math.round(o[key]*100000)/100000;
+                var dimensions={size:o.size,leading:o.leading};
+                if(k===0){delete o.size;delete o.leading;}
                 var complete=encode(o),kern=o.autoKern,font=o.fontPostScriptName,fields={};
                 for(var key in o)if(o.hasOwnProperty(key))fields[key]=o[key];
                 var available=false;
@@ -259,13 +287,23 @@
                 var kernless=encode(o);
                 if(kern)o.autoKern=kern;
                 delete o.fontPostScriptName;
-                return {complete:complete,kerning:kern?kern._value:null,kernless:kernless,font:font,fontless:encode(o),available:available,fields:fields};
+                return {complete:complete,kerning:kern?kern._value:null,kernless:kernless,font:font,fontless:encode(o),available:available,fields:fields,dimensions:dimensions};
             }
             var left=[],right=[],j;for(j=0;j<a.length;j++)left.push(effective(a,j));for(j=0;j<b.length;j++)right.push(effective(b,j));
+            var dimensionAi=-1,dimensionBi=-1;
             for(var offset=0;offset<wanted.textKey.length;offset++){
                 while(ai<a.length-1&&offset>=a[ai].to)ai++;
                 while(bi<b.length-1&&offset>=b[bi].to)bi++;
                 var spanA=left[ai],spanB=right[bi],text=wanted.textKey;
+                if(k===0&&(dimensionAi!==ai||dimensionBi!==bi)){
+                    dimensionAi=ai;dimensionBi=bi;
+                    for(var dimension in spanA.dimensions)if(spanA.dimensions.hasOwnProperty(dimension)){
+                        var actualDimension=spanA.dimensions[dimension],wantedDimension=spanB.dimensions[dimension];
+                        if(!sameDimension(actualDimension,wantedDimension))
+                            throw Error('Text source style readback mismatch: '+field+' at '+offset+' '+dimension+
+                                ' actual='+dimensionLabel(actualDimension)+' expected='+dimensionLabel(wantedDimension));
+                    }
+                }
                 var noPair=k===0&&(offset===text.length-1||text.charAt(offset)==='\r'||text.charAt(offset+1)==='\r');
                 var terminalKern=noPair&&spanA.kerning==='metricsKern'&&spanB.kerning==='opticalKern'&&spanA.kernless===spanB.kernless;
                 // Photoshop selects an installed font for a newly entered glyph missing in the current face.
