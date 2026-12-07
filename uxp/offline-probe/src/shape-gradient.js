@@ -255,24 +255,30 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     if(!order.includes(anchor.id))throw Error('叠加渐变目标图层位置不可读取');
     return {doc,anchor,identity:valueKey({ancestry,order,color:documentColor(doc)})};
   }
+  function effectHistory(doc) {
+    const id=doc.activeHistoryState?.id;
+    if(!Number.isSafeInteger(id)||id<=0)throw Error('叠加渐变历史状态不可读取');
+    return id;
+  }
   async function readEffect(expected) {
-    const {doc,anchor,identity}=effectTarget(expected);
+    const {doc,anchor,identity}=effectTarget(expected),history=effectHistory(doc);
     const [row]=await readLayerEffects(ps,doc,[anchor.id],true,false,false,['adjustment','layerFXVisible','layerLocking','layerKind']);
     if(effectTarget(expected).identity!==identity)throw Error('叠加渐变目标图层位置已改变');
+    if(effectHistory(doc)!==history)throw Error('读取期间叠加渐变历史已改变');
     const {layerEffects:effects,...layer}=row;
     // The get-layer fallback may include unrelated transient data. Compare
     // the same explicit fields it would return through multiGet.
     const protectedLayer=Object.fromEntries(['adjustment','layerFXVisible','layerLocking','layerKind',
       'hasVectorMask','AGMStrokeStyleInfo'].map(k=>[k,layer[k]]));
     const fields=valueKey({identity,layer:protectedLayer});
-    return {doc,anchor,effects,fields,identity,signature:valueKey([fields,effects]),
+    return {doc,anchor,effects,fields,identity,history,signature:valueKey([fields,effects]),
       gradient:row.layerFXVisible===false?null:overlayPaint(effects)};
   }
   async function observeEffect(expected) {
     const state=await readEffect(expected);
     if(!state.gradient)return {available:false};
     const revision='effect-'+(++effectRevision);
-    effectObservation={revision,signature:state.signature,target:valueKey(expected)};
+    effectObservation={revision,history:state.history,signature:state.signature,target:valueKey(expected)};
     let documentPath='';try {if(typeof state.doc.path==='string')documentPath=state.doc.path;}catch(_){}
     return {available:true,revision,gradient:state.gradient,target:expected,
       color:documentColor(state.doc),
@@ -320,8 +326,8 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       const current=()=>!context.isCancelled && Date.now()<=request.expires_at_ms;
       if(!current())throw Error('叠加渐变请求已取消或过期');
       const before=await readEffect(expected),cached=effectObservation;
-      if(!before.gradient || cached?.revision!==value.revision || cached.signature!==before.signature ||
-        cached.target!==valueKey(expected))throw Error('叠加渐变已改变，请重新打开编辑器');
+      if(!before.gradient || cached?.revision!==value.revision || cached.history!==before.history ||
+        cached.signature!==before.signature || cached.target!==valueKey(expected))throw Error('叠加渐变已改变，请重新打开编辑器');
       if(!current())throw Error('叠加渐变请求已取消或过期');
       const next=patchEffect(before.effects,value.gradient,before.gradient);
       if(valueKey(next)===valueKey(before.effects))return {verified:true,count:0,placement_moves:0,target:expected};
@@ -350,7 +356,8 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           uncertain=true;
           try {
             await context.hostControl.resumeHistory(history,false);
-            uncertain=(await readEffect(expected)).signature!==before.signature;
+            const restored=await readEffect(expected);
+            uncertain=restored.history!==before.history || restored.signature!==before.signature;
           } catch(_) {} // Keep uncertainty if rollback or readback is unavailable.
         }
         throw error;

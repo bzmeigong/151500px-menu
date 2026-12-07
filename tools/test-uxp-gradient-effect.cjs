@@ -12,7 +12,7 @@ const clone=structuredClone;
 function fixture() {
   const anchor={id:9,name:'Paint',isBackgroundLayer:false},sibling={id:10};
   const parent={id:8,layers:[anchor,sibling]};anchor.parent=parent;
-  const doc={id:7,activeLayers:[anchor],name:'Fixture.psd',layers:[parent],mode:'RGBColor',bitsPerChannel:8};
+  const doc={id:7,activeLayers:[anchor],name:'Fixture.psd',layers:[parent],mode:'RGBColor',bitsPerChannel:8,activeHistoryState:{id:90}};
   const app={documents:[doc],activeDocument:doc};
   let native={layerID:9,layerKind:4,layerFXVisible:true,hasVectorMask:true,layerLocking:{protectAll:false},
     adjustment:[{_obj:'solidColorLayer',color:color(10)}],AGMStrokeStyleInfo:{strokeEnabled:true},
@@ -28,7 +28,9 @@ function fixture() {
   const ps={app,action:{async batchPlay([d]) {
     if(d._obj==='multiGet'){
       assert.deepEqual(d._target._ref,[{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
+      assert.ok(['adjustment','layerFXVisible','layerLocking','layerKind'].every(key=>d.extendedReference[0].includes(key)));
       if(flags.compat)return [{_obj:'error'}];
+      if(flags.historyReadRace)doc.activeHistoryState.id++;
       return [clone(native)];
     }
     if(d._obj==='get')return [{...clone(native),transient:Math.random()}];
@@ -36,7 +38,7 @@ function fixture() {
     assert.deepEqual(d._target,[{_ref:'property',_property:'layerEffects'},{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
     assert.deepEqual(d._options,{dialogOptions:'dontDisplay'});
     assert.ok(suspended);
-    events.push('set');native.layerEffects=clone(d.to);
+    events.push('set');native.layerEffects=clone(d.to);doc.activeHistoryState.id++;
     if(flags.styleChanged)native.layerEffects.gradientFill.mode._value='normal';
     if(flags.fillChanged)native.adjustment[0].color.red+=1;
     if(flags.reject)return [{_obj:'error',message:'native error'}];
@@ -44,12 +46,14 @@ function fixture() {
   }},core:{async executeAsModal(fn) {
     const hostControl={async suspendHistory({documentID}) {
       assert.equal(documentID,7);
-      assert.equal(suspended,null);suspended=clone(native);events.push('suspend');return 42;
+      assert.equal(suspended,null);suspended={layer:clone(native),history:doc.activeHistoryState.id};
+      events.push('suspend');return 42;
     },async resumeHistory(id,commit) {
       assert.equal(id,42);assert.ok(suspended);
       events.push(commit?'commit':'rollback');
       if(commit && flags.commitLost || !commit && flags.rollbackLost)throw Error('history acknowledgement lost');
-      if(!commit && !flags.rollbackIncomplete)native=suspended;
+      if(!commit && !flags.rollbackIncomplete)native=suspended.layer;
+      if(!commit && !flags.rollbackHistoryLost)doc.activeHistoryState.id=suspended.history;
       suspended=null;
     }};
     try {return await fn({hostControl,isCancelled:false});}catch(error) {throw Error(error.message);}
@@ -81,6 +85,19 @@ async function main() {
   assert.deepEqual(newEffect.offset.horizontal,oldEffect.offset.horizontal);assert.equal(newEffect.offset.vertical._value,11);
   assert.equal(newEffect.angle._value,-30);
   await assert.rejects(ready.write(observed,edit(observed)),/已改变/);
+
+  const movedHistory=fixture(),beforeHistoryMove=await movedHistory.read();
+  movedHistory.doc.activeHistoryState.id++;
+  await assert.rejects(movedHistory.write(beforeHistoryMove,edit(beforeHistoryMove)),/已改变/);
+  assert.deepEqual(movedHistory.events,[]);
+  const historyReadRace=fixture();
+  historyReadRace.flags.historyReadRace=true;
+  await assert.rejects(historyReadRace.read(),/历史已改变/);
+  assert.deepEqual(historyReadRace.events,[]);
+  const historyLost=fixture(),known=await historyLost.read();
+  historyLost.flags.reject=true;historyLost.flags.rollbackHistoryLost=true;
+  await assert.rejects(historyLost.write(known,edit(known)),error=>error.resultUnknown===true);
+  assert.deepEqual(historyLost.events,['suspend','set','rollback']);
 
   for(const mutate of [f=>{f.native().layerEffects.gradientFillMulti=[{}];},
     f=>{f.native().layerEffects.gradientFill.enabled=false;},f=>{f.native().layerFXVisible=false;},
