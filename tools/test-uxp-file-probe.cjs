@@ -24,7 +24,7 @@ async function main() {
     clipboardTarget={session,document_id:1,active_layer_id:2,layer_ids:[2]};
     return {isolationID:()=>undefined,interfacePreferences:async()=>({}),selectionContext:()=>selection,
       selectionContextFresh:async()=>selection,documentTarget:()=>({session:'test',document_ids:[1],active_document_id:1}),
-      isShapeTool:()=>false,
+      isShapeTool:()=>false,selectionMatches:()=>true,
       clipboardSmartCopy:async value=>{
         copies++;
         if(value.command)assert.deepEqual(JSON.parse(JSON.stringify(value.target)),clipboardTarget);
@@ -47,7 +47,7 @@ async function main() {
           const failure=Error('rollback evidence unavailable');failure.resultUnknown=true;throw failure;
         }
         if(pasteFault==='cancel')return {verified:true,count:0,cancelled:true};
-        return {verified:true,count:1};
+        return {verified:true,count:1,selection_context:{...selection,session}};
       }};
   }
   const uxp = {host:{version:'24.1.0'},storage: {localFileSystem: {getDataFolder: async () => folder,
@@ -130,6 +130,8 @@ async function main() {
   assert.equal(badCopy.response,null);assert.equal(copies,0);
   const directCopy=await smart({clipboard_smart_copy:{}});
   assert.equal(directCopy.response.clipboard_result.command,'copyStyle');
+  assert.ok(Number.isFinite(directCopy.response.clipboard_picked_at_ms));
+  assert.ok(Number.isFinite(directCopy.response.timings_ms.operation_ms));
   assert.equal(directCopy.durable,undefined,'Read-only copy must not consume a durable write slot');
   assert.equal(copies,1);
   const copyExpired=await smart({clipboard_smart_copy:{},expires_at_ms:now-1});
@@ -155,6 +157,8 @@ async function main() {
   pasteCommands=['shape.pasteFill'];
   const applied=await smart(paste);
   assert.equal(applied.response.result.executed,true);
+  assert.deepEqual(applied.response.result.selection_context.layer_ids,[2]);
+  assert.equal(JSON.parse(applied.durable).layer_context,undefined,'Smart paste publishes its terminal before checking the Photoshop selection for feedback');
   assert.equal(applied.response.result.command,'shape.pasteFill');assert.equal(pastes,1);
   pasteFault='expiry';
   const pasteExpired=await smart(paste);

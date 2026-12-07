@@ -365,13 +365,16 @@ function layerContextSnapshot(value,now) {
     schema:1,plugin_time_ms:now};
 }
 function rememberCompletion(response,request) {
+  const smartPaste=request.command==='clipboard.smartPaste';
   const refresh=response.phase==='completed' && !labels.isShapeTool(request.command) &&
-    (request.command!=='clipboard.smartPaste' || response.result?.executed && !response.result.cancelled);
+    (!smartPaste || response.result?.executed && !response.result.cancelled);
   const prepared=refresh && !nativeSelection?response.result?.selection_context:null;
   pendingCompletion={response,refresh,prepared,generation:contextGeneration,retainUntil:request.expires_at_ms};
   // Preserve a cheap inline snapshot for callers already given a verified
   // single-layer result. Never wait for a new Photoshop read or file here.
-  if(prepared?.session===session && prepared.layer_ids?.length===1)try {
+  // Smart paste can return its exact transaction receipt before doing
+  // another Photoshop selection read. The deferred refresh verifies it.
+  if(!smartPaste && prepared?.session===session && prepared.layer_ids?.length===1)try {
     if(labels.selectionMatches(prepared))response.layer_context=layerContextSnapshot(prepared,Date.now());
   }catch(_){}
 }
@@ -668,6 +671,7 @@ async function probe(reason) {
     }
     const modifying=['set_label','new_document'].includes(request.operation);
     const smartCopy=request.clipboard_smart_copy!==undefined,smartPaste=request.command===smartPasteCommand;
+    const clipboardPickedAt=smartCopy||smartPaste?Date.now():null;
     const textReceipt=request.session===session && /^[0-9a-f]{32}$/.test(request.id) &&
       request.operation==='inspect' && request.text_inspect===true && request.text_fast===true && request.text_read_receipt===true
       ?'text-read-'+request.id+'-response.json':null;
@@ -879,6 +883,10 @@ async function probe(reason) {
       response.execution_exit={schema:1,engine:'uxp-modal',exited:true};
     response.completed_at_ms = Date.now();
     timings.operation_ms=Date.now()-operationStarted;
+    if(clipboardPickedAt!==null){
+      response.clipboard_picked_at_ms=clipboardPickedAt;
+      response.timings_ms=timings;
+    }
     if(modifying) {
       // Persist both terminal receipts before any deferred Photoshop refresh.
       // Without ready inline metadata, the backend fails closed to no context.
@@ -893,7 +901,9 @@ async function probe(reason) {
     if(['shape.preview','shape.legacy.preview'].includes(request.command))lastHeartbeat=0;
     // Capture gets a quiet period while its write follows; after modification
     // refresh the new selection on the next poll, without an extra 80ms wait.
-    lastWorkAt=modifying||smartCopy?0:Date.now();
+    // Copy changes no selection. Keep the read-only grace window, so a
+    // chooser hover can follow its options reply before optional idle work.
+    lastWorkAt=modifying?0:Date.now();
   } catch (error) {
     console.log('Offline file probe error', String(error));
   } finally { running = false;if(heartbeatFolder)scheduleCompletionWork(heartbeatFolder); }
