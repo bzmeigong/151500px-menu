@@ -260,27 +260,127 @@ class PanelContextTests(unittest.TestCase):
             self.assertEqual(PanelContext(gui).describe(7,100), 'text')
         gui.GetWindowText.assert_not_called()
 
+    def floating_drawer(self):
+        names={1:'PSViewC',2:'OWL.Palette',3:'OWL.TabGroup',4:'OWL.FrameDrawer',
+               5:'OWL.ShadowView',6:'PSViewC',7:'OWL.Document',8:'Edit',100:'Photoshop',
+               10:'ComboBox',11:'ComboBox',12:'Edit',13:'Edit',14:'ScrollBar',
+               15:'Static',16:'Static',17:'Static',19:'OWL.Palette',200:'Photoshop'}
+        parents={1:2,2:3,3:4,4:5,5:100,6:7,7:100,8:7,19:3}
+        parents.update({h:2 for h in range(10,18)})
+        ids={1:0,10:2490,11:2493,12:6093,13:6097,14:6098,15:0,16:0,17:0}
+        pids={hwnd:52 for hwnd in names}
+        gui=Mock()
+        gui.IsWindow.side_effect=names.__contains__
+        gui.IsIconic.return_value=False
+        gui.IsWindowVisible.return_value=True
+        # A disabled ScrollBar still appears in the real Layers signature.
+        gui.IsWindowEnabled.side_effect=lambda hwnd:hwnd!=14
+        gui.GetClassName.side_effect=names.__getitem__
+        gui.GetParent.side_effect=lambda hwnd:parents.get(hwnd,0)
+        gui.GetAncestor.side_effect=lambda hwnd,flag:(
+            (100 if hwnd in (6,7,8,100) else 200 if hwnd==200 else 4) if flag==2 else 100)
+        gui.GetDlgCtrlID.side_effect=ids.__getitem__
+        gui.GetForegroundWindow.return_value=100
+        gui.WindowFromPoint.return_value=1
+        gui.GetWindowText.side_effect={15:'Fill',16:'Opacity',17:'Lock'}.__getitem__
+        def children(hwnd, collect, unused):
+            if hwnd==2:
+                for child in ids:
+                    collect(child,None)
+        gui.EnumChildWindows.side_effect=children
+        detector=PanelContext(gui)
+        detector.focus_window=Mock(return_value=6)
+        return detector, gui, names, parents, ids, pids
+
+    def observed_floating_drawer(self, detector, pids):
+        user=Mock()
+        user.SetThreadDpiAwarenessContext.return_value=1
+        with (
+            patch('backend.panel_context.ctypes.WinDLL',return_value=user),
+            patch('win32api.GetCursorPos',return_value=(10,20)),
+            patch('win32process.GetWindowThreadProcessId',side_effect=lambda hwnd:(1,pids[hwnd])),
+        ):
+            return detector.snapshot(100)
+
+    def test_floating_layers_drawer_reads_exact_native_ids_and_keeps_keyboard_input(self):
+        from backend.photoshop_windows import workspace_root
+        detector,gui,_,_,_,pids=self.floating_drawer()
+        self.assertEqual(workspace_root(gui,1,process_id=pids.__getitem__),0)
+        self.assertEqual(workspace_root(gui,4,process_id=pids.__getitem__),0)
+        self.assertEqual(self.observed_floating_drawer(detector,pids),
+            {'kind':'layers','label':'图层','source':'hover','hwnd':1,'input_focused':False})
+        gui.GetWindowText.assert_not_called()
+        detector.focus_window.return_value=8
+        actual=self.observed_floating_drawer(detector,pids)
+        self.assertEqual(actual['kind'],'layers')
+        self.assertTrue(actual['input_focused'])
+
+    def test_floating_drawer_requires_all_six_visible_controls_from_that_palette(self):
+        for control in (1,10,11,12,13,14):
+            with self.subTest(control=control):
+                detector,gui,_,_,_,pids=self.floating_drawer()
+                gui.IsWindowVisible.side_effect=lambda hwnd:hwnd!=control
+                actual=self.observed_floating_drawer(detector,pids)
+                self.assertEqual((actual['kind'],actual['source']),('canvas','keyboard-focus'))
+                gui.GetWindowText.assert_not_called()
+        detector,gui,_,parents,_,pids=self.floating_drawer()
+        parents[12]=19
+        self.assertEqual(self.observed_floating_drawer(detector,pids)['kind'],'canvas')
+        detector,gui,_,_,ids,pids=self.floating_drawer()
+        ids[14]=6039
+        self.assertEqual(self.observed_floating_drawer(detector,pids)['kind'],'canvas')
+
+    def test_floating_drawer_never_accepts_foreign_or_inactive_windows(self):
+        for rejection in ('other_pid','foreign_control','foreground','owner','disabled_frame',
+                          'disabled_root','bad_chain','input_hit','hit_changed','owner_changed','path_changed'):
+            with self.subTest(rejection=rejection):
+                detector,gui,names,parents,ids,pids=self.floating_drawer()
+                if rejection=='other_pid':pids[4]=53
+                if rejection=='foreign_control':pids[12]=53
+                if rejection=='foreground':gui.GetForegroundWindow.return_value=200
+                if rejection=='owner':
+                    ancestor=gui.GetAncestor.side_effect
+                    gui.GetAncestor.side_effect=lambda h,f:200 if h==4 and f==3 else ancestor(h,f)
+                if rejection=='disabled_frame':gui.IsWindowEnabled.side_effect=lambda h:h!=4
+                if rejection=='disabled_root':gui.IsWindowEnabled.side_effect=lambda h:h!=100
+                if rejection=='bad_chain':names[5]='Different.Owner'
+                if rejection=='input_hit':gui.WindowFromPoint.return_value=12
+                if rejection=='hit_changed':gui.WindowFromPoint.side_effect=[1,200]
+                if rejection=='owner_changed':
+                    ancestor=gui.GetAncestor.side_effect
+                    owners=iter([100,200])
+                    gui.GetAncestor.side_effect=lambda h,f:next(owners) if h==4 and f==3 else ancestor(h,f)
+                if rejection=='path_changed':
+                    child_walk=gui.EnumChildWindows.side_effect
+                    def change_path(hwnd, collect, unused):
+                        child_walk(hwnd, collect, unused)
+                        if hwnd==2:
+                            parents[1]=19
+                    gui.EnumChildWindows.side_effect=change_path
+                actual=self.observed_floating_drawer(detector,pids)
+                self.assertEqual((actual['kind'],actual['source']),('canvas','keyboard-focus'))
+
     def detector(self):
         detector = PanelContext(Mock(IsWindow=lambda hwnd: hwnd != 99))
         detector.describe = lambda hwnd, root: {1:'canvas',2:'layers',3:'text'}.get(hwnd,'generic')
         detector.focus_window = Mock(return_value=1)
-        detector.hover_window = Mock(return_value=0)
+        detector.hover_window = Mock(return_value=(0,None))
         detector.home_visible = Mock(return_value=False)
         return detector
 
     def test_home_overrides_retained_canvas_and_palette_but_preserves_input(self):
         detector = self.detector()
         detector.record_click(2, 10)
-        detector.hover_window.return_value = 2
+        detector.hover_window.return_value = (2,'layers')
         detector.home_visible.return_value = True
         self.assertEqual(detector.snapshot(10)['kind'], 'home')
         detector.focus_window.return_value = 3
         self.assertTrue(detector.snapshot(10)['input_focused'])
-        detector.hover_window.return_value = 3
+        detector.hover_window.return_value = (3,'text')
         self.assertEqual(detector.snapshot(10)['kind'], 'text')
         detector.home_visible.return_value = False
         detector.focus_window.return_value = 1
-        detector.hover_window.return_value = 1
+        detector.hover_window.return_value = (1,'canvas')
         self.assertEqual(detector.snapshot(10)['kind'], 'canvas')
 
     def test_home_protocol_does_not_alias_input_or_layout(self):
@@ -380,21 +480,21 @@ class PanelContextTests(unittest.TestCase):
     def test_hover_routes_without_click_and_overrides_last_click(self):
         detector = self.detector()
         detector.record_click(1, 10)
-        detector.hover_window.return_value = 2
+        detector.hover_window.return_value = (2,'layers')
         self.assertEqual(detector.snapshot(10)['kind'], 'layers')
         self.assertEqual(detector.current['source'], 'hover')
-        detector.hover_window.return_value = 1
+        detector.hover_window.return_value = (1,'canvas')
         self.assertEqual(detector.snapshot(10)['kind'], 'canvas')
-        detector.hover_window.return_value = 0
+        detector.hover_window.return_value = (0,None)
         self.assertEqual(detector.snapshot(10)['source'], 'last-click')
 
     def test_hover_keeps_input_guard_and_unknown_panel_fallback(self):
         detector = self.detector()
         detector.focus_window.return_value = 3
-        detector.hover_window.return_value = 1
+        detector.hover_window.return_value = (1,'canvas')
         context = detector.snapshot(10)
         self.assertEqual(context['kind'], 'canvas')
         self.assertTrue(context['input_focused'])
-        detector.hover_window.return_value = 4
+        detector.hover_window.return_value = (4,'generic')
         self.assertEqual(detector.snapshot(10)['source'], 'fallback')
 

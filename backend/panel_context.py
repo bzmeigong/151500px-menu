@@ -112,6 +112,20 @@ class PanelContext:
                     self.topology[parent,classes]=(now+.15,tuple(children))
         return children
 
+    def _palette_children(self, root, palette, classes, *, cached=True):
+        gui=self.gui
+        for child in self._child_topology(root,palette,classes,cached=cached):
+            if not gui.IsWindow(child) or not gui.IsWindowVisible(child):
+                continue
+            parent, seen = gui.GetParent(child), set()
+            while parent and parent != palette and parent not in seen and len(seen)<32:
+                seen.add(parent)
+                if gui.GetClassName(parent)=='OWL.Palette':
+                    break
+                parent=gui.GetParent(parent)
+            if parent==palette:
+                yield child,gui.GetClassName(child)
+
     def describe(self, hwnd, root):
         gui = self.gui
         root = workspace_root(gui, root) or root
@@ -136,15 +150,7 @@ class PanelContext:
         labels, controls = [], []
         if palette and chain[0][0] not in ('Edit','RichEdit20W','RichEdit50W','ComboBox'):
             classes=('Static','ComboBox','Edit','ScrollBar','PSViewC')
-            for child in self._child_topology(root,palette,classes):
-                if not gui.IsWindow(child) or not gui.IsWindowVisible(child):continue
-                parent, visited = gui.GetParent(child), set()
-                while parent and parent != palette and parent not in visited and len(visited)<32:
-                    visited.add(parent)
-                    if gui.GetClassName(parent)=='OWL.Palette':break
-                    parent=gui.GetParent(parent)
-                if parent!=palette:continue
-                name=gui.GetClassName(child)
+            for child,name in self._palette_children(root,palette,classes):
                 if name=='Static':
                     labels.append(gui.GetWindowText(child))
                 elif name in classes:
@@ -208,7 +214,52 @@ class PanelContext:
                     return True
         return False
 
+    def _floating_layers_hover(self, hwnd, root):
+        # Photoshop 24.0.1's undocked Layers list uses a FrameDrawer root.
+        # This is solely a read-only hover classification, not a workspace.
+        import win32process
+
+        gui=self.gui
+        if gui.GetForegroundWindow()!=root or not gui.IsWindow(hwnd):
+            return False
+        frame=gui.GetAncestor(hwnd,2)
+        if not frame or gui.GetClassName(frame)!='OWL.FrameDrawer' or gui.GetAncestor(frame,3)!=root:
+            return False
+        pid=win32process.GetWindowThreadProcessId(root)[1]
+        if not pid:
+            return False
+
+        def owned_visible(window, name):
+            return (window and gui.IsWindow(window) and gui.GetClassName(window)==name and
+                    not gui.IsIconic(window) and gui.IsWindowVisible(window) and gui.IsWindowEnabled(window) and
+                    win32process.GetWindowThreadProcessId(window)[1]==pid)
+
+        if not owned_visible(hwnd,'PSViewC') or gui.GetDlgCtrlID(hwnd)!=0:
+            return False
+        palette=gui.GetParent(hwnd)
+        if not owned_visible(palette,'OWL.Palette'):
+            return False
+        tabs=gui.GetParent(palette)
+        if not owned_visible(tabs,'OWL.TabGroup') or gui.GetParent(tabs)!=frame or not owned_visible(frame,'OWL.FrameDrawer'):
+            return False
+        shadow=gui.GetParent(frame)
+        if not owned_visible(shadow,'OWL.ShadowView') or gui.GetParent(shadow)!=root or not owned_visible(root,'Photoshop'):
+            return False
+
+        classes=('PSViewC','ComboBox','Edit','ScrollBar')
+        controls={(name,gui.GetDlgCtrlID(child))
+                  for child,name in self._palette_children(root,palette,classes,cached=False)
+                  if name in classes and gui.GetAncestor(child,2)==frame and
+                  win32process.GetWindowThreadProcessId(child)[1]==pid}
+        chain=(hwnd,palette,tabs,frame,shadow)
+        return (LAYER_CONTROLS <= controls and gui.GetForegroundWindow()==root and
+                gui.GetAncestor(hwnd,2)==frame and gui.GetAncestor(frame,3)==root and
+                tuple(gui.GetParent(window) for window in chain)==(palette,tabs,frame,shadow,root) and
+                owned_visible(hwnd,'PSViewC') and owned_visible(frame,'OWL.FrameDrawer') and
+                owned_visible(root,'Photoshop'))
+
     def hover_window(self, root):
+        import pywintypes
         import win32api
         user = ctypes.WinDLL('user32', use_last_error=True)
         user.SetThreadDpiAwarenessContext.argtypes = [W.HANDLE]
@@ -216,8 +267,20 @@ class PanelContext:
         previous = user.SetThreadDpiAwarenessContext(W.HANDLE(-4))
         try:
             hwnd = self.gui.WindowFromPoint(win32api.GetCursorPos())
-            # Do not treat another application's overlapping window as PS.
-            return hwnd if hwnd and workspace_root(self.gui, hwnd) == (workspace_root(self.gui, root) or root) else 0
+            if hwnd:
+                root=workspace_root(self.gui,root) or root
+                if workspace_root(self.gui,hwnd)==root:
+                    return hwnd,self.describe(hwnd,root)
+                # Keep the strict result with the hit instead of asking the
+                # generic classifier to infer a floating palette from labels.
+                try:
+                    if (self._floating_layers_hover(hwnd,root) and
+                            self.gui.WindowFromPoint(win32api.GetCursorPos())==hwnd):
+                        return hwnd,'layers'
+                except (OSError,pywintypes.error):
+                    # The floating hierarchy can disappear between Win32 reads.
+                    pass
+            return 0,None
         finally:
             if previous:
                 user.SetThreadDpiAwarenessContext(previous)
@@ -261,9 +324,9 @@ class PanelContext:
             # editor is more informative than OWL's retained document focus.
             if focused != 'text':
                 kind, source, hwnd = clicked_kind, 'last-click', clicked[0]
-        hovered = self.hover_window(root)
+        hovered, hovered_kind = self.hover_window(root)
         if hovered:
-            kind, source, hwnd = self.describe(hovered, root), 'hover', hovered
+            kind, source, hwnd = hovered_kind, 'hover', hovered
         # Home can be shown even with documents open, and floating palettes
         # can remain above it. Visible Home wins over retained editor context.
         if kind != 'text' and self.home_visible(root,cached=True):
