@@ -307,3 +307,15 @@ static void accept(const Json& event) {
     }
     else if (type=="popup.prepare") { previewProgress.clear();contextMode=event.value("mode","quick")=="context";resetMenu(); }
 }
+
+static void readEvents() {
+    try {
+        std::string line;
+        while (std::getline(std::cin,line)) {
+            auto event=std::make_unique<Json>(Json::parse(line));
+            if (!PostMessageW(window,WM_APP,0,reinterpret_cast<LPARAM>(event.get()))) break;
+            event.release();
+        }
+    } catch (...) {}
+    PostMessageW(window,gradientWindow?WM_APP+32:WM_CLOSE,0,0);
+}

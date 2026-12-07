@@ -14,7 +14,8 @@ $menuGlyphChars = Get-Content -LiteralPath "$menuRoot/native/MenuHost.cpp" -Raw 
 $menuHostHeaders = @(
     'HostGraphics.h', 'HostProtocol.h', 'HostWindow.h',
     'HostTheme.h', 'HostFonts.h', 'HostManagerWindow.h', 'CapsPieView.h',
-    'HostInteractionSelfTest.h', 'HostFrames.h'
+    'HostInteractionSelfTest.h', 'HostFrames.h',
+    'HostState.h', 'GradientHost.h', 'HostProtocolOutput.h', 'CapsPieInput.h', 'HostDiagnostics.h'
 )
 foreach ($menuHostHeader in $menuHostHeaders) {
     $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/$menuHostHeader" -Raw -Encoding utf8
