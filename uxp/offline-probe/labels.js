@@ -424,7 +424,7 @@ module.exports = function createLabels(ps, session, options={}) {
     if(!selectionMatches(actual))throw Error('Label inheritance target changed');
     return inherited;
   }
-  async function setLabel(request,previewIO=null) {
+  async function setLabel(request,previewIO=null,deferFillFeedback=false) {
     if(request.command==='text.replace'||request.command==='text.proof')return textTools.replace(request);
     if(request.command==='text.split')return textTools.split(request);
     if(request.command==='layer.moveToTarget')return layerMove.execute(request);
@@ -439,7 +439,7 @@ module.exports = function createLabels(ps, session, options={}) {
       rememberClipboardCopy(request.command,result);
       return result;
     }
-    if(part || request.command==='gradient.pasteLayers')return paintClipboard.execute(request);
+    if(part || request.command==='gradient.pasteLayers')return paintClipboard.execute(request,deferFillFeedback);
     if(caps.commands.includes(request.command))return caps.execute(request);
     if(request.command==='shape.paint' || request.command==='shape.preview')return shapePaint.apply(request,previewIO);
     return executeLayerCommand(request);

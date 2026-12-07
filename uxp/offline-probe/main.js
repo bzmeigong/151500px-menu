@@ -901,10 +901,12 @@ async function probe(reason) {
         const {commands,target}=smartPasteOptions;
         if(commands.length===1){
           const command=commands[0];
+          const deferFillFeedback=smartPasteOptions.route==='known-shape-fill' &&
+            command==='shape.pasteFill' && target.layer_ids.length===1;
           smartPasteStarted=true;
           const started=Date.now();
           let outcome;
-          try {outcome=await labels.setLabel({...request,command,...(knownStylePaste?{known_style_paste:true}:{})});}
+          try {outcome=await labels.setLabel({...request,command,...(knownStylePaste?{known_style_paste:true}:{})},null,deferFillFeedback);}
           finally {timings.clipboard_execute_ms=Date.now()-started;}
           if(knownStylePaste && outcome?.verified===true && outcome.count===0 && outcome.not_executed===true)
             response.result={...outcome,commands:[],executed:false};

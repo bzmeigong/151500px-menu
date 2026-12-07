@@ -19,11 +19,15 @@ async function main() {
   const manifest = JSON.parse(fs.readFileSync('uxp/offline-probe/manifest.json','utf8'));
   let redrawCalls=0,refreshTokens=0,redrawResult='PSMENU_REDRAW_OK';
   let pasteCommands=['shape.pasteFill'], pasteFault='', copies=0, pastes=0, pasteOptions=0, captures=0, knownStyle=false;
-  let clipboardTarget,knownFill=false;
+  let clipboardTarget,knownFill=false,beforeFreshContext;
+  const scheduled=[];
   function clipboardLabels(session) {
     clipboardTarget={session,document_id:1,active_layer_id:2,layer_ids:[2]};
     return {isolationID:()=>undefined,interfacePreferences:async()=>({}),selectionContext:()=>selection,
-      selectionContextFresh:async()=>selection,documentTarget:()=>({session:'test',document_ids:[1],active_document_id:1}),
+      selectionContextFresh:async()=>{
+        if(beforeFreshContext)await beforeFreshContext();
+        return selection;
+      },documentTarget:()=>({session:'test',document_ids:[1],active_document_id:1}),
       isShapeTool:()=>false,selectionMatches:()=>true,
       hasKnownStyleClipboard:()=>knownStyle,
       captureKnownStyleTarget:async()=>{
@@ -47,13 +51,14 @@ async function main() {
         if(pasteFault==='expiry')now+=6000;
         return {commands:pasteCommands,target:clipboardTarget,...(knownFill?{route:'known-shape-fill'}:{})};
       },
-      setLabel:async request=>{
+      setLabel:async (request,_unused,deferFillFeedback)=>{
         pastes++;
         const accepted=JSON.parse(files.get('result-'+request.id+'.json'));
         assert.equal(accepted.phase,'accepted');
         assert.deepEqual(accepted.captured_target,clipboardTarget);
         assert.equal(request.command,knownStyle?'pasteStyle':pasteCommands[0]);
         assert.equal(request.known_style_paste,knownStyle||undefined);
+        assert.equal(deferFillFeedback,knownFill && clipboardTarget.layer_ids.length===1 && request.command==='shape.pasteFill');
         assert.deepEqual(request.target,clipboardTarget);
         if(pasteFault==='unknown'){
           const failure=Error('rollback evidence unavailable');failure.resultUnknown=true;throw failure;
@@ -63,14 +68,20 @@ async function main() {
           const failure=Error('Caps target changed');failure.notExecuted=true;throw failure;
         }
         if(pasteFault==='cancel')return {verified:true,count:0,cancelled:true};
-        return {verified:true,count:1,selection_context:{...selection,session}};
+        const count=clipboardTarget.layer_ids.length;
+        return deferFillFeedback?{verified:true,count,paint_paste_timing:{after_snapshot_ms:1,feedback_prepare_ms:0}}:
+          {verified:true,count,selection_context:{...selection,session}};
       }};
   }
   const uxp = {host:{version:'24.1.0'},storage: {localFileSystem: {getDataFolder: async () => folder,
     createSessionToken:entry=>{assert.equal(entry.name,'preview-redraw-24.jsx');refreshTokens++;return 'fixed-refresh-session-token';},
     getPluginFolder: async () => ({getEntry:async () => ({read:async () => JSON.stringify(manifest)})})}}};
   const app = {documents: [{title: 'untitled'}], activeDocument: {title: 'untitled'}};
-  const context = {module: {exports: {}}, console, Date:Clock,setTimeout,clearTimeout,
+  const context = {module: {exports: {}}, console, Date:Clock,
+    setTimeout:(callback,delay,...args)=>{
+      if(delay===0){scheduled.push(()=>callback(...args));return null;}
+      return setTimeout(callback,delay,...args);
+    },clearTimeout,
     require: name => name === 'photoshop' ? {app,core:{getActiveTool:async()=>activeTool},action:{addNotificationListener:(events,callback)=>{dirty=callback;},batchPlay:async descriptors=>{
       redrawCalls++;assert.equal(descriptors.length,1);const c=descriptors[0];
       assert.equal(c._obj,'AdobeScriptAutomation Scripts');assert.equal(c.javaScript._path,'fixed-refresh-session-token');
@@ -200,6 +211,8 @@ async function main() {
   assert.equal(style.response.clipboard_binding,'native-am');
   assert.equal(style.response.result.command,'pasteStyle');
   assert.equal(style.response.result.executed,true);
+  assert.ok(style.response.result.selection_context);
+  assert.equal(style.response.result.paint_paste_timing,undefined);
   for(const key of ['clipboard_bind_ms','clipboard_bound_receipt_ms','clipboard_execute_ms'])
     assert.ok(Number.isFinite(style.response.timings_ms[key]),key);
   assert.equal(captures,1);assert.equal(pasteOptions,6);
@@ -225,12 +238,48 @@ async function main() {
   assert.equal(fill.response.clipboard_route,'known-shape-fill');
   assert.equal(fill.response.result.executed,true);
   assert.equal(fill.response.result.command,'shape.pasteFill');
-  assert.deepEqual(JSON.parse(fill.durable).captured_target,clipboardTarget);
+  const terminal=JSON.parse(fill.durable);
+  assert.equal(terminal.phase,'completed');
+  assert.deepEqual(terminal.captured_target,clipboardTarget);
+  assert.deepEqual(terminal.result,fill.response.result);
+  assert.equal(terminal.result.selection_context,undefined);
+  assert.equal(terminal.layer_context,undefined);
+  assert.equal(terminal.result.paint_paste_timing.feedback_prepare_ms,0);
+  const persisted=writes.findIndex(w=>w.name==='result-'+fill.id+'.json' && w.value.phase==='completed');
+  const published=writes.findIndex(w=>w.name==='probe-response.json' && w.value.id===fill.id);
+  assert.ok(persisted>=0 && published>persisted);
+  let entered,release;
+  const freshContextEntered=new Promise(resolve=>{entered=resolve;});
+  const unblockContext=new Promise(resolve=>{release=resolve;});
+  beforeFreshContext=()=>{
+    const durable=JSON.parse(files.get('result-'+fill.id+'.json'));
+    assert.equal(durable.phase,'completed');
+    assert.equal(JSON.parse(files.get('probe-response.json')).id,fill.id);
+    entered();
+    return unblockContext;
+  };
+  const previousContext=files.get('layer-context.json');
+  selection={...selection,session:heartbeat.session,kind:'shape-fill'};
+  assert.ok(scheduled.length>0);
+  const completion=scheduled.shift()();
+  await Promise.race([freshContextEntered,completion.then(()=>assert.fail('Deferred worker did not read a fresh context'))]);
+  assert.equal(files.get('layer-context.json'),previousContext,'Both terminal receipts are visible even while fresh context is blocked');
+  release();
+  await completion;
+  beforeFreshContext=null;
+  const refreshed=JSON.parse(files.get('layer-context.json'));
+  assert.deepEqual({session:refreshed.session,document_id:refreshed.document_id,layer_ids:refreshed.layer_ids,kind:refreshed.kind},
+    {session:heartbeat.session,document_id:1,layer_ids:[2],kind:'shape-fill'});
   pasteFault='unknown';
   const unknownFill=await smart(paste);
   assert.equal(unknownFill.response.result_unknown,true);
   assert.equal(unknownFill.response.not_executed,undefined);
   await tick();assert.equal(pastes,9);assert.equal(captures,5);assert.equal(pasteOptions,8);
+  pasteFault='';clipboardTarget={...clipboardTarget,layer_ids:[2,3]};
+  const multiFill=await smart(paste);
+  assert.equal(multiFill.response.result.count,2);
+  assert.ok(multiFill.response.result.selection_context);
+  assert.equal(multiFill.response.result.paint_paste_timing,undefined);
   console.log('PASS: network-free startup, token, expiry, operation and duplicate fencing; smart clipboard receipts');
 }
 async function capabilityMatrix() {

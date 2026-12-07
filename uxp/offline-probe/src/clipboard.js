@@ -389,7 +389,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
     },{commandName:'复制填充和图层样式',timeOut:0});
     return storeCopy(next);
   }
-  async function execute(request) {
+  async function execute(request,deferFillFeedback=false) {
     const part=paintClipboardPart(request.command),copying=!!part && request.command.startsWith('shape.copy');
     const gradient=request.command==='gradient.pasteLayers';
     const gradientClipboard=gradient?request.gradient:null;
@@ -402,12 +402,22 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
       const {members}=await snapshot(expected,context,request);
       return storeCopy(copiedValue(part,members[0]),selectionContext());
     }
+    const timings=deferFillFeedback===true && request.command==='shape.pasteFill' && request.target?.layer_ids?.length===1?{}:null;
+    let stageStarted=timings?Date.now():0;
+    function recordStage(name) {
+      if(!timings)return;
+      const now=Date.now();
+      timings[name]=now-stageStarted;
+      stageStarted=now;
+    }
     let uncertain=false;
     try{return await ps.core.executeAsModal(async context=>{
+      recordStage('modal_wait_ms');
       guard(context,request);const expected=request.target;
       if(expected?.session!==session)throw Error('形状剪贴板会话已改变');
       if(!copying && !gradient && clipboard?.part!==part)throw Error('请先复制形状填充与描边；重启PS后需要重新复制');
       const before=await snapshot(expected,context,request),doc=expected.document_id;
+      recordStage('before_snapshot_ms');
       if(copying){
         const next=copiedValue(part,before.members[0]);
         // Photoshop's effects clipboard preserves custom contours and presets.
@@ -436,7 +446,9 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
       try {
         guard(context,request);await identity(expected);
         const title={Fill:'粘贴填充',Stroke:'粘贴描边',StrokeColor:'粘贴描边颜色',FillStyle:'粘贴填充和图层样式',Paint:'粘贴形状填充与描边'};
+        recordStage('prepare_write_ms');
         history=await context.hostControl.suspendHistory({documentID:doc,name:gradient?'粘贴渐变':title[part]});open=true;
+        recordStage('history_open_ms');
         const singlePaste=!gradient && before.members.length===1;
         let accepted=false;
         for(const [index,member] of before.members.entries()){
@@ -452,6 +464,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
         // A single target stays selected. The post-write snapshot verifies
         // this and rolls back if Photoshop returned a different selection.
         if(!singlePaste)await choose(expected.layer_ids,expected.active_layer_id,doc);
+        recordStage('write_ms');
         const after=await snapshot(expected,context,request,true,before.scope);
         for(let i=0;i<before.members.length;i++){
           const {fill:a,stroke:b,...rest}=after.members[i],{fill,stroke,...original}=before.members[i];
@@ -464,8 +477,14 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
             throw Error('形状外观／路径／蒙版／顺序读回不符');
           }
         }
+        recordStage('after_snapshot_ms');
         guard(context,request,true);open=false;uncertain=true;await context.hostControl.resumeHistory(history,true);uncertain=false;
-        return {verified:true,count:before.members.length,placement_moves:0,shape_clipboard_available:clipboard!==null,selection_context:selectionContext()};
+        recordStage('history_commit_ms');
+        const result={verified:true,count:before.members.length,placement_moves:0,shape_clipboard_available:clipboard!==null};
+        // The smart single-fill receipt can release Python now. The mailbox
+        // worker will refresh the current menu context after both result files.
+        if(timings)return {...result,paint_paste_timing:{...timings,feedback_prepare_ms:0}};
+        return {...result,selection_context:selectionContext()};
       } catch(error){
         if(open)try {
           open=false;await context.hostControl.resumeHistory(history,false);
