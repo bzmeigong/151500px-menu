@@ -105,7 +105,7 @@ def list_marker_end(text,start,end,*,imported=False):
     return start
 
 
-def list_edits(text,params):
+def list_edits(text,params, *, selected=None, owned=None, updates=None):
     counters=[0]*6;edits=[];count=0
     def number(n,style):
         if style in ('lower-alpha','upper-alpha'):
@@ -119,13 +119,19 @@ def list_edits(text,params):
                 times,n=divmod(n,value);result+=symbol*times
             return (result.lower() if style=='lower-roman' else result)+')'
         return '('+str(n)+')' if style=='parens' else str(n)+(')' if style=='right-paren' else '.')
-    for line in re.finditer(r'(?m)^[^\S\n]*\S[^\n]*',text):
+    lines=re.finditer(r'(?m)^[^\S\n]*\S[^\n]*' if selected is None else r'(?m)^[^\n]*',text)
+    for index,line in enumerate(lines):
+        if selected is not None and (index not in selected or not line[0].strip()):
+            continue
         leading=re.match(r'[^\S\n]*',line[0])[0];start=line.start()+len(leading)
-        end=list_marker_end(text,start,line.end(),imported=True)
+        end=(list_marker_end(text,start,line.end(),imported=True) if selected is None
+             else start+len(owned.get(index,'')))
         if not text[end:line.end()].strip():continue
         count+=1
         if params['kind']=='remove':
-            if end>start:edits.append((start,end,''))
+            if end>start:
+                edits.append((start,end,''))
+                if updates is not None:updates[index]=None
             continue
         level=(len(leading.expandtabs(4))+3)//4
         if level>=6:raise ValueError('列表最多6级，请减少缩进')
@@ -140,12 +146,13 @@ def list_edits(text,params):
             style=params['numbering']
             prefix='.'.join(map(str,counters[:level+1]))+'.' if style=='hierarchical' else number(counters[level],('decimal','lower-alpha','lower-roman')[level%3] if style=='mixed' else style)
         indent='    '*level;prefix+='\t'
+        if updates is not None:updates[index]=prefix
         if leading!=indent:edits.append((line.start(),start,indent))
         if text[start:end]!=prefix:edits.append((start,end,prefix))
     return edits,count
 
 
-def compute(source,params):
+def compute(source,params, *, selected_list=None, owned_list=None, list_updates=None):
     params=parameters(params)
     if not isinstance(source,str) or units(source)>20000 or '\0' in source:raise ValueError('原文无效或超过处理上限')
     if params['operation']=='find':
@@ -211,7 +218,7 @@ def compute(source,params):
         text=transformed
     elif operation=='join':substitute(re.compile('\n'),lambda _:normalize(params['separator']))
     elif operation=='list':
-        edits,count=list_edits(text,params);edit(edits)
+        edits,count=list_edits(text,params,selected=selected_list,owned=owned_list,updates=list_updates);edit(edits)
     elif operation in ('bullet','numbered','unlist'):
         edits=[];number=0
         for line in re.finditer(r'(?m)^[^\S\n]*\S[^\n]*',text):

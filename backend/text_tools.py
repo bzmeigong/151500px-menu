@@ -198,7 +198,8 @@ def validate_style_scope(style,saved,args):
     composition=set(HYPHENATION)|set(JUSTIFICATION)|set(PARAGRAPH_SWITCHES)|set(EAST_ASIAN_PARAGRAPH_CHOICES)
     if style.keys() & ({'align','startIndent','firstLineIndent'}|composition) and (
             args.get('operation')=='list' or args.get('list_options') is not None or
-            text_list.read(saved.get('list_xmp','')) is not None):
+            text_list.read(saved.get('list_xmp','')) is not None or
+            'scopes' in saved.get('list_xmp','') and text_list.scopes(saved['list_xmp'],saved.get('text'))):
         raise ValueError('列表使用自身的段落对齐、缩进与断字设置')
     if 'align' in style and not saved.get('paragraph_alignment_supported'):
         raise ValueError('段落对齐需要普通水平文字')
@@ -346,6 +347,7 @@ def replace_parameters(value,*,allow_xmp=False):
         return {**replace_parameters({key:item for key,item in value.items() if key!='list_layout'},allow_xmp=True),'list_layout':text_list.format_parameters(value['list_layout'])}
     if allow_xmp and isinstance(value,dict) and 'list_xmp' in value:
         text_list.read(value['list_xmp'])
+        text_list.scopes(value['list_xmp'])
         base=replace_parameters({key:item for key,item in value.items() if key!='list_xmp'})
         if 'list_options' in base:raise ValueError('无效的列表写入参数')
         return {**base,'list_xmp':value['list_xmp']}
@@ -369,6 +371,14 @@ def split_parameters(value):
 
 
 def prepare_list_update(snapshot,params,proof=False,*,migrate_legacy=False):
+    if '_scoped_list' in params:
+        current=snapshot.get('list_paragraphs')
+        if current is None or not snapshot.get('scoped_list_supported'):
+            raise ValueError('当前 Photoshop 图层无法核对局部列表缩进')
+        params=dict(params)
+        xml,changed,enabled=params.pop('_scoped_list')
+        layout,xml=text_list.formatting(params['value'],params['origins'],current,xml,enabled,changed=changed)
+        return {**params,'list_layout':layout,'list_xmp':xml}
     model=snapshot.get('object_source')
     legacy=migrate_legacy and model and (model['schema']==2 or text_list.legacy_vector(model))
     if legacy and 'cells' not in params and 'list_options' not in params and not proof:
@@ -521,8 +531,17 @@ class TextTools:
                         public['kerning_pairs']=[[row['to'],row['kerning']] for row in raw.get('kerningRange',[])
                                                  if isinstance(row,dict) and type(row.get('to')) is int and type(row.get('kerning')) is int]
             if 'list_xmp' in snapshot:
-                try:public['list_options']=text_list.read(snapshot['list_xmp'])
-                except ValueError as error:public['list_warning']=str(error)
+                try:
+                    xml=snapshot['list_xmp']
+                    public['list_options']=text_list.read(xml)
+                    records=text_list.scopes(xml,snapshot['text']) if 'scopes' in xml else None
+                    if records:
+                        public['scoped_list_saved']=True
+                        public['scoped_list_options']=next(iter(records.values()))['options']
+                    public['scoped_list_supported']=snapshot.get('scoped_list_supported') is True and public['list_options'] is None
+                except ValueError as error:
+                    public['scoped_list_supported']=False
+                    public['list_warning']=str(error)
             return {**public,'message':'文字已读取；预览不会修改PS'}
         finally:self.reading=False
 
@@ -587,6 +606,11 @@ class TextTools:
 
     async def preview(self,args):
         self.available();saved=self.snapshot;self.plan=None
+        scoped=isinstance(args,dict) and 'list_range' in args
+        selection=None
+        if scoped:
+            args=dict(args)
+            selection=args.pop('list_range')
         style_target=saved
         if saved and saved.get('new_text') and isinstance(args,dict) and 'box_size' in args:
             # The new frame lives in the draft. Keep the saved point-text snapshot immutable.
@@ -635,8 +659,20 @@ class TextTools:
         params=parameters({key:value for key,value in args.items() if key!='list_options'} if carried else args)
         if params['operation']=='find':raise ValueError('请通过查找入口读取匹配位置')
         if not saved or params['revision']!=saved['revision']:raise ValueError('文字读取已过期，请重新读取')
+        xml=saved.get('list_xmp','')
+        existing_scopes=text_list.scopes(xml,saved['text']) if 'scopes' in xml else None
+        scope_update=None
+        if scoped:
+            if (params['operation']!='list' or not saved.get('scoped_list_supported') or
+                    saved.get('vector_object') or saved.get('new_text') or
+                    styles or kern or box or carried):
+                raise ValueError('请先确认其他草稿，局部列表仅支持普通水平文字层')
+            result,updated,changed,enabled=text_list.scoped_plan(saved['text'],params,selection,xml)
+            scope_update=(updated,changed,enabled)
+        elif existing_scopes and (params['operation']!='edit' or normalize(params['draft'])!=normalize(saved['text']) or carried):
+            raise ValueError('当前图层包含局部列表，请使用选区列表操作并保留正文段落')
         # Style-only drafts have identity origins and never need the diff worker.
-        if (params['operation']=='edit' or params['operation']=='split' and params['mode'] in ('lines','literal')) and normalize(params['draft'])==normalize(saved['text']):
+        elif (params['operation']=='edit' or params['operation']=='split' and params['mode'] in ('lines','literal')) and normalize(params['draft'])==normalize(saved['text']):
             result=compute(saved['text'],params)
         else:result=await asyncio.to_thread(evaluate,saved['text'],params)
         if self.snapshot is not saved:raise ValueError('文字读取已改变，请重新预览')
@@ -652,7 +688,9 @@ class TextTools:
         changed_list=None
         if not split and not carried and params['operation']!='list' and result['value']!=saved['text'] and 'list_xmp' in saved:
             changed_list=text_list.read(saved['list_xmp'])
-        if params['operation']=='list' or carried:
+        if scope_update is not None:
+            payload['_scoped_list']=scope_update
+        elif params['operation']=='list' or carried:
             value=args['list_options'] if carried else (None if params['kind']=='remove' else {key:params[key] for key in text_list.KEYS})
             value=text_list.options(value)
             if 'list_xmp' not in saved:raise ValueError('列表保存需要正常重启PS加载UXP0.3.81')
@@ -722,6 +760,14 @@ class TextTools:
         if 'table' in snapshot and 'cells' not in params:raise ValueError('请在表格页修改单元格')
         proof=command=='text.proof'
         object_operation=command=='text.object' or vector_proof or snapshot.get('vector_object') or 'cells' in params
+        local=params.get('_scoped_list')
+        xml=snapshot.get('list_xmp','')
+        if local and (object_operation or command not in ('text.replace','text.proof')):
+            raise ValueError('局部列表只支持普通水平文字层')
+        if not local and 'scopes' in xml and text_list.scopes(xml,snapshot['text']) and (
+                object_operation or command=='text.split' or 'find' in params or
+                params.get('value',snapshot['text'])!=snapshot['text'] or 'list_options' in params):
+            raise ValueError('当前图层包含局部列表，请保留正文段落并使用选区列表操作')
         if snapshot.get('new_text'):
             if command!='text.object' or 'cells' in params or 'list_options' in params:raise ValueError('请先置入新文字，再调整列表或插入表格')
             params={**params,'new_text':True}

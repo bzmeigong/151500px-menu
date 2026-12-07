@@ -624,6 +624,7 @@ async function probe(reason) {
       heartbeatValue={
         ...await metadata(),
         probe_version: probeVersion, session, transport: 'plugin-data-files',
+        scoped_text_lists: true,
         photoshop_version: hostVersion,
         extended_label_colors:labels.extendedLabelColors,
         uxp_version: optional(() => uxp.versions.uxp),

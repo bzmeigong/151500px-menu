@@ -32,6 +32,8 @@ struct MenuToolsPanel {
     char listCustom[9]{},listStart[9]="1";
     inline static constexpr const char* listKinds[]={"bullet","numbered","remove"},*listMarkers[]={"auto","disc","circle","square","dash","check","custom"},*listStyles[]={"decimal","right-paren","parens","lower-alpha","upper-alpha","lower-roman","upper-roman","hierarchical","mixed"};
     Json draftList=nullptr;bool draftListChanged=false;
+    bool scopedListSupported=false,scopedListSaved=false;
+    std::array<int,2> localListRange{-1,-1};
     Json sourceStyles=nullptr;
     struct FontFace {std::string family,style,id;};
     std::vector<FontFace> fonts;
@@ -341,7 +343,7 @@ struct MenuToolsPanel {
     static std::pair<int,int> pairSpan(std::string_view text,int at);
     void remapKerning();
     void remapStyleRange();
-    void changedText(){if(directTextTool>=0){directTextTool=-1;textTab=0;}remapKerning();remapStyleRange();if(!scopedStyles)styleAnchor=draft;proofCurrent=false;proofAttempt.clear();sharpAttempt=sharpProofScale=1;++draftGeneration;planId.clear();resultValue.clear();resultPreview.clear();resultKind.clear();resultDraftOrigins.clear();textMatches.clear();matchSource.clear();error.clear();textDirty=true;textChanged=ImGui::GetTime();}
+    void changedText(){if(directTextTool>=0||localListRange[0]>=0){directTextTool=-1;textTab=0;localListRange={-1,-1};}remapKerning();remapStyleRange();if(!scopedStyles)styleAnchor=draft;proofCurrent=false;proofAttempt.clear();sharpAttempt=sharpProofScale=1;++draftGeneration;planId.clear();resultValue.clear();resultPreview.clear();resultKind.clear();resultDraftOrigins.clear();textMatches.clear();matchSource.clear();error.clear();textDirty=true;textChanged=ImGui::GetTime();}
     void changedStyle(){
         styleBytes=selectedStyleBytes(styleScope);styleAnchor=draft;
         styleEndOfText=styleBytes[1]>int(styleAnchor.size());
@@ -792,7 +794,9 @@ struct MenuToolsPanel {
             for(int i=0;i<3;++i)textRgbOriginal[i]=textRgbDraft[i]=((rgb>>(16-8*i))&255)/255.f;
             paragraphAlignmentSupported=result.value("paragraph_alignment_supported",false);
             leadingMode=paragraphAlign=0;
-            managedList=result.value("list_options",Json(nullptr)).is_object();
+            scopedListSupported=result.value("scoped_list_supported",false);
+            scopedListSaved=result.value("scoped_list_saved",false);
+            managedList=scopedListSaved||result.value("list_options",Json(nullptr)).is_object();
             canvasAvailable=result.value("canvas_available",false) || result.value("canvas_edit_available",false);
             if((textTab==5 || textTab==7) && !sourceStyles.is_object())textTab=0;
             source=result.at("text").get<std::string>();sourceDisplay=source;std::replace(sourceDisplay.begin(),sourceDisplay.end(),'\r','\n');
@@ -801,7 +805,8 @@ struct MenuToolsPanel {
             scopedStyles=false;setDraft(sourceDisplay);
             loadStyleRanges(result.value("style_ranges",Json(nullptr)));
             draftList=nullptr;draftListChanged=false;
-            if(result.contains("list_options"))restoreList(result.at("list_options"));
+            if(result.contains("scoped_list_options"))restoreList(result.at("scoped_list_options"));
+            else if(result.contains("list_options"))restoreList(result.at("list_options"));
             if(result.contains("list_warning")){error=result.at("list_warning").get<std::string>();requireText(error);}
             if(mode=="typeset"){
                 if(standaloneTable){textTab=6;tablePlaced=true;captureTable();textDirty=false;}
@@ -974,11 +979,12 @@ struct MenuToolsPanel {
     void textFrameAction(int tool,const char* label,float scale);
     bool offersOriginalTextWrite()const{
         return mode=="typeset" && !newText && !vectorObject && !tablePlaced && textTab!=3 && textTab!=6 &&
-            !draftListChanged && !listParagraphsManaged();
+            !draftListChanged && (localListRange[0]>=0 || scopedListSaved || !listParagraphsManaged());
     }
     const char* splitDraftBlockReason()const{
         if(!fontCandidate.empty() || !fontPreview.empty())return "请先确认或移开字体试用";
         if(!kerningEdits.empty())return "请先应用手动字偶间距，再拆分";
+        if(scopedListSaved)return "局部列表需要保留在同一文字层";
         if(draftListChanged)return "请先应用列表改动，再拆分";
         if(sourceBoxSize!=draftBoxSize || draftBoxOffset!=0)return "请先应用文字框尺寸或位置，再拆分";
         if(!splitTypographySupported && hasStyles())return "当前执行插件不支持带样式拆分，请更新插件";
@@ -991,7 +997,9 @@ struct MenuToolsPanel {
         const bool combined=table && !tableObject && (draft!=sourceDisplay || hasStyles() || draftListChanged || (resultKind=="replace" && resultValue!=sourceDisplay));
         const bool original=offersOriginalTextWrite();
         const char* splitBlock=split?splitDraftBlockReason():nullptr;
-        const char* label=table?(combined?"应用文字和表格":tableObject?"更新表格":"创建独立表格"):
+        const bool scoped=localListRange[0]>=0;
+        const char* label=scoped&&!table?(listMode==2?"移除选区列表":"应用选区列表"):
+            table?(combined?"应用文字和表格":tableObject?"更新表格":"创建独立表格"):
             split?(vectorObject?"拆成多个智能对象":"拆成多个文字层"):original?"写回原文字层":vectorObject?"更新矢量智能对象":"生成矢量智能对象";
         const bool toolPreviewReady=!table || !usesCanvasResult() || (!textDirty && !planId.empty());
         const bool eligible=available && !pending && directTextTool<0 && toolPreviewReady && !splitWithTable && (table?(canWriteTable(available) && (!combined || (!vectorObject && !planId.empty() && resultKind=="replace"))):
@@ -1007,7 +1015,7 @@ struct MenuToolsPanel {
             table && !canWriteTable(available)?"请检查表格尺寸并输入有效内容":
             split && vectorObject && !objectSplitSupported?"此文字对象需要核对可拆分的文字源":splitBlock?splitBlock:planId.empty()?"等待预览结果计算完成":
             "请检查当前草稿和预览结果";
-        if(original){
+        if(original&&!scoped&&!scopedListSaved){
             ImGui::BeginDisabled(!eligible);
             if(MenuControls::button("生成矢量智能对象",scale))submit("text.vector",Json{{"revision",revision},{"plan_id",planId}});
             ImGui::EndDisabled();

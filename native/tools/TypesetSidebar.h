@@ -36,6 +36,7 @@ inline Json MenuToolsPanel::textParams()const {
     if(textTab==3){const char* modes[]={"lines","literal","regex"};args["operation"]="split";args["mode"]=modes[splitMode];args["groups"]=grouping[0]?std::string(grouping):menuDefaultGroups(draft);args["separator"]=separator;args["layout"]=splitLayout==0?"original":"lines";}
     if(textTab==4){args["operation"]="list";args["kind"]=listKinds[listMode];args["marker"]=listMarkers[listMarker];args["custom_marker"]=listMarker==6?listCustom:"";args["numbering"]=listStyles[listNumbering];args["start"]=listMode==1?listStart:"1";}
     else if(textTab!=3 && draftListChanged)args["list_options"]=draftList;
+    if(textTab==4 && localListRange[0]>=0)args["list_range"]=localListRange;
     if(textTab!=3 || splitTypographySupported){
         if(scopedStyles){
             auto styles=styleDraft.serialize(int(std::strlen(draft)),[&](int at){return draftUnits(at);});
@@ -61,6 +62,7 @@ inline Json MenuToolsPanel::textParams()const {
 inline void MenuToolsPanel::regroup(){split=menuSplitPreview(source,grouping[0]?std::string(grouping):menuDefaultGroups(source));}
 
 inline void MenuToolsPanel::continueTextResult(bool keepTool){
+    if(localListRange[0]>=0)return;
     checkpointDraft();
     if(textTab==4){
         const auto params=textParams();
@@ -158,7 +160,7 @@ inline void MenuToolsPanel::drawListStyle(float scale,bool unified){
     if(unified)MenuControls::sectionHeading("列表",scale);
     const auto updateTool=[&]{
         if(unified){
-            if(directTextTool>=0){directTextTool=-1;textTab=0;changedText();}
+            if(directTextTool>=0 || localListRange[0]>=0){changedText();textTab=0;}
         }else{textTab=4;editingCanvasResult=false;changedText();}
     };
     const char* lists[]={"项目列表","编号列表","移除列表"};const int listGlyphs[]={83,84,85};
@@ -186,7 +188,28 @@ inline void MenuToolsPanel::drawListStyle(float scale,bool unified){
     }
     MenuControls::detailLine("Tab / Shift+Tab 调级，最多 6 级",scale);
     if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("调整选中行或当前行。每级写入 4 个空格，保留空行，写回 Photoshop 后不自动续号。",scale);
-    if(unified)textFrameAction(4,"应用列表到文字框",scale);
+    if(unified){
+        if(!scopedListSaved)textFrameAction(4,"应用列表到文字框",scale);
+        if(scopedListSupported){
+            const int first=std::min(selectionStart,selectionEnd),last=std::max(selectionStart,selectionEnd);
+            const int length=int(std::strlen(draft));
+            const auto boundary=[&](int at){
+                return at>=0&&at<=length&&(static_cast<unsigned char>(draft[at])&0xc0)!=0x80;
+            };
+            const bool eligible=!pending&&!composingText()&&!newText&&!vectorObject&&!tablePlaced&&
+                first<last&&boundary(first)&&boundary(last)&&draft==sourceDisplay&&!hasStyles()&&!draftListChanged&&
+                fontCandidate.empty()&&fontPreview.empty();
+            ImGui::BeginDisabled(!eligible);
+            if(MenuControls::button("预览选区列表",scale)){
+                const std::array<int,2> span{draftUnits(first),draftUnits(last)};
+                changedText();localListRange=span;textTab=4;showCanvasSource=true;editingCanvasResult=false;
+                textDirty=false;submit("text.preview",textParams());
+            }
+            ImGui::EndDisabled();
+        }
+        if(localListRange[0]>=0 && !resultPreview.empty())
+            MenuControls::textPreview("##scoped-list-preview",resultPreview.c_str(),80*scale,{});
+    }
 }
 
 inline void MenuToolsPanel::drawText(float scale,bool available,bool pinnedAction) {

@@ -435,7 +435,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           kernless:stable(kernless),kerning:autoKern?._value,
           available:row[field].fontAvailable===true||row[field].baseParentStyle?.fontAvailable===true,offset};
       });
-      const signaturesA=signatures(a),signaturesB=signatures(b);
+      const signaturesA=signatures(a),signaturesB=signatures(b),scopedRows=listFormatting?.scoped?listFormatting.paragraphs:null;
+      let scopedRow=0;
       for(let offset=0;offset<=wanted.textKey.length;offset++) {
         while(ai<a.length-1&&offset>=a[ai].to)ai++;
         while(bi<b.length-1&&offset>=b[bi].to)bi++;
@@ -449,7 +450,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         const pos=wanted.textKey;
         const noPair=field==='textStyle' && (offset>=pos.length-1 || pos[offset]==='\r' || pos[offset+1]==='\r');
         const terminalKern=noPair&&left.kerning==='metricsKern'&&right.kerning==='opticalKern'&&left.kernless===right.kernless;
-        const paragraphDefaults=field==='paragraphStyle'&&listFormatting&&Object.entries(JSON.parse(right.style)).every(([key,value])=>{
+        if(scopedRows)while(scopedRow<scopedRows.length-1&&offset>=scopedRows[scopedRow].to)scopedRow++;
+        const paragraphDefaults=field==='paragraphStyle'&&listFormatting&&(!scopedRows||scopedRows[scopedRow].apply)&&Object.entries(JSON.parse(right.style)).every(([key,value])=>{
           const actual=JSON.parse(left.style)[key];return indents.includes(key)&&Number.isFinite(actual)&&Number.isFinite(value)?Math.abs(actual-value)<.001:same(actual,value);
         });
         if(left.style!==right.style&&!fallback&&!terminalKern&&!paragraphDefaults || Number.isFinite(left.offset)&&Number.isFinite(right.offset)&&Math.abs(left.offset-right.offset)>.0001)return false;
@@ -475,22 +477,29 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       textShape:raw.textShape?.map(shape=>({shapeType:shape.shapeType,orientation:shape.orientation,transform:shape.transform,
         ...(shape.char?._value==='box'?{bounds:shape.bounds}:{}),char:shape.char}))};
   }
+  function supportsListShape(raw) {
+    return raw.orientation?._value==='horizontal'&&raw.textShape?.length===1&&
+      ['paint','box'].includes(raw.textShape[0].char?._value)&&raw.warp?.warpStyle?._value==='warpNone';
+  }
   function paragraphLayout(raw) {
     const resolution=ps.app.activeDocument.resolution;
     const points=value=>value===undefined||value===0?0:pixels(value,resolution)*72/resolution;
     return styleRuns(raw,'paragraphStyleRange').map(range=>{const style=styleSignature(range.paragraphStyle);return {from:range.from,to:range.to,start:points(style.startIndent),first:points(style.firstLineIndent)};});
   }
   async function formatList(raw,wanted,params,target,context) {
-    const rows=params?.paragraphs,resolution=ps.app.activeDocument.resolution;
+    const rows=params?.paragraphs,resolution=ps.app.activeDocument.resolution,scoped=params?.scoped===true;
     if(typeof params?.enabled!=='boolean'||!Array.isArray(rows)||!rows.length||rows.length>1024||rows.length!==wanted.paragraphStyleRange.length||
         rows.some((row,i)=>!Number.isInteger(row.from)||!Number.isInteger(row.to)||row.from!==wanted.paragraphStyleRange[i].from||row.to!==wanted.paragraphStyleRange[i].to||!Number.isInteger(row.prefix)||row.prefix<row.from||row.prefix>=row.to||['start','first'].some(k=>!Number.isFinite(row[k])||Math.abs(row[k])>1296)))throw Error('列表排版范围无效');
-    if(raw.orientation?._value!=='horizontal'||raw.textShape?.length!==1||!['paint','box'].includes(raw.textShape[0].char?._value)||raw.warp?.warpStyle?._value!=='warpNone')throw Error('列表排版目前需要水平普通文字');
-    if(wanted.paragraphStyleRange.some(range=>{const align=styleSignature(range.paragraphStyle).align;return align!==undefined&&align._value!=='left';}))throw Error('列表排版目前需要左对齐段落，请先在PS中调整');
+    if((params.scoped!==undefined&&!scoped)||scoped&&(!rows.some(row=>row.apply===true)||
+        rows.some(row=>typeof row.apply!=='boolean'||!row.apply&&row.prefix!==row.from)))throw Error('列表选区范围无效');
+    if(!supportsListShape(raw))throw Error('列表排版目前需要水平普通文字');
+    if(wanted.paragraphStyleRange.some((range,index)=>{const align=styleSignature(range.paragraphStyle).align;return (!scoped||rows[index].apply)&&align!==undefined&&align._value!=='left';}))throw Error('列表排版目前需要左对齐段落，请先在PS中调整');
     if(params.marker_font!==undefined) {
       if(!params.enabled||params.marker_font!=='SegoeUISymbol')throw Error('列表符号字体参数无效');
       let font;try{font=ps.app.fonts.getByName(params.marker_font);}catch(_){throw Error('PS未识别Segoe UI Symbol，请确认系统符号字体可用');}
       if(font?.postScriptName!==params.marker_font)throw Error('列表符号字体身份不一致');
       for(const row of rows) {
+        if(scoped&&!row.apply)continue;
         const prefix=wanted.textKey.slice(row.from,row.prefix),symbol=prefix.trim();
         if(Array.from(symbol).length!==1||symbol.codePointAt(0)<=127)continue;
         const from=row.from+prefix.search(/\S/),to=from+symbol.length;
@@ -507,7 +516,9 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       const cache=new Map(),advances=[],columns=new Map();
       for(let index=0;index<rows.length;index++) {
         if(context.isCancelled)throw Error('列表排版已取消');
-        const row=rows[index],paragraph=wanted.paragraphStyleRange[index];let advance=0;
+        const row=rows[index];
+        if(scoped&&!row.apply){advances.push(null);continue;}
+        let advance=0;
         if(params.enabled&&row.prefix>row.from) {
           const prefix=wanted.textKey.slice(row.from,row.prefix);
           if(!prefix.endsWith('\t'))throw Error('列表正文起点缺少制表符');
@@ -537,6 +548,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         advances.push({advance,level});columns.set(level,Math.max(columns.get(level)||0,advance));
       }
       for(let index=0;index<rows.length;index++) {
+        if(!advances[index])continue;
         const row=rows[index],paragraph=wanted.paragraphStyleRange[index],{advance,level}=advances[index];
         // Shorter numbers move right so every body in this level shares a column.
         const start=advance?row.start+row.first+columns.get(level):row.start,first=advance?-advance:row.first;
@@ -689,6 +701,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     if(row.layerKind===5)return {target,revision,name:row.name,object_xmp:row.XMPMetadataAsUTF8,object_split_supported:true,typography_supported:true,style_scope_supported:true,extended_typography:true,...capabilities,...objectProof,box_resize_available:true,object_frame:row.smartObjectMore?.transform,object_canvas_size:[doc.width,doc.height]};
     return {target,revision,proof_available:supportsProof,proof_encoding:'png',...capabilities,...objectProof,
       text:row.textKey.textKey,name:row.name,list_xmp:row.XMPMetadataAsUTF8,list_paragraphs:paragraphLayout(row.textKey),
+      scoped_list_supported:supportsListShape(row.textKey),
       typography_supported:true,style_scope_supported:true,extended_typography:true,paragraph_alignment_supported:row.textKey.orientation?._value==='horizontal',paragraph_indents_supported:canIndent(row.textKey),box_size:boxSize(row.textKey),resolution:ps.app.activeDocument.resolution,style_source:{textStyleRange:row.textKey.textStyleRange,paragraphStyleRange:row.textKey.paragraphStyleRange,kerningRange:row.textKey.kerningRange||[]}};
   }
   async function finishEditing(request,saved) {
