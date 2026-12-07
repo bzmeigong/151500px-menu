@@ -221,12 +221,16 @@ function validSmartCopy(request) {
       request.operation!=='inspect' || request.session!==session || !/^[0-9a-f]{32}$/.test(request.id) ||
       !value || typeof value!=='object' || Array.isArray(value))return false;
   const keys=Object.keys(value).sort().join(',');
-  return !keys || keys==='cache_token,command,target' && typeof value.command==='string' &&
+  if(!keys)return true;
+  if(typeof value.command!=='string' || target?.session!==session ||
+      !Number.isSafeInteger(target.document_id) || target.document_id<=0 ||
+      !Number.isSafeInteger(target.active_layer_id) || target.active_layer_id<=0 ||
+      !Array.isArray(target.layer_ids) || target.layer_ids.length!==1 || target.layer_ids[0]!==target.active_layer_id)
+    return false;
+  if(keys==='command,target')return /^shape\.copy(Fill|Paint|Stroke|StrokeColor)$/.test(value.command);
+  return keys==='cache_token,command,target' &&
     /^(copyStyle|shape\.copy(Fill|FillStyle|Paint|Stroke|StrokeColor))$/.test(value.command) &&
-    typeof value.cache_token==='string' && value.cache_token.length<=128 && value.cache_token.startsWith(session+':clipboard:') &&
-    target?.session===session && Number.isSafeInteger(target.document_id) && target.document_id>0 &&
-    Number.isSafeInteger(target.active_layer_id) && target.active_layer_id>0 &&
-    Array.isArray(target.layer_ids) && target.layer_ids.length===1 && target.layer_ids[0]===target.active_layer_id;
+    typeof value.cache_token==='string' && value.cache_token.length<=128 && value.cache_token.startsWith(session+':clipboard:');
 }
 // Rejected packets stay on disk for their owner, but cannot reserve the host.
 async function readCommand(folder) {

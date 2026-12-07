@@ -26,8 +26,10 @@ async function main() {
       selectionContextFresh:async()=>selection,documentTarget:()=>({session:'test',document_ids:[1],active_document_id:1}),
       isShapeTool:()=>false,
       clipboardSmartCopy:async value=>{
-        copies++;assert.equal(Object.keys(value).length,0);
-        return {target:clipboardTarget,executed:true,command:'copyStyle',verified:true,count:1};
+        copies++;
+        if(value.command)assert.deepEqual(JSON.parse(JSON.stringify(value.target)),clipboardTarget);
+        else assert.equal(Object.keys(value).length,0);
+        return {target:clipboardTarget,executed:true,command:value.command||'copyStyle',verified:true,count:1};
       },
       clipboardOptions:async mode=>{
         assert.equal(mode,'paste');
@@ -133,6 +135,11 @@ async function main() {
   const copyExpired=await smart({clipboard_smart_copy:{},expires_at_ms:now-1});
   assert.equal(copyExpired.response.not_executed,true);assert.equal(copyExpired.durable,undefined);
   assert.equal(copies,1);
+  const fixedCopy=await smart({clipboard_smart_copy:{command:'shape.copyPaint',target:clipboardTarget}});
+  assert.equal(fixedCopy.response.clipboard_result.command,'shape.copyPaint');
+  assert.equal(fixedCopy.durable,undefined);
+  const fixedWithStyle=await smart({clipboard_smart_copy:{command:'shape.copyFillStyle',target:clipboardTarget}});
+  assert.equal(fixedWithStyle.response,null);assert.equal(copies,2);
   const paste={operation:'set_label',command:'clipboard.smartPaste',capture_current:true,capture_session:heartbeat.session};
   const badPaste=await smart({...paste,target:clipboardTarget});
   assert.equal(badPaste.response,null);assert.equal(badPaste.durable,undefined);

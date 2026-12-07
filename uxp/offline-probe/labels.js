@@ -115,6 +115,13 @@ module.exports = function createLabels(ps, session, options={}) {
     checkExpiry();
     if(!payload || typeof payload!=='object' || Array.isArray(payload))throw Error('无效剪贴板请求');
     const keys=Object.keys(payload).sort().join(',');
+    if(keys==='command,target'){
+      const {command,target}=payload;
+      if(!/^shape\.copy(Fill|Paint|Stroke|StrokeColor)$/.test(command) || target?.session!==session)
+        throw Error('无效的固定目标复制请求');
+      const result=await setLabel({...request,target,command});
+      return {target,executed:true,command,...result};
+    }
     let source,command;
     if(keys){
       if(keys!=='cache_token,command,target' || typeof payload.cache_token!=='string' ||

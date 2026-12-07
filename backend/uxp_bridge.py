@@ -20,6 +20,7 @@ from .uxp_recovery import PendingUxp,captured_target,checked_clipboard_reply
 
 SMART_CLIPBOARD_VERSION = (0, 3, 174)
 SMART_PASTE = 'clipboard.smartPaste'
+READ_ONLY_PAINT_COPY = frozenset(('shape.copyFill','shape.copyStroke','shape.copyStrokeColor','shape.copyPaint'))
 DIRECT_CAPS=frozenset(('selectAbove','selectBelow','extendAbove','extendBelow','copyStyle','pasteStyle'))
 
 def compatible(value):
@@ -209,6 +210,8 @@ class UxpTransport:
                     raise RuntimeError('请更新并重新加载 UXP 0.3.8，以支持结果核对；未提交修改')
                 smart_paste = payload.get('command') == SMART_PASTE
                 smart_copy = 'clipboard_smart_copy' in payload
+                if expected_session is not None and expected_session!=heartbeat.get('session'):
+                    raise TaskCancelled('剪贴板会话已改变，未提交操作')
                 if smart_copy or smart_paste:
                     if version(heartbeat.get('probe_version')) < SMART_CLIPBOARD_VERSION:
                         raise TaskCancelled('剪贴板插件版本已改变，未提交操作')
@@ -400,6 +403,7 @@ class UxpTransport:
                         'elapsed_ms':round((time.monotonic()-started)*1000)})
                     logging.info('Typeset UXP request=%s stage=receipt outcome=unknown elapsed_ms=%d',identity,(time.monotonic()-started)*1000)
                     raise UxpResultUnknown('Photoshop 正文和样式读取未获回执，已保留原读取记录')
+                if smart_copy:raise RuntimeError('复制未获回执，未重发；请核对剪贴板')
                 raise UxpResultUnknown('UXP 回应超时，结果待核对；已阻止新操作，不自动重发')
             finally:
                 lease.seek(0);msvcrt.locking(lease.fileno(),msvcrt.LK_UNLCK,1)
@@ -691,6 +695,11 @@ class UxpBridge(PhotoshopBridge):
     async def execute(self, action, before_dispatch=None, enqueue=False, frozen_target=None, capture_current=False):
         if action=='document.recent':raise ValueError('请从首页最近预设列表选择尺寸')
         if self.execution_guard:self.execution_guard()
+        if action in READ_ONLY_PAINT_COPY:
+            installed,session=await asyncio.to_thread(self.clipboard_protocol)
+            if installed>=SMART_CLIPBOARD_VERSION:
+                if not isinstance(session,str) or not session:raise TaskCancelled('剪贴板会话不可用，未提交复制')
+                return await self._execute_fixed_copy(action,session,frozen_target,before_dispatch)
         if frozen_target is not None:
             # The menu already froze one selected layer. The plugin rechecks
             # session/document/active selection inside its modal before writes;
@@ -701,6 +710,33 @@ class UxpBridge(PhotoshopBridge):
         if capture_current and action in DIRECT_CAPS:
             return await self._execute_task(action,before_dispatch,capture=self._prepare_direct_caps,result_target=self._direct_caps_result_target)
         return await super().execute(action,before_dispatch,enqueue=False)
+
+    async def _execute_fixed_copy(self, action, session, frozen_target, before_dispatch):
+        if self.closed:raise RuntimeError('服务正在退出')
+        if self.busy:raise RuntimeError('上一项操作尚未完成，请稍后再试')
+        self.busy=True
+        reader=None
+        def release(completed=None):
+            if completed is not None and not completed.cancelled():completed.exception()
+            self.busy=False
+            self._queue_changed.set()
+        try:
+            if self.focus_guard:await asyncio.to_thread(self.focus_guard)
+            if frozen_target is None:
+                response=await asyncio.to_thread(self.transport.call,'capture',expected_session=session,timeout=6)
+                frozen_target=response.get('target')
+            bound=captured_target({'captured_target':frozen_target},session)
+            if len(bound['layer_ids'])!=1:raise ValueError('复制形状外观需要单选')
+            if before_dispatch:await before_dispatch(bound)
+            target={key:value for key,value in bound.items() if key!='instance_binding'}
+            reader=asyncio.get_running_loop().run_in_executor(self.executor,self.copy_clipboard,
+                session,{'command':action,'target':target})
+            details=await asyncio.shield(reader)
+            result=json.dumps({key:value for key,value in details.items() if key not in ('command','target','executed')})
+            return {'message':self._result_message(action,result),'result':result,'target':bound,'task_id':None}
+        finally:
+            if reader is not None and not reader.done():reader.add_done_callback(release)
+            else:release()
 
     def clipboard_protocol(self):
         try:
@@ -713,7 +749,7 @@ class UxpBridge(PhotoshopBridge):
         if self.execution_guard:self.execution_guard()
         if self.focus_guard:self.focus_guard()
         response = self.transport.call('inspect', clipboard_smart_copy={} if selection is None else selection,
-                                       expected_session=session, before_publish=before_publish)
+                                       expected_session=session, before_publish=before_publish, timeout=6)
         details = response.get('clipboard_result')
         if not isinstance(details, dict) or response.get('session') != session:
             raise UxpRequestFailed('剪贴板读取回执不完整')

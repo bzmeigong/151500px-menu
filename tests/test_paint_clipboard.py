@@ -41,6 +41,7 @@ class PaintClipboardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_copy_still_uses_single_binding(self):
         bridge=object.__new__(UxpBridge);bridge.execution_guard=None;bridge.focus_guard=Mock()
+        bridge.clipboard_protocol=Mock(return_value=((0,3,173),'s'))
         async def task(action,before_dispatch,capture):
             self.assertEqual(action,'shape.copyPaint')
             return capture()

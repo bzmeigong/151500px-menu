@@ -66,6 +66,18 @@ async function testSmartCopy(){
   assert.equal(filled.executed,true);assert.equal(filled.command,'shape.copyFill');assert.equal(filled.verified,true);
   assert.deepEqual(plain.stats,{reads:1,modal:0,effectCopies:0});
 
+  const fixed=smartFixture({style:true});
+  const fixedTarget={session:'s',document_id:fixed.doc.id,active_layer_id:fixed.layer.id,layer_ids:[fixed.layer.id]};
+  for(const command of ['shape.copyFill','shape.copyStroke','shape.copyStrokeColor','shape.copyPaint']){
+    const result=await fixed.smart({command,target:fixedTarget});
+    assert.equal(result.command,command);assert.deepEqual(result.target,fixedTarget);assert.equal(result.verified,true);
+  }
+  assert.deepEqual(fixed.stats,{reads:4,modal:0,effectCopies:0});
+  await assert.rejects(fixed.smart({command:'shape.copyFillStyle',target:fixedTarget}),/固定目标复制请求/);
+  fixed.doc.activeLayers=[fixed.other];
+  await assert.rejects(fixed.smart({command:'shape.copyFill',target:fixedTarget}),/目标已改变/);
+  assert.deepEqual(fixed.stats,{reads:4,modal:0,effectCopies:0});
+
   const styles=smartFixture({shape:false,mask:false,style:true});
   const style=await styles.smart({});
   assert.equal(style.command,'copyStyle');assert.equal(style.executed,true);

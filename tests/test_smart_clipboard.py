@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -122,6 +123,61 @@ class SmartClipboardMenuTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.paste_clipboard.assert_awaited_once()
         self.app.dispatch.assert_not_awaited()
         self.desktop.clipboard_chooser.assert_not_called()
+
+
+class FixedPaintCopyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.bridge=object.__new__(UxpBridge)
+        self.bridge.closed=False
+        self.bridge.busy=False
+        self.bridge._queue_changed=asyncio.Event()
+        self.bridge.execution_guard=Mock()
+        self.bridge.focus_guard=Mock()
+        self.bridge.clipboard_protocol=Mock(return_value=((0,3,174),'s'))
+        self.bridge._execute_task=AsyncMock(side_effect=AssertionError('Read-only copy cannot create a write task'))
+        self.bridge.executor=ThreadPoolExecutor(1)
+        self.addCleanup(self.bridge.executor.shutdown)
+        self.bridge.transport=Mock()
+
+    async def test_fixed_shape_actions_keep_the_original_result_without_a_task(self):
+        def call(operation, **kwargs):
+            self.assertEqual(operation,'inspect')
+            self.assertEqual(kwargs['expected_session'],'s')
+            current=kwargs['clipboard_smart_copy']
+            self.assertEqual(set(current),{'command','target'})
+            self.assertEqual(current['target'],TARGET)
+            return {'session':'s','clipboard_result':{**current,'verified':True,'count':1,
+                'executed':True,'shape_clipboard_available':True,'selection_context':None}}
+        self.bridge.transport.call.side_effect=call
+        for action in ('shape.copyFill','shape.copyStroke','shape.copyStrokeColor','shape.copyPaint'):
+            before=AsyncMock()
+            result=await self.bridge.execute(action,before_dispatch=before,frozen_target=TARGET)
+            before.assert_awaited_once_with({**TARGET,'instance_binding':'s'})
+            self.assertEqual(result['target'],{**TARGET,'instance_binding':'s'})
+            self.assertIsNone(result['task_id'])
+            self.assertEqual(json.loads(result['result']),
+                {'verified':True,'count':1,'shape_clipboard_available':True,'selection_context':None})
+        self.assertEqual(self.bridge.transport.call.call_count,4)
+        self.bridge._execute_task.assert_not_awaited()
+
+    async def test_without_frozen_selection_guard_still_checks_verified_read_target(self):
+        self.bridge.transport.call.side_effect=[
+            {'target':TARGET},
+            {'session':'s','clipboard_result':{'target':TARGET,'verified':True,'count':1,
+             'command':'shape.copyFill','executed':True}},
+        ]
+        before=AsyncMock()
+        await self.bridge.execute('shape.copyFill',before_dispatch=before)
+        before.assert_awaited_once_with({**TARGET,'instance_binding':'s'})
+        self.assertEqual([call.args[0] for call in self.bridge.transport.call.call_args_list],['capture','inspect'])
+        self.bridge._execute_task.assert_not_awaited()
+
+    async def test_replaced_session_or_multiselection_never_publishes(self):
+        for invalid in ({**TARGET,'session':'other'},{**TARGET,'layer_ids':[2,3]}):
+            with self.assertRaises(ValueError):
+                await self.bridge.execute('shape.copyFill',frozen_target=invalid)
+        self.bridge.transport.call.assert_not_called()
+        self.bridge._execute_task.assert_not_awaited()
 
 
 class SmartClipboardMailboxTests(unittest.TestCase):
