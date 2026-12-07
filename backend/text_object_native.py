@@ -231,6 +231,15 @@ def invoke(application,folder,request,prepared,model,xmp,progress=None):
             size=rendered.get('pdf_size')
             if type(size) is not int or not 100<=size<=16777216 or pdf.stat().st_size!=size:
                 raise ValueError('Photoshop PDF 导出大小不一致')
+            if value['prepared'].get('legacy_vector_trial'):
+                from .legacy_list_pdf import reflow
+                if not original_digest:raise ValueError('历史对象缺少可核对的原始 PDF')
+                original_model=text_object.read(value['prepared']['before_xmp'])
+                generated=reflow(original.read_bytes(),original_model,model)
+                replacement=pdf.with_suffix('.legacy.tmp')
+                with replacement.open('xb') as stream:stream.write(generated)
+                replacement.replace(pdf)
+                rendered.update(pdf_size=len(generated),bounds=None,font_fallbacks=[])
             if rendered['bounds'] is not None:
                 bounds=text_object.page_bounds(rendered['bounds'],model['canvas'])
                 compact=crop_pdf(pdf.read_bytes(),bounds,model['canvas'])

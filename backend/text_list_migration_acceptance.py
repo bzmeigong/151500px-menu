@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 from . import text_list, text_object
-from .text_object_acceptance import FIXTURE_LAYER_STATE, cleanup, native, native_test_files, owned_document, undo_fixture
+from .text_object_acceptance import FIXTURE_LAYER_STATE, cleanup, native, native_test_files, owned_document
 from .text_tools import prepare_list_update
 
 FIXTURES={
@@ -57,6 +57,35 @@ def render_layer(owned,path):
     }"""
 
 
+HISTORY = '''
+    function traceHistory(d) {
+        var s=stringIDToTypeID,rows=[];
+        for(var i=0;i<d.historyStates.length;i++) {
+            var r=new ActionReference();r.putIndex(s('historyState'),i+1);
+            var item=executeActionGet(r);
+            rows.push({id:item.getInteger(s('ID')),name:d.historyStates[i].name,snapshot:d.historyStates[i].snapshot});
+        }
+        return rows;
+    }
+'''
+
+
+def undo_migration(owned,baseline,layer_id):
+    return owned+FIXTURE_LAYER_STATE+HISTORY+'''
+        var before='''+json.dumps(baseline)+''',current=fixtureState(d),rows=traceHistory(d);
+        if(current.layer!=='''+str(layer_id)+'''||current.saved||rows.length!==before.history_count+1||
+            rows.length<2||rows[rows.length-1].id!==current.history||rows[rows.length-1].name!=='Vector text object'||
+            rows[rows.length-2].id!==before.history)throw Error('No single adjacent migration history state');
+        // DOM history selection addresses this document even with Photoshop in the background.
+        d.activeHistoryState=d.historyStates[rows.length-2];
+        var restored=fixtureState(d);
+        if(restored.history!==before.history||restored.saved!==before.saved||restored.layer!==before.layer||
+            encode(restored.selected)!==encode(before.selected)||restored.layers!==before.layers)
+            throw Error('Single previous history state did not restore the original document');
+        return {one_undo:true,after_write:rows,after_undo:traceHistory(d),restored:restored};
+    '''
+
+
 async def run(test):
     dpi=int(test.report['profile'].rsplit('-',1)[-1])
     test.report['round']=1 if dpi==72 else 2
@@ -98,6 +127,8 @@ async def run(test):
     original_png=work/'before.png';updated_png=work/'after.png'
     await test.step('legacy-before-png',lambda:native(test,render_layer(owned,original_png)))
     baseline=await native(test,owned+FIXTURE_LAYER_STATE+'return fixtureState(d);')
+    test.report['legacy_history_before']=await native(test,owned+HISTORY+'return traceHistory(d);')
+    await test.save()
     raw=previous['layer']['text'];length=len(raw['textKey'].encode('utf-16-le'))//2
     params=prepare_list_update({'object_source':previous,'list_xmp':previous['layer']['xmp']},
         {'revision':before['revision'],'value':raw['textKey'],'count':0,'origins':list(range(length+1)),
@@ -115,10 +146,12 @@ async def run(test):
     migrated=text_object.read(after['object_xmp'])
     if (migrated['schema']!=1 or migrated['canvas']!=previous['canvas'] or migrated['layer']['text']['textKey']!=raw['textKey']
             or text_list.read(migrated['layer']['xmp'])!=text_list.read(previous['layer']['xmp'])
-            or text_list.layout(migrated['layer']['xmp']) is None or not text_object.render_hash(after['object_xmp'])):
+            or not text_list.legacy_vector(migrated) or text_list.layout(migrated['layer']['xmp']) is None or not text_object.render_hash(after['object_xmp'])):
         raise ValueError('Migrated source or hanging-indent metadata differs')
     await test.step('legacy-after-png',lambda:native(test,render_layer(owned,updated_png)))
-    await test.step('legacy-single-undo',lambda:native(test,undo_fixture(owned,baseline,result['layer_id'])))
+    test.report['legacy_single_undo']=await test.step('legacy-single-undo',
+        lambda:native(test,undo_migration(owned,baseline,result['layer_id'])))
+    await test.save()
     restored=await read()
     if restored['object_xmp']!=before['object_xmp'] or restored['target']!=before['target']:
         raise ValueError('Undo did not restore original schema 2 source')

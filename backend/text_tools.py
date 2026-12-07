@@ -387,7 +387,7 @@ def prepare_list_update(snapshot,params,proof=False,*,migrate_legacy=False):
         enabled=params['list_options'] is not None
         xml=text_list.write(snapshot['list_xmp'],params['list_options'])
         model=snapshot.get('object_source')
-        if not model or model['schema']==1 or migrate_legacy and model['schema']==2:
+        if not model or model['schema']==1 and not text_list.legacy_vector(model) or migrate_legacy and model['schema']==2:
             current=snapshot.get('list_paragraphs')
             if current is None and model:
                 rows=model['layer']['text']['paragraphStyleRange']
@@ -445,14 +445,14 @@ class TextTools:
                 shapes=raw.get('textShape',[])
                 matrix=raw.get('transform',{})
                 snapshot['object_split_supported']=(snapshot.get('object_split_supported') is True and
-                    model['schema']==1 and not raw.get('kerningRange') and len(shapes)==1 and
+                    model['schema']==1 and not text_list.legacy_vector(model) and not raw.get('kerningRange') and len(shapes)==1 and
                     shapes[0].get('char',{}).get('_value') in ('paint','box') and
                     shapes[0].get('rowCount',1)==shapes[0].get('columnCount',1)==1 and
                     raw.get('orientation',{}).get('_value')=='horizontal' and
                     raw.get('warp',{}).get('warpStyle',{}).get('_value')=='warpNone' and
                     all(abs(matrix.get(k,v)-v)<.00001 for k,v in (('xx',1),('yy',1),('xy',0),('yx',0))))
                 canvas=model['canvas']
-                eligible=(snapshot.get('object_proof') is True and model['schema'] in (1,3) and canvas['profile']=='sRGB IEC61966-2.1'
+                eligible=(snapshot.get('object_proof') is True and model['schema'] in (1,3) and not text_list.legacy_vector(model) and canvas['profile']=='sRGB IEC61966-2.1'
                           and snapshot.get('proof_resolution')==canvas['resolution']
                           and (model['schema']!=1 or snapshot.get('proof_size')==[canvas['width'],canvas['height']]))
                 snapshot.update(object_proof=eligible,proof_available=eligible,proof_encoding='png',
@@ -476,7 +476,7 @@ class TextTools:
                     if text_canvas.valid_box(box):public['table_frame']=box
             if snapshot.get('typography_supported'):
                 model=snapshot.get('object_source')
-                if model and model['schema']==2:
+                if model and (model['schema']==2 or text_list.legacy_vector(model)):
                     public['typography_supported']=snapshot['typography_supported']=False
                 else:
                     raw=model['layer']['text'] if model else snapshot['style_source']

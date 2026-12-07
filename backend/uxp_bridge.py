@@ -776,7 +776,7 @@ class UxpBridge(PhotoshopBridge):
 
     async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,progress=None):
         from .text_tools import replace_parameters,split_parameters
-        from . import text_object
+        from . import text_list,text_object
         params=dict(params);existing=params.pop('object_source',None);render=params.pop('object_render',None)
         appearance=None
         if {'revision','cells'}<=set(params)<={'revision','cells','position','layout','style','text_edit'} and isinstance(params['revision'],str):
@@ -794,7 +794,7 @@ class UxpBridge(PhotoshopBridge):
             position=text_object.table_position(params.pop('position',[.1,.1]))
             params={**replace_parameters(params),'new_text':True,'position':position}
         elif 'breaks' in params:
-            if not existing or existing.get('schema')!=1 or proof_scale is not None:
+            if not existing or existing.get('schema')!=1 or text_list.legacy_vector(existing) or proof_scale is not None:
                 raise ValueError('当前目标无法拆成独立文字对象')
             params=split_parameters(params)
         else:params=replace_parameters(params,allow_xmp=True)
@@ -805,10 +805,14 @@ class UxpBridge(PhotoshopBridge):
             params.update(object_source=existing,object_render=render)
         if _migrate_legacy and _fixture_guard is None:
             raise ValueError('旧版排版迁移需要已核验的隔离文档')
-        legacy_list=bool(existing and existing['schema']==2 and 'cells' not in params and not _migrate_legacy)
+        historical=bool(existing and (existing['schema']==2 or text_list.legacy_vector(existing)) and 'cells' not in params)
+        if historical and (proof_scale is not None or any(key in params for key in ('typography','typography_runs','kerning'))):
+            raise ValueError('此历史文字对象不支持该排版操作')
+        legacy_list=historical and not _migrate_legacy
+        if _migrate_legacy and not historical:raise ValueError('迁移需要已核验的历史列表对象')
         # The original list renderer applies its own hanging indents and marker
         # columns. Ask UXP only for the ordinary text edit in this case.
-        dispatch={k:v for k,v in params.items() if k not in ('list_layout','list_xmp')} if legacy_list else params
+        dispatch={k:v for k,v in params.items() if k not in ('list_layout','list_xmp')} if historical else params
         if self.execution_guard:self.execution_guard()
         # The maintenance profile supplies an owned fixture check. Menu and
         # shortcut actions continue to require the normal Photoshop focus.
@@ -842,7 +846,7 @@ class UxpBridge(PhotoshopBridge):
                     if 'text_edit' in params and (prepared.get('kind')!='new-table' or
                             prepared.get('text_update',{}).get('text',{}).get('textKey')!=params['text_edit'].get('value')):
                         raise ValueError('执行插件未确认文字和表格的合并写入，请更新插件')
-                    if existing and existing['schema']==2 and 'cells' not in params:
+                    if historical:
                         if (proof_scale is not None or prepared.get('kind')!='smart-object' or model.get('schema')!=1
                                 or model.get('canvas')!=existing['canvas'] or prepared.get('before_render')!=render
                                 or text_object.read(prepared['before_xmp'])!=existing
@@ -853,7 +857,16 @@ class UxpBridge(PhotoshopBridge):
                         if legacy_list:
                             model={**model,'schema':2,'renderer':'list-v1',
                                    'layer':{**model['layer'],'xmp':params.get('list_xmp',existing['layer']['xmp'])}}
+                            if existing['schema']==1:
+                                # Persist the modern source envelope and its layout mode on subsequent edits.
+                                model={k:v for k,v in model.items() if k!='renderer'}
+                                model['schema']=1
                             prepared['source']=model
+                        else:
+                            xml=text_list.mark_vector(params.get('list_xmp',existing['layer']['xmp']))
+                            model={**model,'layer':{**model['layer'],'xmp':xml}}
+                            prepared['source']=model
+                            prepared['legacy_vector_trial']=True
                     if model['schema']==3:
                         layout=params.get('layout',{})
                         if ('position' in params and prepared.get('table_position')!=params['position'] or
@@ -875,10 +888,10 @@ class UxpBridge(PhotoshopBridge):
                         ready['prepared']['before_pdf_bounds']=text_object.render_bounds(ready['prepared']['before_xmp'],existing['canvas'])
                     ready['prepared']['source_sha256']=hashlib.sha256(encoded).hexdigest()
                     from . import point_text_pdf
-                    point_plan = (point_text_pdf.layout(model) if model['schema']==1 and in_place_fixture is None
+                    point_plan = (point_text_pdf.layout(model) if model['schema']==1 and not historical and in_place_fixture is None
                                   and not edit.get('previous_fallbacks') else None)
                     if model['schema']==2 and not legacy_list:raise ValueError('旧版文字对象显示身份未确认')
-                    if point_plan or model['schema'] in (2,3):
+                    if point_plan or legacy_list or model['schema']==3:
                         started=int(time.time()*1000)
                         if started>request['expires_at_ms']:raise ValueError('智能文字对象在开始排版前已过期；未提交修改')
                         pdf=folder/('text-object-'+request['id']+'.pdf')
@@ -888,7 +901,9 @@ class UxpBridge(PhotoshopBridge):
                             prepared['external_table']=True
                         elif legacy_list:
                             from .text_object_render import render as render_legacy
-                            pdf=render_legacy(model,folder,request['id'])
+                            pdf=render_legacy({**model,'schema':2,'renderer':'list-v1'},folder,request['id'])
+                            if model['schema']==1:
+                                prepared['external_text_bounds']=[0,0,round(model['canvas']['width']),round(model['canvas']['height'])]
                         else:
                             previous=prepared.get('before_pdf_bounds')
                             if existing and not previous:
