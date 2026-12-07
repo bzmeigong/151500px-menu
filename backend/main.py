@@ -1056,7 +1056,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 owner=manager.owner
                 try:
                     if action=='cutMove':await manager.mark()
-                    elif action=='layer.move.execute':await manager.execute(params)
+                    elif action=='layer.move.execute':await manager.execute(params,event_args.get('menu_epoch'))
                     elif manager.owner and params.get('epoch',manager.epoch)==manager.epoch:manager.clear()
                 except Exception as error:
                     if action=='layer.move.execute' and manager.view and manager.epoch==params.get('epoch'):

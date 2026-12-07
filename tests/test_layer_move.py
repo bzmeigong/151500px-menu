@@ -91,6 +91,58 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         self.app.bridge.execute_layer_move.assert_awaited_once()
         self.assertFalse(self.desktop.layer_move_active)
 
+    async def test_click_refreshes_before_write_lock_and_checks_ticket_until_dispatch(self):
+        from backend.desktop import Desktop
+        await self.mark()
+        self.manager.publish_target(self.targetView)
+        target=self.targetView['target']
+        self.desktop.layer_context={**target,'plugin_time_ms':time.time()*1000}
+        self.desktop.menu_epoch=9
+        self.desktop.target=123
+        self.desktop.hwnd=311
+        self.desktop.window_lock=threading.RLock()
+        self.desktop.gui.GetForegroundWindow.return_value=123
+        self.desktop._workspace_root.return_value=123
+        source=self.desktop.input_focus
+        source.native_epoch=33
+        source.snapshot.return_value=(11,0,False,None)
+        source.native_sample.return_value={'workspace':True,'state':'unknown','root':123,'focus':128,
+                                           'identity':[123,40,'start',33],'layout':0x08040804}
+        source.shortcut_context.return_value={'state':'unknown','root':0,'focus':0,'epoch':33}
+        def observe(root,hwnd,epoch,*,timeout):
+            self.assertFalse(self.app.operation_lock.locked(),'The input observer declines new reads under the write lock')
+            return {'state':'non-input','root':root,'focus':hwnd,'epoch':epoch}
+        source.verify_mark_focus.side_effect=observe
+        ticket=None;checks=[]
+        def focus(owner,epoch,previous=None):
+            nonlocal ticket
+            self.assertEqual((owner,epoch),(123,9))
+            checks.append((self.app.operation_lock.locked(),previous))
+            ticket=Desktop.layer_move_click_workspace(self.desktop,owner,epoch,previous)
+            return ticket
+        self.desktop.layer_move_click_workspace.side_effect=focus
+        async def write(frozen,params,reserved):
+            self.assertEqual(frozen,target)
+            await reserved(frozen)
+            return {'result':'{"verified":true,"count":1}'}
+        self.app.bridge.execute_layer_move.side_effect=write
+        await self.manager.execute(dict(epoch=self.manager.epoch,target_ids=[4],placement='before'),9)
+        self.assertEqual(checks,[(False,None),(True,ticket),(True,ticket)])
+        source.verify_mark_focus.assert_called_once_with(123,128,33,timeout=.25)
+        self.app.bridge.execute_layer_move.assert_awaited_once()
+
+    async def test_expired_menu_epoch_during_focus_refresh_never_dispatches(self):
+        await self.mark()
+        self.manager.publish_target(self.targetView)
+        self.desktop.layer_context={**self.targetView['target'],'plugin_time_ms':time.time()*1000}
+        self.desktop.menu_epoch=9
+        def renew(*args):
+            self.desktop.menu_epoch=10
+            return object()
+        self.desktop.layer_move_click_workspace.side_effect=renew
+        await self.manager.execute(dict(epoch=self.manager.epoch,target_ids=[4],placement='before'),9)
+        self.app.bridge.execute_layer_move.assert_not_awaited()
+
     async def test_remark_invalidates_an_old_click_while_previous_target_is_reading(self):
         await self.mark()
         self.manager.publish_target(self.targetView)
@@ -304,10 +356,75 @@ class BrowseMoveTests(unittest.IsolatedAsyncioTestCase):
         self.m.publish_target(view(selection(7,4),[1]))
         self.desktop.layer_context=self.context(4,1)
         self.desktop.visible=False;self.m.workspace=Mock(return_value=123);self.m.ensure_idle=Mock()
-        self.desktop.require_layer_frame.side_effect=lambda:setattr(self.desktop,'layer_context',self.context(5,2))
+        self.desktop.layer_move_click_workspace.side_effect=lambda *args:setattr(self.desktop,'layer_context',self.context(5,2))
         await self.m.execute({'epoch':self.m.epoch,'target_ids':[4],'placement':'before'})
         self.app.bridge.execute_layer_move.assert_not_called()
         self.assertIsNone(self.m.target);self.assertEqual(self.m.sources,[1])
+
+
+class CutMoveClickFocusTests(unittest.TestCase):
+    def setUp(self):
+        from backend.desktop import Desktop
+        self.desk=Mock(window_lock=threading.RLock(),hwnd=311,menu_epoch=9,target=120,visible=False)
+        self.desk.gui.GetForegroundWindow.return_value=120
+        self.desk._workspace_root.side_effect=lambda h:120 if h==120 else None
+        self.native={'workspace':True,'state':'unknown','root':120,'focus':128,'identity':[120,40,'start',33],'layout':0x08040804}
+        self.focus=self.desk.input_focus
+        self.focus.native_epoch=33
+        self.focus.snapshot.return_value=(11,0,False,None)
+        self.focus.native_sample.return_value=self.native
+        self.identity={'root':120,'focus':128,'epoch':33}
+        self.focus.shortcut_context.return_value={'state':'unknown',**self.identity}
+        self.focus.verify_mark_focus.return_value={'state':'non-input',**self.identity}
+        self.check=lambda ticket=None:Desktop.layer_move_click_workspace(self.desk,120,9,ticket)
+
+    def test_cached_confirmation_still_requires_live_native_focus(self):
+        self.focus.shortcut_context.return_value={'state':'non-input',**self.identity}
+        self.check()
+        self.focus.verify_mark_focus.assert_not_called()
+        self.desk.require_layer_frame.assert_called_once_with(self.identity,accepted={'state':'non-input',**self.identity})
+
+    def test_unknown_is_independently_refreshed_then_reserved_checks_are_native_only(self):
+        self.focus.shortcut_context.return_value={'state':'unknown','root':0,'focus':0,'epoch':33}
+        ticket=self.check()
+        self.assertEqual(self.check(ticket),ticket)
+        self.focus.verify_mark_focus.assert_called_once_with(120,128,33,timeout=.25)
+        self.desk.require_layer_frame.assert_called_with(self.identity,reserved=True)
+
+    def test_explicit_input_foreign_focus_and_mouse_capture_are_never_retried(self):
+        for invalid in ({**self.native,'state':'input'},{**self.native,'blocked':True},
+                        {'state':'unknown','foreign_focus':552},{**self.native,'root':450}):
+            with self.subTest(invalid=invalid),self.assertRaises(RuntimeError):
+                self.focus.native_sample.return_value=invalid
+                self.check()
+        self.focus.native_sample.return_value=self.native
+        self.focus.shortcut_context.return_value={'state':'input',**self.identity}
+        with self.assertRaises(RuntimeError):self.check()
+        self.focus.verify_mark_focus.assert_not_called()
+
+    def test_foreground_focus_serial_layout_or_epoch_drift_invalidates_refresh(self):
+        for changed in ('foreground','focus','epoch','serial','layout','menu'):
+            with self.subTest(changed=changed):
+                self.setUp()
+                def reclassify(*args,**kwargs):
+                    if changed=='foreground':self.desk.gui.GetForegroundWindow.return_value=707
+                    if changed=='focus':self.focus.native_sample.return_value={**self.native,'focus':129}
+                    if changed=='layout':self.focus.native_sample.return_value={**self.native,'layout':0x04090409}
+                    if changed=='epoch':self.focus.native_epoch=34
+                    if changed=='serial':self.focus.snapshot.return_value=(12,0,False,None)
+                    if changed=='menu':self.desk.menu_epoch=10
+                    return {'state':'non-input',**self.identity}
+                self.focus.verify_mark_focus.side_effect=reclassify
+                with self.assertRaises(RuntimeError):self.check()
+                self.desk.require_layer_frame.assert_not_called()
+
+    def test_missing_or_late_focus_proof_never_confirms_click(self):
+        self.focus.verify_mark_focus.return_value=None
+        with self.assertRaisesRegex(RuntimeError,'未确认'):self.check()
+        self.focus.verify_mark_focus.return_value={'state':'non-input',**self.identity}
+        with patch('backend.desktop.time.monotonic',side_effect=[10,10.251]),self.assertRaisesRegex(RuntimeError,'已过期'):
+            self.check()
+        self.desk.require_layer_frame.assert_not_called()
 
 
 class CutMoveFocusTests(unittest.TestCase):
