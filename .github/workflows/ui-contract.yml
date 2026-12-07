@@ -1,6 +1,17 @@
 name: UI contract
 on: [push, pull_request]
 jobs:
+  python-static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Ruff
+        run: python -m pip install --disable-pip-version-check ruff==0.15.6
+      - name: Check backend and tests
+        run: python -m ruff check --no-cache backend tests
   typography-and-controls:
     runs-on: ubuntu-latest
     steps:
