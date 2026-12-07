@@ -331,6 +331,21 @@ class TextToolsTests(unittest.IsolatedAsyncioTestCase):
         for ends in ([1],[True,3],[3,3],[3,2],[0,3],[3,20001],list(range(1,66))):
             with self.assertRaises(ValueError):split_parameters({'revision':'s:1','breaks':ends})
 
+    async def test_only_new_text_reads_forward_local_font_preferences(self):
+        target={'document_id':1,'active_layer_id':2,'layer_ids':[2],'session':'s'}
+        snapshot={'text':'','name':'new','revision':'r','new_text':True,'target':target}
+        call=Mock(return_value={'session':'s','text':snapshot})
+        tools=TextTools(SimpleNamespace(bridge=SimpleNamespace(transport=SimpleNamespace(call=call))))
+        tools.available=Mock()
+        style={'font':'Example-Regular','family':'Example','size':18.25}
+        await tools.read({},new_text=True,new_text_style=style)
+        call.assert_called_once_with('inspect',text_inspect=True,new_text=True,new_text_style=style)
+        call.reset_mock()
+        with self.assertRaises(ValueError):await tools.read({},new_text=True,new_text_style={'size':True})
+        call.assert_not_called()
+        await tools.read({},new_text_style=style)
+        call.assert_called_once_with('inspect',text_inspect=True)
+
     async def test_read_rejects_wrong_session_before_exposing_preview(self):
         value={'session':'new','text':{'text':'a','name':'source','revision':'x','target':{'session':'old','document_id':1,'active_layer_id':2,'layer_ids':[2]}}}
         tools=TextTools(SimpleNamespace(bridge=SimpleNamespace(transport=SimpleNamespace(call=Mock(return_value=value)))));tools.available=Mock()

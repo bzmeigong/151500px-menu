@@ -8,7 +8,7 @@ from bisect import bisect_left
 from .layer_search import require_available
 from .operation_target import validate_target
 from .text_plan import compute,evaluate,normalize,parameters,units
-from . import text_canvas,text_list,text_object
+from . import text_canvas,text_list,text_object,typeset_settings
 
 INDENTS=('startIndent','endIndent','firstLineIndent')
 PARAGRAPH_DISTANCES=('spaceBefore','spaceAfter',*INDENTS)
@@ -420,12 +420,14 @@ class TextTools:
     def available(self):
         require_available(self.app)
 
-    async def read(self,args,*,fast=False,trace=None,table_only=False,new_text=False):
+    async def read(self,args,*,fast=False,trace=None,table_only=False,new_text=False,new_text_style=None):
         self.available()
         if self.reading:raise RuntimeError('文字读取进行中，请等待结果')
         self.reading=True;self.snapshot=None;self.plan=None;self.proved=None
         try:
+            defaults=typeset_settings.new_text_style(new_text_style) if new_text and new_text_style is not None else {}
             result=await asyncio.to_thread(self.app.bridge.transport.call,'inspect',text_inspect=True,
+                                           **({'new_text_style':defaults} if defaults else {}),
                                            **({'read_trace':trace} if trace else {}),
                                            **({'table_only':True} if table_only else {}),
                                            **({'new_text':True} if new_text else {}),
