@@ -2046,8 +2046,23 @@ function createLayerMove(ps,session,capture,readNativeTree) {
           await layer.move(anchorLayer,above?ps.constants.ElementPlacement.PLACEBEFORE:ps.constants.ElementPlacement.PLACEAFTER);
         }
         check();
-        const afterTree=await snapshot(doc,{clipping:true,preferNative:before.native===true});
-        if(ps.app.activeDocument.id!==doc.id || !equalTree(afterTree,expected) || !preservesClipping(afterTree,expected))throw Error('移动后的父组或层序读回不符');
+        if(ps.app.activeDocument.id!==doc.id)throw Error('移动后文档已改变');
+        let afterTree=await snapshot(doc,{clipping:true,preferNative:before.native===true});
+        // On older hosts the first AM table after moving a group can be
+        // incomplete. Re-read independently in the same modal transaction;
+        // that verification does not repeat any Photoshop write.
+        if(afterTree.native && !equalTree(afterTree,expected))afterTree=domSnapshot(doc,true);
+        if(!equalTree(afterTree,expected)){
+          for(const [parent,order] of expected){
+            const actual=afterTree.children.get(parent)??[];
+            let index=0;
+            while(index<Math.min(order.length,actual.length) && order[index]===actual[index])index++;
+            if(index<Math.max(order.length,actual.length))
+              throw Error('移动后的父组或层序读回不符：父组 '+(parent??'文档根')+'，第 '+(index+1)+' 层预期 '+(order[index]??'无')+'，实际 '+(actual[index]??'无'));
+          }
+          throw Error('移动后的父组数量读回不符');
+        }
+        if(!preservesClipping(afterTree,expected))throw Error('移动后的剪贴关系读回不符');
         const descriptors=roots.map((entry,i)=>({_obj:'select',_target:[{_ref:'layer',_id:entry.id},{_ref:'document',_id:doc.id}],
           ...(i?{selectionModifier:{_enum:'selectionModifierType',_value:'addToSelection'}}:{}),makeVisible:false,_options:{dialogOptions:'dontDisplay'}}));
         const selected=await ps.action.batchPlay(descriptors,{}),after=await capture();
