@@ -2155,8 +2155,20 @@ function createLayerMove(ps,session,capture,readNativeTree) {
       if(reason)throw Error(reason);
       const anchor=above?top:bottom,moving=new Set(roots.map(e=>e.id)),expected=new Map();
       for(const [id,siblings] of before.children)expected.set(id,siblings.filter(n=>!moving.has(n)));
-      const destination=expected.get(parent);
-      destination.splice(destination.indexOf(anchor.id)+(above?0:1),0,...moving);
+      const destination=expected.get(parent),anchorIndex=destination.indexOf(anchor.id);
+      // Photoshop 24.0.1 can place a group outside the destination when the
+      // anchor is its last child. Enter above that anchor, verify the actual
+      // parent, then place below it from inside the same group.
+      const entering=!above && parent!==null && anchorIndex===destination.length-1?
+        roots.filter(entry=>before.children.has(entry.id) && entry.parent!==parent):[];
+      let staged;
+      if(entering.length){
+        const groupIds=new Set(entering.map(entry=>entry.id));
+        staged=new Map([...before.children].map(([id,siblings])=>[id,siblings.filter(n=>!groupIds.has(n))]));
+        const siblings=staged.get(parent);
+        siblings.splice(siblings.indexOf(anchor.id),0,...groupIds);
+      }
+      destination.splice(anchorIndex+(above?0:1),0,...moving);
       // A clipped layer keeps the same base even when sources cross parent groups.
       const clipping=(tree,order)=>{
         const bases=new Map();
@@ -2175,7 +2187,8 @@ function createLayerMove(ps,session,capture,readNativeTree) {
         const now=clipping(tree,order);
         return now.size===links.size && [...links].every(([id,base])=>now.has(id) && now.get(id)===base);
       };
-      if(!preservesClipping(before,expected))throw Error('移动会改变剪贴关系，请一并标记剪贴层和底层');
+      if(!preservesClipping(before,expected) || staged && !preservesClipping(before,staged))
+        throw Error('移动会改变剪贴关系，请一并标记剪贴层和底层');
       // Resolve the actual move references before the first move changes any index.
       // Ancestors need only an exact ID and the indexed child collection.
       const bind=entry=>{
@@ -2184,37 +2197,46 @@ function createLayerMove(ps,session,capture,readNativeTree) {
           throw Error('移动前图层树已改变');
         return layer;
       };
-      const anchorLayer=bind(anchor),movingLayers=(above?roots:[...roots].reverse()).map(bind);
+      const anchorLayer=bind(anchor),movingLayers=(above?roots:[...roots].reverse()).map(bind),enteringLayers=entering.map(bind);
       const equalTree=(tree,order)=>tree.children.size===order.size && [...order].every(([id,ids])=>same(tree.children.get(id),ids));
+      async function verifyPlacement(order, label){
+        check();
+        if(ps.app.activeDocument.id!==doc.id)throw Error(label+'文档已改变');
+        let afterTree=await snapshot(doc,{clipping:true,preferNative:before.native===true});
+        // Confirm any unexpected native readback independently before rolling
+        // back. The DOM snapshot verifies both order and clipping in the same
+        // modal scope without repeating the move.
+        if(afterTree.native && (!equalTree(afterTree,order) || !preservesClipping(afterTree,order)))
+          afterTree=domSnapshot(doc,true);
+        if(!equalTree(afterTree,order)){
+          for(const [parent,siblings] of order){
+            const actual=afterTree.children.get(parent)??[];
+            let index=0;
+            while(index<Math.min(siblings.length,actual.length) && siblings[index]===actual[index])index++;
+            if(index<Math.max(siblings.length,actual.length))
+              throw Error(label+'父组或层序读回不符：父组 '+(parent??'文档根')+'，第 '+(index+1)+' 层预期 '+(siblings[index]??'无')+'，实际 '+(actual[index]??'无'));
+          }
+          throw Error(label+'父组数量读回不符');
+        }
+        if(!preservesClipping(afterTree,order))throw Error(label+'剪贴关系读回不符');
+        check();
+      }
       if(!matches(current,await capture()))throw Error('移动前选区已改变');
       check();
       if(equalTree(before,expected))return {verified:true,unchanged:true,count:roots.length};
       const history=await context.hostControl.suspendHistory({documentID:doc.id,name:'剪切移动图层'});
       uncertain=true;
       try {
+        for(const layer of enteringLayers){
+          check();
+          await layer.move(anchorLayer,ps.constants.ElementPlacement.PLACEBEFORE);
+        }
+        if(staged)await verifyPlacement(staged,'入组时的');
         for(const layer of movingLayers){
           check();
           await layer.move(anchorLayer,above?ps.constants.ElementPlacement.PLACEBEFORE:ps.constants.ElementPlacement.PLACEAFTER);
         }
-        check();
-        if(ps.app.activeDocument.id!==doc.id)throw Error('移动后文档已改变');
-        let afterTree=await snapshot(doc,{clipping:true,preferNative:before.native===true});
-        // Confirm any unexpected native readback independently before rolling
-        // back. The DOM snapshot verifies both order and clipping in the same
-        // modal scope without repeating the move.
-        if(afterTree.native && (!equalTree(afterTree,expected) || !preservesClipping(afterTree,expected)))
-          afterTree=domSnapshot(doc,true);
-        if(!equalTree(afterTree,expected)){
-          for(const [parent,order] of expected){
-            const actual=afterTree.children.get(parent)??[];
-            let index=0;
-            while(index<Math.min(order.length,actual.length) && order[index]===actual[index])index++;
-            if(index<Math.max(order.length,actual.length))
-              throw Error('移动后的父组或层序读回不符：父组 '+(parent??'文档根')+'，第 '+(index+1)+' 层预期 '+(order[index]??'无')+'，实际 '+(actual[index]??'无'));
-          }
-          throw Error('移动后的父组数量读回不符');
-        }
-        if(!preservesClipping(afterTree,expected))throw Error('移动后的剪贴关系读回不符');
+        await verifyPlacement(expected,'移动后的');
         const descriptors=roots.map((entry,i)=>({_obj:'select',_target:[{_ref:'layer',_id:entry.id},{_ref:'document',_id:doc.id}],
           ...(i?{selectionModifier:{_enum:'selectionModifierType',_value:'addToSelection'}}:{}),makeVisible:false,_options:{dialogOptions:'dontDisplay'}}));
         const selected=await ps.action.batchPlay(descriptors,{}),after=await capture();

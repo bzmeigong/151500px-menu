@@ -20,7 +20,7 @@ from .plugin_data_watcher import PluginDataWatcher
 from .layer_context import unavailable,validate,fresh
 from .uxp_recovery import CLIPBOARD_ACTIONS,PendingUxp,captured_target,checked_clipboard_reply
 
-SMART_CLIPBOARD_VERSION = (0, 3, 177)
+SMART_CLIPBOARD_VERSION = (0, 3, 179)
 SMART_PASTE = 'clipboard.smartPaste'
 READ_ONLY_PAINT_COPY = frozenset(('shape.copyFill','shape.copyStroke','shape.copyStrokeColor','shape.copyPaint'))
 DIRECT_CAPS=frozenset(('selectAbove','selectBelow','extendAbove','extendBelow','copyStyle','pasteStyle'))
