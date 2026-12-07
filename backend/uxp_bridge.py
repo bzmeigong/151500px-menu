@@ -806,8 +806,13 @@ class UxpBridge(PhotoshopBridge):
         if _migrate_legacy and _fixture_guard is None:
             raise ValueError('旧版排版迁移需要已核验的隔离文档')
         historical=bool(existing and (existing['schema']==2 or text_list.legacy_vector(existing)) and 'cells' not in params)
-        if historical and (proof_scale is not None or any(key in params for key in ('typography','typography_runs','kerning'))):
-            raise ValueError('此历史文字对象不支持该排版操作')
+        if historical:
+            styles=params.get('typography_runs',[])
+            if 'typography' in params:styles=[*styles,params['typography']]
+            supported={'range','size','color','leading','spaceBefore','spaceAfter'}
+            if proof_scale is not None or 'kerning' in params or styles and (
+                    not _migrate_legacy or any(set(style)-supported for style in styles)):
+                raise ValueError('此历史文字对象不支持该排版操作')
         legacy_list=historical and not _migrate_legacy
         if _published_list_control is not None:
             from .text_list_migration_acceptance import PublishedListControl

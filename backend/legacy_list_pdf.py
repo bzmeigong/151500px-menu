@@ -205,7 +205,7 @@ def _extend_font(font,writer,symbols,items):
     font[NameObject('/ToUnicode')]=writer._add_object(stream.flate_encode())
 
 
-def render_verified(data,source,changed,digest,glyph_reader=None):
+def render_verified(data,source,changed,digest,glyph_reader=None,mixed_renderer=None):
     """Reuse the authenticated embedded page for a source-envelope-only migration."""
     _require(100<=len(data)<=16*1024*1024 and hashlib.sha256(data).hexdigest()==digest)
     layer=source['layer'];target=changed['layer'];old_xml=layer['xmp'];new_xml=target['xmp']
@@ -223,7 +223,11 @@ def render_verified(data,source,changed,digest,glyph_reader=None):
         reader=PdfReader(BytesIO(data),strict=True)
         _require(not reader.is_encrypted and len(reader.pages)==1)
         return data
-    return reflow(data,source,changed,glyph_reader)
+    try:
+        return reflow(data,source,changed,glyph_reader)
+    except ValueError:
+        if mixed_renderer is None:raise
+        return mixed_renderer(data,source,changed)
 
 
 def reflow(data,source,changed,glyph_reader=None):

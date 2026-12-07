@@ -49,6 +49,7 @@ class PairRun final : public IDWriteTextRenderer {
     ComPtr<IDWriteFontFaceReference> expected;
 public:
     std::vector<UINT16> glyphs;
+    std::vector<float> advances;
     float width=0;
     explicit PairRun(IDWriteFontFace3& face) { face.GetFontFaceReference(expected.GetAddressOf()); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** result) override {
@@ -71,7 +72,7 @@ public:
         for(UINT32 i=0;i<run->glyphCount;++i){
             if(run->glyphOffsets && (std::abs(run->glyphOffsets[i].advanceOffset)>.02f ||
                                      std::abs(run->glyphOffsets[i].ascenderOffset)>.02f))return E_FAIL;
-            glyphs.push_back(run->glyphIndices[i]);width+=run->glyphAdvances[i];
+            glyphs.push_back(run->glyphIndices[i]);advances.push_back(run->glyphAdvances[i]);width+=run->glyphAdvances[i];
         }
         return S_OK;
     }
@@ -80,11 +81,69 @@ public:
     HRESULT STDMETHODCALLTYPE DrawInlineObject(void*,FLOAT,FLOAT,IDWriteInlineObject*,BOOL,BOOL,IUnknown*) override { return E_NOTIMPL; }
 };
 
+inline json glyphOutline(IDWriteFontFace3& face,UINT16 id,const DWRITE_FONT_METRICS& metrics){
+    DWRITE_GLYPH_METRICS m{};
+    if(!id||FAILED(face.GetDesignGlyphMetrics(&id,1,&m,FALSE)))
+        throw std::runtime_error("font has no requested glyph");
+    Outline outline;
+    if(FAILED(face.GetGlyphRunOutline(1000.f,&id,nullptr,nullptr,1,FALSE,FALSE,&outline)))
+        throw std::runtime_error("outline unavailable");
+    return {{"width",1000.*m.advanceWidth/metrics.designUnitsPerEm},{"box",outline.box},
+        {"path",outline.path()+(outline.alternate?"f*\n":"f\n")}};
+}
+
+inline json unicodeRuns(const json& chunks,IDWriteFontFace3& face,IDWriteFactory3& factory,
+                        IDWriteTextFormat& format,const DWRITE_FONT_METRICS& metrics){
+    if(!chunks.is_array()||chunks.size()>1024)throw std::runtime_error("unsupported run count");
+    json glyphs=json::object(),positions=json::array();
+    std::map<UINT32,UINT16> ids;
+    size_t length=0;
+    for(const auto& chunk:chunks){
+        const auto codes=chunk.get<std::vector<UINT32>>();
+        length+=codes.size();
+        if(codes.empty()||length>20000)throw std::runtime_error("unsupported shape extent");
+        std::wstring text;
+        std::vector<UINT16> expected;
+        for(UINT32 c:codes){
+            if(c<32||c>0xffff||(c>=0xd800&&c<=0xdfff))throw std::runtime_error("unsupported codepoint");
+            auto found=ids.find(c);
+            if(found==ids.end()){
+                UINT16 id=0;if(FAILED(face.GetGlyphIndices(&c,1,&id)))throw std::runtime_error("unavailable glyph");
+                if(ids.size()>=1024)throw std::runtime_error("too many distinct glyphs");
+                glyphs[std::to_string(c)]=glyphOutline(face,id,metrics);
+                found=ids.emplace(c,id).first;
+            }
+            text.push_back(static_cast<wchar_t>(c));expected.push_back(found->second);
+        }
+        ComPtr<IDWriteTextLayout> layout;
+        if(FAILED(factory.CreateTextLayout(text.data(),static_cast<UINT32>(text.size()),&format,25000000.f,4000.f,layout.GetAddressOf())))
+            throw std::runtime_error("layout unavailable");
+        PairRun capture(face);
+        if(FAILED(layout->Draw(nullptr,&capture,0,0))||capture.glyphs!=expected)
+            throw std::runtime_error("substitution or complex shaping needs a different renderer");
+        positions.push_back(capture.advances);
+    }
+    UINT32 count=0;ComPtr<IDWriteFontFile> file;
+    if(FAILED(face.GetFiles(&count,nullptr))||count!=1||FAILED(face.GetFiles(&count,file.GetAddressOf())))
+        throw std::runtime_error("single local font file required");
+    const void* key=nullptr;UINT32 bytes=0,lengthPath=0;ComPtr<IDWriteFontFileLoader> loader;ComPtr<IDWriteLocalFontFileLoader> local;
+    if(FAILED(file->GetReferenceKey(&key,&bytes))||FAILED(file->GetLoader(loader.GetAddressOf()))||
+            FAILED(loader.As(&local))||FAILED(local->GetFilePathLengthFromKey(key,bytes,&lengthPath))||!lengthPath||lengthPath>32767)
+        throw std::runtime_error("font identity unavailable");
+    std::wstring path(lengthPath+1,L'\0');
+    if(FAILED(local->GetFilePathFromKey(key,bytes,path.data(),lengthPath+1)))throw std::runtime_error("font path unavailable");
+    path.resize(lengthPath);
+    BOOL hasGlyf=FALSE;const void* sfnt=nullptr;UINT32 tableSize=0;void* tableContext=nullptr;
+    if(FAILED(face.TryGetFontTable(DWRITE_MAKE_OPENTYPE_TAG('g','l','y','f'),&sfnt,&tableSize,&tableContext,&hasGlyf)))
+        throw std::runtime_error("font outline identity unavailable");
+    if(tableContext)face.ReleaseFontTable(tableContext);
+    return {{"glyphs",glyphs},{"positions",positions},{"em",metrics.designUnitsPerEm},{"ascent",metrics.ascent},
+            {"descent",metrics.descent},{"file",std::filesystem::path(path).u8string()},{"face_index",face.GetIndex()},{"truetype",bool(hasGlyf)}};
+}
+
 inline json read(const json& request){
     const auto name=request.at("font").get<std::string>();
-    const auto letters=request.at("letters").get<std::string>();
-    const auto pairs=request.at("pairs").get<std::vector<std::string>>();
-    if(name.empty()||name.size()>128||letters.size()>95||pairs.size()>2048)throw std::runtime_error("unsupported input");
+    if(name.empty()||name.size()>128)throw std::runtime_error("unsupported font identity");
     const auto directory=std::filesystem::u8path(request.at("directory").get<std::string>());
     FontSampleRaster lookup;
     ComPtr<IDWriteFontFace3> face;ComPtr<IDWriteFactory3> factory;ComPtr<IDWriteTextFormat> format;
@@ -98,18 +157,21 @@ inline json read(const json& request){
     if(context)face->ReleaseFontTable(context);
     if(rights&0x0302)throw std::runtime_error("font does not permit subset vector embedding");
     DWRITE_FONT_METRICS metrics{};static_cast<IDWriteFontFace*>(face.Get())->GetMetrics(&metrics);
+    if(request.contains("unicode_runs")){
+        auto reply=unicodeRuns(request.at("unicode_runs"),*face.Get(),*factory.Get(),*format.Get(),metrics);
+        reply["font"]=name;reply["cap_height"]=metrics.capHeight;return reply;
+    }
+    const auto letters=request.at("letters").get<std::string>();
+    const auto pairs=request.at("pairs").get<std::vector<std::string>>();
+    if(letters.size()>95||pairs.size()>2048)throw std::runtime_error("unsupported input");
     std::map<char,UINT16> ids;std::map<char,double> widths;
     json glyphs=json::object(),kerning=json::object();
     for(const unsigned char ch:letters){
         if(ch<32||ch>126)throw std::runtime_error("unsupported character");
-        UINT32 value=ch;UINT16 id=0;DWRITE_GLYPH_METRICS m{};
-        if(FAILED(face->GetGlyphIndices(&value,1,&id))||!id||FAILED(face->GetDesignGlyphMetrics(&id,1,&m,FALSE)))
-            throw std::runtime_error("font has no requested glyph");
-        Outline outline;
-        if(FAILED(face->GetGlyphRunOutline(1000.f,&id,nullptr,nullptr,1,FALSE,FALSE,&outline)))
-            throw std::runtime_error("outline unavailable");
-        ids[ch]=id;widths[ch]=1000.*m.advanceWidth/metrics.designUnitsPerEm;
-        glyphs[std::string(1,ch)]={{"width",widths[ch]},{"box",outline.box},{"path",outline.path()+(outline.alternate?"f*\n":"f\n")}};
+        UINT32 value=ch;UINT16 id=0;
+        if(FAILED(face->GetGlyphIndices(&value,1,&id)))throw std::runtime_error("font has no requested glyph");
+        const auto glyph=glyphOutline(*face.Get(),id,metrics);
+        ids[ch]=id;widths[ch]=glyph.at("width").get<double>();glyphs[std::string(1,ch)]=glyph;
     }
     for(const auto& pair:pairs){
         if(pair.size()!=2||!ids.count(pair[0])||!ids.count(pair[1]))throw std::runtime_error("invalid pair");
