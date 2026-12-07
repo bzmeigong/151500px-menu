@@ -804,7 +804,7 @@ class Desktop:
         if self.clipboard_workspace()!=owner or epoch is not None and epoch!=self.menu_epoch:
             raise RuntimeError('剪贴板目标已改变')
         if not self.visible:
-            self._open(hold=True,origin=self._clipboard_anchor(owner),keyboard_anchor=True,clipboard_only=True)
+            self._open(hold=True,origin=self._clipboard_anchor(owner),keyboard_anchor=True,clipboard_only=True,activate=False)
         self.hold_active=False
         self._activate_held_menu()
         self.clipboard_epoch=self.menu_epoch
