@@ -13,7 +13,7 @@ async function host(){
       if(name==='photoshop')return ps;
       if(name==='uxp')return {host:{version:'24.0.1'},versions:{uxp:'6'},storage:{localFileSystem:{getDataFolder:async()=>folder,getPluginFolder:async()=>{throw Error('optional');}}}};
       if(name==='./probe-config.js')return 'private-test-token';
-      if(name==='./labels.js')return (ps,session)=>{state.session=session;return {interfacePreferences:async()=>({}),selectionContextFresh:async()=>({})};};
+      if(name==='./labels.js')return (ps,session)=>{state.session=session;return {isolationID:()=>0,interfacePreferences:async()=>({}),selectionContextFresh:async()=>({})};};
       throw Error(name);
     }};
   vm.runInNewContext(source,sandbox);await settle();
@@ -26,13 +26,16 @@ async function host(){
   assert.ok(eventHost.state.events.includes('toolModalStateChanged'));
   const textEvent=state=>({level:state==='enter'?1:0,state:{_enum:'state',_value:state},
     tool:{_obj:'tool',ID:'txBx',title:'Horizontal Type Tool'},kind:{_enum:'kind',_value:'tool'}});
+  eventHost.state.tool.isModal=true;
   await eventHost.emit('toolModalStateChanged',textEvent('enter'));
   let event=JSON.parse(eventHost.files.get('input-tool-event.json'));
   assert.equal(event.state,'enter');assert.equal(event.token,'private-test-token');assert.equal(event.sequence,1);
   assert.equal(event.tool,'txBx');assert.equal(event.kind,'tool');
+  eventHost.state.tool.isModal=false;
   await eventHost.emit('toolModalStateChanged',textEvent('exit'));
   event=JSON.parse(eventHost.files.get('input-tool-event.json'));
-  assert.equal(event.state,'exit');assert.equal(event.sequence,2);assert.equal(eventHost.state.reads,0);
+  assert.equal(event.state,'exit');assert.equal(event.sequence,2);assert.equal(eventHost.state.reads,2,'Each modal notification refreshes the actual input state');
+  eventHost.state.tool={classID:'moveTool',isModal:false};
   for(const [name,descriptor] of [
     ['modalStateChanged',{state:{_value:'enter'},title:'Alert'}],
     ['modalStateChanged',textEvent('exit')],
