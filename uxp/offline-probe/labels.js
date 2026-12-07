@@ -13,8 +13,28 @@ module.exports = function createLabels(ps, session, options={}) {
   const colors = new Set(['none','red','orange','yellowColor','grain','blue','violet','gray','seafoam','indigo','magenta','fuchsia']);
   const shapePaint=createShapePaint(ps,session,capture,selectionContext,options.legacyPreview===true);
   const paintClipboard=createPaintClipboard(ps,session,captureSelection,selectionContext,creationTree,shapePaint);
-  let lastPasteCommand='';
-  async function clipboardOptions(mode) {
+  let lastPasteCommand='',clipboardChoice=null,clipboardSerial=0;
+  function clipboardWritable(layer) {
+    for(let current=layer;current;current=current.parent){
+      if(current.isBackgroundLayer || current.allLocked || current===layer && (current.locked || current.pixelsLocked ||
+         current.positionLocked || current.transparentPixelsLocked))return false;
+    }
+    return true;
+  }
+  function clipboardHistory(doc) {
+    try {
+      const id=doc.activeHistoryState?.id;
+      if(Number.isSafeInteger(id) && id>=0)return id;
+    }catch(_){}
+    return null;
+  }
+  function supportsPaintClipboard(doc,layers) {
+    const k=ps.constants.LayerKind;
+    return layers.length<=128 && doc.mode===ps.constants.DocumentMode.RGB &&
+      [ps.constants.BitsPerChannelType.EIGHT,ps.constants.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel) &&
+      layers.every(layer=>[k.SOLIDFILL,k.GRADIENTFILL,k.PATTERNFILL].includes(layer.kind));
+  }
+  async function clipboardOptions(mode,keepSource=false) {
     if(!['copy','paste'].includes(mode))throw Error('无效的剪贴板操作');
     const doc=ps.app.activeDocument,document_id=doc.id,layers=Array.from(doc.activeLayers);
     // A sole selected layer is also the active layer. Reuse the same fresh
@@ -25,21 +45,13 @@ module.exports = function createLabels(ps, session, options={}) {
     const copying=mode==='copy';
     if(!layers.length || copying && layers.length!==1)return {target,commands:[]};
     const k=ps.constants.LayerKind;
-    const shapeCandidates=layers.length<=128 && doc.mode===ps.constants.DocumentMode.RGB &&
-      [ps.constants.BitsPerChannelType.EIGHT,ps.constants.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel) &&
-      (copying || lastPasteCommand!=='pasteStyle' && paintClipboard.available()) &&
-      layers.every(layer=>[k.SOLIDFILL,k.GRADIENTFILL,k.PATTERNFILL].includes(layer.kind));
-    const writable=(!copying || shapeCandidates) && layers.every(layer=>{
-      for(let current=layer;current;current=current.parent){
-        if(current.isBackgroundLayer || current.allLocked || current===layer && (current.locked || current.pixelsLocked ||
-           current.positionLocked || current.transparentPixelsLocked))return false;
-      }
-      return true;
-    });
+    const shapeCandidates=(copying || lastPasteCommand!=='pasteStyle' && paintClipboard.available()) && supportsPaintClipboard(doc,layers);
+    const writable=(!copying || shapeCandidates) && layers.every(clipboardWritable);
     const possibleShape=writable && shapeCandidates;
+    const history=keepSource?clipboardHistory(doc):null;
     // A copy is single-layer. Ask for effects and vector-mask eligibility in
     // one host call, with a property read fallback on older descriptors.
-    const effects=copying?(await readLayerEffects(ps,doc,target.layer_ids,possibleShape))[0]:null;
+    const effects=copying?(await readLayerEffects(ps,doc,target.layer_ids,possibleShape,false,keepSource && possibleShape))[0]:null;
     const saved=copying || lastPasteCommand==='pasteStyle'?null:paintClipboard.contents();
     let shape=false,strokeColorTarget=true;
     if(possibleShape && typeof effects?.hasVectorMask==='boolean')shape=effects.hasVectorMask;
@@ -60,6 +72,7 @@ module.exports = function createLabels(ps, session, options={}) {
       const current=ps.app.activeDocument,selected=current.activeLayers;
       if(current.id!==document_id || selected.length!==1 || selected[0].id!==id ||
          ps.app.activeDocument.id!==document_id)throw Error('剪贴板目标已改变');
+      if(keepSource && clipboardHistory(current)!==history)throw Error('剪贴板历史已改变');
     } else {
       const latest=await captureSelection();
       if(latest.document_id!==document_id || latest.active_layer_id!==target.active_layer_id ||
@@ -87,7 +100,62 @@ module.exports = function createLabels(ps, session, options={}) {
       }
       if(style && (!lastPasteCommand || lastPasteCommand==='pasteStyle'))commands.push('pasteStyle');
     }
-    return {target,commands};
+    return keepSource?{target,commands,history,row:effects}:{target,commands};
+  }
+  function rememberClipboardCopy(command,result) {
+    if(result.verified && !result.cancelled && result.count>0){
+      const part=paintClipboardPart(command);
+      lastPasteCommand=part?'shape.paste'+part:'pasteStyle';
+    }
+  }
+  async function clipboardSmartCopy(payload,request) {
+    const checkExpiry=()=>{
+      if(!Number.isFinite(request?.expires_at_ms) || Date.now()>request.expires_at_ms)throw Error('复制请求已过期');
+    };
+    checkExpiry();
+    if(!payload || typeof payload!=='object' || Array.isArray(payload))throw Error('无效剪贴板请求');
+    const keys=Object.keys(payload).sort().join(',');
+    let source,command;
+    if(keys){
+      if(keys!=='cache_token,command,target' || typeof payload.cache_token!=='string' ||
+          payload.cache_token!==clipboardChoice?.token)throw Error('剪贴板选项已过期');
+      source=clipboardChoice;clipboardChoice=null;
+      command=payload.command;
+      if(Date.now()>source.until || !source.commands.includes(command) || !sameDescriptor(source.target,payload.target))
+        throw Error('剪贴板选项或目标已改变');
+    }else{
+      clipboardChoice=null;
+      source=await clipboardOptions('copy',true);checkExpiry();
+      const {target,commands}=source;
+      if(commands.length===0)return {target,commands};
+      if(commands.length>1){
+        source.token=session+':clipboard:'+String(++clipboardSerial);
+        source.until=Date.now()+10000;
+        clipboardChoice=source;
+        return {target,commands,cache_token:source.token};
+      }
+      command=commands[0];
+    }
+    const {target,history,row}=source,part=paintClipboardPart(command);
+    function checkSource(){
+      checkExpiry();
+      if(source.until!==undefined && Date.now()>source.until)throw Error('剪贴板选项已过期');
+      const doc=ps.app.activeDocument,selected=doc.activeLayers;
+      if(doc.id!==target.document_id || selected.length!==1 || selected[0].id!==target.active_layer_id ||
+          ps.app.activeDocument.id!==target.document_id || clipboardHistory(doc)!==history)
+        throw Error('剪贴板目标或历史已改变');
+      if(part && (!clipboardWritable(selected[0]) || !supportsPaintClipboard(doc,[selected[0]])))throw Error('形状或祖先已锁定或类型已改变');
+      return selected[0];
+    }
+    const layer=checkSource();
+    const fixed={...request,target,command};
+    const paint=part && history!==null?paintClipboard.prepareCopy(row,layer,target):null;
+    // If the host cannot prove a history identity or provide a source
+    // descriptor, use the existing fixed-target reader before copying.
+    const result=paint?await paintClipboard.copyPrepared(fixed,paint,checkSource):
+      !part && history!==null?await caps.execute(fixed,{effects:row.layerEffects,check:checkSource}):await setLabel(fixed);
+    rememberClipboardCopy(command,result);
+    return {target,executed:true,command,...result};
   }
   const stability=createStabilityFixture(ps,session,capture,documentTarget);
   const quickCommands=['layer.new','layer.solid','layer.group','adjustment.curves',
@@ -448,9 +516,9 @@ module.exports = function createLabels(ps, session, options={}) {
     if(request.command==='stability.internal')return stability.execute(request,setLabel);
     const part=paintClipboardPart(request.command);
     if(request.command==='copyStyle' || part && request.command.startsWith('shape.copy')){
+      clipboardChoice=null;
       const result=await (part?paintClipboard:caps).execute(request);
-      if(result.verified && !result.cancelled && result.count>0)
-        lastPasteCommand=part?'shape.paste'+part:'pasteStyle';
+      rememberClipboardCopy(request.command,result);
       return result;
     }
     if(part || request.command==='gradient.pasteLayers')return paintClipboard.execute(request);
@@ -905,7 +973,7 @@ module.exports = function createLabels(ps, session, options={}) {
     return {samples,equivalent:Object.values(samples).every(sample=>signature(sample.value)===signature(samples.dom.value)),
       constant_contract:{layer_kinds:Object.fromEntries(Object.entries(ps.constants.LayerKind))}};
   }
-  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,inspectLayerMove:layerMove.inspect,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
+  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,clipboardSmartCopy,inspectLayerMove:layerMove.inspect,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
     if(!nativeSelection)return shapePaint.observe(...args);
     // Only explicit optional editor reads enter a short read-only modal scope.
     // Idle selection polling uses batchPlay and never occupies modal execution.
@@ -1201,6 +1269,45 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
     await batch(ordered.map((id,i)=>({_obj:'select',_target:target(id,doc),makeVisible:false,
       ...(i?{selectionModifier:{_enum:'selectionModifierType',_value:'addToSelection'}}:{}),_options:{dialogOptions:'dontDisplay'}})));
   }
+  function prepareCopy(row,layer,expected) {
+    if(!row?.layerLocking || !Number.isInteger(row.parentLayerID) ||
+        !['solidColorLayer','gradientLayer','patternLayer'].includes(row.adjustment?.[0]?._obj))return null;
+    checkLock(row,expected.active_layer_id,false);
+    const parent=layer.parent?.id;
+    if((row.parentLayerID>0?row.parentLayerID:null)!==(parent!==expected.document_id?parent??null:null))
+      throw Error('剪贴板源图层父组已改变');
+    return {fill:row.adjustment[0],stroke:row.AGMStrokeStyleInfo??null,effects:row.layerEffects??null};
+  }
+  function copiedValue(part,{fill,stroke,effects}) {
+    // Missing native stroke is the standard disabled stroke. A concrete
+    // descriptor is needed when replacing a target's existing stroke.
+    const defaultStroke={_obj:'strokeStyle',strokeStyleVersion:2,strokeEnabled:false,fillEnabled:true,
+      strokeStyleLineWidth:{_unit:'pixelsUnit',_value:1},strokeStyleContent:{_obj:'solidColorLayer',color:{_obj:'RGBColor',red:0,grain:0,blue:0}}};
+    if(part==='Stroke' && !stroke || part==='StrokeColor' &&
+       (stroke?.strokeStyleContent?._obj!=='solidColorLayer' || !stroke.strokeStyleContent.color))
+      throw Error('当前形状没有可复制的描边或描边颜色');
+    if(part==='FillStyle' && !Object.keys(effects??{}).some(key=>!['_obj','scale'].includes(key)))
+      throw Error('当前图层没有可复制的样式');
+    const next=clone({part,...(['Fill','FillStyle','Paint'].includes(part)?{fill}:{}),
+      ...(part==='Paint' || part==='Stroke'?{stroke:stroke??defaultStroke,implicitStroke:stroke===null}:{}),
+      ...(part==='StrokeColor'?{color:stroke.strokeStyleContent.color}:{}),
+      ...(part==='FillStyle'?{effects}:{})});
+    if(JSON.stringify(next).length>524288)throw Error('形状外观过于复杂');
+    return next;
+  }
+  function storeCopy(next,feedback=null) {
+    clipboard=next;
+    return {verified:true,count:1,shape_clipboard_available:true,selection_context:feedback};
+  }
+  async function copyPrepared(request,source,checkSource) {
+    const part=paintClipboardPart(request.command),next=copiedValue(part,source);
+    if(part==='FillStyle')return ps.core.executeAsModal(async context=>{
+      guard(context,request);checkSource();
+      await batch([{_obj:'copyEffects',_options:{dialogOptions:'dontDisplay'}}]);
+      checkSource();return storeCopy(next);
+    },{commandName:'复制填充和图层样式',timeOut:0});
+    checkSource();return storeCopy(next);
+  }
   async function execute(request) {
     const part=paintClipboardPart(request.command),copying=!!part && request.command.startsWith('shape.copy');
     const gradient=request.command==='gradient.pasteLayers';
@@ -1208,6 +1315,12 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
     if(!gradient && !part)throw Error('Unknown paint clipboard command');
     if(gradient && (!gradientClipboard || !['fill','stroke'].includes(gradientClipboard.channel) ||
         !gradientClipboard.color || gradientClipboard.paint?.kind!=='gradient'))throw Error('请先复制渐变');
+    if(copying && part!=='FillStyle'){
+      const expected=request.target,context={isCancelled:false};
+      if(expected?.session!==session)throw Error('形状剪贴板会话已改变');
+      const {members}=await snapshot(expected,context,request);
+      return storeCopy(copiedValue(part,members[0]),selectionContext());
+    }
     let uncertain=false;
     try{return await ps.core.executeAsModal(async context=>{
       guard(context,request);const expected=request.target;
@@ -1215,28 +1328,12 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
       if(!copying && !gradient && clipboard?.part!==part)throw Error('请先复制形状填充与描边；重启PS后需要重新复制');
       const before=await snapshot(expected,context,request),doc=expected.document_id;
       if(copying){
-        const {fill,stroke,effects}=before.members[0];
-        // Missing native stroke is the standard disabled stroke. A concrete
-        // descriptor is needed when replacing a target's existing stroke.
-        const defaultStroke={_obj:'strokeStyle',strokeStyleVersion:2,strokeEnabled:false,fillEnabled:true,
-          strokeStyleLineWidth:{_unit:'pixelsUnit',_value:1},strokeStyleContent:{_obj:'solidColorLayer',color:{_obj:'RGBColor',red:0,grain:0,blue:0}}};
-        if(part==='Stroke' && !stroke || part==='StrokeColor' &&
-           (stroke?.strokeStyleContent?._obj!=='solidColorLayer' || !stroke.strokeStyleContent.color))
-          throw Error('当前形状没有可复制的描边或描边颜色');
-        if(part==='FillStyle' && !Object.keys(effects??{}).some(key=>!['_obj','scale'].includes(key)))
-          throw Error('当前图层没有可复制的样式');
-        const next=clone({part,...(['Fill','FillStyle','Paint'].includes(part)?{fill}:{}),
-          ...(part==='Paint' || part==='Stroke'?{stroke:stroke??defaultStroke,implicitStroke:stroke===null}:{}),
-          ...(part==='StrokeColor'?{color:stroke.strokeStyleContent.color}:{}),
-          ...(part==='FillStyle'?{effects}:{})});
-        if(JSON.stringify(next).length>524288)throw Error('形状外观过于复杂');
-        if(part==='FillStyle'){
-          // Photoshop's effects clipboard preserves custom contours and presets
-          // that a descriptor set can normalize differently on older hosts.
-          await identity(expected);guard(context,request);
-          await batch([{_obj:'copyEffects',_options:{dialogOptions:'dontDisplay'}}]);
-        }
-        clipboard=next;return {verified:true,count:1,shape_clipboard_available:true,selection_context:selectionContext()};
+        const next=copiedValue(part,before.members[0]);
+        // Photoshop's effects clipboard preserves custom contours and presets.
+        await identity(expected);guard(context,request);
+        await batch([{_obj:'copyEffects',_options:{dialogOptions:'dontDisplay'}}]);
+        await identity(expected);
+        return storeCopy(next,selectionContext());
       }
       const wanted=clone(gradient?gradientClipboard:clipboard);
       const commands=before.members.map(member=>{
@@ -1305,7 +1402,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
       const wrapped=Error(String(error));wrapped.resultUnknown=true;throw wrapped;
     }
   }
-  return {execute,available:()=>clipboard!==null,contents:()=>clipboard};
+  return {execute,prepareCopy,copyPrepared,available:()=>clipboard!==null,contents:()=>clipboard};
 }
 
 // Cached vector-paint metadata and request-bound, one-history preview writes.
@@ -1890,9 +1987,10 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
   return {observe,apply,prepareLegacy,finishLegacy,documentColor,gradientPaste,gradientPasted};
 }
 
-async function readLayerEffects(ps,doc,ids,includeVectorMask=false,includePosition=false) {
+async function readLayerEffects(ps,doc,ids,includeVectorMask=false,includePosition=false,includePaint=false) {
   const fields=includeVectorMask?['layerID','layerEffects','hasVectorMask','AGMStrokeStyleInfo']:['layerID','layerEffects'];
   if(includePosition)fields.push('itemIndex','parentLayerID');
+  if(includePaint)fields.push('adjustment','parentLayerID','layerLocking','background');
   let values;
   try {values=await ps.action.batchPlay(ids.map(id=>({_obj:'multiGet',
     _target:{_ref:[{_ref:'layer',_id:id},{_ref:'document',_id:doc.id}]},
@@ -2070,7 +2168,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
     }}
     walk(doc.layers,null);return order;
   }
-  async function styles(request) {
+  async function styles(request,source) {
     const {command,target}=request,copying=command==='copyStyle';
     return ps.core.executeAsModal(async context=>{
       const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
@@ -2095,7 +2193,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
         if(ids.some(id=>!tree.includes(id)))throw Error('Caps target missing');
         return {effects,tree};
       }
-      const before=await snapshot();
+      const before=copying && source?{effects:[source.effects]}:await snapshot();
       if(copying && !before.effects[0])throw Error('当前图层没有可复制的样式');
       if(!sameTarget(await capture()))throw Error('Caps target changed');
       check();
@@ -2103,7 +2201,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       if(!copying)history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu '+command});
       let feedback;
       try {
-        check();
+        check();if(copying && source)source.check();
         const [result]=await ps.action.batchPlay([{_obj:copying?'copyEffects':'pasteEffects',_options:{dialogOptions:'dontDisplay'}}],{});
         if(!result || result._obj==='error'){
           const error=Error(result?.message || 'Photoshop rejected command');error.cancelled=result?.result===-128;throw error;
@@ -2114,7 +2212,8 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
             throw Error('粘贴样式未通过读回核验');
         }
         if(!sameTarget(await capture()))throw Error('Caps selection changed');
-        feedback=readFeedback();
+        if(copying && source){source.check();feedback=null;}
+        else feedback=readFeedback();
         if(!copying){check();committing=true;await context.hostControl.resumeHistory(history,true);}
         else styleClipboard=true;
       }catch(error){
@@ -2282,13 +2381,13 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       return {verified:true,count:actual.layer_ids.length,command,selection_context:feedback,selection_timings_ms:timings};
     },{commandName:'Menu '+request.command,timeOut:0});
   }
-  async function execute(request) {
+  async function execute(request,source=null) {
     const command=request.command,expected=request.target;
     if(!commands.includes(command) || expected?.session!==session)throw Error('Unsupported Caps command/session');
     if(command==='convertSmartObject')return convert(request);
     if(command==='convertSmartObjectsIndividually')return convertIndividually(request);
     if(['selectAbove','selectBelow','extendAbove','extendBelow'].includes(command))return select(request);
-    if(command==='copyStyle' || command==='pasteStyle')return styles(request);
+    if(command==='copyStyle' || command==='pasteStyle')return styles(request,source);
     return ps.core.executeAsModal(async context=>{
       if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
       const actual=await capture();
