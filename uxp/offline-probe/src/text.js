@@ -1084,9 +1084,10 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     let uncertain=false;
     const perform=async context=>{
       if(context.isCancelled||!measurement&&Date.now()>request.expires_at_ms)throw Error('文本操作已取消');
-      const before=await descriptor(request.target);
+      const sourceReads=descriptorCommands(request.target);
+      const [beforeRow,beforeMetadata,flags]=await batch([...sourceReads,{_obj:'multiGet',_target:{_ref:ref(request.target)},extendedReference:[['visible','group','layerEffects','opacity']],options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'silent'}}]);
+      const before=await checkedDescriptor(request.target,beforeRow,beforeMetadata);
       if(!same(before,saved.row))throw Error('文字内容或样式已改变，请重新读取');
-      const [flags]=await batch([{_obj:'multiGet',_target:{_ref:ref(request.target)},extendedReference:[['visible','group','layerEffects','opacity']],options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'silent'}}]);
       if(typeof flags.visible!=='boolean'||typeof flags.group!=='boolean'||flags.group===true||flags.layerEffects&&Object.keys(flags.layerEffects).some(key=>!['_obj','scale'].includes(key)))throw Error('带剪贴或图层效果的文字暂不能安全拆分');
       const doc=ps.app.activeDocument,width=doc.width,height=doc.height,resolution=doc.resolution,selected=doc.activeLayers;
       const opacity=selected?.length===1&&selected[0].id===request.target.active_layer_id?selected[0].opacity:NaN;
@@ -1099,6 +1100,9 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       const property=target=>({_obj:'multiGet',_target:{_ref:ref(target)},extendedReference:[['layerID','textKey','parentLayerID']],options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'silent'}});
       const opacityTo=(id,value)=>({_obj:'set',_target:[{_ref:'layer',_id:id}],to:{_obj:'layer',opacity:{_unit:'percentUnit',_value:value}},_options:{dialogOptions:'silent'}});
       const visibility=target=>({_obj:'multiGet',_target:{_ref:ref(target)},extendedReference:[['layerID','visible','opacity']],options:{failOnMissingProperty:false,failOnMissingElement:false},_options:{dialogOptions:'silent'}});
+      const sameCopy=(row,target)=>row.layerID===target.active_layer_id&&row.parentLayerID===parent;
+      const rawStylesEqual=(left,right)=>['textStyleRange','paragraphStyleRange','kerningRange']
+        .every(key=>JSON.stringify(left[key])===JSON.stringify(right[key]));
       let phase='完整文字';
       function ink(value) {
         const box=value?.boundingBox,keys=['left','top','right','bottom'];
@@ -1107,12 +1111,11 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         return values;
       }
       let prepareWrite=textWriteCommand(raw);
-      const write=value=>batch([prepareWrite(value)]);
       let preparedOriginal=before;
       try {
         if(prepared&&(measurement||prepared.textKey!==before.textKey.textKey||plannedStyles(params).length)) {
-          await write(prepared);
-          preparedOriginal=await descriptor(request.target);
+          const [,preparedRow,preparedMetadata]=await batch([prepareWrite(prepared),...sourceReads]);
+          preparedOriginal=await checkedDescriptor(request.target,preparedRow,preparedMetadata);
           if(preparedOriginal.textKey.textKey!==prepared.textKey||!stylesMatch(preparedOriginal.textKey,prepared,resolution)||!same(layout(preparedOriginal.textKey),layout(before.textKey)))throw Error('拆分前的文字或样式读回不一致');
           raw=preparedOriginal.textKey;prepareWrite=textWriteCommand(raw);
         }
@@ -1124,16 +1127,23 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           if(target.document_id!==doc.id||target.layer_ids.length!==1||tree.order.includes(target.active_layer_id)||created.includes(target.active_layer_id))throw Error('新文字图层身份未确认');
           created.push(target.active_layer_id);
           // Keep text layout active without painting the measurement copy.
-          if(!flags.visible)await batch([{_obj:'show',_target:[{_ref:'layer',_id:target.active_layer_id}],_options:{dialogOptions:'silent'}}]);
-          await batch([opacityTo(target.active_layer_id,0)]);
-          const [fullRow]=await batch([property(target)]);
-          if(fullRow.layerID!==target.active_layer_id||fullRow.parentLayerID!==parent||fullRow.textKey?.textKey!==raw.textKey||!stylesMatch(fullRow.textKey,raw,resolution))throw Error('新文字副本读取不一致');
+          const setup=[];
+          if(!flags.visible)setup.push({_obj:'show',_target:[{_ref:'layer',_id:target.active_layer_id}],_options:{dialogOptions:'silent'}});
+          setup.push(opacityTo(target.active_layer_id,0));
+          const readCopy=property(target);
+          const initial=await batch([...setup,readCopy]),fullRow=initial[setup.length];
+          if(!sameCopy(fullRow,target)||fullRow.textKey?.textKey!==raw.textKey||
+             !rawStylesEqual(fullRow.textKey,raw)&&!stylesMatch(fullRow.textKey,raw,resolution))throw Error('新文字副本读取不一致');
           phase='完整文字';const sourceBox=ink(fullRow.textKey);
-          let originalTop=null;
+          // All probes stay on this transparent copy. Photoshop runs the ordered
+          // write/read pairs before any document-visible replacement is allowed.
+          const probes=[];
+          let probe=null,masked=null,originalTop=null,expected=null;
           if((shape.char._value==='box'||flow)&&group.from) {
-            const originalBox=sourceBox,distance=2*(originalBox[3]-originalBox[1])+100;
+            const distance=2*(sourceBox[3]-sourceBox[1])+100;
             if(!Number.isFinite(resolution)||resolution<=0)throw Error('无法核对文字分辨率');
-            const prefix=raw.textKey.slice(0,group.to),origins=Array.from({length:prefix.length+1},(_,i)=>Math.min(i,group.to-1)),probe=mappedText(raw,prefix,origins);
+            const prefix=raw.textKey.slice(0,group.to),origins=Array.from({length:prefix.length+1},(_,i)=>Math.min(i,group.to-1));
+            probe=mappedText(raw,prefix,origins);
             // Preserve the real prefix's wrapping; move only its ink below the target to read that target's top.
             probe.textStyleRange=probe.textStyleRange.flatMap(range=>{
               if(range.from>=group.from)return [range];
@@ -1145,41 +1155,58 @@ function createTextTools(ps,session,capture,readTree,options={}) {
             });
             const outgoing=clone(probe);
             for(const range of outgoing.textStyleRange)if(range.from<group.from)range.textStyle.baselineShift={_unit:'pointsUnit',_value:range.textStyle.baselineShift._value*72/resolution};
-            await write(outgoing);
-            const [measured]=await batch([property(target)]);
-            if(measured.textKey.textKey!==prefix||!stylesMatch(measured.textKey,probe,resolution))throw Error('文字基线测量读回不一致');
-            phase='分组定位';originalTop=ink(measured.textKey)[1];
-            if(originalTop<originalBox[1]-.05||originalTop>originalBox[3]+.05)throw Error('溢出文本框的文字暂不能安全拆分');
+            probes.push(prepareWrite(outgoing),readCopy);
           }
-          let expected=null;
           if(!flow) {
-            const masked=raw.textKey.slice(0,group.from).replace(/[^\r]/g,' ')+group.text;
+            masked=raw.textKey.slice(0,group.from).replace(/[^\r]/g,' ')+group.text;
             const maskedOrigins=Array.from({length:masked.length+1},(_,index)=>Math.min(index,group.to-1));
-            await write(mappedText(raw,masked,maskedOrigins));
-            const [maskRow]=await batch([property(target)]);phase='位置参照';expected=ink(maskRow.textKey);
+            probes.push(prepareWrite(mappedText(raw,masked,maskedOrigins)),readCopy);
           }
           const origins=Array.from({length:group.text.length+1},(_,index)=>Math.min(group.from+index,group.to-1)),value=mappedText(raw,group.text,origins);
-          await write(value);
-          const [isolated]=await batch([property(target)]);phase='独立分组';const box=ink(isolated.textKey);
-          if(isolated.parentLayerID!==parent)throw Error('拆分后的父组改变，已取消');
-          if(!stylesMatch(isolated.textKey,value,resolution))throw Error('拆分后的文字样式改变，已取消');
+          probes.push(prepareWrite(value),readCopy);
+          if(context.isCancelled)throw Error('文本操作已取消');
+          phase='测量分组 '+created.length;
+          const observed=await batch(probes);
+          if(probe) {
+            const measured=observed[1];
+            // The artificial baseline shift affects the placement calculation.
+            if(!sameCopy(measured,target)||measured.textKey?.textKey!==probe.textKey||!stylesMatch(measured.textKey,probe,resolution))throw Error('文字基线测量读回不一致');
+            phase='分组定位';originalTop=ink(measured.textKey)[1];
+            if(originalTop<sourceBox[1]-.05||originalTop>sourceBox[3]+.05)throw Error('溢出文本框的文字暂不能安全拆分');
+          }
+          if(!flow) {
+            const maskRow=observed[probe?3:1];
+            if(!sameCopy(maskRow,target)||maskRow.textKey?.textKey!==masked)throw Error('文字位置参照读回不一致');
+            phase='位置参照';expected=ink(maskRow.textKey);
+          }
+          const isolated=observed[observed.length-1];phase='独立分组';const box=ink(isolated.textKey);
+          if(!sameCopy(isolated,target))throw Error('拆分后的父组改变，已取消');
+          if(isolated.textKey.textKey!==group.text)throw Error('拆分后的文字读回不一致，已取消');
           if(!flow&&(Math.abs((expected[2]-expected[0])-(box[2]-box[0]))>.05||Math.abs((expected[3]-expected[1])-(box[3]-box[1]))>.05))throw Error('保留位置的排版校验未通过，请改用逐行排列（'+expected.map((v,i)=>Math.round((v-box[i])*1000)/1000).join(',')+'）');
           if(!flow&&shape.char._value==='box'&&(originalTop??expected[1])+box[3]-box[1]>sourceBox[3]+.05)throw Error('溢出文本框的文字暂不能安全拆分');
           const localX=flow?0:expected[0]-box[0],localY=(originalTop??(flow?box[1]:expected[1]))-box[1],dx=matrix.xx*localX+matrix.yx*localY,dy=matrix.xy*localX+matrix.yy*localY;
           const click=clone(raw.textClickPoint);
           if(click?.horizontal?._unit!=='percentUnit'||click?.vertical?._unit!=='percentUnit'||!Number.isFinite(click.horizontal._value)||!Number.isFinite(click.vertical._value))throw Error('无法核对文字锚点');
           click.horizontal._value+=dx/width*100;click.vertical._value+=dy/height*100;
-          await write({...value,textClickPoint:click});
-          const [placed]=await batch([property(target)]),actualClick=placed.textKey.textClickPoint;
-          if(placed.layerID!==target.active_layer_id||placed.parentLayerID!==parent||placed.textKey.textKey!==group.text||!stylesMatch(placed.textKey,value,resolution)||!Number.isFinite(actualClick?.horizontal?._value)||!Number.isFinite(actualClick?.vertical?._value)||
+          if(context.isCancelled)throw Error('文本操作已取消');
+          const [,placed]=await batch([prepareWrite({...value,textClickPoint:click}),readCopy]),actualClick=placed.textKey?.textClickPoint;
+          if(!sameCopy(placed,target)||placed.textKey?.textKey!==group.text||!Number.isFinite(actualClick?.horizontal?._value)||!Number.isFinite(actualClick?.vertical?._value)||
               !same(placed.textKey.antiAlias,raw.antiAlias)||!same(placed.textKey.textGridding,raw.textGridding)||!same(placed.textKey.orientation,raw.orientation)||!same(placed.textKey.transform,raw.transform)||Math.abs((actualClick?.horizontal?._value-click.horizontal._value)*width/100)>.05||Math.abs((actualClick?.vertical?._value-click.vertical._value)*height/100)>.05)throw Error('拆分位置或样式读回不一致');
+          // Verify both writes from one comparison when their style runs agree.
+          // Some hosts expand defaults during placement, so retain the original
+          // normalized comparison for the isolated measurement on that path.
+          if(!stylesMatch(placed.textKey,value,resolution)||
+             !rawStylesEqual(isolated.textKey,placed.textKey)&&!stylesMatch(isolated.textKey,value,resolution))
+            throw Error('拆分后的文字样式改变，已取消');
           if(measurement)measuredGroups.push({from:group.from,to:group.to,text:placed.textKey});
           positions.push({layer_id:target.active_layer_id,dx,dy});
           context.reportProgress?.({value:positions.length/groups.length,commandName:'已定位 '+positions.length+'/'+groups.length+' 组文字'});
         }
+        if(context.isCancelled)throw Error('文本操作已取消');
         if(measurement)return measuredGroups;
-        await batch([{_obj:'select',_target:[{_ref:'layer',_id:original}],makeVisible:false,_options:{dialogOptions:'silent'}}]);
-        if(!same(await descriptor(request.target),preparedOriginal))throw Error('原文字已改变，已取消拆分');
+        const [,sourceRow,sourceMetadata]=await batch([{_obj:'select',_target:[{_ref:'layer',_id:original}],makeVisible:false,_options:{dialogOptions:'silent'}},...sourceReads]);
+        if(!same(await checkedDescriptor(request.target,sourceRow,sourceMetadata),preparedOriginal))throw Error('原文字已改变，已取消拆分');
+        if(context.isCancelled)throw Error('文本操作已取消');
         phase='替换原文字层';
         // Photoshop can reject opacity changes on hidden layers. Leave the source untouched for undo.
         await batch([...created.map(id=>opacityTo(id,opacity)),
@@ -1190,6 +1217,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         if(after.order.join(',')!==wanted.join(',')||created.some(id=>after.rows.find(row=>row.layerID===id)?.parentLayerID!==parent))throw Error('拆分图层顺序读回不一致');
         const visible=await batch(created.map(id=>visibility({...request.target,active_layer_id:id})));
         if(visible.some((row,i)=>row.layerID!==created[i]||row.visible!==flags.visible||!same(row.opacity,flags.opacity)))throw Error('拆分文字透明度或可见性读回不一致');
+        if(context.isCancelled)throw Error('文本操作已取消');
         await context.hostControl.resumeHistory(history,true);snapshot=null;
         return {verified:true,count:created.length,layer_ids:created,positions};
       } catch(error) {
