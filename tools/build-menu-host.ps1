@@ -13,7 +13,7 @@ $menuVendor = Join-Path $menuRoot 'native/vendor/imgui'
 $menuGlyphChars = Get-Content -LiteralPath "$menuRoot/native/MenuHost.cpp" -Raw -Encoding utf8
 $menuHostHeaders = @(
     'HostGraphics.h', 'HostProtocol.h', 'HostWindow.h',
-    'HostTheme.h', 'HostManagerWindow.h', 'CapsPieView.h'
+    'HostTheme.h', 'HostFonts.h', 'HostManagerWindow.h', 'CapsPieView.h'
 )
 foreach ($menuHostHeader in $menuHostHeaders) {
     $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/$menuHostHeader" -Raw -Encoding utf8

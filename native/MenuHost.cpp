@@ -960,6 +960,7 @@ static void finishHold(POINT point,bool requireHighlight=false,const POINT* curr
 #include "HostWindow.h"
 
 #include "HostTheme.h"
+#include "HostFonts.h"
 
 #include "HostManagerWindow.h"
 
@@ -1305,65 +1306,8 @@ int main() {
     if (!preview.empty() || selfTest) SetWindowPos(window,nullptr,testOrigin.x,testOrigin.y,
         static_cast<int>((previewShape?920:contextMode?260:360)*scale),static_cast<int>((previewShape?menuShapeWindowHeight:contextMode?240:300)*scale),SWP_NOZORDER|SWP_NOACTIVATE);
     io.ConfigViewportsNoTaskBarIcon=true;
-    std::wstring fontPath; wchar_t windowsPath[MAX_PATH];GetWindowsDirectoryW(windowsPath,MAX_PATH);fontPath=std::wstring(windowsPath)+L"/Fonts/msyh.ttc";
-    int size=WideCharToMultiByte(CP_UTF8,0,fontPath.c_str(),-1,nullptr,0,nullptr,nullptr);std::string font(size,0);WideCharToMultiByte(CP_UTF8,0,fontPath.c_str(),-1,font.data(),size,nullptr,nullptr);
-    requiredGlyphs.AddRanges(io.Fonts->GetGlyphRangesDefault());
-    for (ImWchar c:menuStaticGlyphs) requiredGlyphs.AddChar(c);
-    ImVector<ImWchar> glyphs,supplementaryGlyphs;
-    wchar_t executable[MAX_PATH]{};GetModuleFileNameW(nullptr,executable,MAX_PATH);
-    auto fontFolder=std::filesystem::path(executable).parent_path()/L"fonts";
-    auto utf8=[](const std::filesystem::path& path) {return path.u8string();};
-    const auto windowsFonts=std::filesystem::path(windowsPath)/L"Fonts";
-    const auto extensionFont=windowsFonts/L"simsunb.ttf", extensionGFont=windowsFonts/L"SimsunExtG.ttf";
-    auto loadFont=[&]{
-        const ULONGLONG fontStart=GetTickCount64();
-        io.FontDefault=nullptr;
-        io.Fonts->Clear();
-        glyphs.clear();requiredGlyphs.BuildRanges(&glyphs);
-        supplementaryGlyphs.clear();
-        for(const ImWchar* range=glyphs.Data;range[0];range+=2){
-            if(range[1]<=0xffff)continue;
-            supplementaryGlyphs.push_back(std::max<ImWchar>(range[0],0x10000));
-            supplementaryGlyphs.push_back(range[1]);
-        }
-        if(!supplementaryGlyphs.empty())supplementaryGlyphs.push_back(0);
-        auto inter=utf8(fontFolder/L"Inter.ttf"),cjk=utf8(fontFolder/L"NotoSansCJK.otf");
-        for (int index=0;index<int(std::size(menuFontEms));++index) {
-        const float em=menuFontEms[index];
-        if (std::filesystem::exists(fontFolder/L"Inter.ttf") && std::filesystem::exists(fontFolder/L"NotoSansCJK.otf")) {
-            // stb_truetype sizes by ascent-descent; Blender/FreeType sizes by
-            // em. Convert hhea metrics; apply monitor DPI exactly once.
-            menuFonts[index]=io.Fonts->AddFontFromFileTTF(inter.c_str(),std::floor(em*scale*(2478.f/2048.f)));
-            ImFontConfig merge;merge.MergeMode=true;
-            io.Fonts->AddFontFromFileTTF(cjk.c_str(),std::floor(em*scale*1.448f),&merge,glyphs.Data);
-        } else {
-            menuFonts[index]=io.Fonts->AddFontFromFileTTF(font.c_str(),std::floor(em*scale),nullptr,glyphs.Data);
-            if (!menuFonts[index]) menuFonts[index]=io.Fonts->AddFontDefault();
-        }
-        if(!supplementaryGlyphs.empty()){
-            ImFontConfig merge;merge.MergeMode=true;
-            for(const auto& fallback:{extensionFont,extensionGFont}){
-                if(std::filesystem::exists(fallback))
-                    io.Fonts->AddFontFromFileTTF(utf8(fallback).c_str(),std::floor(em*scale),&merge,supplementaryGlyphs.Data);
-            }
-        }
-        }
-        // Preload the same bounded glyph set before opening, including all PS sizes.
-        for(auto* cached:menuFonts) {
-            auto* baked=cached->GetFontBaked(cached->LegacySize);
-            for(const ImWchar* range=glyphs.Data;range[0];range+=2)
-                for(unsigned c=range[0];c<=range[1];++c)baked->FindGlyph(static_cast<ImWchar>(c));
-        }
-        // Build CPU glyph data explicitly. GPU creation can fail before its
-        // implicit font build (e.g. a removed device); NewFrame must never
-        // receive the cleared, unbuilt atlas in that case.
-        if (!io.Fonts->Build() || !io.Fonts->IsBuilt())
-            throw std::runtime_error("Unable to build menu font atlas");
-        fontDirty=false;
-        ++fontBuilds;io.FontDefault=menuFont(MenuTextRole::Body);
-        std::cerr<<"Font atlas prepared: semantic cached sizes, "<<(GetTickCount64()-fontStart)<<" ms, "
-                 <<io.Fonts->TexData->Width<<"x"<<io.Fonts->TexData->Height<<", builds="<<fontBuilds<<"\n";
-    };
+    HostFontAtlas fontAtlas(io);
+    auto loadFont=[&fontAtlas]{fontAtlas.load();};
     ImGui_ImplWin32_Init(window);ImGui_ImplDX11_Init(device,context);
     loadFont();
     if(managerWindow){

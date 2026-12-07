@@ -27,8 +27,9 @@ class MenuUiContractTests(unittest.TestCase):
                 self.assertNotRegex(source,r'(?:GetFontSize\(\)|FontSize|LegacySize)\s*\*\s*[.\d]')
                 self.assertNotRegex(source,r'SetWindowFontScale\((?!1\.f\))')
                 self.assertNotRegex(source,r'CreateFontW\(-MulDiv\(\d')
-                if path.name!='MenuHost.cpp':
+                if path.name!='HostFonts.h':
                     self.assertNotIn('AddFontFromFileTTF',source)
+        self.assertIn('AddFontFromFileTTF',(ROOT/'native/HostFonts.h').read_text('utf-8'))
         for name in ('MenuControls.h','ShapeColorEditor.h'):
             self.assertIn('menuFont(MenuTextRole::Control)',(ROOT/'native'/name).read_text('utf-8'))
         source=(ROOT/'native/MenuToolsPanel.h').read_text('utf-8')
