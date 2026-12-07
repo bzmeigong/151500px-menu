@@ -11,6 +11,13 @@ $menuVendor = Join-Path $menuRoot 'native/vendor/imgui'
 # Seed only characters used in our source; dynamic document/error text is
 # added by the renderer before its next frame. Keep new UI labels covered.
 $menuGlyphChars = Get-Content -LiteralPath "$menuRoot/native/MenuHost.cpp" -Raw -Encoding utf8
+$menuHostHeaders = @(
+    'HostGraphics.h', 'HostProtocol.h', 'HostWindow.h',
+    'HostTheme.h', 'HostManagerWindow.h', 'CapsPieView.h'
+)
+foreach ($menuHostHeader in $menuHostHeaders) {
+    $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/$menuHostHeader" -Raw -Encoding utf8
+}
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/ShapeColorEditor.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/LayerMovePanel.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/ClipboardChoicePanel.h" -Raw -Encoding utf8

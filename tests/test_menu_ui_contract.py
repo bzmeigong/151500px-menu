@@ -10,7 +10,7 @@ class MenuUiContractTests(unittest.TestCase):
     def test_compact_shortcut_role_and_metrics_are_shared(self):
         typography=(ROOT/'native/MenuTypography.h').read_text('utf-8')
         self.assertIn('MenuTextRole::Shortcut',typography)
-        host=(ROOT/'native/MenuHost.cpp').read_text('utf-8')
+        host=(ROOT/'native/CapsPieView.h').read_text('utf-8')
         self.assertIn('MenuTextRole::Shortcut',host)
         metrics=(ROOT/'native/MenuUiMetrics.h').read_text('utf-8')
         for name in ('menuShortcutHeight','menuShortcutMinWidth','menuShortcutTextInset'):
@@ -71,7 +71,7 @@ class MenuUiContractTests(unittest.TestCase):
         source=(ROOT/'native/MenuToolsPanel.h').read_text('utf-8')
         for shared in ('PanelStyle','button','input','resultRow','previewTile','multiline','textPreview','segments'):
             self.assertIn('MenuControls::'+shared,source)
-        caps=(ROOT/'native/MenuHost.cpp').read_text('utf-8')
+        caps=(ROOT/'native/CapsPieView.h').read_text('utf-8')
         for shared in ('surface','outline','segment'):
             self.assertIn('MenuControls::'+shared,caps)
 
