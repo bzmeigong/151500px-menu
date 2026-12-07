@@ -129,7 +129,7 @@ let observation={};
 let pendingResponse=null;
 let completedReceipts=[];
 let lastWorkAt=0;
-let menuRefreshId='';
+let menuRefreshId='',deferredMenuShape=null;
 let searchRefreshId='';
 let heartbeatValue=null;
 let heartbeatFolder=null,heartbeatWriting=false,metadataReadAt=0;
@@ -256,11 +256,22 @@ async function readCommand(folder) {
     return command;
   }catch(_){return null;}
 }
+function menuReadPending(request,now) {
+  if(request?.token!==token || request.session!==session || !/^[0-9a-f]{32}$/.test(request.id) ||
+     !Number.isFinite(request.expires_at_ms))return false;
+  if(deferredMenuShape?.id===request.id)
+    return deferredMenuShape.expires===request.expires_at_ms && deferredMenuShape.notBefore===request.shape_not_before_ms;
+  return request.id!==menuRefreshId && request.expires_at_ms>=now && request.expires_at_ms<=now+10000;
+}
 async function refreshMenuContext(folder,now,onCommand) {
   let request;
   try {request=JSON.parse(await (await folder.getEntry('menu-context-request.json')).read());}catch(_){return false;}
-  if(request.token!==token || request.session!==session || !/^[0-9a-f]{32}$/.test(request.id) || request.id===menuRefreshId || !Number.isFinite(request.expires_at_ms) || request.expires_at_ms<now || request.expires_at_ms>now+10000)return false;
-  const started=Date.now(),generation=contextGeneration;
+  const pending=menuReadPending(request,now);
+  if(!pending || deferredMenuShape?.id!==request.id)deferredMenuShape=null;
+  if(!pending)return false;
+  const deferred=deferredMenuShape;
+  if(deferred && !deferred.ready && Date.now()<deferred.notBefore)return true;
+  const started=deferred?.started??Date.now(),generation=deferred?.generation??contextGeneration;
   // Yield only between read-only host calls. Never abandon a Photoshop call
   // or consume/replay an operation here: the dispatcher must read it again.
   const checkpoint=layerReadCheckpoint(async()=>{
@@ -274,43 +285,78 @@ async function refreshMenuContext(folder,now,onCommand) {
     // snapshot may finish later, with fresh identity/capability validation.
     // Still bound the read itself and yield immediately to close/new commands.
     if(Date.now()-started>30000)reason='read-timeout';
-    else if(current?.token!==token || current?.session!==session || current?.id!==request.id)reason='superseded';
+    else if(current?.token!==token || current?.session!==session || current?.id!==request.id ||
+        deferred && (current.expires_at_ms!==deferred.expires || current.shape_not_before_ms!==deferred.notBefore))reason='superseded';
     else if(cancel?.token===token && cancel?.session===session && cancel?.id===request.id)reason='closed';
     else if(command && command.expires_at_ms>=Date.now())reason='command';
     if(reason){const error=Error('Menu read yielded: '+reason);error.menuReadInterrupted=true;
       // A competing command may arrive before any usable selection was published.
       // Leave this still-open read eligible for the next idle poll in that case.
       if(reason==='command')onCommand();
-      else menuRefreshId=request.id;
+      else {
+        menuRefreshId=request.id;
+        if(deferredMenuShape?.id===request.id)deferredMenuShape=null;
+      }
       observation.menu={...observation.menu,interrupted:reason,elapsed_ms:Date.now()-started,completed_at_ms:Date.now()};throw error;}
   });
-  let context;
-  try {
-    await checkpoint();
-    // Acknowledges only this read, never layer eligibility or a mutation.
-    // The menu can keep its bounded completion window when the FIRST DOM
-    // snapshot itself takes longer than the request acceptance window.
-    await record(folder,'menu-context-result.json',{schema:1,session,
-      menu_request_id:request.id,menu_phase:'reading',started_at_ms:started});
-    context=await labels.selectionContextFresh(checkpoint);await checkpoint(true);
-  }
-  catch(error) {
-    if(error.menuReadInterrupted)return true;
+  let {context,basic,readDone}=deferred||{};
+  let needsShape=!!deferred,needsText=false;
+  if(deferred){
+    let matches;
+    try{
+      await checkpoint(true);
+      if(generation===contextGeneration){
+        if(nativeSelection){
+          const current=await labels.selectionContextFresh(checkpoint);
+          await checkpoint(true);
+          matches=current.document_id===context.document_id && current.layer_ids.join(',')===context.layer_ids.join(',');
+        }else matches=labels.selectionMatches(context);
+      }
+    }catch(error){
+      if(error.menuReadInterrupted)return true;
+      deferredMenuShape=null;
+      throw error;
+    }
+    deferredMenuShape=null;
+    if(!matches || generation!==contextGeneration)return true;
+  }else{
+    try {
+      await checkpoint();
+      // Acknowledge acceptance before the first DOM snapshot, which can outlive
+      // the request's acceptance window on a slow host.
+      await record(folder,'menu-context-result.json',{schema:1,session,
+        menu_request_id:request.id,menu_phase:'reading',started_at_ms:started});
+      context=await labels.selectionContextFresh(checkpoint);await checkpoint(true);
+    }catch(error) {
+      if(error.menuReadInterrupted)return true;
+      menuRefreshId=request.id;
+      observation.menu={selection_ms:Date.now()-started,error:String(error).slice(0,200),completed_at_ms:Date.now()};
+      return true;
+    }
+    readDone=Date.now();contextReadAt=generation===contextGeneration?readDone:0;
+    needsShape=!context.locked && !context.background && (context.kind==='shape-fill' && context.layer_ids.length===1 || context.layer_ids.length>=2 && context.layer_ids.length<=128);
+    needsText=context.kind==='smart' && context.layer_ids.length===1 && !context.locked;
+    basic={...context,shape_editor:{available:false},schema:1,plugin_time_ms:readDone,
+      menu_request_id:request.id,menu_phase:needsShape||needsText?'basic':'completed',timings_ms:{selection_ms:readDone-started}};
+    // Offer basic controls even while optional shape metadata is deferred.
+    await record(folder,'menu-context-result.json',basic);
+    await record(folder,'layer-context.json',basic);
     menuRefreshId=request.id;
-    observation.menu={selection_ms:Date.now()-started,error:String(error).slice(0,200),completed_at_ms:Date.now()};
-    return true;
+    observation.menu={selection_ms:readDone-started,completed_at_ms:readDone,phase:basic.menu_phase};
+    const notBefore=request.shape_not_before_ms,remaining=Number.isSafeInteger(notBefore)?notBefore-Date.now():0;
+    if(needsShape && remaining>0 && remaining<=45 && notBefore<=request.expires_at_ms){
+      const wait={id:request.id,expires:request.expires_at_ms,notBefore,started,generation,context,basic,readDone};
+      deferredMenuShape=wait;
+      // The normal command-first runner owns the continuation. No host call
+      // or runner reservation remains active while the chord can arrive.
+      setTimeout(()=>{
+        if(deferredMenuShape!==wait)return;
+        wait.ready=true;
+        return probe('poll');
+      },remaining);
+      return true;
+    }
   }
-  const readDone=Date.now();contextReadAt=generation===contextGeneration?readDone:0;
-  const needsShape=!context.locked && !context.background && (context.kind==='shape-fill' && context.layer_ids.length===1 || context.layer_ids.length>=2 && context.layer_ids.length<=128);
-  const needsText=context.kind==='smart' && context.layer_ids.length===1 && !context.locked;
-  const basic={...context,shape_editor:{available:false},schema:1,plugin_time_ms:readDone,
-    menu_request_id:request.id,menu_phase:needsShape||needsText?'basic':'completed',timings_ms:{selection_ms:readDone-started}};
-  // Publish ordinary capabilities before optional vector/pattern metadata.
-  // A slow or failed color read must not leave every layer action disabled.
-  await record(folder,'menu-context-result.json',basic);
-  await record(folder,'layer-context.json',basic);
-  menuRefreshId=request.id;
-  observation.menu={selection_ms:readDone-started,completed_at_ms:readDone,phase:basic.menu_phase};
   if(needsText){
     let xmp=null;
     try{await checkpoint(true);xmp=await labels.observeTextSource(context);await checkpoint(true);}
@@ -415,8 +461,7 @@ async function completionPriority(folder) {
     const raw=await(await folder.getEntry('menu-context-request.json')).read();
     if(raw.length>16384)return false;
     const menu=JSON.parse(raw);
-    return menu?.token===token && menu.session===session && /^[0-9a-f]{32}$/.test(menu.id) && menu.id!==menuRefreshId &&
-      Number.isFinite(menu.expires_at_ms) && menu.expires_at_ms>=now && menu.expires_at_ms<=now+10000;
+    return menuReadPending(menu,now);
   }catch(_){return false;}
 }
 async function ownsCompletionMailbox(folder) {
@@ -648,8 +693,7 @@ async function probe(reason) {
         const command=await readCommand(folder);
         try {menu=JSON.parse(await(await folder.getEntry('menu-context-request.json')).read());}catch(_){}
         const pendingCommand=command && command.expires_at_ms>=Date.now();
-        const pendingMenu=menu?.token===token && menu.session===session && /^[0-9a-f]{32}$/.test(menu.id) &&
-          menu.id!==menuRefreshId && Number.isFinite(menu.expires_at_ms) && menu.expires_at_ms>=Date.now() && menu.expires_at_ms<=Date.now()+10000;
+        const pendingMenu=menuReadPending(menu,Date.now());
         if(pendingCommand || pendingMenu){
           if(pendingCommand)commandYielded=true;
           const error=Error('Background read yielded');error.menuReadInterrupted=true;error.reason=pendingCommand?'command':'menu';throw error;

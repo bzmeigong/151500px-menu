@@ -1485,7 +1485,7 @@ class Desktop:
     @window_transition
     def _open(self, context=False, hold=False, origin=None, _inspection=None, keyboard_anchor=False, clipboard_only=False, *, activate=True):
         open_started = time.perf_counter()
-        held_read_after = time.monotonic() + .040
+        shape_not_before_ms = int(time.time()*1000) + 40 if hold else None
         import win32api
         import win32con as c
         hwnd = self.gui.GetForegroundWindow()
@@ -1551,7 +1551,7 @@ class Desktop:
             # layer monitor, outside the window/input lock.
             self.menu_context_pending={'epoch':self.menu_epoch+1,'unpublished':True,'deadline':time.monotonic()+10}
             if menu_read:
-                self.menu_context_pending['publish_after']=held_read_after
+                self.menu_context_pending['shape_not_before_ms']=shape_not_before_ms
             if text_only:
                 self.menu_context_pending['text_target']={key:cached.get(key) for key in ('session','document_id','layer_ids')}
             self.layer_wake.set()
@@ -1677,9 +1677,9 @@ class Desktop:
             if pending.get('resume'):self.menu_context_pending=None;return
             if not self.visible or self.menu_epoch!=pending['epoch'] or self.stop.is_set() or time.monotonic()>pending['deadline']:
                 self.menu_context_pending=None;return
-            if time.monotonic()<pending.get('publish_after',0):return
             pending['unpublished']=False  # Exactly one publication per menu.
-        try:request=self.menu_context_requester(pending['epoch'])
+            options={'shape_not_before_ms':pending['shape_not_before_ms']} if 'shape_not_before_ms' in pending else {}
+        try:request=self.menu_context_requester(pending['epoch'],**options)
         except Exception:
             logging.exception('Fresh menu context request failed');request=None
         with self.window_lock:

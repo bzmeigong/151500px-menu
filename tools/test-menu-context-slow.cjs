@@ -4,30 +4,100 @@ const code=process.argv.includes('--baseline')?require('node:child_process').exe
 const settle=async()=>{for(let i=0;i<30;i++)await new Promise(resolve=>setImmediate(resolve));};
 async function host(){
  const files=new Map(),control={now:Date.now(),cost:0,reads:0,shapes:0,kind:'shape-fill',ids:[7],changed:false};
- let poll,release,releaseRead,releaseText;
+ let poll,release,releaseRead,releaseText,notify;
+ const timers=[];
  const context=()=>{control.reads++;control.now+=control.cost;return {session:control.session,schema:1,document_id:1,layer_ids:control.ids,kind:control.kind,mask:15,quick_mask:127};};
  const folder={async getEntry(name){if(name==='menu-context-cancel.json')control.cancelChecks=(control.cancelChecks||0)+1;if(!files.has(name))throw Error('missing');return {async read(){return files.get(name);}};},async createFile(name){return {async write(raw){files.set(name,raw);}};}};
  const labels={isShapeTool:()=>false,capture:async()=>{control.captures=(control.captures||0)+1;return {session:control.session,document_id:1,layer_ids:[7],active_layer_id:7};},
    setLabel:async request=>{control.writes=(control.writes||0)+1;
      if(request.capture_current){const saved=JSON.parse(files.get('result-'+request.id+'.json'));assert.equal(saved.phase,'accepted');assert.deepEqual(saved.captured_target,request.target);assert.equal(request.target.active_layer_id,7);}
      return {verified:true,selection_context:context()};},
-   selectionContext:context,selectionContextFresh:async checkpoint=>{if(control.readBlock)await new Promise(r=>{releaseRead=r;});if(checkpoint)await checkpoint(!!control.readBlock);for(let i=0;i<(control.extraChecks||0);i++){control.beforeCheck?.(i);await checkpoint();}return context();},selectionMatches:()=>!control.changed,interfacePreferences:async()=>({}),
+   clipboardSmartCopy:async()=>{control.copies=(control.copies||0)+1;return {executed:true,verified:true,command:'copyStyle',count:1};},
+   selectionContext:context,selectionContextFresh:async checkpoint=>{if(control.readBlock)await new Promise(r=>{releaseRead=r;});if(checkpoint)await checkpoint(!!control.readBlock);for(let i=0;i<(control.extraChecks||0);i++){control.beforeCheck?.(i);await checkpoint();}return context();},selectionMatches:value=>!control.changed && value.layer_ids.join(',')===control.ids.join(','),interfacePreferences:async()=>({}),
    observeTextSource:async()=>{if(control.textBlock)await new Promise(r=>{releaseText=r;});return control.textSource;},
    observeShape:async(context,force,catalog,checkpoint)=>{control.shapes++;if(control.block)await new Promise(r=>{release=r;});if(checkpoint)await checkpoint(true);control.afterShape=(control.afterShape||0)+1;if(control.shapeFail)throw Error('color unavailable');
      return {available:true,revision:'s:1'};}};
  labels.captureSelection=labels.capture;
- const sandbox={console:{log(){}},module:{exports:{}},Date:class extends Date{static now(){return control.now;}},setInterval(fn,ms){if(ms===16)poll=fn;},require(name){
+ const sandbox={console:{log(){}},module:{exports:{}},Date:class extends Date{static now(){return control.now;}},setInterval(fn,ms){if(ms===16)poll=fn;},
+   setTimeout(fn,ms){timers.push([ms,fn]);},require(name){
    if(name==='./labels.js')return (ps,session)=>{control.session=session;return labels;};if(name==='./probe-config.js')return 'token';
-   if(name==='photoshop')return {app:{documents:[]},action:{addNotificationListener(){}}};
+   if(name==='photoshop')return {app:{documents:[]},action:{addNotificationListener(_,handler){notify=handler;}}};
    if(name==='uxp')return {storage:{localFileSystem:{getDataFolder:async()=>folder,getPluginFolder:async()=>{throw Error('no manifest');}}},host:{},versions:{}};
    throw Error(name);
  }};
  vm.runInNewContext(code,sandbox);await settle();
  const session=JSON.parse(files.get('probe-last.json')).session;
  const request=(id='a'.repeat(32),values={})=>files.set('menu-context-request.json',JSON.stringify({id,session,token:'token',expires_at_ms:control.now+9000,...values}));
- return {files,control,poll:()=>poll(),request,release:()=>release(),releaseRead:()=>releaseRead(),releaseText:()=>releaseText(),result:()=>JSON.parse(files.get('menu-context-result.json'))};
+ return {files,control,poll:()=>poll(),request,release:()=>release(),releaseRead:()=>releaseRead(),releaseText:()=>releaseText(),
+   result:()=>JSON.parse(files.get('menu-context-result.json')),notify:event=>notify(event,{}),
+   runPaintTimer:()=>{
+     const timer=timers.findIndex(([ms])=>ms>0 && ms<=45);
+     assert.notEqual(timer,-1,'Deferred shape checks use a bounded wake');
+     return timers.splice(timer,1)[0][1]();
+   }};
+}
+
+async function testShapeGrace(){
+ const show=async (h,delay=40)=>{
+   h.request(undefined,{shape_not_before_ms:h.control.now+delay});
+   await h.poll();await settle();
+ };
+ let h=await host(),at=h.control.now;
+ await show(h);
+ assert.equal(h.result().menu_phase,'basic');assert.equal(h.result().plugin_time_ms,at);
+ assert.deepEqual(h.result().layer_ids,[7]);assert.equal(h.control.shapes,0);
+ const reads=h.control.reads;
+ h.control.now=at+39;await h.poll();await settle();
+ assert.equal(h.control.reads,reads,'The grace period starts no optional background DOM work');
+ h.control.now=at+40;await h.runPaintTimer();await settle();
+ assert.equal(h.control.shapes,1);assert.equal(h.control.reads,reads);
+ assert.equal(h.result().menu_phase,'completed');
+ await h.poll();assert.equal(h.control.shapes,1);
+
+ h=await host();at=h.control.now;await show(h);
+ h.control.now=at+20;
+ const copyId='4'.repeat(32),writeId='5'.repeat(32),session=h.control.session;
+ const envelope={token:'token',session,expires_at_ms:at+9000};
+ h.files.set('probe-request.json',JSON.stringify({...envelope,id:copyId,operation:'inspect',clipboard_smart_copy:{}}));
+ await h.poll();await settle();
+ assert.equal(h.control.copies,1);assert.equal(h.control.shapes,0);
+ assert.equal(JSON.parse(h.files.get('probe-response.json')).id,copyId);
+ assert.equal(h.files.has('result-'+copyId+'.json'),false);
+ h.files.set('probe-request.json',JSON.stringify({...envelope,id:writeId,operation:'set_label',command:'selectAbove',
+   capture_current:true,capture_session:session}));
+ // The timer also dispatches a pending file write before considering paint.
+ h.control.now=at+40;await h.runPaintTimer();await settle();
+ assert.equal(h.control.writes,1);assert.equal(h.control.shapes,0);
+ assert.equal(JSON.parse(h.files.get('result-'+writeId+'.json')).phase,'completed');
+ await h.poll();await settle();
+ assert.equal(h.control.shapes,1);assert.equal(h.result().menu_phase,'completed');
+
+ for(const fault of ['closed','reopened','selection','generation','same-id-changed']){
+   h=await host();at=h.control.now;await show(h);
+   if(fault==='closed')
+     h.files.set('menu-context-cancel.json',JSON.stringify({id:'a'.repeat(32),session:h.control.session,token:'token'}));
+   if(fault==='reopened'){h.control.kind='pixel';h.request('b'.repeat(32));}
+   if(fault==='selection')h.control.ids=[12];
+   if(fault==='generation')h.notify('set');
+   if(fault==='same-id-changed')h.request(undefined,{shape_not_before_ms:at+41});
+   h.control.now=at+40;await h.runPaintTimer();await settle();
+   assert.equal(h.control.shapes,0,fault);
+   assert.equal(h.result().menu_request_id,(fault==='reopened'?'b':'a').repeat(32));
+   assert.equal(h.result().menu_phase,fault==='reopened'?'completed':'basic');
+ }
+
+ h=await host();h.control.kind='smart';h.control.textSource='<text/>';await show(h);
+ assert.equal(h.result().menu_phase,'completed','The shape grace period does not defer text');
+ assert.equal(h.result().text_source_xmp,'<text/>');
+ h=await host();await show(h,4000);
+ assert.equal(h.result().menu_phase,'completed','Malformed delay cannot reserve the host');
+ assert.equal(h.control.shapes,1);
+ h=await host();h.control.cost=60;await show(h);
+ assert.equal(h.result().menu_phase,'completed','Slow basic reads do not add another grace period');
+ assert.equal(h.control.shapes,1);
 }
 async function main(){
+ if(!process.argv.includes('--baseline'))await testShapeGrace();
  // A pending Caps chord must win over an optional, potentially slow color
  // read. The capture/write handoff must not start that read between packets.
  let priority=await host();priority.request();priority.control.block=true;

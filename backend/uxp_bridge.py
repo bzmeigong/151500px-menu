@@ -639,7 +639,7 @@ class UxpBridge(PhotoshopBridge):
         if isinstance(self.transport,UxpTransport):return self.transport.token()
         return json.loads(self.transport.config.read_text('utf-8-sig'))['token']
 
-    def request_menu_context(self, epoch):
+    def request_menu_context(self, epoch, *, shape_not_before_ms=None):
         if isinstance(self.transport,UxpTransport):folder,heartbeat=self.transport.menu_binding()
         else:folder,heartbeat=self._observe_transport()
         if version(heartbeat.get('probe_version'))<(0,3,14):return None
@@ -650,6 +650,8 @@ class UxpBridge(PhotoshopBridge):
         lifetime=10 if version(heartbeat.get('probe_version'))>=(0,3,17) else 3
         deadline=time.monotonic()+lifetime
         request={'id':secrets.token_hex(16),'session':heartbeat['session'],'token':token,'expires_at_ms':int(time.time()*1000)+lifetime*1000}
+        if shape_not_before_ms is not None:
+            request['shape_not_before_ms']=shape_not_before_ms
         temporary=folder/(request['id']+'.menu.tmp')
         try:
             temporary.write_text(json.dumps(request),'utf-8')

@@ -65,6 +65,7 @@ class UxpPublicationTests(unittest.TestCase):
                 request=json.loads((root/'menu-context-request.json').read_text('utf-8'))
                 self.assertEqual(request['session'],'new-session');self.assertEqual(result['session'],'new-session')
                 self.assertEqual(result['id'],request['id']);self.assertEqual(publish.call_count,1)
+                self.assertNotIn('shape_not_before_ms',request)
                 self.assertEqual(pause.call_count,1);self.assertFalse((root/'uxp-pending.json').exists())
             finally:bridge.executor.shutdown(wait=True)
 
@@ -109,10 +110,11 @@ class UxpPublicationTests(unittest.TestCase):
                 return original(a,b)
             try:
                 with patch('backend.uxp_bridge.os.replace',side_effect=replace),patch('backend.uxp_bridge.time.monotonic',return_value=10),patch('backend.uxp_bridge.time.time',return_value=100):
-                    result=bridge.request_menu_context(7)
+                    result=bridge.request_menu_context(7,shape_not_before_ms=100040)
                 request=json.loads((root/'menu-context-request.json').read_text('utf-8'))
                 self.assertEqual(result['id'],request['id']);self.assertEqual(result['deadline'],20)
                 self.assertEqual(request['expires_at_ms'],110000)
+                self.assertEqual(request['shape_not_before_ms'],100040)
                 self.assertEqual(len(set(attempts)),1);self.assertEqual(result['epoch'],7)
                 self.assertFalse(list(root.glob('*.tmp')))
             finally:bridge.executor.shutdown(wait=True)
