@@ -2170,7 +2170,9 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
   }
   async function styles(request,source) {
     const {command,target}=request,copying=command==='copyStyle';
-    return ps.core.executeAsModal(async context=>{
+    // Some UXP hosts rethrow modal errors without custom fields.
+    let uncertain=false,committed=false;
+    try{return await ps.core.executeAsModal(async context=>{
       const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
       const sameTarget=value=>value.session===session && value.document_id===target.document_id &&
         value.active_layer_id===target.active_layer_id && value.layer_ids.join(',')===target.layer_ids?.join(',');
@@ -2197,7 +2199,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       if(copying && !before.effects[0])throw Error('当前图层没有可复制的样式');
       if(!sameTarget(await capture()))throw Error('Caps target changed');
       check();
-      let history=null,committing=false;
+      let history=null;
       if(!copying)history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu '+command});
       let feedback;
       try {
@@ -2214,19 +2216,23 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
         if(!sameTarget(await capture()))throw Error('Caps selection changed');
         if(copying && source){source.check();feedback=null;}
         else feedback=readFeedback();
-        if(!copying){check();committing=true;await context.hostControl.resumeHistory(history,true);}
+        if(!copying){check();uncertain=true;await context.hostControl.resumeHistory(history,true);committed=true;uncertain=false;}
         else styleClipboard=true;
       }catch(error){
-        if(committing)error.resultUnknown=true;
-        else if(history!==null)try {
+        if(!uncertain && history!==null)try {
           await context.hostControl.resumeHistory(history,false);
           if(!sameDescriptor(await snapshot(!!before.tree),before) || !sameTarget(await capture()))throw Error('样式回滚读回不符');
-        }catch(_){error.resultUnknown=true;}
-        if(error.cancelled && !error.resultUnknown)return {verified:true,cancelled:true,count:0,command,selection_context:readFeedback()};
+        }catch(_){uncertain=true;}
+        uncertain=uncertain || !!error.resultUnknown;
+        if(error.cancelled && !uncertain)return {verified:true,cancelled:true,count:0,command,selection_context:readFeedback()};
         throw error;
       }
       return {verified:true,count:ids.length,command,selection_context:feedback};
-    },{commandName:'Menu '+command,timeOut:0});
+    },{commandName:'Menu '+command,timeOut:0});}
+    catch(error){
+      if(!uncertain && !committed)throw error;
+      const wrapped=Error(error?.message??String(error));wrapped.resultUnknown=true;throw wrapped;
+    }
   }
   async function convertIndividually(request) {
     return ps.core.executeAsModal(async context=>{

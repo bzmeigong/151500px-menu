@@ -3,17 +3,17 @@ const create=require(process.argv[2] || '../uxp/offline-probe/labels.js');
 async function main(){
  const layers=[1,2,3].map(id=>({id,kind:'pixel',parent:null,allLocked:false,positionLocked:false}));
  const original={_obj:'layerEffects',scale:{_unit:'percentUnit',_value:100},dropShadow:{enabled:true,distance:{_unit:'pixelsUnit',_value:7}}};
- let selected=[1],active=1,fault='',full=0,narrow=0,writes=0,rollbacks=0,commits=0,clipboard=structuredClone(original),saved,rollbackFault=false;
+ let selected=[1],active=1,fault='',full=0,narrow=0,writes=0,rollbacks=0,commits=0,clipboard=structuredClone(original),saved,rollbackFault=false,commitFault=false;
  let treeReads=0,total=6,positions=new Map([[1,[6,-1]],[2,[5,-1]],[3,[4,-1]]]);
  layers.push({id:4,kind:'group',get layers(){treeReads++;return [{id:5,kind:'pixel'}];}});
  const styles=new Map([[1,structuredClone(original)]]);
  const doc={id:10,layers,mode:'RGB',bitsPerChannel:8,get activeLayers(){return layers.filter(l=>selected.includes(l.id));}};
  const ps={app:{documents:[doc],activeDocument:doc},constants:{LayerKind:{NORMAL:'pixel',GROUP:'group'},DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8}},
- core:{async executeAsModal(fn){return fn({isCancelled:false,hostControl:{async suspendHistory(){saved=structuredClone({styles,positions,total,selected,active});return 1;},async resumeHistory(id,commit){
-  if(commit){commits++;return;}
+ core:{async executeAsModal(fn){try{return await fn({isCancelled:false,hostControl:{async suspendHistory(){saved=structuredClone({styles,positions,total,selected,active});return 1;},async resumeHistory(id,commit){
+  if(commit){commits++;if(commitFault)throw Error('Commit unconfirmed');return;}
   rollbacks++;if(rollbackFault)throw Error('Rollback unavailable');styles.clear();for(const [key,value] of saved.styles)styles.set(key,value);
   ({positions,total,selected,active}=saved);
- }}});}},
+ }}});}catch(error){throw Error(error.message);}}},
  action:{async batchPlay(commands){return commands.map(command=>{
   if(command._obj==='multiGet'){
    narrow++;const indexed=command.extendedReference[0].includes('itemIndex');
@@ -73,6 +73,13 @@ async function main(){
  }
  fault='post-write';
  rollbackFault=true;await assert.rejects(run('pasteStyle'),error=>error.resultUnknown===true);
+ // A fresh, known fixture is required after an unverified rollback.
+ styles.clear();for(const [key,value] of saved.styles)styles.set(key,structuredClone(value));
+ ({positions,total,selected,active}=saved);
+ fault='';rollbackFault=false;commitFault=true;
+ const before=rollbacks;
+ await assert.rejects(run('pasteStyle'),error=>error.resultUnknown===true && error.message==='Commit unconfirmed');
+ assert.equal(rollbacks,before,'An unconfirmed commit cannot safely start a rollback or a new write');
  console.log('PASS style-only reads: absent effects, intact style dialog, multi-paste, read-only compatibility fallback, identity/corruption rejection, rollback and unknown');
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});
