@@ -105,6 +105,22 @@ class MenuFocusTests(unittest.TestCase):
         desktop.menu_context_requester.assert_called_once_with(7)
         self.assertEqual(desktop.menu_context_pending['deadline'],deadline)
 
+    def test_held_menu_delays_its_read_without_discarding_the_request(self):
+        desktop=Desktop('http://localhost',Mock());desktop.visible=True;desktop.menu_epoch=7
+        pending={'epoch':7,'unpublished':True,'deadline':110,'publish_after':100.04}
+        desktop.menu_context_pending=pending
+        desktop.menu_context_requester=Mock(return_value={'id':'new','epoch':7,'deadline':111})
+        with patch('backend.desktop.time.monotonic',return_value=100.039):
+            desktop._publish_menu_context()
+            desktop._finish_menu_context()
+        self.assertIs(desktop.menu_context_pending,pending)
+        desktop.menu_context_requester.assert_not_called()
+        with patch('backend.desktop.time.monotonic',return_value=100.041):
+            desktop._publish_menu_context()
+            desktop._publish_menu_context()
+        desktop.menu_context_requester.assert_called_once_with(7)
+        self.assertEqual(desktop.menu_context_pending['deadline'],110)
+
     def test_read_cancel_is_outside_window_lock_and_bound_to_original_request(self):
         desktop=Desktop('http://localhost',Mock());desktop.menu_epoch=8;desktop.visible=False
         original={'id':'old','epoch':7};desktop.menu_context_active=original

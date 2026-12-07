@@ -1396,6 +1396,7 @@ class Desktop:
     @window_transition
     def _open(self, context=False, hold=False, origin=None, _inspection=None, keyboard_anchor=False, clipboard_only=False, *, activate=True):
         open_started = time.perf_counter()
+        held_read_after = time.monotonic() + .040
         import win32api
         import win32con as c
         hwnd = self.gui.GetForegroundWindow()
@@ -1460,6 +1461,8 @@ class Desktop:
             # before showing. Windows read-sharing retries run on the existing
             # layer monitor, outside the window/input lock.
             self.menu_context_pending={'epoch':self.menu_epoch+1,'unpublished':True,'deadline':time.monotonic()+10}
+            if menu_read:
+                self.menu_context_pending['publish_after']=held_read_after
             if text_only:
                 self.menu_context_pending['text_target']={key:cached.get(key) for key in ('session','document_id','layer_ids')}
             self.layer_wake.set()
@@ -1579,6 +1582,7 @@ class Desktop:
             if pending.get('resume'):self.menu_context_pending=None;return
             if not self.visible or self.menu_epoch!=pending['epoch'] or self.stop.is_set() or time.monotonic()>pending['deadline']:
                 self.menu_context_pending=None;return
+            if time.monotonic()<pending.get('publish_after',0):return
             pending['unpublished']=False  # Exactly one publication per menu.
         try:request=self.menu_context_requester(pending['epoch'])
         except Exception:

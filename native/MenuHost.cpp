@@ -2864,7 +2864,6 @@ static void drawMenu() {
     // snapshot may still be in the renderer queue. Keep the chooser pending
     // while busy and replace the terminal feedback as soon as it clears.
     const bool clipboardReady=holdMode && clipboardChoice.active && !taskBusy && taskRecovery.empty() && !maskPreviewStarted;
-    if(clipboardChoice.active && !clipboardReady)clipboardChoice.drawn=false;
     const bool typesetReady=retainTypesetOnCompletion && !taskBusy && !taskFailed && taskRecovery.empty() && !maskPreviewStarted;
     if((clipboardReady || typesetReady) && busyFeedback){
         busyFeedback=taskHasResult=taskFailed=false;
@@ -5981,7 +5980,7 @@ int main() {
                 if(clipboardChoice.active)throw std::runtime_error("Clipboard chooser overlaid an unknown Photoshop task");
                 taskRecovery.clear();taskBusy=busyFeedback=taskHasResult=busyMenuWake=true;
                 accept(clipboardEvent);numberFrame(ImGuiKey_None,false);
-                if(!clipboardChoice.active || clipboardChoice.drawn || canExecute())
+                if(!clipboardChoice.active || canExecute())
                     throw std::runtime_error("Clipboard chooser was lost or became executable during a previous busy snapshot");
                 updateBusy(false);numberFrame(ImGuiKey_None,false);
                 if(!clipboardChoice.active || busyFeedback || busyMenuWake || !canExecute() || pieAnimating ||
