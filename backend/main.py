@@ -1098,11 +1098,12 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 await asyncio.to_thread(app.desktop.clipboard_feedback,owner,
                     result['message'] if result.get('cancelled') else labels[action])
                 return
-            if action in ('gradient.offer','gradient.open','gradient.effect.open'):
+            if action in ('gradient.offer','gradient.offer.fallback','gradient.open','gradient.effect.open'):
                 from .gradient_editor import GradientEditor
                 if not getattr(app,'gradient_editor',None):app.gradient_editor=GradientEditor(app)
-                if action=='gradient.offer':
-                    await app.gradient_editor.offer(event_args['menu_epoch'],event_args.get('params',{}).get('channel','fill'))
+                if action in ('gradient.offer','gradient.offer.fallback'):
+                    await app.gradient_editor.offer(event_args['menu_epoch'],
+                        event_args.get('params',{}).get('channel','fill'),legacy=action=='gradient.offer.fallback')
                 elif action=='gradient.effect.open':
                     await app.gradient_editor.open(event_args,effect=True)
                 else:
@@ -1124,7 +1125,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             logging.exception("Desktop action failed")
             if action=='menu.settings.save' and app.desktop:
                 app.desktop._send_menu_event({'type':'menu.settings.result','epoch':event_args.get('menu_epoch'),'ok':False,'message':str(exc)})
-            if action in ('gradient.offer','gradient.open','gradient.effect.open') and app.desktop:
+            if action in ('gradient.offer','gradient.offer.fallback','gradient.open','gradient.effect.open') and app.desktop:
                 app.desktop._send_menu_event({'type':'gradient.open.failed','epoch':event_args.get('menu_epoch'),'message':str(exc)})
             if action in ('mask.preview.update','mask.preview.commit') and not getattr(app,'_mask_preview',None) and app.desktop:
                 app.desktop.event({'type':'mask.preview','active':False})

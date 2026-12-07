@@ -221,6 +221,7 @@ static void finishPlatformFrame() {
     if (IsWindowVisible(window)) ImGui::RenderPlatformWindowsDefault();
     if (!IsWindowVisible(window)) closePopups();
 }
+#include "SharedGradientOffer.h"
 #include "HostProtocol.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND,UINT,WPARAM,LPARAM);
@@ -463,7 +464,7 @@ int main() {
         return passed?0:1;
     }
     if (preview.empty() && !selfTest) {
-        std::cout<<Json({{"type","ready"},{"hwnd",reinterpret_cast<uintptr_t>(window)},{"pid",GetCurrentProcessId()},{"graphics",graphicsInfo()},{"pie_right_inset",pieRightInset},{"canvas_pie_right_inset",canvasPieRightInset}}).dump()<<std::endl;
+        std::cout<<Json({{"type","ready"},{"hwnd",reinterpret_cast<uintptr_t>(window)},{"pid",GetCurrentProcessId()},{"graphics",graphicsInfo()},{"pie_right_inset",pieRightInset},{"canvas_pie_right_inset",canvasPieRightInset},{"shared_gradient_offer",!gradientWindow}}).dump()<<std::endl;
         std::thread(readEvents).detach();
         if (parent) std::thread([parent]{HANDLE process=OpenProcess(SYNCHRONIZE,FALSE,parent);if (process){WaitForSingleObject(process,INFINITE);CloseHandle(process);}PostMessageW(window,gradientWindow?WM_APP+32:WM_CLOSE,0,0);}).detach();
     } else {
@@ -749,7 +750,9 @@ int main() {
             if(!previewProgressStage.empty())accept({{"type","preview.progress"},{"epoch",menuEpoch},{"phase","preview"},{"stage",previewProgressStage},{"done",12},{"total",previewProgressStage=="redraw"?0:32},{"frame",2}});
         }
     }
-    if (runHostFrames(io,testOrigin,fontAtlas)!=0) return 1;
+    const int frameResult=runHostFrames(io,testOrigin,fontAtlas);
+    sharedGradientOffer.close();
+    if(frameResult!=0)return frameResult;
     ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();releaseTarget();
     releaseDevice();
     DiagnosticHint::shutdown();

@@ -22,6 +22,19 @@ static RECT gradientWorkArea(RECT clip){
     if(GetMonitorInfoW(MonitorFromRect(&clip,MONITOR_DEFAULTTONEAREST),&monitor))return monitor.rcWork;
     return clip;
 }
+static RECT gradientOfferFrame(HWND workspace,UINT dpi){
+    RECT clip{};
+    GetWindowRect(workspace,&clip);
+    EnumChildWindows(workspace,[](HWND child,LPARAM data)->BOOL{
+        RECT surface{},image{};
+        if(IsWindowVisible(child) && GradientNavigation::windowClass(child,L"PSViewC") &&
+           GetWindowRect(child,&surface) && GradientNavigation::findImage(child,surface,image)){
+            *reinterpret_cast<RECT*>(data)=image;return FALSE;
+        }
+        return TRUE;
+    },reinterpret_cast<LPARAM>(&clip));
+    return GradientPanel::dockBounds(clip,dpi,gradientWorkArea(clip));
+}
 static void positionGradientDock(RECT& frame,POINT point,RECT work){
     const LONG x=std::clamp(point.x,work.left,std::max(work.left,work.right-(frame.right-frame.left)));
     const LONG y=std::clamp(point.y,work.top,std::max(work.top,work.bottom-(frame.bottom-frame.top)));

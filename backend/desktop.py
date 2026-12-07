@@ -253,6 +253,7 @@ class Desktop:
         self.last_menu_status = None
         self.menu_thread = None
         self.menu_ready = threading.Event()
+        self.shared_gradient_offer = False
         self.window_lock = threading.RLock()
         self.panel_context = None
         self.input_language = None
@@ -549,6 +550,7 @@ class Desktop:
             return
         self.hwnd = None
         self.menu_ready.clear()
+        self.shared_gradient_offer = False
         self.runtime.mkdir(parents=True, exist_ok=True)
         log_path=self.runtime/'overlay.log'
         if log_path.is_file() and log_path.stat().st_size>1024*1024:
@@ -611,6 +613,7 @@ class Desktop:
                 event = json.loads(line)
                 if event.get('type') == 'ready':
                     self.graphics=event.get('graphics',{})
+                    self.shared_gradient_offer=event.get('shared_gradient_offer') is True
                     self.attach(event['hwnd'], event['pid'], self.token)
                     for key in ('pie_right_inset','canvas_pie_right_inset'):
                         inset=event.get(key)
@@ -639,6 +642,7 @@ class Desktop:
         finally:
             if self.process is process:
                 self.hwnd, self.visible = None, False
+                self.shared_gradient_offer = False
                 self.menu_ready.clear()
 
     def _pattern_thumbnails(self, process, event, version):
@@ -923,9 +927,11 @@ class Desktop:
                     self.process.stdin.flush()
                     if key is not None or event.get('type') in ('operation','document','notice'):
                         self.last_menu_status=key
+                    return True
                 except (OSError, ValueError):
                     self.last_menu_status=None
                     logging.exception('Dear ImGui menu update failed')
+            return False
 
     def _menu_message(self, hwnd, message, wparam, lparam):
         return self.gui.SendMessageTimeout(hwnd,message,wparam,lparam,2,500)[1]

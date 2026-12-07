@@ -18,6 +18,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
     try {
         while (running) {
             if(!pumpMessages())break;
+            sharedGradientOffer.poll();
             if(queuedTypesetResize.cx){
                 const auto size=queuedTypesetResize;queuedTypesetResize={};
                 resizeTargets(size.cx,size.cy);
@@ -38,6 +39,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 if (frames==2) requireText("\xE9\xBE\x98"); // Rare document-name glyph U+9F98.
             }
             if (fabsf(dpi-scale)>.01f || fontDirty) {
+                sharedGradientOffer.invalidateGraphics();
                 ImGui_ImplDX11_InvalidateDeviceObjects();scale=dpi;theme();fontAtlas.load();
                 // Inject an early GPU creation failure into the native test.
                 bool uploaded=!(selfTest && frames==2) && prepareRendererResources();
@@ -57,6 +59,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
             }
             // Prepare pending fonts while hidden, on receipt of PS status.
             if(rendererDirty && !IsWindowVisible(window)) {
+                sharedGradientOffer.invalidateGraphics();
                 if(!recoverRenderer())throw std::runtime_error("Unable to switch menu graphics device");
                 rendererDirty=false;
                 std::cout<<Json{{"type","graphics"},{"graphics",graphicsInfo()}}.dump()<<std::endl;
@@ -80,6 +83,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 continue;
             }
             if (FAILED(device->GetDeviceRemovedReason()) || !hostSurface.target) {
+                sharedGradientOffer.invalidateGraphics();
                 if (!recoverRenderer()) throw std::runtime_error("Unable to recover removed graphics device");
                 continue;
             }
