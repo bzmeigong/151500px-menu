@@ -598,7 +598,7 @@ class TextTools:
     async def find(self,args):
         self.available()
         snapshot=self.snapshot
-        args=parameters({**args,'operation':'find'})
+        args=parameters({**args,'operation':'find-change' if 'replacement' in args else 'find'})
         if not snapshot or args['revision']!=snapshot['revision']:raise ValueError('文字读取已过期，请重新读取')
         result=await asyncio.to_thread(evaluate,snapshot['text'],args)
         if self.snapshot is not snapshot:raise ValueError('文字读取已改变，请重新查找')
@@ -657,7 +657,7 @@ class TextTools:
         carried=isinstance(args,dict) and 'list_options' in args
         if carried and args.get('operation') in ('list','split'):raise ValueError('列表草稿参数无效')
         params=parameters({key:value for key,value in args.items() if key!='list_options'} if carried else args)
-        if params['operation']=='find':raise ValueError('请通过查找入口读取匹配位置')
+        if params['operation'] in ('find','find-change'):raise ValueError('请通过查找入口读取匹配位置')
         if not saved or params['revision']!=saved['revision']:raise ValueError('文字读取已过期，请重新读取')
         xml=saved.get('list_xmp','')
         existing_scopes=text_list.scopes(xml,saved['text']) if 'scopes' in xml else None

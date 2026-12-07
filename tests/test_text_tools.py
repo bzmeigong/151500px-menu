@@ -6,6 +6,26 @@ from backend.text_tools import TextTools,replace_parameters,split_parameters,typ
 
 
 class TextToolsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scoped_draft_replacement_keeps_existing_plan_and_carries_exact_origins_into_write_plan(self):
+        from backend.text_plan import compute
+
+        source='甲😀甲甲\r尾'
+        tools=TextTools(SimpleNamespace());tools.available=Mock()
+        tools.snapshot={'revision':'r','text':source,'target':{'document_id':3}}
+        previous=('old-plan',{'revision':'r'},'text.replace')
+        tools.plan=previous
+        args={'revision':'r','draft':source,'find':'甲','replacement':'','regex':False,'ignore_case':False,
+              'replace_in':[7,10],'only_current':True}
+        with patch('backend.text_tools.evaluate',side_effect=compute):
+            result=await tools.find(args)
+            self.assertIs(tools.plan,previous)
+            self.assertEqual(tools.snapshot['text'],source)
+            await tools.preview({'revision':'r','draft':result['value'],'operation':'edit',
+                                 'source_origins':result['source_origins']})
+        self.assertEqual(tools.plan[1]['value'],'甲😀甲\r尾')
+        self.assertEqual(tools.plan[1]['origins'],[0,1,2,4,5,6,7])
+        self.assertNotIn('source_origins',tools.plan[1])
+
     async def test_new_paragraph_box_unlocks_indents_only_for_that_draft(self):
         from backend.text_plan import compute
         tools=TextTools(SimpleNamespace());tools.available=Mock()
