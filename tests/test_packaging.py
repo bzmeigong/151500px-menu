@@ -13,6 +13,15 @@ class PackagingTests(unittest.TestCase):
             self.assertIn('uxp/offline-probe/'+name,spec)
         self.assertNotIn('probe-config.js',spec)
         self.assertNotIn('uxp-config.json',spec)
+
+    def test_only_current_process_local_ime_is_built_and_packaged(self):
+        spec=(ROOT/'151500px-menu.spec').read_text('utf-8').lower()
+        build=(ROOT/'build-exe.ps1').read_text('utf-8').lower()
+        self.assertIn('native/inputcontext.dll',spec)
+        self.assertIn('build-input-context.ps1',build)
+        self.assertNotIn('inputservice.dll',spec)
+        self.assertNotIn('build-input-service.ps1',build)
+
     def test_installed_entry_uses_its_own_data_root(self):
         with tempfile.TemporaryDirectory() as folder:
             installed=Path(folder)/'redirected/PhotoshopMenu/app/151500px-menu.exe'
