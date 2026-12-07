@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.172';
+const probeVersion = '0.3.173';
 const session = String(Date.now()) + '-' + Math.random().toString(16).slice(2);
 // Independent read-only mailbox; never enters modal execution or blocks commands.
 let settledInputRead=null;
@@ -630,7 +630,7 @@ async function probe(reason) {
       else if(request.operation==='inspect'&&request.text_fonts===true)response.fonts=await labels.readTextFonts();
       else if(request.operation==='inspect'&&request.text_inspect===true){
         if(textReceipt)response.text_trace={};
-        response.text=await labels.readText(request.text_fast===true,response.text_trace,request.table_only===true,request.new_text===true);
+        response.text=await labels.readText(request.text_fast===true,response.text_trace,request.table_only===true,request.new_text===true,request.new_text_style);
       }
       else if (request.operation === 'inspect') {
         response.target = labels.documentTarget();

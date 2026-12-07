@@ -9,6 +9,13 @@ static bool screenSampleCaptured(HWND menu,HWND foreground) {
     const DWORD thread=GetWindowThreadProcessId(menu,nullptr);
     return thread && GetGUIThreadInfo(thread,&info) && info.hwndCapture==menu;
 }
+inline COLORREF readScreenSample(POINT at) {
+    HDC dc=GetDC(nullptr);
+    if(!dc)return CLR_INVALID;
+    const auto pixel=GetPixel(dc,at.x,at.y);
+    ReleaseDC(nullptr,dc);
+    return pixel;
+}
 struct ScreenSampleClicks {
     std::array<bool,2> held{};
     // 0: ordinary processing; 1: let capture deliver to menu; 2: consume up.

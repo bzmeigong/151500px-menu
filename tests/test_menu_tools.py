@@ -178,6 +178,27 @@ class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['continue_editing'])
         self.assertEqual(desktop.menu_layer_context['document_id'],1)
 
+    async def test_new_text_preferences_only_follow_verified_new_writes(self):
+        from backend import typeset_settings
+        desktop=self.app.desktop
+        desktop.visible=True;desktop.menu_epoch=7
+        desktop.layer_context={**desktop.menu_layer_context,'layer_ids':[3],'plugin_time_ms':int(time.time()*1000)}
+        style={'font':'Example-Bold','size':18.25}
+        with TemporaryDirectory() as folder:
+            self.app.runtime=Path(folder)
+            path=self.app.runtime/'typeset-view.json'
+            typeset_settings.save(path,{**typeset_settings.DEFAULTS,'zoom':3})
+            for request,(new,verified,engine) in enumerate(((False,True,'native-pdf-vector'),
+                    (True,False,'native-pdf-vector'),(True,True,'unused'),(True,True,'native-pdf-vector')),1):
+                self.tools.table_target=dict(desktop.menu_layer_context)
+                self.tools.new_text=new
+                self.tools.text.vector=AsyncMock(return_value={'message':'OK','result':json.dumps({
+                    'engine':engine,'verified':verified,'layer_id':3,'new_text_style':style})})
+                await self.tools.request(self.request('text.vector',request=request))
+                stored=typeset_settings.load(path)
+                self.assertEqual(stored.get('new_text_style'),style if request==4 else None)
+                self.assertEqual(stored['zoom'],3)
+
     async def test_split_continues_on_verified_first_group_only(self):
         desktop=self.app.desktop
         original={**desktop.menu_layer_context,'kind':'text'}

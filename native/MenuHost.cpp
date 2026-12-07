@@ -360,6 +360,9 @@ static bool shapeToolHit(int index,POINT point) {
 }
 #include "PerceptualPicker.h"
 #include "PaintHistoryPanel.h"
+static std::string shapeHex(const Json& rgb);
+static bool parseShapeHex(const std::string& text,Json& rgb);
+static void copyShapeHex(const Json& rgb);
 #include "GradientPanel.h"
 #include "GradientCanvasPanel.h"
 #include "GradientLayerTint.h"
@@ -396,7 +399,7 @@ static bool updateGradientDockRegion(bool hide){
     RECT client{};
     if(!GetClientRect(window,&client))return false;
     const UINT dpi=std::lround(96*(gradientLoadingEpoch?ImGui_ImplWin32_GetDpiScaleForHwnd(window):gradientCanvas.view.dpi));
-    const RECT bottom=hide?RECT{}:GradientPanel::dockTimeline(client,dpi);
+    const RECT bottom=hide?RECT{}:GradientPanel::dockTimeline(client,dpi,visible==1);
     HRGN region=CreateRectRgnIndirect(&bottom);
     if(!region)return false;
     if(visible==2){
@@ -600,7 +603,7 @@ static struct GradientOwner {
             if(!hidden){
                 hidden=true;
                 if(!workspaceVisible)invalidateGradientView();
-                stopGradientSample();
+                stopGradientSample();gradientPanel.compare(false);
                 gradientCanvas.hide();
                 if(IsWindowVisible(editor))ShowWindow(editor,SW_HIDE);
             }
@@ -1533,10 +1536,19 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             }
             return 0;
         }
+        if(msg==WM_SETCURSOR && gradientPanel.overlay && LOWORD(lp)==HTCLIENT){
+            POINT at{};if(GetCursorPos(&at) && ScreenToClient(hwnd,&at) && PtInRect(&gradientPanel.moveGrip,at)){
+                SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));return TRUE;
+            }
+        }
         if(gradientAwaitingPointer && msg==WM_SETCURSOR && LOWORD(lp)==HTCLIENT){
             SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;
         }
-        if(msg==GradientNavigation::applyOverlay || msg==GradientNavigation::deleteStops){
+        const bool localKey=msg>=GradientNavigation::editKeyFirst && msg<GradientNavigation::editKeyFirst+GradientNavigation::EditKeyCount;
+        if(msg==GradientNavigation::editKeyFirst+GradientNavigation::CompareUp && gradientOwner.hwnd==reinterpret_cast<HWND>(wp)){
+            gradientPanel.compare(false);return 0;
+        }
+        if(localKey || msg==GradientNavigation::applyOverlay || msg==GradientNavigation::deleteStops){
             const HWND front=GetForegroundWindow();
             if(front==reinterpret_cast<HWND>(lp) && gradientOwner.hwnd==reinterpret_cast<HWND>(wp) &&
                (front==hwnd || gradientOwner.foreground(front)) && IsWindowVisible(hwnd) &&
@@ -1545,7 +1557,18 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                !GetCapture() && !GradientNavigation::sampling(hwnd) && !GradientNavigation::held() &&
                ImGui::GetCurrentContext() && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
                !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId)){
-                if(msg==GradientNavigation::applyOverlay)gradientPanel.finish(true);
+                if(localKey && gradientPanel.editable()){
+                    switch(msg-GradientNavigation::editKeyFirst){
+                    case GradientNavigation::Undo:gradientPanel.undoDraft(-1);break;
+                    case GradientNavigation::Redo:gradientPanel.undoDraft(1);break;
+                    case GradientNavigation::SelectAll:gradientPanel.selectAll();break;
+                    case GradientNavigation::Left:gradientPanel.nudge(-4);break;
+                    case GradientNavigation::Right:gradientPanel.nudge(4);break;
+                    case GradientNavigation::CoarseLeft:gradientPanel.nudge(-41);break;
+                    case GradientNavigation::CoarseRight:gradientPanel.nudge(41);break;
+                    case GradientNavigation::CompareDown:gradientPanel.compare(true);break;
+                    }
+                }else if(msg==GradientNavigation::applyOverlay)gradientPanel.finish(true);
                 else if(gradientPanel.editable()){gradientPanel.remove();gradientPanel.flush(true);}
             }
             return 0;
@@ -1612,6 +1635,14 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     static bool rightCancelOwned=false;
     if(stabilityInspection && ((msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) || (msg>=WM_KEYFIRST && msg<=WM_KEYLAST)))return 0;
     if(msg==WM_RBUTTONUP && rightCancelOwned){rightCancelOwned=false;return 0;}
+    if(!gradientWindow && editorColors.sampleWindow &&
+       editorColors.message(hwnd,msg,wp,lp,menuTools.active && !holdFinished && !taskBusy && !busyFeedback &&
+           !menuTools.composingText() && editorColors.sampleTarget.epoch==menuEpoch &&
+           editorColors.sampleTarget.revision==menuTools.revision)){
+        frameDirty=true;
+        if(msg==WM_RBUTTONDOWN)rightCancelOwned=true;
+        return 0;
+    }
     if(ImGui::GetCurrentContext() && shapeEyedropMessage(msg,wp,lp)){
         if(msg==WM_RBUTTONDOWN)rightCancelOwned=true;
         return 0;
@@ -2609,7 +2640,7 @@ static void drawPie() {
              (GetAncestor(foreground,GA_ROOTOWNER)==owner && (GradientNavigation::windowClass(foreground,L"OWL.Dock") ||
                 GradientNavigation::windowClass(foreground,L"OWL.DocumentWindow")))));
         menuTools.draw(scale,pieCenter,localEditing && !busyFeedback && !inputFocused && !maskPreviewStarted,hostForeground,photoshopPasteboardColor());
-        if(!selfTest)menuTools.applyCanvasCursor(window);
+        if(!selfTest && !editorColors.sampleWindow)menuTools.applyCanvasCursor(window);
         if(menuTools.mode!="typeset")drawFooter({document,menuTools.status(),menuTools.error},pos.y+size.y-60*scale);
         return;
     }
@@ -3053,11 +3084,50 @@ static void readEvents() {
     } catch (...) {}
     PostMessageW(window,gradientWindow?WM_APP+32:WM_CLOSE,0,0);
 }
+// This test exits before creating a window, taking capture or connecting to Photoshop.
+static bool editorColorSelfTest() {
+    using Picker=EditorColorPicker;
+    using RGB=Picker::RGB;
+    const RGB known{0xa0,0x05,0xff};
+    char canonical[8]{};
+    Picker::format(canonical,known);
+    if(std::string(canonical)!="#A005FF" || Picker::parse(canonical)!=known || Picker::parse("a005ff")!=known)return false;
+    for(const auto* invalid:{"", "#000", " #123456", "#12345G", "1234567", "-12345"})
+        if(Picker::parse(invalid))return false;
+
+    Picker picker;
+    for(int i=0;i<9;++i)picker.remember(RGB{i,0,0});
+    if(picker.recentCount!=8 || picker.recent.front()[0]!=8 || picker.recent.back()[0]!=1)return false;
+    picker.remember(RGB{3,0,0});
+    const std::array<int,8> expected{3,8,7,6,5,4,2,1};
+    for(int i=0;i<8;++i)if(picker.recent[i][0]!=expected[i])return false;
+    const Picker::Target source{1,2,"rev1",{4,8}};
+    auto staged=[&](){picker.sampleTarget=source;picker.sampled=known;picker.sampleFrame=5;};
+    staged();
+    auto other=source;other.id=2;
+    if(picker.takeSample(other,true,6) || picker.takeSample(source,true,6)!=known || picker.takeSample(source,true,6))return false;
+    for(int change=0;change<3;++change){
+        auto updated=source;
+        if(change==0)++updated.epoch;
+        if(change==1)updated.revision="rev2";
+        if(change==2)++updated.range[1];
+        staged();
+        if(picker.takeSample(updated,true,6) || picker.takeSample(source,true,6))return false;
+    }
+    staged();if(picker.takeSample(source,false,6) || picker.takeSample(source,true,6))return false;
+    staged();if(picker.takeSample(source,true,7))return false;
+    staged();picker.discard();
+    return !picker.takeSample(source,true,6) && picker.recentCount==8;
+}
 int main() {
     // Report CRT assertions to overlay.log rather than a blocking OS dialog.
     _set_error_mode(_OUT_TO_STDERR);
     int argc;LPWSTR* argv=CommandLineToArgvW(GetCommandLineW(),&argc);
-    if(argc==2 && std::wstring_view(argv[1])==L"--legacy-list-glyphs"){
+    if(argv && argc==2 && std::wstring(argv[1])==L"--self-test-editor-color"){
+        LocalFree(argv);
+        return editorColorSelfTest()?0:1;
+    }
+    if(argv && argc==2 && std::wstring_view(argv[1])==L"--legacy-list-glyphs"){
         LocalFree(argv);
         const HRESULT apartment=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         if(FAILED(apartment))return 2;
@@ -3462,6 +3532,14 @@ int main() {
                 std::string many="a";for(int i=1;i<200;++i)many+="\ra";
                 const auto bounded=menuSplitPreview(many,menuDefaultGroups(many));
                 if(!bounded.error.empty() || bounded.count>64)throw std::runtime_error("Caps split default exceeded group limit");
+                const std::string words="甲乙，Test_12!\nA😀B";
+                auto pick=[&](int at,int clicks){
+                    const auto range=MenuToolsPanel::canvasClickRange(words,at,clicks);
+                    return words.substr(range[0],range[1]-range[0]);
+                };
+                if(pick(3,2)!="甲乙" || pick(6,2)!="，" || pick(12,2)!="Test_12" ||
+                   pick(19,2)!="😀" || pick(12,3)!="甲乙，Test_12!" || pick(19,3)!="A😀B")
+                    throw std::runtime_error("Canvas word and paragraph selection failed");
                 const auto nested=menuIndentLines("甲\n乙😀\n丙",4,15,15,1);
                 if(!nested.error.empty() || nested.text!="甲\n\t乙😀\n\t丙" || nested.start!=5 || nested.end!=17)
                     throw std::runtime_error("List indentation lost selected UTF-8 lines or selection");
@@ -4013,7 +4091,7 @@ int main() {
                             throw std::runtime_error("Allocation-free gradient preview changed the sampled colors");
                     }
                     if(GradientPanel::rulerStep(4096,560,48)!=10 || GradientPanel::rulerStep(4096,220,48)!=25 ||
-                       GradientPanel::rulerStep(1024,560,48)!=5 || GradientPanel::angleAt({0,0},{5,-3},true)!=45)
+                       GradientPanel::rulerStep(1024,560,48)!=5 || GradientPanel::angleAt({0,0},{5,-3},true)!=30)
                         throw std::runtime_error("Gradient ruler spacing or direction snapping was invalid");
                     enum {tracks,picker,opacityPicker,angle,viewport,type} part=tracks;
                     ImVec2 from{},to{},opacityAt{};float radialX=0;
@@ -4293,6 +4371,14 @@ int main() {
                             auto solid=Json{{"kind","solid"},{"enabled",true},{"rgb",Json::array({12,34,56})}};
                             if(!PaintHistory::save(solid,false) || !PaintHistory::save(solid,false) || !PaintHistory::save(solid,true))
                                 throw std::runtime_error("Solid paint history could not persist");
+                            // A reader may overlap a user's next preset save.
+                            HANDLE reader=CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                                nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+                            if(reader==INVALID_HANDLE_VALUE)throw std::runtime_error("Could not open preset for reading");
+                            std::thread closeReader([reader]{Sleep(12);CloseHandle(reader);});
+                            bool savedWhileReading=PaintHistory::save(paint,true);
+                            closeReader.join();
+                            if(!savedWhileReading)throw std::runtime_error("Could not save after preset reader closed");
                             for(const char* style:{"linear","radial","angle","reflected","diamond"}){
                                 auto stored=paint;stored["options"]["style"]=style;
                                 if(!PaintHistory::save(stored,true))throw std::runtime_error("Gradient history could not persist");
@@ -4302,6 +4388,14 @@ int main() {
                                !PaintHistory::compatible(loaded["gradient-saved"][0],paint) || !PaintHistory::save(solid,true,true) ||
                                !PaintHistory::load(loaded) || !loaded["solid-saved"].empty())
                                 throw std::runtime_error("Paint history reopen, deduplication or removal failed");
+                            Json compact=PaintHistory::portable(paint);compact.erase("options");compact.erase("opacity_stops");
+                            for(auto& stop:compact["stops"])stop.erase("midpoint");
+                            const auto full=PaintHistory::adapt(compact,paint),reduced=PaintHistory::adapt(paint,compact);
+                            if(!PaintHistory::compatible(compact,paint) || !PaintHistory::compatible(paint,compact) ||
+                                full.at("stops")[0].at("midpoint")!=50 || full.at("opacity_stops").size()!=2 ||
+                                full.at("opacity_stops")[0].at("opacity")!=100 || reduced.contains("options") ||
+                                reduced.contains("opacity_stops") || reduced.at("stops")!=paint.at("stops"))
+                                throw std::runtime_error("Compact and overlay paint histories did not round-trip");
                             PaintHistory::path=previous;PaintHistory::items=nullptr;
                             std::filesystem::remove(file);std::filesystem::remove(file.wstring()+L".lock");
                         }
@@ -4434,6 +4528,30 @@ int main() {
                     GradientPanel closable;
                     closable.open({{"phase","editing"},{"title","渐变关闭测试"},{"draft",{{"fill",gradient},{"stroke",gradient}}}});
                     closable.overlay=true;
+                    GradientPanel historyModel=closable;
+                    const auto startDraft=historyModel.draft;
+                    historyModel.select(1,0,false,false);historyModel.applyRgb(Json::array({40,80,160}));historyModel.checkpoint();
+                    historyModel.applyRgb(Json::array({20,60,140}));historyModel.applyRgb(Json::array({20,60,130}));historyModel.checkpoint();
+                    if(historyModel.history.size()!=3)throw std::runtime_error("Gradient drag history did not coalesce");
+                    historyModel.undoDraft(-1);
+                    if(historyModel.track(1)[0]["rgb"]!=Json::array({40,80,160}))throw std::runtime_error("Gradient local undo lost the previous color");
+                    historyModel.undoDraft(1);historyModel.resetDraft();
+                    if(historyModel.draft!=startDraft || historyModel.history.size()!=4)throw std::runtime_error("Gradient reset was not reversible");
+                    historyModel.select(1,0,false,false);historyModel.beginStopDrag(1,0,true);historyModel.dragStops(3072,false);
+                    if(historyModel.track(1).size()!=gradient.at("stops").size()+1 || historyModel.track(1).front()!=gradient.at("stops").front())
+                        throw std::runtime_error("Alt drag did not preserve source stop");
+                    historyModel.beginStopDrag(1,historyModel.primaryColor,false);historyModel.dragStops(-4096,false);
+                    if(historyModel.primaryColor!=1 || historyModel.track(1)[1].at("location")!=0 ||
+                       historyModel.snapStop(historyModel.paint(),1,1040)!=1024)
+                        throw std::runtime_error("Gradient stop crossing or quarter snapping lost the selected stop");
+                    const auto& colors=historyModel.track(1);
+                    const int sampleAt=2048;
+                    for(const char* method:{"classic","linear","perceptual"}){
+                        const auto color=GradientPanel::sample(colors,1,sampleAt,method).at("rgb");
+                        const auto stripe=GradientPanel::rampColor(colors,Json::array(),sampleAt,method);
+                        if((stripe&0xffffff)!=((color[0].get<int>())|(color[1].get<int>()<<8)|(color[2].get<int>()<<16)))
+                            throw std::runtime_error("Gradient new stop and displayed strip colors differ");
+                    }
                     GradientPanel dragRelease=closable;
                     dragRelease.pending=dragRelease.dirty=true;
                     dragRelease.flush(true);
@@ -4836,10 +4954,23 @@ int main() {
                         io.MouseClickedTime[0]=-DBL_MAX;
                         io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);io.AddMousePosEvent(splitPoint.x,splitPoint.y);boxFrame();
                         io.AddMouseButtonEvent(0,true);boxFrame();io.AddMouseButtonEvent(0,false);boxFrame();
+                        const auto undoBeforeGroupTyping=editor.undoDrafts.size();
                         io.AddInputCharactersUTF8("X");boxFrame();boxFrame();
-                        if(!editor.groupFieldActive || std::string(editor.draft).rfind("Text ",0)!=0 || std::string(editor.draft)!="Text frXame contents")
+                        io.AddInputCharactersUTF8("Y");boxFrame();boxFrame();
+                        if(editor.undoDrafts.size()!=undoBeforeGroupTyping+1)throw std::runtime_error("Continuous split typing undo mismatch: "+Json{
+                            {"before",undoBeforeGroupTyping},{"after",editor.undoDrafts.size()},{"caret",editor.cursorPos},
+                            {"typingCaret",editor.typingCaret},{"typingWidget",editor.typingWidget},{"active",ImGui::GetActiveID()},
+                            {"first",editor.selectionStart},{"last",editor.selectionEnd},{"draft",editor.draft}}.dump());
+                        if(!editor.groupFieldActive || std::string(editor.draft).rfind("Text ",0)!=0 || std::string(editor.draft)!="Text frXYame contents")
                             throw std::runtime_error("Typing in the second canvas group changed the wrong range");
                         const auto groupedText=std::string(editor.draft);
+                        io.AddKeyEvent(ImGuiKey_Enter,true);boxFrame();
+                        io.AddKeyEvent(ImGuiKey_Enter,false);boxFrame();
+                        if(editor.undoDrafts.size()!=undoBeforeGroupTyping+2 || std::string(editor.draft)!="Text frXY\name contents")
+                            throw std::runtime_error("A group line break must start a separate undo step");
+                        editor.restoreDraft(false);ImGui::ClearActiveID();editor.focusGroupAfterPaste=1;boxFrame();boxFrame();
+                        if(editor.draft!=groupedText || !editor.groupFieldActive)
+                            throw std::runtime_error("Undoing a structural edit must retain the preceding typed cluster and range");
                         const int secondEnd=editor.groupFields[1][1];
                         editor.replaceSplitFields({{0,4},{5,6},{6,secondEnd}});
                         boxFrame();boxFrame();
@@ -4942,6 +5073,39 @@ int main() {
                         ImGui::ActivateItemByID(tableOptions->GetID("删除列"));boxFrame();
                         if(editor.cells[0]!=std::vector<std::string>{"first","second"})
                             throw std::runtime_error("Delete column removed the wrong cells");
+                        const auto priorTable=editor.cells;editor.selectTableCell(8+1,false);
+                        const size_t undoBeforePaste=editor.undoDrafts.size();
+                        const char* spreadsheet="中文\t2\t3\t4\t5\r\n6\t7\t8\t9\t10\r\n11\t12\t13\t14\t15\r\n16\t17\t18\t19\t20\r\n";
+                        if(!editor.pasteTableBlock(spreadsheet) || editor.cells.size()!=5 || editor.cells.front().size()!=6 ||
+                           editor.cells[1][1]!="中文" || editor.cells[4][5]!="20" || editor.undoDrafts.size()!=undoBeforePaste+1)
+                            throw std::runtime_error("TSV paste did not extend from the selected cell in one checkpoint");
+                        const auto serialized=TableClipboard::encode(editor.cells),encodedQuote=TableClipboard::encode({{"a\"b","c"}});
+                        const auto limited=TableClipboard::parse("a\tb\tc\nd\te\tf",1,2);
+                        if(TableClipboard::parse(serialized,12,8).rows!=editor.cells ||
+                           TableClipboard::parse(encodedQuote,12,8).rows!=TableClipboard::Grid{{"a\"b","c"}} ||
+                           !limited.clipped || limited.rows!=TableClipboard::Grid{{"a","b"}})
+                            throw std::runtime_error("TSV roundtrip or bounded paste failed");
+                        editor.restoreDraft(false);
+                        if(editor.cells!=priorTable)throw std::runtime_error("Bulk paste did not undo in one step");
+                        editor.changeTableStructure(true,0,0,1,false);editor.changeTableStructure(false,0,0,1,false);
+                        if(editor.cells[1][1]!=priorTable[0][0] || editor.tableColumnAlign[0]!=0)
+                            throw std::runtime_error("Insert above or left changed existing contents");
+                        editor.restoreDraft(false);editor.restoreDraft(false);
+                        editor.selectTableCell(0,true);
+                        const auto original=editor.cells[0][0];const auto undoBeforeTyping=editor.undoDrafts.size();
+                        for(int i=0;i<32;++i){editor.cells[0][0]+="x";editor.tableCellChanged(0,0);}
+                        if(editor.undoDrafts.size()!=undoBeforeTyping+1)throw std::runtime_error("Cell typing flooded undo history");
+                        editor.cancelTableCellEdit();
+                        if(editor.cells[0][0]!=original || editor.undoDrafts.size()!=undoBeforeTyping)
+                            throw std::runtime_error("Cancel cell edit failed to restore the session");
+                        const ImRect initial({15,20},{115,70});
+                        const auto resized=MenuToolsPanel::resizedTable(initial,5,{-10,-20},{480,320},true);
+                        if(resized.Max.x!=115 || resized.Max.y!=70 || std::abs(resized.GetWidth()/resized.GetHeight()-2.f)>.04f)
+                            throw std::runtime_error("Corner resizing lost its fixed edge or aspect ratio");
+                        editor.fitTableContent();
+                        if(editor.tableSize().x<1 || editor.tableSize().y<1 || !editor.tableWidth[0] || !editor.tableHeight[0])
+                            throw std::runtime_error("Measured table dimensions are unavailable");
+                        editor.restoreDraft(false);
                         std::strcpy(editor.tableWidth,"300");std::strcpy(editor.tableHeight,"90");
                         activateIcon(properties,"##table-align",2,"右对齐");boxFrame();
                         if(editor.tableSize().x!=300 || editor.tableSize().y!=90 || editor.tableAlign!=2 || editor.tableGlyphs.empty())
@@ -5004,6 +5168,35 @@ int main() {
                         if(editor.tableCell!=8 || editor.tableEditing)
                             throw std::runtime_error("A fitted wide table cropped its second row header");
                         const auto tableCells=editor.cells;
+                        io.AddInputCharactersUTF8("中");boxFrame();boxFrame();
+                        if(!editor.tableEditing || editor.cells[1][0]!="中")throw std::runtime_error("Typing into selected cell lost its first character");
+                        io.AddKeyEvent(ImGuiKey_Escape,true);boxFrame();io.AddKeyEvent(ImGuiKey_Escape,false);boxFrame();
+                        if(editor.tableEditing || editor.cells!=tableCells)throw std::runtime_error("Esc did not cancel the inline editing session");
+                        io.AddKeyEvent(ImGuiKey_Delete,true);boxFrame();io.AddKeyEvent(ImGuiKey_Delete,false);boxFrame();
+                        if(!editor.cells[1][0].empty())throw std::runtime_error("Delete did not clear selected cell");
+                        editor.restoreDraft(false);editor.selectTableCell(8,false);
+                        auto& clipboard=ImGui::GetPlatformIO();
+                        const auto savedGet=clipboard.Platform_GetClipboardTextFn;
+                        const auto savedSet=clipboard.Platform_SetClipboardTextFn;
+                        auto* savedData=clipboard.Platform_ClipboardUserData;
+                        std::string transfer="甲\t乙\r\n三\t四";
+                        clipboard.Platform_ClipboardUserData=&transfer;
+                        clipboard.Platform_GetClipboardTextFn=[](ImGuiContext* ctx){return static_cast<std::string*>(ctx->PlatformIO.Platform_ClipboardUserData)->c_str();};
+                        clipboard.Platform_SetClipboardTextFn=[](ImGuiContext* ctx,const char* text){*static_cast<std::string*>(ctx->PlatformIO.Platform_ClipboardUserData)=text;};
+                        io.AddKeyEvent(ImGuiMod_Ctrl,true);io.AddKeyEvent(ImGuiKey_V,true);boxFrame();
+                        io.AddKeyEvent(ImGuiKey_V,false);boxFrame();
+                        io.AddKeyEvent(ImGuiKey_C,true);boxFrame();io.AddKeyEvent(ImGuiKey_C,false);io.AddKeyEvent(ImGuiMod_Ctrl,false);boxFrame();
+                        if(editor.cells.size()!=3 || editor.cells[1][1]!="乙" || editor.cells[2][0]!="三" || transfer!="甲")
+                            throw std::runtime_error("Canvas keyboard TSV paste/copy missed the selected cell");
+                        editor.restoreDraft(false);editor.selectTableCell(8,true);boxFrame();boxFrame();
+                        transfer="A\tB\r\nC\tD";
+                        io.AddKeyEvent(ImGuiMod_Ctrl,true);io.AddKeyEvent(ImGuiKey_V,true);boxFrame();
+                        io.AddKeyEvent(ImGuiKey_V,false);io.AddKeyEvent(ImGuiMod_Ctrl,false);boxFrame();
+                        clipboard.Platform_GetClipboardTextFn=savedGet;clipboard.Platform_SetClipboardTextFn=savedSet;
+                        clipboard.Platform_ClipboardUserData=savedData;
+                        if(editor.cells.size()!=3 || editor.cells[1][1]!="B" || editor.cells[2][0]!="C" || editor.tableEditing)
+                            throw std::runtime_error("Inline TSV paste was flattened into one cell");
+                        editor.restoreDraft(false);editor.selectTableCell(8,false);
                         activateIcon(toolbar,"##canvas-background",2,"纯色背景");
                         if(editor.backgroundMode!=2 || editor.cells!=tableCells || editor.tableCell!=8)
                             throw std::runtime_error("Table background choice moved or changed the draft");
@@ -5154,6 +5347,27 @@ int main() {
                                sample.styleDraft.overrideFor("color",{3,7})!=Json::array({221,34,0}) ||
                                sample.draftUnits(7)!=3)
                                 throw std::runtime_error("Mixed clipboard boundaries: "+sample.styleDraft.serialize(11,[&](int at){return sample.draftUnits(at);}).dump()+" units="+std::to_string(sample.draftUnits(7)));
+                        }
+                        {
+                            MenuToolsPanel sample;sample.mode="typeset";sample.textRgb=true;sample.scopedStyles=true;
+                            sample.extendedTypography=true;sample.paragraphAlignmentSupported=true;
+                            sample.setDraft("Ab\nCD");sample.styleDraft.set("align",{0,3},"right");
+                            sample.styleDraft.set("align",{3,6},"center");
+                            const auto paragraphs=sample.clipboardStyles(0,5,true);
+                            if(sample.clipboardStyles(1,4,true).count("align") || sample.clipboardStyles(0,5).count("align"))
+                                throw std::runtime_error("Partial or plain copies picked up paragraph formatting");
+                            sample.setDraft("XAb\nCD");sample.styleDraft={};
+                            sample.applyClipboardStyles(paragraphs,1,5,false);
+                            if(!sample.styleDraft.overrideFor("align",{0,4}).is_null() ||
+                               sample.styleDraft.overrideFor("align",{4,7})!="center")
+                                throw std::runtime_error("Paste changed a neighboring paragraph or lost the final paragraph style");
+                            sample.setDraft("Ab\nCDx");sample.styleDraft={};
+                            sample.applyClipboardStyles(paragraphs,0,5,false);
+                            if(sample.styleDraft.overrideFor("align",{0,3})!="right" ||
+                               !sample.styleDraft.overrideFor("align",{3,6}).is_null())
+                                throw std::runtime_error("Paste lost paragraph alignment or changed unselected trailing text");
+                            sample.managedList=true;sample.styleDraft={};sample.applyClipboardStyles(paragraphs,0,5,false);
+                            if(sample.styleDraft.edits.count("align"))throw std::runtime_error("Paste overrode managed list alignment");
                         }
                         {
                             MenuToolsPanel sample;sample.mode="typeset";sample.textRgb=true;sample.scopedStyles=true;

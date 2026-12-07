@@ -9,7 +9,7 @@ from backend.typeset_settings import DEFAULTS, load, load_styles, save, save_sty
 
 class TypesetDraftTests(unittest.TestCase):
     def test_view_settings_can_reset_without_replacing_style_presets(self):
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+        with tempfile.TemporaryDirectory() as folder:
             view=Path(folder)/'typeset-view.json'
             styles=Path(folder)/'typeset-styles.json'
             settings={**DEFAULTS,'background':2,'rgb':[.1,.2,.3],'zoom':2,'scope':2}
@@ -22,6 +22,21 @@ class TypesetDraftTests(unittest.TestCase):
             self.assertNotIn('draft',json.loads(view.read_text('utf-8')))
             with self.assertRaises(ValueError):
                 save_style(styles,'范围',{'kind':'character','values':{'size':14,'range':[0,1]}})
+
+    def test_legacy_view_settings_preserve_saved_new_text_defaults(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'typeset-view.json'
+            view={**DEFAULTS,'zoom':2}
+            style={'font':'Example-Bold','family':'Example','size':18.25}
+            path.write_text(json.dumps(view),'utf-8')
+            self.assertEqual(load(path),view)
+            self.assertEqual(save(path,{**view,'new_text_style':style})['new_text_style'],style)
+            self.assertEqual(save(path,{**view,'scope':1})['new_text_style'],style)
+            self.assertEqual(save(path,None),{**DEFAULTS,'new_text_style':style})
+            for invalid in ({'text':'draft'},{'font':'A'+chr(10)+'B'},{'family':'Only'},{'size':False},{'size':1297}):
+                with self.assertRaises(ValueError):save(path,{**view,'new_text_style':invalid})
+            path.write_text(json.dumps({**view,'new_text_style':{'size':-1}}),'utf-8')
+            self.assertEqual(load(path),view)
 
     def test_multi_range_plan_and_mixed_readback(self):
         text='AZ\rBC'

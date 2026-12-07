@@ -11,6 +11,7 @@
 - **配套功能与交互升级计划**：[CORE-TOOLS-WORKFLOW-UPGRADE-PLAN-2026-12-06.md](CORE-TOOLS-WORKFLOW-UPGRADE-PLAN-2026-12-06.md)（`WF-1` ~ `WF-6`：表格 TSV 粘贴/表头/边框/换行、文本新建补全/吸管/查找高亮/互转、渐变撤销/独立拖端点/批量调色/`GrFl`/取样拟合）
 - **配套技术栈精简与模块化计划**：[TECH-STACK-SIMPLIFICATION-PLAN-2026-12-06.md](TECH-STACK-SIMPLIFICATION-PLAN-2026-12-06.md)（`SIM-1` ~ `SIM-4`：保留 Python + 纯 C++17 单 UI，淘汰 `InputService.dll`、`msedge.exe`、C# `ControlHost.exe`、`frontend/` SolidJS 与双 `MenuHost` 进程，拆分大单体并建立统一能力表）
 - **新功能计划（快捷剪切移动图层）**：[LAYER-CUT-MOVE-PLAN-2026-12-06.md](LAYER-CUT-MOVE-PLAN-2026-12-06.md)（`M-1` ~ `M-4`：`CapsLock+X` 剪切标记单/多图层进入临时状态 → 选目标图层 B 自动在 B 旁浮出「↑ 上方 / ↓ 下方」与插入预览线 → 点击一次历史移动）
+- **全链路极速响应与 `Caps+C/V` 专项提速计划**：[INTERACTIVE-LATENCY-AND-CLIPBOARD-SPEED-PLAN-2026-12-07.md](INTERACTIVE-LATENCY-AND-CLIPBOARD-SPEED-PLAN-2026-12-07.md)（`SPD-1` ~ `SPD-3`：单往返智能剪贴板、只读复制脱离重型写事务、修 `readOrder()` 分组大 PSD Bug、去 `HoldBegin` 抢跑、`ReadDirectoryChangesW` 替代 `15.6/46.9 ms` 盲睡、异步 `TaskStore` 与本机环回 WebSocket 主通道）
 
 ---
 

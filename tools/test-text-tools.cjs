@@ -167,7 +167,12 @@ async function request(find,replacement){const read=await tools.read();return {t
  assert.equal(placed.before_text,undefined);assert.equal(placed.text_update,undefined);
  await assert.rejects(tools.prepareObject(create,{...args,text_edit:{revision:anchor.revision}}));
  sceneHistory++;await assert.rejects(tools.prepareObject(create,args),/改变/);sceneHistory--;
+ ps.app.foregroundColor={rgb:{red:23.5,green:147,blue:202}};
  const empty=await tools.read(true,null,false,true);
+ assert.deepEqual(clone(empty.object_text_frame.color),[24,147,202]);
+ assert(empty.advanced_typography&&empty.extended_typography&&empty.opentype_supported&&empty.kerning_supported);
+ assert(empty.paragraph_alignment_supported&&!empty.paragraph_indents_supported);
+ ps.app.foregroundColor={rgb:{red:255,green:255,blue:255}};
  const pointRequest={target:empty.target,expires_at_ms:Date.now()+5000};
  const draft={revision:empty.revision,new_text:true,value:'中文 A',origins:[0,0,0,0,0],count:1,position:[.2,.3]};
  const modal=ps.core.executeAsModal;
@@ -178,8 +183,47 @@ async function request(find,replacement){const read=await tools.read();return {t
   assert.equal(raw.textKey,draft.value);assert.equal(raw.textClickPoint.horizontal._value,20);
   assert.equal(raw.textStyleRange[0].textStyle.size._unit,'pixelsUnit');
   assert.equal(raw.textStyleRange[0].textStyle.fontPostScriptName,'MicrosoftYaHei');
+  assert.deepEqual(clone(raw.textStyleRange[0].textStyle.color),{_obj:'RGBColor',red:23.5,grain:147,blue:202});
+  const framed=await tools.prepareObject(pointRequest,{...draft,box_size:[100,30]});
+  const shape=framed.source.layer.text.textShape[0];
+  assert.equal(shape.char._value,'box');assert.equal(shape.bounds.right,100);assert.equal(shape.bounds.bottom,30);
+  assert.equal(raw.textShape[0].char._value,'paint');
   sceneHistory++;await assert.rejects(tools.prepareObject(pointRequest,draft),/改变/);sceneHistory--;
  } finally { ps.core.executeAsModal=modal; }
+ const pixelAnchor=clone(row),originalResolution=ps.app.activeDocument.resolution;
+ const fonts=[{postScriptName:'Example-Bold',family:'Example',style:'Bold'},
+  {postScriptName:'Example-Regular',family:'Example',style:'Regular'},
+  {postScriptName:'MicrosoftYaHei',family:'Microsoft YaHei',style:'Regular'}];
+ fonts.getByName=id=>fonts.find(face=>face.postScriptName===id);
+ ps.app.fonts=fonts;ps.app.activeDocument.resolution=144;
+ try{
+  const pref={font:'Example-Bold',family:'Example',size:18.25};
+  const reopened=await tools.read(true,null,false,true,pref);
+  assert.equal(reopened.style_source.textStyleRange[0].textStyle.fontPostScriptName,pref.font);
+  assert.equal(reopened.style_source.textStyleRange[0].textStyle.size._value,36.5);
+  assert.equal(reopened.object_text_frame.em,36.5/ps.app.activeDocument.height);
+  const req={target:reopened.target,expires_at_ms:Date.now()+5000};
+  const prepared=await tools.prepareObject(req,{...draft,revision:reopened.revision,
+   typography_runs:[{range:[1,2],fontPostScriptName:'MicrosoftYaHei',size:11}]});
+  const ranges=prepared.source.layer.text.textStyleRange;
+  assert.equal(ranges[0].textStyle.fontPostScriptName,pref.font);
+  assert.equal(ranges[0].textStyle.size._value,36.5);
+  assert.equal(ranges[1].textStyle.fontPostScriptName,'MicrosoftYaHei');
+  row={layerID:24,layerKind:5,XMPMetadataAsUTF8:metadata,smartObject:{placed:{_value:'vectorData'},linked:false}};
+  target={...target,active_layer_id:24,layer_ids:[24]};
+  const receipt={phase:'completed',result:{verified:true,layer_id:24,engine:'native-pdf-vector'}};
+  await assert.rejects(tools.finishObject(req,prepared,receipt,{xmp:'incorrect'}),/源读回不一致/);
+  const written=await tools.finishObject(req,prepared,receipt,{xmp:metadata});
+  assert.deepEqual(clone(written.new_text_style),pref);
+  target=clone(reopened.target);row=clone(pixelAnchor);
+  fonts.shift();
+  const fallback=await tools.read(true,null,false,true,pref);
+  assert.equal(fallback.style_source.textStyleRange[0].textStyle.fontPostScriptName,'Example-Regular');
+  fonts.shift();
+  const missing=await tools.read(true,null,false,true,pref);
+  assert.equal(missing.style_source.textStyleRange[0].textStyle.fontPostScriptName,'MicrosoftYaHei');
+  assert.equal(missing.style_source.textStyleRange[0].textStyle.size._value,36.5);
+ }finally{delete ps.app.fonts;ps.app.activeDocument.resolution=originalResolution;}
  row=clone(original);
  let preparedRequest=await request('猫','XY');
  const cells=[['项目','数量'],['Alpha','12']];

@@ -1,8 +1,8 @@
 {
   "manifestVersion": 5,
   "id": "com.15100px.menu.offline-probe",
-  "name": "151500px-menu v0.3.172",
-  "version": "0.3.172",
+  "name": "151500px-menu v0.3.173",
+  "version": "0.3.173",
   "main": "main.js",
   "host": {
     "app": "PS",

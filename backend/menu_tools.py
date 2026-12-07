@@ -15,6 +15,7 @@ class MenuTools:
         self.app=app
         self.epoch=None
         self.table_target=None
+        self.new_text_defaults={}
         self.pending=False
         self.last_request=0
         self.thumbnail_read=None
@@ -80,6 +81,7 @@ class MenuTools:
             event={'type':'menu.tools.opened','epoch':epoch,'mode':mode}
             if mode in ('typeset','table','new-text'):
                 event['view_settings']=typeset_settings.load(self.app.runtime/'typeset-view.json')
+                self.new_text_defaults=event['view_settings'].get('new_text_style',{})
                 event['style_library']=typeset_settings.load_styles(self.app.runtime/'typeset-styles.json')
                 logging.info('Typeset epoch=%s stage=open elapsed_ms=%d',epoch,(time.monotonic()-started)*1000)
             self.app.desktop.event(event)
@@ -183,7 +185,10 @@ class MenuTools:
                 if initial and not params and fresh(context) and all(context.get(k)==initial['target'].get(k) for k in ('session','document_id','layer_ids')):
                     result=initial
                 else:
-                    result=await self.text.read(params,fast=True,trace=(epoch,value['request']),**({'new_text':True} if new_text else {'table_only':True} if getattr(self,'table_only',False) else {}))
+                    options={}
+                    if new_text:options={'new_text':True,'new_text_style':self.new_text_defaults}
+                    elif getattr(self,'table_only',False):options['table_only']=True
+                    result=await self.text.read(params,fast=True,trace=(epoch,value['request']),**options)
                 stage='target'
                 await guard()
                 target=self.table_target if new_text or getattr(self,'table_only',False) else self.app.desktop.menu_layer_context or {}
@@ -268,6 +273,15 @@ class MenuTools:
                 original=self.table_target if getattr(self,'new_text',False) else desktop.menu_layer_context or {}
                 current=desktop.layer_context
                 written=json.loads(result['result'])
+                if (getattr(self,'new_text',False) and action=='text.vector' and written.get('verified') is True and
+                        written.get('engine')=='native-pdf-vector' and 'new_text_style' in written):
+                    try:
+                        path=self.app.runtime/'typeset-view.json'
+                        style=typeset_settings.new_text_style(written['new_text_style'])
+                        typeset_settings.save(path,{**typeset_settings.load(path),'new_text_style':style})
+                        self.new_text_defaults=style
+                    except (OSError,ValueError) as error:
+                        logging.warning('New text settings could not be saved: %s',error)
                 next_layer=None
                 created=written.get('layer_ids')
                 if created is not None:

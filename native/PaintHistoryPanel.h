@@ -63,12 +63,22 @@ static bool valid(const Json& p) {
     }catch(const Json::exception&){return false;}
 }
 static bool compatible(const Json& row,const Json& target){
-    if(!valid(row) || row.at("kind")!=target.at("kind") || model(row)!=model(target) ||
-       row.contains("options")!=target.contains("options") || row.contains("opacity_stops")!=target.contains("opacity_stops"))return false;
-    if(row.contains("options")){
-        for(const auto& [key,value]:target.at("options").items())if(!row.at("options").contains(key))return false;
-    }
-    return true;
+    return valid(row) && row.at("kind")==target.at("kind") && model(row)==model(target);
+}
+static Json adapt(const Json& row,const Json& target){
+    Json out=row;out["enabled"]=true;
+    if(target.contains("width"))out["width"]=target.at("width");
+    if(target.contains("options")){
+        out["options"]=target.at("options");
+        if(row.contains("options"))for(auto& [key,value]:out["options"].items())
+            if(row.at("options").contains(key))value=row.at("options").at(key);
+    }else out.erase("options");
+    if(target.contains("opacity_stops") || target.contains("options")){
+        if(!out.contains("opacity_stops"))out["opacity_stops"]=Json::array({
+            Json{{"location",0},{"midpoint",50},{"opacity",100}},Json{{"location",4096},{"midpoint",50},{"opacity",100}}});
+        for(const char* lane:{"stops","opacity_stops"})for(auto& node:out[lane])if(!node.contains("midpoint"))node["midpoint"]=50;
+    }else out.erase("opacity_stops");
+    return out;
 }
 static bool load(Json& data){
     data=Json::object();
@@ -103,7 +113,16 @@ static bool save(const Json& value,bool pinned,bool remove=false){
     if(!pinned && rows.size()>12)rows.erase(rows.end()-1);
     const auto tmp=path.wstring()+L".tmp";
     {std::ofstream stream(std::filesystem::path(tmp),std::ios::binary|std::ios::trunc);stream<<data.dump();stream.close();if(!stream)return false;}
-    if(!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return false;
+    // Windows readers can briefly hold the old file without FILE_SHARE_DELETE.
+    for(unsigned attempt=0;!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);++attempt){
+        const DWORD error=GetLastError();
+        const bool locked=error==ERROR_SHARING_VIOLATION || error==ERROR_LOCK_VIOLATION || error==ERROR_ACCESS_DENIED;
+        if(attempt==5 || !locked){
+            std::cerr<<"Could not replace paint history (Win32 "<<error<<")"<<std::endl;
+            return false;
+        }
+        Sleep(5);
+    }
     items=std::move(data);return true;
 }
 static const char* gradientType(const std::string& style){
@@ -114,7 +133,7 @@ static const char* gradientType(const std::string& style){
     if(style=="diamond")return "菱形";
     return "渐变";
 }
-static bool button(Json& paint,float scale,ImU32(*sampleRamp)(const Json&,const Json&,float),const ImRect* surface=nullptr){
+static bool button(Json& paint,float scale,ImU32(*sampleRamp)(const Json&,const Json&,float,const std::string&),const ImRect* surface=nullptr){
     if(MenuControls::button("历史",scale,true)){
         feedback.clear();
         feedbackError=!load(items);
@@ -172,9 +191,12 @@ static bool button(Json& paint,float scale,ImU32(*sampleRamp)(const Json&,const 
                         const ImVec2 lo={at.x+inset,at.y+inset},hi={at.x+width-inset,at.y+height-inset};
                         ImGui::RenderColorRectWithAlphaCheckerboard(draw,lo,hi,0,menuCompactGap*scale,{0,0});
                         constexpr int samples=24;
-                        auto left=sampleRamp(stops,opacity,0);
+                        const auto method=row.value("method",std::string("classic"));
+                        const bool reverse=row.value("options",Json::object()).value("reverse",false);
+                        auto left=sampleRamp(stops,opacity,reverse?4096.f:0.f,method);
                         for(int i=0;i<samples;++i){
-                            const auto right=sampleRamp(stops,opacity,(i+1)*4096.f/samples);
+                            const float pos=(i+1)*4096.f/samples;
+                            const auto right=sampleRamp(stops,opacity,reverse?4096.f-pos:pos,method);
                             const float x=lo.x+(hi.x-lo.x)*i/samples,next=lo.x+(hi.x-lo.x)*(i+1)/samples;
                             draw->AddRectFilledMultiColor({x,lo.y},{next,hi.y},left,right,right,left);left=right;
                         }
@@ -216,11 +238,7 @@ static bool button(Json& paint,float scale,ImU32(*sampleRamp)(const Json&,const 
                     }
                 }
                 if(click){
-                    Json out=row;out["enabled"]=true;if(paint.contains("width"))out["width"]=paint.at("width");
-                    if(out.contains("options"))for(auto it=out["options"].begin();it!=out["options"].end();){
-                        if(!paint.at("options").contains(it.key()))it=out["options"].erase(it);else ++it;
-                    }
-                    paint=std::move(out);picked=true;ImGui::CloseCurrentPopup();
+                    paint=adapt(row,paint);picked=true;ImGui::CloseCurrentPopup();
                 }
                 ImGui::PopID();ImGui::PopID();
             }

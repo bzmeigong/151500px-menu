@@ -11,6 +11,7 @@ struct PerceptualPickerState {
     std::array<ImU32,perceptual::wheelCount> markerColors{};
     RECT wheelBounds{},hueBounds{},lightnessBounds{},squareBounds{};
     float svHue=0;
+    ImVec2 effectiveDrag{};
     std::array<ImVec2,perceptual::wheelCount> points{},rawPoints{};
     ImVec2 layoutCenter{},dragOffset{},dragStart{},dragLast{};
     float layoutRadius=-1,layoutScale=-1;
@@ -128,10 +129,11 @@ static bool drawPerceptualPicker(PerceptualPickerState& state,Json& rgb,float wi
     state.hoverPart=-1;
     if(ImGui::IsItemHovered() && !ImGui::IsItemActive())
         state.hoverPart=hovered>=0?2+hovered:inSquare(mouse)?1:inHue(mouse)?0:-1;
+    if(state.hoverPart>=0)ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if(ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)){
         state.dragHandle=hovered>=0;
         state.drag=hovered>=0?hovered:inSquare(mouse)?-2:inHue(mouse)?0:-1;
-        state.dragStart=mouse;state.dragLast={-FLT_MAX,-FLT_MAX};state.dragOffset=hovered>=0?ImVec2{0,mouse.y-state.rawPoints[hovered].y}:ImVec2{};
+        state.effectiveDrag=mouse;state.dragStart=mouse;state.dragLast={-FLT_MAX,-FLT_MAX};state.dragOffset=hovered>=0?ImVec2{0,mouse.y-state.rawPoints[hovered].y}:ImVec2{};
         if(hovered>=0 && state.active!=hovered){state.active=hovered;changed|=state.apply(rgb);}
         float h,s,v;ImGui::ColorConvertRGBtoHSV(rgb[0].get<float>()/255,rgb[1].get<float>()/255,rgb[2].get<float>()/255,h,s,v);
         if(s>.0001f)state.svHue=h;
@@ -139,13 +141,19 @@ static bool drawPerceptualPicker(PerceptualPickerState& state,Json& rgb,float wi
     }
     if(ImGui::IsItemActive() && ImGui::IsMouseDown(0) && state.drag!=-1 && (mouse.x!=state.dragLast.x || mouse.y!=state.dragLast.y) &&
        (!state.dragHandle || std::hypot(mouse.x-state.dragStart.x,mouse.y-state.dragStart.y)>.5f)){
+        if(state.dragLast.x!=-FLT_MAX){
+            const float gain=ImGui::GetIO().KeyShift?.15f:1.f;
+            state.effectiveDrag.x+=(mouse.x-state.dragLast.x)*gain;
+            state.effectiveDrag.y+=(mouse.y-state.dragLast.y)*gain;
+        }else state.effectiveDrag=mouse;
         state.dragLast=mouse;
+        const auto editAt=state.effectiveDrag;
         if(state.drag==-2){
-            float r,g,b;ImGui::ColorConvertHSVtoRGB(state.svHue,std::clamp((mouse.x-lo.x)/side,0.f,1.f),std::clamp(1-(mouse.y-lo.y)/side,0.f,1.f),r,g,b);
+            float r,g,b;ImGui::ColorConvertHSVtoRGB(state.svHue,std::clamp((editAt.x-lo.x)/side,0.f,1.f),std::clamp(1-(editAt.y-lo.y)/side,0.f,1.f),r,g,b);
             Json next=Json::array({int(std::lround(r*255)),int(std::lround(g*255)),int(std::lround(b*255))});
             if(next!=rgb){rgb=next;state.last=State::color(rgb);state.base=perceptual::lch(state.last,state.base[2]);state.active=0;changed=true;}
         }else{
-            const double fraction=std::clamp(double(mouse.y-state.dragOffset.y-barLo.y)/side,0.,1.);
+            const double fraction=std::clamp(double(editAt.y-state.dragOffset.y-barLo.y)/side,0.,1.);
             state.dragHue(fraction*360,state.drag);changed|=state.apply(rgb);
         }
     }
@@ -166,6 +174,16 @@ static bool drawPerceptualPicker(PerceptualPickerState& state,Json& rgb,float wi
     draw->AddRect(lo,hi,ImGui::GetColorU32(ImGuiCol_Border),ImGui::GetStyle().FrameRounding,0,scale);
     const ImVec2 selected={lo.x+saturation*side,hi.y-value*side};
     draw->AddCircle(selected,4*scale,IM_COL32_BLACK,24,2*scale);draw->AddCircle(selected,5*scale,IM_COL32_WHITE,24,scale);
+    draw->PushClipRect(lo,hi,true);
+    for(float sign:{-1.f,1.f}){
+        draw->AddLine({selected.x+sign*6*scale,selected.y},{selected.x+sign*9*scale,selected.y},ImGui::GetColorU32(ImGuiCol_Text),scale);
+        draw->AddLine({selected.x,selected.y+sign*6*scale},{selected.x,selected.y+sign*9*scale},ImGui::GetColorU32(ImGuiCol_Text),scale);
+    }
+    draw->PopClipRect();
+    for(int tick=0;tick<=6;++tick){
+        const float y=barLo.y+side*tick/6;
+        draw->AddLine({barLo.x,y},{barLo.x+barWidth*.25f,y},ImGui::GetColorU32(ImGuiCol_TextDisabled),scale);
+    }
     for(int i=0;i<perceptual::wheelCount;++i){
         const auto p=state.points[i],anchor=state.rawPoints[i];
         draw->AddLine({barHi.x,anchor.y},{p.x-State::markerExtent(i)*scale-2*scale,p.y},ImGui::GetColorU32(ImGuiCol_TextDisabled),scale);

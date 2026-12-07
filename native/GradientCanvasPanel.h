@@ -169,7 +169,8 @@ struct GradientCanvasPanel {
         if(!eyedropper)eyedropper=makeEyedropper();
         return eyedropper?eyedropper:LoadCursorW(nullptr,IDC_CROSS);
     }
-    int active=-1,channel=-1,appliedDelta=0;
+    int active=-1,channel=-1,appliedDelta=0,hoveredHandle=-1;
+    bool deleteWarning=false;
     Handle pressedHandle{};
     double dragAngle=0,previousAngle=0;
     enum Click { noClick, addStop, addOpacity, sampleColor } click=noClick;
@@ -269,17 +270,34 @@ struct GradientCanvasPanel {
                     return TRUE;
                 }
             }
+            if(msg==WM_MOUSELEAVE){self->panel->handleHint.clear();self->hoveredHandle=-1;self->lastPaintRevision=0;return 0;}
             if(msg==WM_CAPTURECHANGED || msg==WM_CANCELMODE){
-                self->active=-1;self->click=noClick;
+                self->active=-1;self->click=noClick;self->deleteWarning=false;self->lastPaintRevision=0;
                 if(msg==WM_CANCELMODE && GetCapture()==hwnd)ReleaseCapture();
                 return 0;
             }
             if(msg==WM_LBUTTONDOWN || msg==WM_MOUSEMOVE || msg==WM_LBUTTONUP){
                 POINT point{short(LOWORD(lp)),short(HIWORD(lp))};ClientToScreen(hwnd,&point);
+                if(msg==WM_MOUSEMOVE && self->active<0){
+                    int hover=self->at({double(point.x),double(point.y)});
+                    if(hover!=self->hoveredHandle){
+                        self->hoveredHandle=hover;self->lastPaintRevision=0;self->panel->handleHint.clear();
+                        if(hover>=0){
+                            const auto& h=self->handles[hover];
+                            self->panel->handleHint=h.kind==center?"拖动移动渐变中心":h.kind==range?"拖动调整渐变范围":
+                                h.kind==direction?"拖动调整方向 · Shift 吸附 15°":h.kind==midpoint?"拖动调整中点":
+                                h.lane?"颜色标 · Alt 拖动复制":"透明度 · Alt 拖动复制";
+                        }
+                    }
+                    TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};TrackMouseEvent(&track);
+                }
                 if(msg==WM_LBUTTONDOWN)self->begin({double(point.x),double(point.y)});
                 else if(self->active>=0 || self->click!=noClick){
                     const Point at{double(point.x),double(point.y)};
-                    if(self->active>=0)self->drag(at);
+                    if(self->active>=0){
+                        self->drag(at);const bool warning=self->dropRemovesStop(at);
+                        if(warning!=self->deleteWarning){self->deleteWarning=warning;self->lastPaintRevision=0;}
+                    }
                     if(msg==WM_LBUTTONUP){
                         if(self->dropRemovesStop(at))self->panel->remove();
                         self->finishClick(at);
@@ -317,11 +335,12 @@ struct GradientCanvasPanel {
         Gdiplus::GdiplusShutdown(graphics);graphics=0;
         return false;
     }
+    double touchRadius(const Handle& h) const {return h.radius+((h.kind==color || h.kind==midpoint)?3.5*view.dpi:0);}
     int at(Point p) const {
         int index=-1;double closest=1e10;
         for(int i=0;i<int(handles.size());++i){
             const double d=(p-handles[i].p).length();
-            if(d<=handles[i].radius && d<closest){closest=d;index=i;}
+            if(d<=touchRadius(handles[i]) && d<closest){closest=d;index=i;}
         }
         return index;
     }
@@ -402,7 +421,10 @@ struct GradientCanvasPanel {
             const COLORREF rgb=screenPixel(screen);
             if(guide)ShowWindow(visual,SW_SHOWNOACTIVATE);
             if(GradientNavigation::sampling(editor))SendMessageW(editor,GradientNavigation::cancelSample,0,0);
-            if(rgb!=CLR_INVALID)panel->applyRgb(Json::array({GetRValue(rgb),GetGValue(rgb),GetBValue(rgb)}));
+            if(rgb!=CLR_INVALID){
+                const auto color=Json::array({GetRValue(rgb),GetGValue(rgb),GetBValue(rgb)});
+                panel->applyRgb(color);panel->checkpoint();panel->showNotice("已取色 "+shapeHex(color));
+            }
         }
     }
     void begin(Point p){
@@ -422,6 +444,7 @@ struct GradientCanvasPanel {
         if(handle.kind==color){
             panel->select(handle.lane,handle.index,(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0,
                 (GetAsyncKeyState(VK_SHIFT)&0x8000)!=0);
+            panel->beginStopDrag(handle.lane,handle.index,(GetAsyncKeyState(VK_MENU)&0x8000)!=0);
             panel->cursor=panel->track(handle.lane)[handle.index]["location"];
             panel->picker.key.clear();
         }
@@ -452,11 +475,12 @@ struct GradientCanvasPanel {
         if(!IsWindowVisible(hit))ShowWindow(hit,SW_SHOWNOACTIVATE);
         return IsWindowVisible(hit);
     }
+    bool selectedStop(const Handle& h)const{return h.kind==color && panel->selected(h.lane,h.index);}
     bool dropRemovesStop(Point point) const {
         const POINT screen{std::lround(point.x),std::lround(point.y)};
         if(active<0 || pressedHandle.kind!=color ||
            !foreground() || !view.current() || !panel->editable() || channel!=panel->channel ||
-           !panel->canRemove() || GetCapture()!=hit || !PtInRect(&view.clip,screen))return false;
+           !panel->canDropStops() || GetCapture()!=hit || !PtInRect(&view.clip,screen))return false;
         return beyondStopRail(point);
     }
     bool beyondStopRail(Point point) const {
@@ -510,7 +534,7 @@ struct GradientCanvasPanel {
             if(after.length()>.001 && before.length()>.001){
                 double angle=std::remainder(startPaint["options"]["angle"].get<double>()+
                     (std::atan2(-after.y,after.x)-std::atan2(-before.y,before.x))*180/Axis::pi,360.);
-                if(GetAsyncKeyState(VK_SHIFT)&0x8000)angle=std::round(angle/45)*45;
+                if(GetAsyncKeyState(VK_SHIFT)&0x8000)angle=std::round(angle/15)*15;
                 set(o["angle"],angle);
             }
         }else if(a.length>0){
@@ -523,17 +547,17 @@ struct GradientCanvasPanel {
             const double shift=a.angular?sign*dragAngle*GradientPanel::end/(2*Axis::pi):
                 sign*delta.dot(a.unit)*GradientPanel::end/(a.length*(a.linear?2:1));
             if(h.kind==color){
-                if(panel->selected(h.lane,h.index)){
-                    const int pixels=panel->shift(startPaint,int(std::clamp(std::round(shift),-4096.,4096.)));
-                    if(pixels!=appliedDelta){panel->moveBy(startPaint,pixels);appliedDelta=pixels;}
-                    panel->cursor=panel->track(h.lane)[h.index]["location"];
-                }
+                if(panel->selection[h.lane])panel->dragStops(int(std::clamp(std::round(shift),-4096.,4096.)),
+                    (GetAsyncKeyState(VK_SHIFT)&0x8000)!=0);
             }else{
                 auto& stops=panel->track(h.lane);
                 const int gap=stops[h.index+1]["location"].get<int>()-stops[h.index]["location"].get<int>();
                 const auto& prior=GradientPanel::track(startPaint,h.lane);
                 if(gap>0){
-                    const int midpoint=int(std::clamp(std::round(prior[h.index]["midpoint"].get<int>()+shift*100/gap),0.,100.));
+                    const int left=prior[h.index].at("location");
+                    const double pos=left+prior[h.index]["midpoint"].get<int>()*gap/100.+shift;
+                    const double snapped=(GetAsyncKeyState(VK_SHIFT)&0x8000)?panel->snapStop(startPaint,h.lane,int(std::lround(pos))):pos;
+                    const int midpoint=int(std::clamp(std::round((snapped-left)*100/gap),0.,100.));
                     if(stops[h.index]["midpoint"]!=midpoint){stops[h.index]["midpoint"]=midpoint;changed=true;panel->refreshBar=true;}
                 }
             }
@@ -612,7 +636,7 @@ struct GradientCanvasPanel {
         }
         include(from,margin);include(to,margin);
         if(axis.reflected)include(c-(to-c),margin);
-        for(const auto& h:handles)include(h.p,h.radius+2*view.dpi);
+        for(const auto& h:handles)include(h.p,h.radius+5*view.dpi);
         const RECT inkBounds{
             LONG(std::clamp(std::floor(low.x),double(clip.left),double(clip.right))),
             LONG(std::clamp(std::floor(low.y),double(clip.top),double(clip.bottom))),
@@ -655,10 +679,11 @@ struct GradientCanvasPanel {
             const auto& colors=panel->track(1);
             const auto& opacity=panel->track(0);
             const bool rgb=colors.front().contains("rgb");
-            if(!axis.angular && rgb && (rampTracks.size()!=2 || rampTracks[0]!=colors || rampTracks[1]!=opacity)){
-                rampTracks=Json::array({colors,opacity});
+            const auto method=panel->paint().value("method",std::string("classic"));
+            if(!axis.angular && rgb && (rampTracks.size()!=3 || rampTracks[0]!=colors || rampTracks[1]!=opacity || rampTracks[2]!=method)){
+                rampTracks=Json::array({colors,opacity,method});
                 for(int i=0;i<=128;++i)
-                    rampSamples[i]=GradientPanel::rampColor(colors,opacity,i*(GradientPanel::end/128.f));
+                    rampSamples[i]=GradientPanel::rampColor(colors,opacity,i*(GradientPanel::end/128.f),method);
             }
             Pen edge(ink(text),float(2*halfWidth+view.dpi));
             GraphicsPath outline;
@@ -715,13 +740,23 @@ struct GradientCanvasPanel {
             for(const auto& h:handles){
                 const auto p=screen(h.p);
                 const float r=float(h.radius);
-                SolidBrush fill(ink(h.fill));
+                const bool warning=deleteWarning && selectedStop(h);
+                auto colorInk=ink(h.fill);
+                SolidBrush fill(warning?Color(110,colorInk.GetR(),colorInk.GetG(),colorInk.GetB()):colorInk);
                 const bool selected=h.kind==color && (panel->selected(h.lane,h.index) || (h.lane==1 && h.index==colorTarget));
                 Pen outline(ink(selected?accent:text),float(view.dpi));
                 if(h.kind==color && h.lane==0 && (h.fill & IM_COL32_A_MASK)!=IM_COL32_A_MASK)
                     g.FillEllipse(&checker,p.X-r,p.Y-r,r*2,r*2);
                 g.FillEllipse(&fill,p.X-r,p.Y-r,r*2,r*2);
                 g.DrawEllipse(&outline,p.X-r,p.Y-r,r*2,r*2);
+                if(selected || int(&h-handles.data())==hoveredHandle){
+                    const float ring=r+float(view.dpi);
+                    Pen light(Color::White,float(view.dpi));g.DrawEllipse(&light,p.X-ring,p.Y-ring,ring*2,ring*2);
+                }
+                if(warning){
+                    const float e=float(2.2*view.dpi);
+                    g.DrawLine(&outline,p.X-e,p.Y-e,p.X+e,p.Y+e);g.DrawLine(&outline,p.X-e,p.Y+e,p.X+e,p.Y-e);
+                }
                 if(h.kind==direction){
                     const float inner=r*.51f,diagonal=inner*.707107f;
                     const PointF tip(p.X+diagonal,p.Y-diagonal);
@@ -735,7 +770,8 @@ struct GradientCanvasPanel {
                     g.FillPolygon(&arrowhead,head,3);
                 }
                 if(region){
-                    HRGN dot=CreateEllipticRgn(int(std::ceil(p.X-r)),int(std::ceil(p.Y-r)),int(std::floor(p.X+r))+1,int(std::floor(p.Y+r))+1);
+                    const float touch=float(touchRadius(h));
+                    HRGN dot=CreateEllipticRgn(int(std::ceil(p.X-touch)),int(std::ceil(p.Y-touch)),int(std::floor(p.X+touch))+1,int(std::floor(p.Y+touch))+1);
                     if(dot){CombineRgn(region,region,dot,RGN_OR);DeleteObject(dot);}
                 }
             }

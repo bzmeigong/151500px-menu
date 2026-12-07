@@ -373,7 +373,7 @@ static void shapeHexInput(Json& rgb,float width) {
     const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();shapeEditor.copyBounds={LONG(a.x),LONG(a.y),LONG(b.x),LONG(b.y)};
     if(clicked)copyShapeHex(rgb);ImGui::EndDisabled();
     draw->AddLine({at.x+inputWidth,at.y},{at.x+inputWidth,at.y+height},ImGui::GetColorU32(ImGuiCol_Border),scale);
-    draw->AddRect(at,{at.x+width,at.y+height},ImGui::GetColorU32(ImGuiCol_Border),rounding,0,scale);
+    draw->AddRect(at,{at.x+width,at.y+height},ImGui::GetColorU32(parseShapeHex(shapeEditor.hexInput,parsed)?ImGuiCol_Border:MenuControls::warningText),rounding,0,scale);
     ImGui::SetCursorScreenPos({at.x,at.y+height+menuPanelGap*scale});
 }
 static int gradientPosition(float x,float left,float width) {
@@ -486,8 +486,10 @@ static void stopShapeEyedrop() {
     shapeEyedropActive=shapeEyedropDown=shapeCanvasSample=shapeSampleAfterRedraw=false;
     shapeLastCanvas=nullptr;shapeLastCanvasAt=0;
     if(owned){shapeHoverReady=false;shapeExpansion.left=false;}
-    RemovePropW(window,screenSampleProperty);
-    if(owned && GetCapture()==window)ReleaseCapture();
+    if(owned){
+        RemovePropW(window,screenSampleProperty);
+        if(GetCapture()==window)ReleaseCapture();
+    }
 }
 static bool shapeEyedropAllowed() {
     if(!shapeEditor.ready() || !shapePanelOpen || holdFinished || !IsWindowVisible(window))return false;
@@ -542,10 +544,7 @@ static bool shapeCanvasRedrawing(POINT at){
     return owner && GetForegroundWindow()==window && (hit==owner || hit==shapeLastCanvas);
 }
 static void pickShapeScreenPixel(POINT at){
-    HDC screen=GetDC(nullptr);
-    const COLORREF pixel=screen?GetPixel(screen,at.x,at.y):CLR_INVALID;
-    if(screen)ReleaseDC(nullptr,screen);
-    if(!applyShapeSample(pixel))notice="屏幕取色失败，请重试";
+    if(!applyShapeSample(readScreenSample(at)))notice="屏幕取色失败，请重试";
 }
 static void updateShapeCanvasSample(){
     POINT at{};
@@ -785,7 +784,7 @@ static bool sample(GradientPanel& model,float width,float height){
     const double radius=std::max(1.,(radial || diamond?height:width*std::abs(dx)+height*std::abs(dy))*.5*o.at("scale").get<double>()/100);
     std::array<ImU32,129> colors;
     for(int i=0;i<int(colors.size());++i)
-        colors[i]=GradientPanel::rampColor(model.track(1),model.track(0),float(i)*GradientPanel::end/(colors.size()-1));
+        colors[i]=GradientPanel::rampColor(model.track(1),model.track(0),float(i)*GradientPanel::end/(colors.size()-1),model.paint().value("method",std::string("classic")));
     const bool reverse=o.at("reverse");
     for(int y=0;y<rows;++y)for(int x=0;x<columns;++x){
         const double px=(x+.5)*width/columns-cx,py=(y+.5)*height/rows-cy;
@@ -1020,15 +1019,19 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
         }
     } else if(paintKind=="pattern" || needsType){
         std::string name=needsType?"":p.value("name","");ImGui::SetNextItemWidth(inner);
+        static ImGuiTextFilter patternFilter;
         if(ImGui::BeginCombo("##pattern",name.empty()?"选择图案":name.c_str())){
             if(ImGui::IsWindowAppearing()){
-                patternThumbnails::clear();
+                patternFilter.Clear();ImGui::SetKeyboardFocusHere();patternThumbnails::clear();
                 std::cout<<Json{{"type","pattern.thumbnails"},{"epoch",menuEpoch},{"request",++patternThumbnails::request},
                     {"names",shapeEditor.patterns}}.dump()<<std::endl;
             }
+            MenuControls::input("##pattern-filter","搜索图案",patternFilter.InputBuf,sizeof(patternFilter.InputBuf));
+            if(ImGui::IsItemEdited())patternFilter.Build();
             const float side=menuControlHeight*scale;
             int index=0;
             for(const auto& item:shapeEditor.patterns){const std::string value=item;
+                if(!patternFilter.PassFilter(value.c_str()))continue;
                 ImGui::PushID(index++);
                 const auto at=ImGui::GetCursorScreenPos();
                 if(ImGui::Selectable("##pattern-choice",value==name,0,{0,side})){
@@ -1038,6 +1041,7 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
                 if(ImGui::IsItemVisible()){
                     const auto thumb=patternThumbnails::indices.find(value);
                     auto* draw=ImGui::GetWindowDrawList();
+                    draw->AddRect(at,{at.x+side,at.y+side},tint(ImGuiCol_Border),ImGui::GetStyle().FrameRounding);
                     if(thumb!=patternThumbnails::indices.end()){
                         const float count=float(patternThumbnails::indices.size());
                         const float inset=.5f/patternThumbnails::side;
@@ -1115,8 +1119,8 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
     }
     ImGui::SetCursorScreenPos({actionsAt.x,actionsAt.y+iconRow*(wrapActions?2:1)});
     }
-    if(shapeEditor.channel){float strokeWidth=p.value("width",1.f);ImGui::SetNextItemWidth(std::max(55*scale,inner-18*scale));
-        if(ImGui::DragFloat("px",&strokeWidth,.25f,0.f,1000.f,"%.2f")){p["width"]=strokeWidth;shapeEditor.changed();}shapeItemTip(6);}
+    if(shapeEditor.channel){double strokeWidth=p.value("width",1.);
+        if(MenuControls::number("px",strokeWidth,std::max(55*scale,inner-18*scale),.25f,0,1000,"%.2f")){p["width"]=strokeWidth;shapeEditor.changed();}shapeItemTip(6);}
     ImGui::Dummy({0,0});
     ImGui::EndDisabled();ImGui::EndChild();
     }
@@ -1143,7 +1147,10 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
             if(MenuControls::labeledSliderRail(label,id,value,maximum,format,flags|ImGuiSliderFlags_AlwaysClamp,
                 menuMaskRailHeight*scale,labelSpace,rail)){
                 shapeEditor.draft["mask"][key]=value;shapeEditor.changed();}
-            shapeItemTip(13+index);
+            if(ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::TempInputIsActive(fieldId)){
+                char labelValue[64];std::snprintf(labelValue,sizeof(labelValue),index?"密度 %.1f%%":"羽化 %.2f px",double(value));
+                MenuControls::tip(labelValue,scale);
+            }else shapeItemTip(13+index);
             bounds={LONG(rail.Min.x),LONG(rail.Min.y),LONG(rail.Max.x),LONG(rail.Max.y)};
         };
         slider("羽化","##mask-feather","feather",1000.f,"%.2f px",ImGuiSliderFlags_Logarithmic,shapeEditor.featherBounds);

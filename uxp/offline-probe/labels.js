@@ -3353,7 +3353,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       ...(isolated?{visibility:proofVisibility(doc.layers)}:{})};
   }
   let fontCatalog=null;
-  async function availableFonts(){
+  async function availableFonts(refresh=false){
+    if(refresh)fontCatalog=null;
     if(fontCatalog)return fontCatalog;
     const rows=new Map();
     const add=(family,style,id)=>{
@@ -3390,7 +3391,27 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     if(typeof xmp!=='string'||xmp.length>2097152)throw Error('图层元数据无效');
     return {history:before.ID,XMPMetadataAsUTF8:xmp,document:[doc.width,doc.height,doc.resolution]};
   }
-  async function read(fast=false,trace=null,tableOnly=false,newText=false) {
+  function installedFace(id){
+    try{
+      const face=ps.app.fonts.getByName(id);
+      if(face?.postScriptName===id && face.family && typeof face.style==='string')
+        return {fontPostScriptName:id,fontName:face.family,fontStyleName:face.style};
+    }catch(_){}
+    return null;
+  }
+  async function newTextFace(defaults){
+    if(!defaults?.font)return null;
+    const exact=installedFace(defaults.font);
+    if(exact)return exact;
+    // A font can be removed while Photoshop is running. Recheck the host
+    // catalogue before falling back to another face in the remembered family.
+    const rows=await availableFonts(true),family=rows.filter(row=>row[0]===defaults.family);
+    const row=rows.find(row=>row[2]===defaults.font) ||
+      family.find(row=>/^(regular|normal|常规|标准)$/i.test(row[1])) || family[0] ||
+      rows.find(row=>row[2]==='MicrosoftYaHei') || rows[0];
+    return row?{fontName:row[0],fontStyleName:row[1],fontPostScriptName:row[2]}:null;
+  }
+  async function read(fast=false,trace=null,tableOnly=false,newText=false,defaults=null) {
     snapshot=null;
     const now=()=>typeof performance!=='undefined'&&typeof performance.now==='function'?performance.now():Date.now();
     let started=now(),target;
@@ -3400,15 +3421,24 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       const row=await tableAnchor(target),doc=ps.app.activeDocument,revision=session+':table:'+String(++serial);
       snapshot={target,row,revision,time:Date.now(),tableOnly:true,newText};
       if(newText){
-        const size=Math.min(24,doc.height*.075*72/doc.resolution),em=size*doc.resolution/72/doc.height;
-        const style={fontPostScriptName:'MicrosoftYaHei',size:{_unit:'pointsUnit',_value:size},
-          color:{_obj:'RGBColor',red:32,grain:32,blue:32}};
+        const size=Number.isFinite(defaults?.size)&&defaults.size>=.01&&defaults.size<=1296?
+          defaults.size:Math.min(24,doc.height*.075*72/doc.resolution);
+        const face=await newTextFace(defaults),em=size*doc.resolution/72/doc.height;
+        if(defaults?.font && !sameTarget(await capture(),target))throw Error('新建文字目标已改变');
+        const rgb=ps.app.foregroundColor.rgb;
+        const channels=[rgb.red,rgb.green,rgb.blue];
+        if(!channels.every(v=>Number.isFinite(v)&&v>=0&&v<=255))throw Error('无法读取 Photoshop 前景色');
+        const style={face,size:{_unit:'pointsUnit',_value:size},
+          color:{_obj:'RGBColor',red:rgb.red,grain:rgb.green,blue:rgb.blue}};
         snapshot.newStyle=style;
+        const initial=newPointText(snapshot,[.1,.1],doc);
         return {target,revision,name:'新建文字',text:'',new_text:true,resolution:doc.resolution,
           typography_supported:true,style_scope_supported:true,typography_runs_supported:true,fonts_available:true,
+          advanced_typography:true,extended_typography:true,opentype_supported:true,
+          paragraph_alignment_supported:true,paragraph_indents_supported:canIndent(initial),kerning_supported:canKern(initial),
           text_rgb:doc.colorProfileName==='sRGB IEC61966-2.1',table_document:row.document,canvas_history:row.history,
-          object_text_frame:{box:[.1,.1,1,1],em,wrap:false,color:[32,32,32]},
-          style_source:{textStyleRange:[{from:0,to:1,textStyle:style}],paragraphStyleRange:[{from:0,to:1,paragraphStyle:{}}]},
+          object_text_frame:{box:[.1,.1,1,1],em,wrap:false,color:channels.map(Math.round)},
+          style_source:{textStyleRange:initial.textStyleRange,paragraphStyleRange:initial.paragraphStyleRange,kerningRange:[]},
           canvas_reference_available:typeof ps.imaging?.getPixels==='function'||canProof(doc)};
       }
       return {target,revision,name:doc.title||doc.name||'表格',text:'',table_only:true,table_document:row.document,
@@ -3455,7 +3485,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
   }
   // Product defaults for a new point-text object. All editable typography is
   // explicit so applying it does not depend on the last-used Photoshop type tool.
-  function newPointText(saved,origin,doc){
+  function newPointText(saved,origin,doc,box=null){
     const px=value=>({_unit:'pixelsUnit',_value:value});
     const choice=(type,value)=>({_enum:type,_value:value});
     const em=saved.newStyle.size._value*doc.resolution/72;
@@ -3481,13 +3511,19 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       wariChuScale: 0.5, wariChuWidow: 2, wariChuOrphan: 2,
       wariChuJustification: choice('wariChuJustification', 'wariChuAutoJustify'), tcyUpDown: 0, tcyLeftRight: 0,
       leftAki: -1, rightAki: -1, jiDori: 0, noBreak: false,
-      color: {_obj: 'RGBColor', red: 32.00000189244747, grain: 32.00000189244747, blue: 32.00000189244747},
+      color: clone(saved.newStyle.color),
       strokeColor: {_obj: 'RGBColor', red: 0, grain: 0, blue: 0}, fill: true, stroke: false, fillFirst: true,
       fillOverPrint: false, strokeOverPrint: false, lineCap: choice('lineCap', 'buttCap'),
       lineJoin: choice('lineJoin', 'miterJoin'), lineWidth: px(1), miterLimit: px(4), lineDashoffset: 0,
       styleSheetHasParent: true,
       size:px(em), impliedFontSize:px(em)
     };
+    if(saved.newStyle.face){
+      Object.assign(character,saved.newStyle.face);
+      if(character.fontPostScriptName!=='MicrosoftYaHei'){
+        delete character.fontScript;delete character.fontTechnology;
+      }
+    }
     const paragraph={
       _obj: 'paragraphStyle', styleSheetHasParent: true, align: choice('alignmentType', 'left'),
       firstLineIndent: px(0), impliedFirstLineIndent: px(0), startIndent: px(0), impliedStartIndent: px(0),
@@ -3511,6 +3547,13 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       frameBaselineAlignment: choice('frameBaselineAlignment', 'alignByAscent'), firstBaselineMinimum: px(0),
       base: {_obj: 'paint', horizontal: 0, vertical: 0}
     };
+    if(box){
+      if(!Array.isArray(box)||box.length!==2||!box.every(side=>Number.isFinite(side)&&side>=1&&side<=100000))
+        throw Error('文字框尺寸超出范围');
+      shape.char=choice('char','box');
+      delete shape.base;
+      shape.bounds={_obj:'rectangle',left:0,top:0,right:box[0],bottom:box[1]};
+    }
     return {_obj:'textLayer',textKey:'',textStyleRange:[{_obj:'textStyleRange',from:0,to:1,textStyle:character}],
       paragraphStyleRange:[{_obj:'paragraphStyleRange',from:0,to:1,paragraphStyle:paragraph}],
       orientation:shape.orientation,antiAlias:choice('antiAliasType','antiAliasSharp'),
@@ -3532,7 +3575,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       if(Date.now()>request.expires_at_ms||!same(row,saved.row))throw Error('画布已改变，请重新打开新建文字');
       const origin=params.position;
       if(!Array.isArray(origin)||origin.length!==2||origin.some(n=>!Number.isFinite(n)||n<0||n>1))throw Error('文字起点超出画布');
-      const raw=newPointText(saved,origin,doc),wanted=plan(raw,params,doc.resolution,doc.width).value;
+      const raw=newPointText(saved,origin,doc,params.box_size),wanted=plan(raw,params,doc.resolution,doc.width).value;
       return {kind:'new-text',row,anchor_history:row.history,before_xmp:row.XMPMetadataAsUTF8,
         source:{schema:1,canvas:{width:doc.width,height:doc.height,resolution:doc.resolution,mode:'RGB',depth:8,profile:doc.colorProfileName},
           layer:{name:'文字',text:{...raw,...wanted},xmp:''}}};
@@ -3720,7 +3763,18 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           throw Error('文字和表格图层读回不一致');
       }catch(error){error.resultUnknown=true;throw error;}
     }
-    snapshot=null;return native.result;
+    snapshot=null;
+    if(prepared.kind==='new-text' && native.result?.verified===true){
+      // Remember the first written character, even when the draft has mixed runs.
+      const model=prepared.source,resolution=model.canvas.resolution;
+      const style=styleSignature(model.layer.text.textStyleRange[0].textStyle);
+      const size=Number((pixels(style.size,resolution)*72/resolution).toFixed(6)),font=style.fontPostScriptName;
+      if(typeof font==='string' && Number.isFinite(size) && size>=.01 && size<=1296){
+        const family=installedFace(font)?.fontName || fontCatalog?.find(row=>row[2]===font)?.[0];
+        return {...native.result,new_text_style:{font,size,...(family?{family}:{})}};
+      }
+    }
+    return native.result;
   }
   async function replace(request) {
     const saved=snapshot,params=request.text;
