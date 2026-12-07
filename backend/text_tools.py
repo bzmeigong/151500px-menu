@@ -242,9 +242,9 @@ def mapped_parameters(value,split=False):
         keys.add('box_size');box_dimensions(value['box_size'])
         if 'box_shift_x' in value:
             keys.add('box_shift_x');box_horizontal_shift(value['box_shift_x'])
-    if not split and isinstance(value,dict) and 'typography' in value:
+    if isinstance(value,dict) and 'typography' in value:
         keys.add('typography');value={**value,'typography':typography(value['typography'])}
-    if not split and isinstance(value,dict) and 'typography_runs' in value and 'typography' not in value:
+    if isinstance(value,dict) and 'typography_runs' in value and 'typography' not in value:
         keys.add('typography_runs');value={**value,'typography_runs':typography_runs(value['typography_runs'])}
     if not split and isinstance(value,dict) and 'list_options' in value:
         keys.add('list_options');value={**value,'list_options':text_list.options(value['list_options'])}
@@ -595,8 +595,10 @@ class TextTools:
         styles=None
         style_key=None
         if isinstance(args,dict) and ('typography' in args or 'typography_runs' in args):
-            if args.get('operation')=='split' or not saved or not saved.get('typography_supported'):
+            if not saved or not saved.get('typography_supported'):
                 raise ValueError('请重新读取支持排版的文字层或矢量文字对象')
+            if args.get('operation')=='split' and not saved.get('split_typography_supported'):
+                raise ValueError('请更新执行插件并重新读取支持带样式拆分的文字层')
             if 'typography_runs' in args:
                 if 'typography' in args or not saved.get('typography_runs_supported'):
                     raise ValueError('多范围样式需要更新执行插件并重新读取文本')
