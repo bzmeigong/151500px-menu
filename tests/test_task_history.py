@@ -1,14 +1,151 @@
+import asyncio
 import json
+import os
 from pathlib import Path
 import tempfile
+from threading import Event
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from backend.tasks import TaskStore
 from backend.tasks import TaskCancelled
 from backend.photoshop_bridge import PhotoshopBridge
 
 
 class HistoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_burst_writes_only_the_latest_snapshot_and_close_flushes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'tasks.json'
+            store = TaskStore(path=path)
+            store.write_delay = store.max_write_delay = 10
+            store.on_change = Mock()
+            with patch('backend.tasks.os.fsync', wraps=os.fsync) as sync:
+                try:
+                    task = store.create('color', '标色')
+                    store.update(task, 'running')
+                    for count in range(20):store.update(task, 'running', progress=count)
+                    store.update(task, 'succeeded')
+                    self.assertEqual(store.on_change.call_args.args[0]['state'],'succeeded')
+                    self.assertFalse(path.exists())
+                    sync.assert_not_called()
+                finally:
+                    await store.close()
+                sync.assert_called_once()
+            item = json.loads(path.read_text('utf-8'))['items'][0]
+            self.assertEqual((item['id'],item['state'],item['progress']),(task,'succeeded',19))
+
+    async def test_background_save_does_not_require_flush_or_an_event_loop(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'tasks.json'
+            store = TaskStore(path=path)
+            store.write_delay, store.max_write_delay = 10, .01
+            saved = Event()
+            write = store._write
+            def record_write(data):
+                write(data)
+                saved.set()
+            store._write = record_write
+            try:
+                task = await asyncio.to_thread(store.create, 'color', '标色')
+                self.assertTrue(await asyncio.to_thread(saved.wait, 2))
+                self.assertEqual(json.loads(path.read_text('utf-8'))['items'][0]['id'],task)
+            finally:
+                await store.close()
+
+    async def test_concurrent_flushes_keep_each_revision_durable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'tasks.json'
+            store = TaskStore(path=path)
+            store.write_delay = store.max_write_delay = 10
+            events = [(Event(),Event()),(Event(),Event())]
+            write = store._write
+            states = []
+            def wait_before_write(data):
+                started, release = events[len(states)]
+                states.append(data['items'][0])
+                started.set()
+                if not release.wait(3):raise TimeoutError('Test did not release the writer')
+                write(data)
+            store._write = wait_before_write
+            original = {'document_id':1,'layer_ids':[2]}
+            task = store.create('color', '标色', target=original)
+            first, second = asyncio.create_task(store.flush()), None
+            try:
+                self.assertTrue(await asyncio.to_thread(events[0][0].wait, 2))
+                original['layer_ids'].append(3)
+                store.get(task)['target']['layer_ids'].append(4)
+                store.update(task,'running',target={'document_id':2,'layer_ids':[5]})
+                second = asyncio.create_task(store.flush())
+                events[0][1].set()
+                self.assertTrue(await asyncio.to_thread(events[1][0].wait, 2))
+                await asyncio.wait_for(first, 2)
+                self.assertFalse(second.done())
+                item = json.loads(path.read_text('utf-8'))['items'][0]
+                self.assertEqual((item['state'],item['target']['layer_ids']),('capturing',[2]))
+                events[1][1].set()
+                await second
+                item = json.loads(path.read_text('utf-8'))['items'][0]
+                self.assertEqual((item['state'],item['target']['layer_ids']),('running',[5]))
+                self.assertEqual([row['state'] for row in states],['capturing','running'])
+            finally:
+                for _, release in events:release.set()
+                await asyncio.gather(*(request for request in (first,second) if request),return_exceptions=True)
+                await store.close()
+
+    async def test_non_persisted_transition_does_not_leak_into_pending_snapshot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'tasks.json'
+            store = TaskStore(path=path)
+            store.write_delay = store.max_write_delay = 10
+            try:
+                task = store.create('color', '标色')
+                store.update(task,'running',persist=False)
+                await store.flush()
+                self.assertEqual(store.get(task)['state'],'running')
+                self.assertEqual(json.loads(path.read_text('utf-8'))['items'][0]['state'],'capturing')
+                store.update(task,'succeeded')
+            finally:
+                await store.close()
+            self.assertEqual(json.loads(path.read_text('utf-8'))['items'][0]['state'],'succeeded')
+
+    async def test_cancelled_wait_does_not_cancel_writer_or_close_barrier(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'tasks.json'
+            store = TaskStore(path=path)
+            started, release = Event(), Event()
+            write = store._write
+            def wait_before_write(data):
+                started.set()
+                if not release.wait(3):raise TimeoutError('Test did not release the writer')
+                write(data)
+            store._write = wait_before_write
+            store.create('color', '标色')
+            waiting = asyncio.create_task(store.flush())
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                waiting.cancel()
+                with self.assertRaises(asyncio.CancelledError):await waiting
+                self.assertFalse(path.exists())
+            finally:
+                release.set()
+                await store.close()
+                await asyncio.gather(waiting,return_exceptions=True)
+            self.assertTrue(path.exists())
+
+    async def test_failed_background_publication_preserves_old_history(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'tasks.json'
+            store = TaskStore(path=path)
+            task = store.create('color', '标色')
+            await store.flush()
+            before = path.read_bytes()
+            with patch('backend.tasks.publish_json', side_effect=PermissionError('read handle locked')):
+                store.update(task,'running')
+                with self.assertRaisesRegex(RuntimeError,'保存失败'):await store.flush()
+            self.assertIn('read handle locked',store.snapshot()['persistence_error'])
+            self.assertEqual(path.read_bytes(),before)
+            self.assertFalse(path.with_suffix('.json.tmp').exists())
+            with self.assertRaisesRegex(RuntimeError,'保存失败'):await store.close()
+
     async def test_menu_guard_runs_after_durable_write_wait(self):
         with tempfile.TemporaryDirectory() as folder:
             bridge=PhotoshopBridge(task_history=Path(folder)/'tasks.json')

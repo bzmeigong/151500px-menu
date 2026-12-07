@@ -1,16 +1,18 @@
 """Bounded task history with optional durable snapshots; never a replay queue."""
 from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import asyncio
 import json
 import logging
 import os
-from .settings import publish_json
-from pathlib import Path
+import threading
 import time
 import uuid
+
+from .settings import publish_json
 
 STATES = {
     'queued':'排队中', 'waiting-photoshop':'等待 Photoshop', 'capturing':'读取目标',
@@ -31,6 +33,10 @@ class TaskCancelled(RuntimeError):
 
 
 class TaskStore:
+    # Keep short bursts together, with a bound for a continuously busy UI.
+    write_delay = .2
+    max_write_delay = 1.
+
     def __init__(self, limit=64, path=None):
         self.limit = limit
         self.records = OrderedDict()
@@ -39,6 +45,13 @@ class TaskStore:
         self.persistence_error = ''
         self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='task-history') if self.path else None
         self.pending = None
+        self._condition = threading.Condition()
+        self._closed = False
+        self._revision = self._written = 0
+        self._pending_records = ()
+        self._batch_started = None
+        self._write_at = 0.
+        self._flush_waiters = []
         if self.path:
             self._restore()
 
@@ -49,7 +62,6 @@ class TaskStore:
             if data.get('protocol_version') != 1:raise ValueError('不支持的任务记录版本')
             records = OrderedDict()
             for item in reversed(data['items'][:self.limit]):
-                item = deepcopy(item)
                 if not isinstance(item.get('id'), str) or item.get('state') not in STATES:
                     raise ValueError('无效任务记录')
                 item.pop('state_label', None)
@@ -62,8 +74,9 @@ class TaskStore:
                     item['error'] = '服务已重启，无法确认上次任务结果；请检查 Photoshop，勿重复执行'
                 item['_started'] = None
                 records[item['id']] = item
-            self.records = records
-            self._persist()
+            with self._condition:
+                self.records = records
+                self._persist()
         except Exception as exc:
             self.persistence_error = '任务记录读取失败：' + str(exc)
             logging.exception('Task history restore failed')
@@ -71,88 +84,155 @@ class TaskStore:
     def _write(self, data):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(self.path.suffix + '.tmp')
-        with temporary.open('w', encoding='utf-8') as stream:
-            json.dump(data, stream, ensure_ascii=False, separators=(',', ':'))
-            stream.flush()
-            os.fsync(stream.fileno())
-        publish_json(temporary, self.path)
+        try:
+            with temporary.open('w', encoding='utf-8') as stream:
+                json.dump(data, stream, ensure_ascii=False, separators=(',', ':'))
+                stream.flush()
+                os.fsync(stream.fileno())
+            publish_json(temporary, self.path)
+        finally:
+            try:temporary.unlink(missing_ok=True)
+            except OSError:logging.warning('Could not clean task history staging file', exc_info=True)
 
     def _persist(self):
-        if self.path and not self.persistence_error:
-            self.pending = self.writer.submit(self._write, self.snapshot())
+        if not self.writer or self.persistence_error:return
+        # Called under the condition lock. Records are replaced on update, so
+        # the writer owns a stable set of references without copying UI history.
+        self._revision += 1
+        self._pending_records = tuple(reversed(self.records.values()))
+        now = time.monotonic()
+        if self._batch_started is None:self._batch_started = now
+        self._write_at = min(now+self.write_delay, self._batch_started+self.max_write_delay)
+        if self.pending is None:self.pending = self.writer.submit(self._write_pending)
+        self._condition.notify()
+
+    def _write_pending(self):
+        while True:
+            with self._condition:
+                if self._written == self._revision:
+                    self._pending_records = ()
+                    self.pending = None
+                    return
+                delay = self._write_at-time.monotonic()
+                if delay>0 and not self._flush_waiters:
+                    self._condition.wait(delay)
+                    continue
+                revision, records = self._revision, self._pending_records
+                self._batch_started = None
+            try:
+                items = [self._item(record, copy_details=False) for record in records]
+                self._write(self._snapshot(items, ''))
+            except Exception as exc:
+                logging.exception('Task history persistence failed')
+                with self._condition:
+                    self.persistence_error = '任务记录保存失败：' + str(exc)
+                    waiters, self._flush_waiters = self._flush_waiters, []
+                    self.pending = None
+                for _, waiter in waiters:waiter.set_exception(RuntimeError(self.persistence_error))
+                return
+            with self._condition:
+                self._written = revision
+                finished = [waiter for requested, waiter in self._flush_waiters if requested<=revision]
+                self._flush_waiters = [(requested, waiter) for requested, waiter in self._flush_waiters if requested>revision]
+            for waiter in finished:waiter.set_result(None)
 
     async def flush(self):
-        if self.persistence_error:raise RuntimeError(self.persistence_error)
-        if self.pending:
-            try:await asyncio.shield(asyncio.wrap_future(self.pending))
-            except Exception as exc:
-                self.persistence_error = '任务记录保存失败：' + str(exc)
-                raise RuntimeError(self.persistence_error) from exc
+        """Make the latest requested snapshot durable, even during a burst."""
+        with self._condition:
+            if self.persistence_error:raise RuntimeError(self.persistence_error)
+            if self._written == self._revision:return
+            waiter = Future()
+            self._flush_waiters.append((self._revision, waiter))
+            self._condition.notify()
+        completion = asyncio.wrap_future(waiter)
+        try:await asyncio.shield(completion)
+        except asyncio.CancelledError:
+            # The barrier still runs. Observe a later I/O error if its caller
+            # no longer awaits it; the store also retains the error for flush.
+            completion.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            raise
 
     async def close(self):
+        with self._condition:self._closed = True
         try:await self.flush()
         finally:
             if self.writer:self.writer.shutdown(wait=False)
 
     def create(self, action, label, state='capturing', *, persist=True, **details):
         task_id = uuid.uuid4().hex
-        self.records[task_id] = {
+        record = {
             'id':task_id, 'action':action, 'label':label, 'channel':getattr(self,'channel','com-jsx'),
             'state':state, 'created_at':datetime.now(timezone.utc).isoformat(),
             '_started':time.monotonic(), 'elapsed_ms':0,
             **deepcopy(details),
         }
-        self.records[task_id]['timeline'] = [{'state':state, 'started_at':self.records[task_id]['created_at'],
-                                               'start_elapsed_ms':0, 'duration_ms':0}]
-        while len(self.records)>self.limit:self.records.popitem(last=False)
-        self._changed(task_id,persist=persist)
+        record['timeline'] = [{'state':state, 'started_at':record['created_at'], 'start_elapsed_ms':0, 'duration_ms':0}]
+        with self._condition:self._changed(task_id, record, persist)
+        self._notify(record)
         return task_id
 
     def update(self, task_id, state, *, persist=True, **details):
-        record = self.records[task_id]
-        if record.get('restored'):raise ValueError('历史任务只读，不能重新执行或更改结果')
-        old = record['state']
+        with self._condition:
+            record = self._updated(self.records[task_id], state, details)
+            self._changed(task_id, record, persist)
+        self._notify(record)
+
+    def _updated(self, previous, state, details):
+        if previous.get('restored'):raise ValueError('历史任务只读，不能重新执行或更改结果')
+        old = previous['state']
         if state != old and state not in TRANSITIONS.get(old, set()):
             raise ValueError(f'Invalid task transition: {old} -> {state}')
-        elapsed = round((time.monotonic()-record['_started'])*1000)
+        elapsed = round((time.monotonic()-previous['_started'])*1000)
+        record = dict(previous)
         if state != old:
-            timeline = record['timeline']
-            timeline[-1]['duration_ms'] = max(0, elapsed-timeline[-1]['start_elapsed_ms'])
-            timeline.append({'state':state, 'started_at':datetime.now(timezone.utc).isoformat(),
-                             'start_elapsed_ms':elapsed, 'duration_ms':0})
-        record.update(deepcopy(details))
-        record['state'] = state
-        record['elapsed_ms'] = elapsed
-        self._changed(task_id,persist=persist)
+            timeline = previous['timeline']
+            last = timeline[-1]
+            record['timeline'] = [*timeline[:-1], {**last,'duration_ms':max(0, elapsed-last['start_elapsed_ms'])},
+                {'state':state, 'started_at':datetime.now(timezone.utc).isoformat(), 'start_elapsed_ms':elapsed, 'duration_ms':0}]
+        record.update(deepcopy(details), state=state, elapsed_ms=elapsed)
+        return record
 
-    def _changed(self, task_id, *, persist=True):
-        record = self.records[task_id]
+    def _changed(self, task_id, record, persist=True):
+        if self._closed:raise RuntimeError('任务记录已关闭')
         record['updated_at'] = datetime.now(timezone.utc).isoformat()
+        self.records[task_id] = record
+        while len(self.records)>self.limit:self.records.popitem(last=False)
         logging.info('Task state: id=%s action=%s state=%s elapsed_ms=%s',
                      task_id, record['action'], record['state'], record['elapsed_ms'])
         if persist:self._persist()
+
+    def _notify(self, record):
         if self.on_change:
-            try:self.on_change(self.get(task_id))
+            try:self.on_change(self._item(record))
             except Exception:logging.exception('Task status notification failed')
 
     def confirm_uxp_result(self, task_id, state, **details):
         """Record evidence after restart, without making history executable."""
-        record = self.records[task_id]
-        if record.get('channel') != 'uxp-local-files' or record['state'] != 'result-unknown' or state not in ('succeeded', 'failed'):
-            raise ValueError('Only an unknown UXP result can be confirmed')
-        if not record.get('restored'):
-            self.update(task_id, state, **details)
-            return
-        elapsed = record.get('elapsed_ms', 0)
-        record.setdefault('timeline', []).append({'state':state, 'started_at':datetime.now(timezone.utc).isoformat(),
-                                                  'start_elapsed_ms':elapsed, 'duration_ms':0})
-        record.update(deepcopy(details), state=state)
-        self._changed(task_id)
+        with self._condition:
+            previous = self.records[task_id]
+            if previous.get('channel') != 'uxp-local-files' or previous['state'] != 'result-unknown' or state not in ('succeeded', 'failed'):
+                raise ValueError('Only an unknown UXP result can be confirmed')
+            if previous.get('restored'):
+                elapsed = previous.get('elapsed_ms', 0)
+                record = {**previous,'timeline':[*previous.get('timeline', []),
+                    {'state':state, 'started_at':datetime.now(timezone.utc).isoformat(), 'start_elapsed_ms':elapsed, 'duration_ms':0}]}
+                record.update(deepcopy(details), state=state)
+            else:record = self._updated(previous, state, details)
+            self._changed(task_id, record)
+        self._notify(record)
 
     def get(self, task_id):
-        if not isinstance(task_id,str) or task_id not in self.records:
-            raise ValueError('未找到当前服务会话中的任务')
-        record=deepcopy(self.records[task_id])
+        with self._condition:
+            if not isinstance(task_id,str) or task_id not in self.records:
+                raise ValueError('未找到当前服务会话中的任务')
+            record = self.records[task_id]
+        return self._item(record)
+
+    def _item(self, record, *, copy_details=True):
+        if copy_details:record = deepcopy(record)
+        else:
+            record = dict(record)
+            if 'timeline' in record:record['timeline'] = [dict(phase) for phase in record['timeline']]
         started=record.pop('_started')
         if started is not None and record['state'] in TRANSITIONS:
             record['elapsed_ms']=round((time.monotonic()-started)*1000)
@@ -165,5 +245,10 @@ class TaskStore:
         return record
 
     def snapshot(self):
-        return {'protocol_version':1, 'persistent':bool(self.path), 'persistence_error':self.persistence_error, 'limit':self.limit,
-                'states':dict(STATES), 'items':[self.get(task_id) for task_id in reversed(self.records)]}
+        with self._condition:
+            records, error = tuple(reversed(self.records.values())), self.persistence_error
+        return self._snapshot([self._item(record) for record in records], error)
+
+    def _snapshot(self, items, error):
+        return {'protocol_version':1, 'persistent':bool(self.path), 'persistence_error':error, 'limit':self.limit,
+                'states':dict(STATES), 'items':items}
