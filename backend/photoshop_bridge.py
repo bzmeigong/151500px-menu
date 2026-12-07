@@ -248,6 +248,9 @@ class PhotoshopBridge:
         self._captured_app, self._captured_target = app, actual
         return dict(expected)
 
+    async def _check_dispatch_history(self, channel):
+        await self.tasks.flush()
+
     async def _execute_task(self, action, before_dispatch=None, task_id=None, binding=None, capture=None, execute=None, interactive=False, result_target=None, channel=None):
         command = validate_command(action)
         if self.closed:
@@ -283,9 +286,9 @@ class PhotoshopBridge:
             self.last_error = str(error) if error else ""
             self._queue_changed.set()
         try:
-            # Capture cannot modify Photoshop. Persist the target and running
-            # state together, then revalidate the interaction before dispatch.
-            await self.tasks.flush()  # Refuse capture on a known history or queued-write failure.
+            # Capture itself cannot modify Photoshop. The backend chooses the
+            # durability boundary for its channel before dispatching a write.
+            await self._check_dispatch_history(channel)
             self._check_cancel(task_id)
             reader = self._capture_queued_target if binding else capture or self._capture_target
             future = asyncio.get_running_loop().run_in_executor(self.executor, run_with_deadline,
@@ -294,7 +297,7 @@ class PhotoshopBridge:
             self._check_cancel(task_id)
             logging.info('Operation target captured: action=%s target=%s', action, target)
             self.tasks.update(task_id, 'running', target=target)
-            await self.tasks.flush()
+            await self._check_dispatch_history(channel)
             # Recheck the menu session after the durable-write wait, so opening
             # a new menu while disk I/O completes cancels the old operation.
             if before_dispatch:

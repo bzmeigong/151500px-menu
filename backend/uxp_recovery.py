@@ -1,18 +1,67 @@
 """Durable identity of one submitted UXP mutation; recovery only reads receipts."""
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import re
 import time
 import threading
-from .commands import PAINT_CLIPBOARD
+from .commands import PAINT_CLIPBOARD, validate_command
 from .operation_target import validate_target
+from .tasks import STATES
 
 
 CLIPBOARD_ACTIONS = {
     'copyStyle': frozenset(('copyStyle', 'shape.copyPaint', *(key for key in PAINT_CLIPBOARD if key.startswith('shape.copy')))),
     'pasteStyle': frozenset(('pasteStyle', 'shape.pastePaint', *(key for key in PAINT_CLIPBOARD if key.startswith('shape.paste')))),
 }
+
+TASK_RECORD_FIELDS = ('id','action','label','channel','created_at','target','elapsed_ms','timeline')
+TASK_PHASE_FIELDS = ('state','started_at','start_elapsed_ms','duration_ms')
+
+
+def _dated(value):
+    if not isinstance(value,str) or len(value)>64 or datetime.fromisoformat(value).tzinfo is None:
+        raise ValueError('Invalid task recovery timestamp')
+
+
+def _milliseconds(value):
+    return type(value) is int and 0<=value<=2**53-1
+
+
+def _journal_target(value, session, *, capture=False, documents=False):
+    if not isinstance(value,dict) or value.get('session')!=session or value.get('instance_binding',session)!=session:
+        raise ValueError('Invalid task recovery session')
+    if capture:
+        if value.get('capture_current') is not True:
+            raise ValueError('Missing deferred target binding')
+        target={'capture_current':True}
+    elif documents:
+        ids,active=value.get('document_ids'),value.get('active_document_id')
+        if (not isinstance(ids,list) or len(ids)>4096 or any(type(i) is not int or i<=0 for i in ids) or
+                len(set(ids))!=len(ids) or (type(active) is not int or active not in ids if ids else active is not None)):
+            raise ValueError('Invalid task recovery document set')
+        target={'document_ids':sorted(ids),'active_document_id':active}
+    else:
+        target=validate_target(value)
+        if len(target['layer_ids'])>4096:raise ValueError('Task recovery selection exceeds the limit')
+    return {**target,'session':session}
+
+
+def _document_scope(operation, action, target):
+    return operation=='new_document' or action=='stability.internal' and 'document_ids' in target
+
+
+def _request_action(request):
+    if request['operation']=='new_document':return ('document.recent',)
+    command=request.get('command')
+    if command=='label':
+        color=request.get('color')
+        return ('color','label.orange') if color=='orange' else ('label.'+str(color),)
+    if command in ('shape.preview','shape.legacy.preview'):return ('shape.paint',)
+    if command=='text.object' and request.get('object_proof') is True:return ('text.proof',)
+    if command=='clipboard.smartPaste':return ('pasteStyle',)
+    return (command,)
 
 
 
@@ -52,6 +101,7 @@ class PendingUxp:
         self._execution_lock=threading.Lock()
         if self.path.exists():
             try:
+                if self.path.stat().st_size>131072:raise ValueError('Pending record exceeds the limit')
                 value = json.loads(self.path.read_text('utf-8'))
                 self.validate(value)
                 self.value = value
@@ -78,8 +128,72 @@ class PendingUxp:
         if 'smart_paste' in value and (value['smart_paste'] is not True or value['operation']!='set_label' or
                 value.get('capture_current') is not True):
             raise ValueError('Invalid clipboard receipt identity')
+        if 'task_record' in value:self._validate_task_record(value)
 
-    def begin(self, request, folder, task_id):
+    def _validate_task_record(self, value):
+        record=value['task_record']
+        if (not isinstance(record,dict) or set(record)!=set(TASK_RECORD_FIELDS) or record['id']!=value['task_id'] or
+                record['channel']!='uxp-local-files' or not isinstance(record['label'],str) or not 1<=len(record['label'])<=128 or
+                not _milliseconds(record['elapsed_ms'])):
+            raise ValueError('Invalid task recovery record')
+        action=validate_command(record['action']).id
+        if ((value['operation']=='new_document')!=(action=='document.recent') or value.get('smart_paste') and action!='pasteStyle' or
+                value.get('layer_move_count') is not None and action!='layer.moveToTarget'):
+            raise ValueError('Mismatched UXP task recovery action')
+        _dated(record['created_at'])
+        timeline=record['timeline']
+        if not isinstance(timeline,list) or not 1<=len(timeline)<=16:
+            raise ValueError('Invalid task recovery timeline')
+        for phase in timeline:
+            if (not isinstance(phase,dict) or set(phase)!=set(TASK_PHASE_FIELDS) or phase['state'] not in STATES or
+                    not _milliseconds(phase['start_elapsed_ms']) or not _milliseconds(phase['duration_ms'])):
+                raise ValueError('Invalid task recovery phase')
+            _dated(phase['started_at'])
+        target=record['target']
+        if not isinstance(target,dict):raise ValueError('Invalid task recovery target')
+        canonical=_journal_target(target,value['session'],capture=value.get('capture_current') is True,
+            documents=_document_scope(value['operation'],action,target))
+        if 'instance_binding' in target:canonical['instance_binding']=value['session']
+        if canonical!=target:raise ValueError('Unrecognized task recovery target data')
+        if len(json.dumps(record,ensure_ascii=False).encode('utf-8'))>65536:
+            raise ValueError('Task recovery record exceeds the limit')
+
+    def _task_record(self, request, task):
+        action=task['action']
+        if action not in _request_action(request) or task['state'] not in ('running','result-unknown'):
+            raise ValueError('UXP task does not match its request')
+        record={key:task[key] for key in TASK_RECORD_FIELDS}
+        record['timeline']=[{key:phase[key] for key in TASK_PHASE_FIELDS} for phase in task['timeline']]
+        session=request['session']
+        original=task['target']
+        direct=request.get('capture_current') is True
+        documents=_document_scope(request['operation'],action,original)
+        target=_journal_target(original,session,capture=direct,documents=documents)
+        if direct:
+            if request.get('capture_session')!=session or 'target' in request:
+                raise ValueError('UXP deferred capture session changed')
+        elif target!=_journal_target(request.get('target'),session,documents=documents):
+            raise ValueError('UXP task target changed before publication')
+        if 'instance_binding' in original:target['instance_binding']=session
+        record['target']=target
+        return record
+
+    def matches_task(self, task, result=None):
+        value=self.value
+        record=value.get('task_record') if value else None
+        if not record:return True
+        if any(task.get(k)!=record[k] for k in ('id','action','label','channel','created_at')):return False
+        try:
+            target=task.get('target')
+            direct=value.get('capture_current') is True
+            if direct and task['state']=='succeeded' and result and result['phase']=='completed':
+                # The original receipt, not the startup selection, binds a
+                # task that was dispatched with capture_current.
+                return target==captured_target(result,value['session'])
+            return target==record['target']
+        except (KeyError,ValueError):return False
+
+    def begin(self, request, folder, task_id, *, task=None):
         if self.value or self.error:
             raise RuntimeError('上一项 UXP 操作结果待核对，未提交新任务')
         value = {key: request[key] for key in ('id', 'session', 'operation')}
@@ -90,6 +204,7 @@ class PendingUxp:
         if request.get('command') in ('shape.preview','shape.legacy.preview','layer.frame','text.proof'):value['preview_command']=request['command']
         value.update(schema=1, folder=str(Path(folder).resolve()), task_id=task_id,
                      submitted_at_ms=int(time.time()*1000))
+        if task is not None:value['task_record']=self._task_record(request,task)
         self.validate(value)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix('.tmp')

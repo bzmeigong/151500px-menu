@@ -152,6 +152,20 @@ class TaskStore:
             completion.add_done_callback(lambda done: None if done.cancelled() else done.exception())
             raise
 
+    def check_persistence(self):
+        with self._condition:
+            if self.persistence_error:raise RuntimeError(self.persistence_error)
+
+    def restore_uxp_task(self, task):
+        """Restore the original row supplied by a validated pending journal."""
+        with self._condition:
+            if not self.path or self.persistence_error or task['id'] in self.records:return False
+            record=deepcopy(task)
+            record.update(state='result-unknown',restored=True,previous_state='running',_started=None,
+                error='服务已重启，等待原 UXP 请求结果；勿重复执行')
+            self._changed(record['id'], record)
+        return True
+
     async def close(self):
         with self._condition:self._closed = True
         try:await self.flush()

@@ -114,6 +114,7 @@ class UxpTransport:
         self.storage=Path(os.environ.get('APPDATA',str(Path.home()/'AppData/Roaming')))/'Adobe/UXP/PluginsStorage/PHSP'
         self.pending=PendingUxp(self.config.parent/'uxp-pending.json',self.storage)
         self.task_id=None
+        self.task_history=None
         self.response_timeout=120
         self._token_cache=None
         self._publication_cache=None
@@ -361,7 +362,11 @@ class UxpTransport:
                 if task_deadline is not None and time.monotonic() >= task_deadline:
                     raise RuntimeError('Photoshop 等待已过期，未提交请求')
                 if before_publish:before_publish()
-                if modifying:self.pending.begin(request,folder,self.task_id)
+                if modifying:
+                    if self.task_history is None:self.pending.begin(request,folder,self.task_id)
+                    else:
+                        self.task_history.check_persistence()
+                        self.pending.begin(request,folder,self.task_id,task=self.task_history.get(self.task_id))
                 native_exit={'returned':False}
                 if preview is not None:
                     def execution_check():
@@ -377,9 +382,12 @@ class UxpTransport:
                     if text_request is not None:
                         from .settings import atomic_json
                         atomic_json(text_request,request)
-                    temporary.write_text(encoded,'utf-8');publish_request(temporary,folder/'probe-request.json')
+                    temporary.write_text(encoded,'utf-8')
+                    if modifying and self.task_history is not None:self.task_history.check_persistence()
+                    publish_request(temporary,folder/'probe-request.json')
                 except Exception:
                     if modifying:self.pending.clear()
+                    if temporary.exists():temporary.unlink()
                     if input_path is not None:input_path.unlink(missing_ok=True)
                     if text_request is not None:text_request.unlink(missing_ok=True)
                     raise
@@ -509,13 +517,17 @@ class UxpBridge(PhotoshopBridge):
         self.execution_guard=None
         self.document_guard=None
         self.transport=UxpTransport(config or Path(task_history).parent/'uxp-config.json')
+        if self.tasks.path:self.transport.task_history=self.tasks
         self.layer_context=unavailable()
         self.layer_context_folder=None
         self._reconcile_lock=asyncio.Lock()
         self._recovery_feedback=''
         if self.transport.pending.value or self.transport.pending.error:
             self.busy=True
-            if self.transport.pending.value:self._active_task_id=self.transport.pending.value['task_id']
+            if self.transport.pending.value:
+                pending=self.transport.pending.value
+                self._active_task_id=pending['task_id']
+                if 'task_record' in pending:self.tasks.restore_uxp_task(pending['task_record'])
 
     def can_resume_reconciliation(self):
         pending = self.transport.pending
@@ -525,7 +537,7 @@ class UxpBridge(PhotoshopBridge):
             return False
         try:
             task = self.tasks.get(pending.value['task_id'])
-            return (task['state'] == 'result-unknown' and task.get('channel') == 'uxp-local-files' and
+            return (task['state'] == 'result-unknown' and task.get('channel') == 'uxp-local-files' and pending.matches_task(task) and
                     json.loads(pending.path.read_text('utf-8')) == pending.value)
         except (KeyError, OSError, ValueError):
             return False
@@ -536,6 +548,7 @@ class UxpBridge(PhotoshopBridge):
             pending=self.transport.pending
             if not isinstance(pending,PendingUxp):return {'active':False}
             if not pending.value:return pending.snapshot()
+            self.busy=True
             task_id=pending.value['task_id']
             try:task=self.tasks.get(task_id)
             except ValueError:return {**pending.snapshot(),'message':'原任务历史记录缺失，保留待核对记录并阻止修改'}
@@ -546,9 +559,10 @@ class UxpBridge(PhotoshopBridge):
                 # and incorrectly classify this receipt as a known failure.
                 # The matching original receipt takes priority over that state.
                 original=await asyncio.to_thread(pending.read_result,allow_unknown=True)
-                if original and original.get('result_unknown'):
-                    self.busy=True
-                    return pending.snapshot()
+                if original is None or original.get('result_unknown'):return pending.snapshot()
+                expected='succeeded' if original['phase']=='completed' else 'failed'
+                if task['state']!=expected or not pending.matches_task(task,original):
+                    return {**pending.snapshot(),'message':'原任务历史与原回执不匹配，保留待核对记录'}
                 await self.tasks.flush()
                 await asyncio.to_thread(pending.clear)
                 self.busy=False
@@ -560,6 +574,8 @@ class UxpBridge(PhotoshopBridge):
             # or overwrite its outcome while it waits for the same receipt.
             if task['state']!='result-unknown' or (not task.get('restored') and getattr(self,'_operation_future',None) is not None and not self._operation_future.done()):
                 return pending.snapshot()
+            if not pending.matches_task(task):
+                return {**pending.snapshot(),'message':'待核对记录与原任务身份不匹配，保留记录并暂停修改'}
             response=await asyncio.to_thread(pending.read_result)
             if response is None:return pending.snapshot()
             success=response['phase']=='completed'
@@ -580,6 +596,14 @@ class UxpBridge(PhotoshopBridge):
     async def status(self,force=False):
         await self.reconcile_result()
         return await super().status(force)
+
+    async def _check_dispatch_history(self, channel):
+        if (channel in (None,'uxp-local-files') and isinstance(self.transport,UxpTransport) and
+                self.transport.task_history is self.tasks):
+            # UxpTransport durably records the same task and target before
+            # publishing any mutation, independently of the UI history file.
+            self.tasks.check_persistence()
+        else:await super()._check_dispatch_history(channel)
 
     async def _execute_task(self,*args,**kwargs):
         await self.reconcile_result()

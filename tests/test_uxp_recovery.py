@@ -93,6 +93,88 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.bridge.busy)
         return self.bridge.tasks.snapshot()['items'][0]['id']
 
+    async def test_rebuilds_original_task_after_a_crash_before_ui_history_write(self):
+        store=self.bridge.tasks
+        store.write_delay=store.max_write_delay=10
+        with patch.object(store,'flush',wraps=store.flush) as flush:
+            task=await self.unknown()
+            flush.assert_not_called()
+        journal=self.bridge.transport.pending
+        self.assertFalse(store.path.exists(),'Mutation publication does not wait for the UI history')
+        pending=journal.value
+        original=self.bridge.tasks.get(task)
+        record=pending['task_record']
+        for field in ('id','action','label','channel','created_at','target'):
+            self.assertEqual(record[field],original[field])
+        self.assertEqual(json.loads(journal.path.read_text('utf-8')),pending)
+        self.assertNotIn('private-token',journal.path.read_text('utf-8'))
+        request_path=self.folder/'probe-request.json'
+        original_request=request_path.read_bytes()
+        await self.bridge.close()
+        store.path.unlink()  # Simulate a crash that lost the deferred UI file.
+        self.bridge=self.make_bridge()
+        restored=self.bridge.tasks.get(task)
+        self.assertTrue(restored['restored']);self.assertEqual(restored['state'],'result-unknown')
+        self.assertEqual(restored['target'],original['target'])
+        self.assertEqual(restored['created_at'],original['created_at'])
+        self.assertTrue(self.bridge.can_resume_reconciliation())
+        with patch.object(self.bridge.transport,'call',side_effect=AssertionError('Recovery cannot submit a request')):
+            for changes in ({'phase':'accepted'},{'id':'e'*32},{'session':'other'},{'result_unknown':True}):
+                self.receipt(**changes)
+                self.assertTrue((await self.bridge.reconcile_result())['active'])
+                self.assertEqual(self.bridge.tasks.get(task)['state'],'result-unknown')
+            self.receipt()
+            self.assertFalse((await self.bridge.reconcile_result())['active'])
+        self.assertFalse(journal.path.exists())
+        self.assertEqual(request_path.read_bytes(),original_request)
+        self.assertEqual(self.bridge.tasks.get(task)['state'],'succeeded')
+        self.assertEqual(json.loads(store.path.read_text('utf-8'))['items'][0]['id'],task)
+
+    async def test_completed_history_does_not_remove_an_absent_or_conflicting_receipt(self):
+        task=await self.unknown()
+        pending=self.bridge.transport.pending
+        self.bridge.tasks.update(task,'succeeded')
+        original=pending.path.read_bytes()
+        self.assertTrue((await self.bridge.reconcile_result())['active'])
+        self.receipt(phase='failed',error='operation failed')
+        self.assertTrue((await self.bridge.reconcile_result())['active'])
+        self.assertEqual(pending.path.read_bytes(),original)
+        self.assertTrue(self.bridge.busy)
+        self.receipt()
+        self.assertFalse((await self.bridge.reconcile_result())['active'])
+        self.assertFalse(pending.path.exists())
+
+    async def test_history_write_error_detected_after_journal_prevents_dispatch(self):
+        store=self.bridge.tasks
+        journal=self.bridge.transport.pending
+        original=journal.begin
+        def save(*args,**kwargs):
+            original(*args,**kwargs)
+            self.assertTrue(journal.path.exists())
+            store.persistence_error='任务记录保存失败：disk full'
+        try:
+            with patch.object(journal,'begin',side_effect=save),patch('backend.uxp_bridge.publish_request') as publish:
+                with self.assertRaisesRegex(RuntimeError,'保存失败'):await self.bridge.execute('label.red')
+                publish.assert_not_called()
+            self.assertFalse((self.folder/'probe-request.json').exists())
+            self.assertFalse(journal.path.exists(),'No request was dispatched')
+        finally:
+            store.persistence_error=''
+
+    async def test_invalid_journal_task_identity_preserves_original_pending(self):
+        await self.unknown()
+        pending=self.bridge.transport.pending
+        original=pending.path.read_text('utf-8')
+        for changes in ({'id':'d'*32},{'channel':'com-jsx'},{'target':{'session':'other'}},
+                        {'action':'document.recent'},{'timeline':[{}]}):
+            with self.subTest(changes=changes):
+                value=json.loads(original);value['task_record'].update(changes)
+                pending.path.write_text(json.dumps(value),'utf-8')
+                restored=PendingUxp(pending.path,pending.storage)
+                self.assertIsNone(restored.value);self.assertTrue(restored.snapshot()['active'])
+                self.assertIn('损坏',restored.error)
+        pending.path.write_text(original,'utf-8')
+
     async def test_pending_session_freshness_is_metadata_only_and_never_clears_unknown(self):
         await self.unknown()
         pending=self.bridge.transport.pending;original=pending.path.read_bytes()
