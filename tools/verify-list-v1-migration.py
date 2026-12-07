@@ -94,6 +94,12 @@ def verify_visual(directory,detail):
     if not result['pass']:raise RuntimeError('Migrated line count or ink bounds differ; review both PNGs')
 
 
+def require_completed(detail):
+    if (detail.get('phase')!='completed' or detail.get('original_request_pending') is not False
+            or detail.get('read_request_pending') or detail.get('cleanup')!='verified-closed-and-original-restored'):
+        raise RuntimeError('Native migration has not passed; inspect maintenance.json')
+
+
 async def live(args,fixtures):
     from tornado.httpclient import HTTPRequest
     from tornado.websocket import websocket_connect
@@ -136,9 +142,9 @@ async def live(args,fixtures):
                 guard();verify_resources()
                 started=time.monotonic()
                 profile='text-object-list-v1-'+str(dpi)
-                state={'phase':'start-submitted','session':hello['session'],'pid':pid,'service':service,'profile':profile,'resources':mode,'dpi':dpi,'resend':False}
+                state={'phase':'start-submitted','request_id':uuid.uuid4().hex,'session':hello['session'],'pid':pid,'service':service,'profile':profile,'resources':mode,'dpi':dpi,'resend':False}
                 atomic_json(directory/'driver.json',state)
-                reply=await asyncio.wait_for(api['request'](ws,'stability.start',profile=profile),20)
+                reply=await asyncio.wait_for(api['request'](ws,'stability.start',_request_id=state['request_id'],profile=profile),20)
                 state.update(phase='running',run_id=reply['run_id']);atomic_json(directory/'driver.json',state)
                 deadline=time.monotonic()+500
                 while reply['active']:
@@ -149,9 +155,7 @@ async def live(args,fixtures):
                 detail=await asyncio.wait_for(api['request'](ws,'stability.export'),15)
                 if detail['run_id']!=state['run_id']:raise RuntimeError('Unexpected exported report')
                 atomic_json(directory/'maintenance.json',detail)
-                if (detail['phase']!='completed' or detail.get('original_request_pending') or
-                        detail['cleanup']!='verified-closed-and-original-restored'):
-                    raise RuntimeError('Native migration has not passed; inspect maintenance.json')
+                require_completed(detail)
                 if detail['legacy_layout']['dpi']!=dpi:raise RuntimeError('Migration report belongs to a different fixture')
                 elapsed=round((time.monotonic()-started)*1000)
             finally:ws.close()

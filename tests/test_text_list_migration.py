@@ -1,10 +1,11 @@
+import asyncio
 import copy
 import json
 from runpy import run_path
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import AsyncMock,patch
 
 from backend import text_list
 from backend.text_list_migration_acceptance import fixture_source
@@ -61,6 +62,28 @@ class LegacyMigrationTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text('utf-8'))['state'],'restored')
             with self.assertRaisesRegex(RuntimeError,'Original normal resources changed'):
                 with driver['resource_profile']('normal',[127,32],path,outer):self.fail('Stale baseline accepted')
+
+    def test_completed_migration_needs_explicit_no_pending_and_confirmed_cleanup(self):
+        verify=run_path(str(Path(__file__).resolve().parents[1]/'tools/verify-list-v1-migration.py'))['require_completed']
+        report={'phase':'completed','cleanup':'verified-closed-and-original-restored'}
+        for pending in ({},{'original_request_pending':True},{'original_request_pending':None},
+                        {'original_request_pending':0},{'original_request_pending':False,'read_request_pending':True}):
+            with self.subTest(pending=pending),self.assertRaises(RuntimeError):
+                verify({**report,**pending})
+        verify({**report,'original_request_pending':False})
+
+    def test_traced_start_uses_recorded_id_and_ignores_other_responses(self):
+        request=run_path(str(Path(__file__).resolve().parents[1]/'tools/run-quiet-acceptance.py'))['request']
+        ident='1'*32
+        wire=AsyncMock()
+        wire.read_message.side_effect=[
+            json.dumps({'id':'2'*32,'ok':True,'data':{'run_id':'someone-else'}}),
+            json.dumps({'id':ident,'ok':True,'data':{'run_id':'ours'}})]
+        reply=asyncio.run(request(wire,'stability.start',_request_id=ident,profile='text-object-list-v1-72'))
+        self.assertEqual(reply,{'run_id':'ours'})
+        sent=json.loads(wire.write_message.call_args.args[0])
+        self.assertEqual(sent,{'id':ident,'action':'stability.start','args':{'profile':'text-object-list-v1-72'}})
+        wire.write_message.assert_awaited_once()
 
     def test_unknown_fixture_rejected_before_metadata_or_host_access(self):
         with TemporaryDirectory() as folder:

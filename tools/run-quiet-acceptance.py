@@ -44,8 +44,8 @@ def preflight():
     return value
 
 
-async def request(socket, action, **args):
-    identity = uuid4().hex
+async def request(socket, action, *, _request_id=None, **args):
+    identity = _request_id or uuid4().hex
     await socket.write_message(json.dumps({'id':identity,'action':action,'args':args}))
     while True:
         message = await socket.read_message()
