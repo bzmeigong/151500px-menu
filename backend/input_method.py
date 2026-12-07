@@ -16,7 +16,7 @@ def ime_target(value):
 
 
 TYPE_TOOLS=frozenset({'typeCreateOrEditTool','typeVerticalCreateOrEditTool',
-                      'typeMaskTool','typeVerticalMaskTool'})
+                      'typeCreateMaskTool','typeVerticalCreateMaskTool','typeMaskTool','typeVerticalMaskTool'})
 
 
 def type_tool(classID):

@@ -37,7 +37,7 @@ async function main() {
   assert.equal(heartbeat.plugin_name,manifest.name);
   assert.equal(heartbeat.command_label,'检查连接');
   assert.equal(JSON.parse(files.get('layer-context.json')).kind,'pixel');
-  for(const classID of ['typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeMaskTool','typeVerticalMaskTool']){
+  for(const classID of ['typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeCreateMaskTool','typeVerticalCreateMaskTool','typeMaskTool','typeVerticalMaskTool']){
     for(const state of ['enter','exit']){
       activeTool={classID,isModal:state==='enter'};
       dirty('toolModalStateChanged',{state:{_value:state},kind:{_value:'tool'},tool:{ID:'test-only'}});

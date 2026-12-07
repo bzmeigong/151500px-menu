@@ -219,6 +219,9 @@ class ToolObservationTests(unittest.TestCase):
                         {'tool':'arwT'},{'tool':None},{'kind':'mouse'},{'kind':None},
                         {'created_at_ms':time.time()*1000-3000},{'created_at_ms':float('nan')}):
             atomic_json(path,{**event,**changes});self.assertIsNone(self.reader.event())
+        for name in ('typeCreateMaskTool','typeVerticalCreateMaskTool'):
+            atomic_json(path,{**event,'tool':name})
+            self.assertEqual(self.reader.event(),('owned-session',2,'exit'),name)
         self.assertEqual(json.loads(self.reader.path.read_text()),original)
         self.assertFalse((self.folder/'input-tool-request.json').exists())
 
