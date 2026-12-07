@@ -1655,14 +1655,17 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         }
     }
     if(msg==WM_RBUTTONDOWN && IsWindowVisible(hwnd) && (holdMode || taskBusy || busyFeedback)){
-        rightCancelOwned=true;
-        // Invalidate release hits immediately: a later Caps up cannot commit
-        // while the asynchronous hide/cancel event travels to the backend.
-        holdFinished=true;pieReady=false;renderedHit=pendingHit=-1;
-        hoverTip.reset();tipVisual.reset();
-        if(GetCapture()==hwnd)ReleaseCapture();
-        if(ImGui::GetCurrentContext())ImGui::ClearActiveID();
-        setOpacity(0.f);send("hide");return 0;
+        POINT point{short(LOWORD(lp)),short(HIWORD(lp))};
+        const bool draftMenu=!taskBusy && !busyFeedback && ClientToScreen(hwnd,&point) && menuTools.ownsDraftContext(point);
+        if(!draftMenu){
+            rightCancelOwned=true;
+            // A later Caps release must not commit during asynchronous cancellation.
+            holdFinished=true;pieReady=false;renderedHit=pendingHit=-1;
+            hoverTip.reset();tipVisual.reset();
+            if(GetCapture()==hwnd)ReleaseCapture();
+            if(ImGui::GetCurrentContext())ImGui::ClearActiveID();
+            setOpacity(0.f);send("hide");return 0;
+        }
     }
     if(msg==WM_WINDOWPOSCHANGED && (reinterpret_cast<WINDOWPOS*>(lp)->flags&SWP_HIDEWINDOW))stopShapeEyedrop();
     if(msg==WM_DISPLAYCHANGE || (msg==WM_WINDOWPOSCHANGED && !(reinterpret_cast<WINDOWPOS*>(lp)->flags&SWP_NOMOVE)))
@@ -7154,6 +7157,15 @@ int main() {
                     if(busyFeedback || !menuTools.active || !menuTools.ready || menuTools.mode!="typeset" ||
                        window!=editorWindow || menuEpoch!=editorEpoch)
                         throw std::runtime_error("Idle fresh editor is covered by the previous busy ring");
+                    POINT glyph{12,12};
+                    if(!ClientToScreen(window,&glyph))throw std::runtime_error("Missing draft window");
+                    menuTools.draftContextAreas={ImRect(float(glyph.x-1),float(glyph.y-1),float(glyph.x+2),float(glyph.y+2))};
+                    const auto beforeContextClick=testedActions.size();
+                    procedure(window,WM_RBUTTONDOWN,MK_RBUTTON,MAKELPARAM(12,12));
+                    procedure(window,WM_RBUTTONUP,0,MAKELPARAM(12,12));
+                    if(testedActions.size()!=beforeContextClick || !menuTools.active || !IsWindowVisible(window))
+                        throw std::runtime_error("Right-click on editable draft dismissed the standalone editor");
+                    menuTools.draftContextAreas.clear();
                     std::cout<<"Fresh typeset open passed: stale open rejected, active focus guarded, previous busy ring cleared in current HWND/epoch\n";
                     for(bool nativeWrite:{true,false}){
                         menuTools.reset();menuTools.active=menuTools.ready=true;menuTools.mode="typeset";

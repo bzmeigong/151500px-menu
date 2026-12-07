@@ -1201,7 +1201,9 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
                     menuWindow(clicked) && photoshopProcessWindowFast(target),lastInputTick);
             }
             bool visible=IsWindowVisible(config.overlay);
-            if (visible && index==1 && scope() && (!config.typesetOpen || menuWindow(root))) {
+            // The typeset HWND routes its own right-click. Editable text opens its
+            // paste popup and blank Caps surfaces still cancel in the window procedure.
+            if (visible && index==1 && !config.typesetOpen && scope()) {
                 // Explicit right-click cancellation owns the click, so return
                 // focus through Hide rather than outside-click Dismiss.
                 keys.cancelGesture();
