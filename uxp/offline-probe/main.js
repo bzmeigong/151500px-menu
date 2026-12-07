@@ -348,9 +348,11 @@ async function finishResponse(folder,response) {
       const raw=await(await folder.getEntry('legacy-prepared-'+id+'.json')).read();
       if(raw.length<=2097152){
         const receipt=JSON.parse(raw),groups=receipt.prepared?.split_groups;
-        if(receipt.id===id&&receipt.session===session&&Array.isArray(groups)&&groups.length>=2&&groups.length<=64)
-          splitFiles=[`text-object-before-split-${id}.pdf`,...groups.flatMap((_,i)=>[
-            `text-object-group-${i}-${id}.pdf`,`text-object-render-${i}-${id}.pdf`])];
+        if(receipt.id===id&&receipt.session===session&&Array.isArray(groups)&&groups.length>=2&&groups.length<=64){
+          const stages=['before-split',...groups.flatMap((_,i)=>['group-'+i,'reference-'+i,'render-'+i])];
+          splitFiles=stages.flatMap(stage=>[`text-object-${stage}-${id}.pdf`,
+              `text-object-${stage}-hash-request-${id}.json`,`text-object-${stage}-hash-response-${id}.txt`]);
+        }
       }
     }catch(_){}
     // Only IDs whose terminal result was persisted by this session enter this

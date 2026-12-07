@@ -51,6 +51,38 @@ class TextObjectTests(unittest.TestCase):
             with self.assertRaises(ValueError):text_object.split_sources(initial,params,{**prepared,**invalid})
         with self.assertRaises(ValueError):text_object.split_sources(initial,{'breaks':[2,9]},prepared)
 
+    def test_split_embedded_identity_only_masks_document_ids_and_clocks(self):
+        from backend.text_object_native import _embedded_payload_digest
+        def pdf(digit=b'1', paint=b'0.5 g',font=b'Helvetica',pagesize=b'600',author=b'Codex'):
+            uid=b'uuid:'+b'00000000-0000-4000-8000-'+digit*12
+            clock=b'2026-12-07T13:10:0'+digit+b'+08:00'
+            xmp=(b'<x:xmpmeta>'+b''.join(b'<xmp:'+key+b'>'+clock+b'</xmp:'+key+b'>'
+                 for key in (b'CreateDate',b'ModifyDate',b'MetadataDate'))+
+                 b''.join(b'<xmpMM:'+key+b'>'+uid+b'</xmpMM:'+key+b'>'
+                 for key in (b'DocumentID',b'InstanceID'))+b'</x:xmpmeta>')
+            stamp=b"(D:2026120713100"+digit+b"+08'00')"
+            objects=[b'<</Type/Catalog/Pages 2 0 R/Metadata 6 0 R>>',b'<</Type/Pages/Kids[3 0 R]/Count 1>>',
+                     b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 '+pagesize+b' 400]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>',
+                     b'<</Type/Font/Subtype/Type1/BaseFont/'+font+b'>>',
+                     b'<</Length '+str(len(paint)).encode()+b'>>stream\n'+paint+b'\nendstream',
+                     b'<</Type/Metadata/Subtype/XML/Length '+str(len(xmp)).encode()+b'>>stream\n'+xmp+b'\nendstream',
+                     b'<</CreationDate'+stamp+b'/ModDate'+stamp+b'/Author('+author+b')>>']
+            data=b'%PDF-1.5\n'
+            offsets=[]
+            for i,value in enumerate(objects,1):
+                offsets.append(len(data))
+                data+=str(i).encode()+b' 0 obj\n'+value+b'\nendobj\n'
+            start=len(data)
+            return (data+b'xref\n0 8\n0000000000 65535 f \n'+b''.join(b'%010d 00000 n \n'%n for n in offsets)+
+                    b'trailer\n<</Size 8/Root 1 0 R/Info 7 0 R/ID[<'+digit*32+b'><'+digit*32+b'>]>>\nstartxref\n'+
+                    str(start).encode()+b'\n%%EOF\n')
+        baseline=_embedded_payload_digest(pdf())
+        self.assertEqual(_embedded_payload_digest(pdf(digit=b'2')),baseline)
+        for change in ({'paint':b'0.6 g'},{'font':b'CourierXX'},{'pagesize':b'601'},{'author':b'Boris'}):
+            with self.subTest(change=change):self.assertNotEqual(_embedded_payload_digest(pdf(**change)),baseline)
+        with self.assertRaises(ValueError):
+            _embedded_payload_digest(pdf().replace(b'<xmp:ModifyDate>',b'<xmp:CreateDate>'))
+
     def test_embedded_pdf_digest_is_bound_to_placement_and_holds_read_lease(self):
         for suffix,prefix in [('render','text-object-hash-'),('before','text-object-before-hash-')]:
             with self.subTest(suffix=suffix):
