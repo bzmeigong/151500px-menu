@@ -124,7 +124,7 @@ class LayerMoveManager:
     async def watch(self, epoch):
         previous = None
         raced_snapshot = None
-        missing_since = None
+        missing_since = last_background_check = None
         while self.epoch == epoch and not self.app.closing:
             await asyncio.sleep(.12)
             if self.epoch != epoch:return
@@ -134,8 +134,9 @@ class LayerMoveManager:
                 return
             if not desk.photoshop_foreground:
                 # A hidden gesture must not survive a plugin disconnect or reload.
-                if missing_since is None or time.monotonic()-missing_since >= 2:
-                    missing_since=time.monotonic()
+                missing_since = None
+                if last_background_check is None or time.monotonic()-last_background_check >= 2:
+                    last_background_check=time.monotonic()
                     try:
                         session=self.original['session']
                         _, heartbeat=await asyncio.to_thread(self.app.bridge._observe_transport)
@@ -148,8 +149,19 @@ class LayerMoveManager:
                         self.clear()
                         return
                 continue
+            last_background_check = None
             snapshot = desk.layer_context
-            if not fresh(snapshot) or not snapshot.get('session'):
+            session = snapshot.get('session') if isinstance(snapshot, dict) and fresh(snapshot) else None
+            document = snapshot.get('document_id') if session else None
+            has_document = type(document) is int and document > 0
+            if session and (session != self.original['session'] or
+                            has_document and document != self.original['document_id']):
+                self.clear()
+                return
+            # Photoshop can briefly report no active document during a palette
+            # click. Retire the old placement immediately and wait for a fresh
+            # document before resolving another target.
+            if not has_document:
                 if missing_since is None:missing_since = time.monotonic()
                 if self.target is not None:
                     self.target = self.view = None
@@ -160,9 +172,6 @@ class LayerMoveManager:
                     return
                 continue
             missing_since = None
-            if (snapshot['session'], snapshot.get('document_id')) != (self.original['session'], self.original['document_id']):
-                self.clear()
-                return
             key = (tuple(snapshot['layer_ids']),snapshot.get('locked'),snapshot.get('background'),snapshot.get('same_parent'))
             if key == previous and self.target is not None:continue
             if self.target is not None:

@@ -223,6 +223,38 @@ class BrowseMoveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.m.target,selection(7,4));self.assertEqual(self.m.sources,[1])
         self.assertEqual([call.args[0] for call in self.m.emit.call_args_list],['target'])
 
+    async def test_same_session_document_gap_clears_options_and_resumes_mark(self):
+        self.m.publish_target(view(selection(7,4),[1]))
+        self.m.emit.reset_mock()
+
+        async def inspect(query):
+            self.assertIsNone(self.m.target)
+            self.assertEqual(self.m.sources,[1])
+            self.assertEqual(query,{'mode':'target','session':'s','document_id':7,'source_ids':[1]})
+            return view(selection(7,5),[1])
+
+        self.m.inspect.side_effect=inspect
+        gap={**self.context(4,1,doc=None),'layer_ids':[],'kind':'none'}
+        await self.browse(iter([gap,self.context(5,2)]))
+        self.m.inspect.assert_awaited_once()
+        self.assertEqual(self.m.target,selection(7,5))
+        self.assertEqual([event.args[0] for event in self.m.emit.call_args_list],['waiting','target'])
+
+    async def test_changed_session_clears_mark_even_without_document(self):
+        gap={**self.context(4,1,doc=None),'session':'new','layer_ids':[],'kind':'none'}
+        await self.browse(iter([gap,self.context(5,2)]))
+        self.m.inspect.assert_not_called()
+        self.assertEqual(self.m.sources,[])
+        self.assertIsNone(self.m.target)
+
+    async def test_missing_document_beyond_bound_clears_mark(self):
+        gap={**self.context(4,1,doc=None),'layer_ids':[],'kind':'none'}
+        times=Mock(wraps=time,monotonic=Mock(side_effect=[10,10,12.1]))
+        with patch('backend.layer_move.time',times):
+            await self.browse(iter([gap,gap,self.context(5,2)]))
+        self.m.inspect.assert_not_called()
+        self.assertEqual(self.m.sources,[])
+
     async def test_late_target_read_cannot_publish_after_user_chooses_another_row(self):
         def switched(_):
             self.desktop.layer_context=self.context(5,8)
