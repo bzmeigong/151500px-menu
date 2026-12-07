@@ -277,6 +277,27 @@ async function request(find,replacement){const read=await tools.read();return {t
  assert.equal(legacySource.schema,1);assert.equal(legacySource.renderer,undefined);
  assert.equal(objectParams.object_source.schema,2);assert.equal(objectParams.object_source.renderer,'list-v1');
  assert.deepEqual(clone(legacySource.layer.text),clone(nativeSource.source.layer.text));assert.equal(writes,0);
+ for(const dpi of [72,300]){
+  const directory='tools/fixtures/list-v1-mixed/'+dpi+'/';
+  const model=JSON.parse(fs.readFileSync(directory+'source.json','utf8'));
+  const expected=JSON.parse(fs.readFileSync(directory+'expected.json','utf8')).layer.text;
+  const digest=require('node:crypto').createHash('sha256').update(fs.readFileSync(directory+'source.pdf')).digest('hex');
+  const origins=Array.from({length:expected.textKey.length+1},(_,i)=>i<3?i:i<14?3:i-7);
+  const start=expected.textKey.indexOf('A');
+  const params={revision:objectRead.revision,object_source:model,object_render:digest,value:expected.textKey,origins,count:1,
+    typography_runs:[{range:[start,start+1],size:23,color:[42,121,84],leading:24}]};
+  const request={target,expires_at_ms:Date.now()+5000};
+  await assert.rejects(tools.prepareObject(request,params),/历史文字对象/);
+  const trial={...request,list_v1_mixed_fixture:true};
+  await assert.rejects(tools.prepareObject(trial,{...params,object_render:'f'.repeat(64)}),/历史文字对象/);
+  const actual=(await tools.prepareObject(trial,params)).source.layer.text;
+  assert.equal(actual.textKey,expected.textKey);
+  assert.deepEqual(clone(actual.textStyleRange).map(x=>[x.from,x.to,x.textStyle.fontPostScriptName]),
+    expected.textStyleRange.map(x=>[x.from,x.to,x.textStyle.fontPostScriptName]));
+  const style=actual.textStyleRange.find(x=>x.from===start).textStyle;
+  assert.equal(style.size._value,23);assert.equal(style.leading._value,24*dpi/72);
+  assert.deepEqual([style.color.red,style.color.grain,style.color.blue],[42,121,84].map(n=>Math.fround(n/255)*255));
+ }
  row=clone(original);
  let req=await request('猫','XY');assert.equal(writes,0);
  const result=await tools.replace(req);assert.equal(result.count,2);assert.equal(row.textKey.textKey,'AXY😀\rBCXY');assert.equal(history,1);assert.equal(commits,1);

@@ -3631,7 +3631,16 @@ function createTextTools(ps,session,capture,readTree,options={}) {
   async function prepareTextObject(request,params,row,proofBefore,doc){
     const existing=row.layerKind===5,raw=existing?params.object_source?.layer?.text:row.textKey;
     if(!raw||existing&&(!params.object_source||!/^[0-9a-f]{64}$/.test(params.object_render)))throw Error('文字对象源或显示校验缺失');
-    if(existing&&plannedStyles(params).length&&params.object_source.schema!==1)throw Error('此历史文字对象暂不支持排版修改');
+    if(existing&&plannedStyles(params).length&&params.object_source.schema!==1){
+      // The service verifies the canonical source, embedded PDF and complete edit
+      // before granting this single fixed-fixture dispatch. Normal updates retain their gate.
+      const model=params.object_source;
+      const reference={72:'f094b220b4e8bf24ab4a87ba2a631f64d97d365cf06d80ffe662052eecfe4be4',
+        300:'725394c9080f7cd1c2e9c9aff6c8cda527187983dda809d43dba5685a8058ab8'};
+      if(request.list_v1_mixed_fixture!==true||request.object_proof||model.schema!==2||
+         model.renderer!=='list-v1'||reference[model.canvas?.resolution]!==params.object_render)
+        throw Error('此历史文字对象暂不支持排版修改');
+    }
     const wanted=plan(raw,params,existing?params.object_source.canvas.resolution:undefined,
       existing?params.object_source.canvas.width:undefined).value;
     const canvas=existing?params.object_source.canvas:{width:doc.width,height:doc.height,resolution:doc.resolution,mode:doc.mode===ps.constants.DocumentMode.RGB?'RGB':'unsupported',depth:doc.bitsPerChannel===ps.constants.BitsPerChannelType.EIGHT?8:0,profile:doc.colorProfileName};

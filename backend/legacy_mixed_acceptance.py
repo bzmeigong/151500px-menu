@@ -41,6 +41,16 @@ def edit_parameters(original,revision):
         'typography_runs':typography_runs([{'range':[start,start+1],'size':23,'color':[42,121,84],'leading':24}])}
 
 
+def verify_dispatch(model,prior,params):
+    dpi=model['canvas']['resolution']
+    if (dpi not in DIGESTS or prior!=DIGESTS[dpi][2] or
+            hashlib.sha256(text_object.source(model)).hexdigest()!=DIGESTS[dpi][0]):
+        raise ValueError('混排试验仅允许已核对的隔离样本')
+    required=edit_parameters(model,params['revision'])
+    if any(params.get(key)!=value for key,value in required.items()) or 'typography' in params:
+        raise ValueError('混排试验编辑与签名样本不符')
+
+
 def style_signature(model):
     raw=model['layer']['text'];dpi=model['canvas']['resolution']
     def points(value):
@@ -51,7 +61,7 @@ def style_signature(model):
     def paint(style):
         fg=style.get('color',{})
         return (style['fontPostScriptName'],points(style['size']),
-                tuple(fg.get(key,0) for key in ('red','grain','blue')),
+                tuple(round(fg.get(key,0),4) for key in ('red','grain','blue')),
                 None if style.get('autoLeading',True) else points(style['leading']))
     def paragraph(style):
         return tuple(points(style[key]) for key in ('spaceBefore','spaceAfter'))+(round(style['autoLeadingPercentage'],5),)

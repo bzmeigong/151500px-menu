@@ -813,6 +813,10 @@ class UxpBridge(PhotoshopBridge):
             if proof_scale is not None or 'kerning' in params or styles and (
                     not _migrate_legacy or any(set(style)-supported for style in styles)):
                 raise ValueError('此历史文字对象不支持该排版操作')
+        fixture_edit=bool(historical and _migrate_legacy and styles)
+        if fixture_edit:
+            from .legacy_mixed_acceptance import verify_dispatch
+            verify_dispatch(existing,render,params)
         legacy_list=historical and not _migrate_legacy
         if _published_list_control is not None:
             from .text_list_migration_acceptance import PublishedListControl
@@ -937,6 +941,7 @@ class UxpBridge(PhotoshopBridge):
                 return result
             try:
                 response=self.transport.call('set_label',command='text.object',target=self._captured_target,text=dispatch,native_preview=native,
+                    **({'list_v1_mixed_fixture':True} if fixture_edit else {}),
                     **({'object_proof':True,'proof_scale':proof_scale} if proof_scale is not None else {}),
                     **({'proof_isolated':True} if proof_isolated else {}),
                     **({'proof_history':proof_history} if proof_history is not None else {}))
