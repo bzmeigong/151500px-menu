@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
@@ -232,14 +233,46 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bridge.busy)
 
     async def test_live_worker_keeps_ownership_until_it_finishes(self):
-        self.bridge.operation_timeout=.008
-        self.bridge.transport.response_timeout=.2
-        with self.assertRaises(RuntimeError):await self.bridge.execute('label.red')
-        self.receipt()
-        await self.bridge.reconcile_result()
-        self.assertTrue(self.bridge.busy)
-        await asyncio.sleep(.05)
-        await self.bridge.reconcile_result()
+        self.bridge.operation_timeout=5
+        self.bridge.transport.response_timeout=5
+        loop=asyncio.get_running_loop()
+        published=asyncio.Event()
+        release=Event()
+        wait_for=asyncio.wait_for
+
+        def hold_published_request(temporary,destination):
+            publish_request(temporary,destination)
+            loop.call_soon_threadsafe(published.set)
+            if not release.wait(5):raise RuntimeError('Test did not release the UXP worker')
+
+        async def time_out_after_publication(waiting,timeout):
+            if getattr(self.bridge,'_operation_future',None) is None:
+                return await wait_for(waiting,timeout)
+            await wait_for(published.wait(),timeout)
+            # Simulate the caller's timeout after the durable publish, with the
+            # worker held behind the shield until we have checked its ownership.
+            waiting.cancel()
+            raise asyncio.TimeoutError
+
+        with patch('backend.uxp_bridge.publish_request',side_effect=hold_published_request) as publish:
+            try:
+                with patch('backend.photoshop_bridge.asyncio.wait_for',side_effect=time_out_after_publication):
+                    with self.assertRaisesRegex(RuntimeError,'操作超时'):
+                        await self.bridge.execute('label.red')
+                worker=self.bridge._operation_future
+                self.assertFalse(worker.done())
+                request_path=self.folder/'probe-request.json'
+                original=request_path.read_bytes()
+                self.receipt()
+                self.assertTrue((await self.bridge.reconcile_result())['active'])
+                self.assertTrue(self.bridge.busy)
+                self.assertFalse(worker.done())
+            finally:
+                release.set()
+            await wait_for(asyncio.shield(worker),5)
+            self.assertFalse((await self.bridge.reconcile_result())['active'])
+            publish.assert_called_once()
+            self.assertEqual(request_path.read_bytes(),original)
         self.assertFalse(self.bridge.busy)
         self.assertEqual(self.bridge.tasks.snapshot()['items'][0]['state'],'succeeded')
 
