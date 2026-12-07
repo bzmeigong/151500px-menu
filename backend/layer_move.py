@@ -26,6 +26,24 @@ def current_selection(snapshot,target):
             all(snapshot.get(k)==target[k] for k in ('session','document_id','layer_ids')))
 
 
+def published_selection_changed(snapshot,target):
+    if not isinstance(snapshot,dict) or type(snapshot.get('plugin_time_ms')) not in (int,float) or not fresh(snapshot):
+        return False
+    session=snapshot.get('session')
+    if not isinstance(session,str) or not session:return False
+    if session!=target['session']:return True
+    document=snapshot.get('document_id')
+    layers=snapshot.get('layer_ids')
+    if snapshot.get('kind')=='none' and 'document_id' in snapshot and layers==[]:
+        return True
+    if type(document) is not int or document<=0:return False
+    if document!=target['document_id']:return True
+    if (not isinstance(layers,list) or not layers or any(type(layer) is not int or layer<=0 for layer in layers)
+            or layers!=sorted(set(layers))):return False
+    active=snapshot.get('active_layer_id')
+    return layers!=target['layer_ids'] or type(active) is int and active in layers and active!=target['active_layer_id']
+
+
 class LayerMoveManager:
     def __init__(self, app):
         self.app = app
@@ -258,7 +276,13 @@ class LayerMoveManager:
             dispatch_epoch=self.epoch
             async def guard(bound):
                 await require_workspace()
-                if self.epoch!=dispatch_epoch or desk.menu_epoch!=menu_epoch or desk.visible!=visible or not current_selection(desk.layer_context,target):
+                if self.epoch!=dispatch_epoch or desk.menu_epoch!=menu_epoch or desk.visible!=visible:
+                    raise RuntimeError('移动前菜单或目标选区已改变')
+                # Busy may expire or clear the public selection cache. Require
+                # the live capture, and reject a fresh observation that disagrees.
+                if validate_target(bound)!=validate_target(target) or bound.get('session')!=target['session']:
+                    raise RuntimeError('移动前捕获的文档或图层选区已改变')
+                if published_selection_changed(desk.layer_context,target):
                     raise RuntimeError('移动前菜单或目标选区已改变')
             result = await self.app.bridge.execute_layer_move(target, params, guard)
             value = json.loads(result['result'])

@@ -233,6 +233,66 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         self.app.bridge.execute_layer_move.assert_awaited_once()
         self.assertFalse(self.desktop.layer_move_active)
 
+    def ready_click(self, target):
+        self.manager.original=selection(target['document_id'],1,session=target['session'])
+        self.manager.sources=[1]
+        self.manager.owner=123
+        self.manager.publish_target(view(target,[1]))
+        self.desktop.layer_context={**target,'plugin_time_ms':time.time()*1000}
+        return dict(epoch=self.manager.epoch,target_ids=target['layer_ids'],placement='before')
+
+    async def test_busy_uxp_capture_can_clear_cache_but_fresh_mismatch_blocks_write(self):
+        from backend.layer_context import unavailable
+        from backend.uxp_bridge import UxpBridge
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        bridge=self.app.bridge=UxpBridge(task_history=Path(temp.name)/'tasks.json')
+        self.addAsyncCleanup(bridge.close)
+        bridge.transport=Mock()
+        target=selection(66,59,61)
+        changed={**selection(66,59,62),'plugin_time_ms':time.time()*1000}
+        stale={**changed,'plugin_time_ms':time.time()*1000-3000}
+        cleared={**unavailable(),'session':target['session'],'document_id':None,'plugin_time_ms':time.time()*1000}
+        known_empty={**cleared,'kind':'none'}
+        cases=((None,True),(unavailable(),True),(cleared,True),(stale,True),
+               (changed,False),({**changed,'session':'another'},False),(known_empty,False),
+               ({**target,'active_layer_id':61,'plugin_time_ms':time.time()*1000},False))
+        for cache,allowed in cases:
+            with self.subTest(cache=cache,allowed=allowed):
+                call=self.ready_click(target)
+                bridge.transport.call.reset_mock()
+                def exchange(operation,**payload):
+                    self.assertTrue(bridge.busy)
+                    self.assertTrue(self.app.operation_lock.locked())
+                    if operation=='capture':
+                        self.desktop.layer_context=({**cache,'plugin_time_ms':time.time()*1000-(3000 if cache is stale else 0)}
+                                                    if cache and cache.get('plugin_time_ms') else cache)
+                        return {'target':target}
+                    self.assertEqual((operation,payload['target'],payload['move']['target_ids']),('set_label',target,[59,61]))
+                    return {'result':{'verified':True,'count':1}}
+                bridge.transport.call.side_effect=exchange
+                if allowed:
+                    await self.manager.execute(call)
+                    self.assertEqual([call.args[0] for call in bridge.transport.call.call_args_list],['capture','set_label'])
+                else:
+                    with self.assertRaisesRegex(RuntimeError,'选区已改变'):await self.manager.execute(call)
+                    bridge.transport.call.assert_called_once_with('capture')
+
+    async def test_reserved_guard_rejects_wrong_bound_even_with_matching_public_cache(self):
+        target=selection(66,59,61)
+        dispatched=Mock()
+        for wrong in ({'session':'another'},{'document_id':67},{'active_layer_id':61},
+                      {'layer_ids':[59,62]},{'layer_ids':[59,59]}):
+            with self.subTest(wrong=wrong):
+                click=self.ready_click(target)
+                async def bridge_call(frozen,params,before_dispatch):
+                    await before_dispatch({**frozen,**wrong,'instance_binding':'s'})
+                    dispatched()
+                self.app.bridge.execute_layer_move.side_effect=bridge_call
+                with self.assertRaisesRegex((RuntimeError,ValueError),'已改变|有效文档'):
+                    await self.manager.execute(click)
+        dispatched.assert_not_called()
+
 
 class IndependentMarkFocusTests(unittest.TestCase):
     def setUp(self):
