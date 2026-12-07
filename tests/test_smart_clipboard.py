@@ -25,7 +25,7 @@ class SmartClipboardMenuTests(unittest.IsolatedAsyncioTestCase):
             hide_if_epoch=Mock(), clipboard_feedback=Mock(), _send_menu_event=Mock())
         bridge=object.__new__(UxpBridge)
         bridge.busy=False
-        bridge.clipboard_protocol=Mock(return_value=((0,3,175),'s'))
+        bridge.clipboard_protocol=Mock(return_value=((0,3,177),'s'))
         bridge.copy_clipboard=Mock()
         bridge.paste_clipboard=AsyncMock()
         bridge.transport=Mock()
@@ -133,7 +133,7 @@ class FixedPaintCopyTests(unittest.IsolatedAsyncioTestCase):
         self.bridge._queue_changed=asyncio.Event()
         self.bridge.execution_guard=Mock()
         self.bridge.focus_guard=Mock()
-        self.bridge.clipboard_protocol=Mock(return_value=((0,3,175),'s'))
+        self.bridge.clipboard_protocol=Mock(return_value=((0,3,177),'s'))
         self.bridge._execute_task=AsyncMock(side_effect=AssertionError('Read-only copy cannot create a write task'))
         self.bridge.executor=ThreadPoolExecutor(1)
         self.addCleanup(self.bridge.executor.shutdown)
@@ -189,7 +189,7 @@ class SmartClipboardMailboxTests(unittest.TestCase):
             self.transport=UxpTransport(root/'config.json')
         self.folder=self.transport.storage/'24/External/com.15100px.menu.offline-probe/PluginData'
         self.folder.mkdir(parents=True)
-        (self.folder/'probe-last.json').write_text(json.dumps({'session':'s','probe_version':'0.3.175',
+        (self.folder/'probe-last.json').write_text(json.dumps({'session':'s','probe_version':'0.3.177',
             'photoshop_version':'24.0.1','plugin_time_ms':time()*1000}),'utf-8')
         self.transport.config.write_text('{"token":"test-only"}','utf-8')
         self.transport.task_id='b'*32
