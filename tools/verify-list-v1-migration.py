@@ -15,6 +15,7 @@ from runpy import run_path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from backend.text_list_migration_acceptance import FIXTURES,fixture_source,PublishedListControl
+from backend import legacy_mixed_acceptance as mixed_gate
 from backend import text_list,text_object
 from backend.settings import atomic_json
 def line_boxes(path):
@@ -104,7 +105,9 @@ def collect_visual(directory,detail,dpi):
     owner=detail.get('native_test_files')
     if not owner:return None
     work=Path(owner).resolve(strict=True)
-    for label in ('before','after'):
+    mixed='-mixed-' in detail.get('profile','')
+    labels=('before','expected','after') if mixed else ('before','after')
+    for label in labels:
         path=work/(label+'.png')
         if label+'_png' in info and Path(info[label+'_png']).resolve()!=path:
             raise RuntimeError('Appearance artifact belongs to another profile')
@@ -112,7 +115,8 @@ def collect_visual(directory,detail,dpi):
             if path.resolve(strict=True).parent!=work:
                 raise RuntimeError('Appearance artifact points outside the fixture')
             shutil.copyfile(path,directory/path.name)
-    paths=[directory/(label+'.png') for label in ('before','after')]
+    if mixed and not (directory/'before.png').is_file():return None
+    paths=[directory/(label+'.png') for label in (('expected','after') if mixed else ('before','after'))]
     if not all(path.exists() for path in paths):return None
     before,after=map(line_boxes,paths)
     max_error=max(abs(a-b) for one,two in zip(before,after) for a,b in zip(one,two))
@@ -121,12 +125,17 @@ def collect_visual(directory,detail,dpi):
             'same_line_geometry':len(before)==len(after) and max_error<=max(1,round(dpi/72)),
             'different_pixels':counts,'visible_identical':not any(counts.values())}
     result['pass']=result['same_line_geometry'] and result['visible_identical']
+    if mixed:
+        result['reference']='edited-published-pdf'
+        result['edit_changed_pixels']=visible_differences(directory/'before.png',paths[0])
+        result['pass']=result['pass'] and any(result['edit_changed_pixels'].values())
     atomic_json(directory/'pixel-compare.json',result)
     return result
 
 
-def evidence_root(output,published_control,prerender=False):
+def evidence_root(output,published_control,prerender=False,mixed=False):
     path=output.resolve()
+    if mixed:return path.with_name(path.name+'-mixed-edit')
     if prerender:return path.with_name(path.name+'-published-prerender')
     return path.with_name(path.name+'-published-control') if published_control else path
 
@@ -159,11 +168,20 @@ async def live(args,fixtures):
     guard()
     from PIL import Image
     Image.init()  # Require the offline comparator before requesting Photoshop work.
-    root=evidence_root(args.output,args.published_control,args.published_prerender)
+    root=evidence_root(args.output,args.published_control,args.published_prerender,args.mixed_edit)
     root.mkdir(parents=True,exist_ok=False)
-    staged=data/'acceptance-fixtures'/'list-v1'
+    staged=data/'acceptance-fixtures'/('list-v1-mixed' if args.mixed_edit else 'list-v1')
     staged.mkdir(parents=True,exist_ok=True)
     for dpi,src in fixtures.items():
+        if args.mixed_edit:
+            assets=mixed_gate.locked_assets(src,dpi)
+            directory=staged/str(dpi);directory.mkdir(exist_ok=True)
+            for name,value in assets.items():
+                target=directory/name
+                if not target.exists():
+                    with target.open('xb') as output:output.write(value)
+            mixed_gate.locked_assets(staged,dpi)
+            continue
         dest=staged/FIXTURES[dpi][0]
         if not dest.exists():
             with dest.open('xb') as output:output.write(src.read_bytes())
@@ -186,7 +204,7 @@ async def live(args,fixtures):
                 guard();verify_resources()
                 started=time.monotonic()
                 prefix='text-object-list-v1-'
-                profile=prefix+('prerender-' if args.published_prerender else 'control-' if args.published_control else '')
+                profile=prefix+('mixed-' if args.mixed_edit else 'prerender-' if args.published_prerender else 'control-' if args.published_control else '')
                 profile+=('appearance-' if sample=='appearance' else '')+str(dpi)
                 state={'phase':'start-submitted','request_id':uuid.uuid4().hex,'session':hello['session'],'pid':pid,'service':service,'profile':profile,'resources':mode,'dpi':dpi,'resend':False}
                 atomic_json(directory/'driver.json',state)
@@ -212,9 +230,12 @@ async def live(args,fixtures):
         comparison=collect_visual(directory,detail,dpi) if sample=='appearance' else None
         require_completed(detail)
         info=detail.get('legacy_sample',{})
-        if (info.get('purpose')!=sample or info.get('dpi')!=dpi or info.get('input_sha256')!=FIXTURES[dpi][1]
+        if (info.get('purpose')!=sample or info.get('dpi')!=dpi or info.get('input_sha256')!=(mixed_gate.DIGESTS[dpi][0] if args.mixed_edit else FIXTURES[dpi][1])
                 or info.get('session')!=hello['session'] or not info.get('task_id')):
             raise RuntimeError('Maintenance sample belongs to a different request or fixture')
+        if args.mixed_edit and (info.get('expected_pdf')!=mixed_gate.DIGESTS[dpi][3] or
+                detail.get('legacy_source_comparison',{}).get('edited_source_verified') is not True):
+            raise RuntimeError('Missing mixed-style source or reference verification')
         if sample=='appearance':
             if comparison is None or not comparison['pass']:
                 raise RuntimeError('Source and updated appearance differ or are missing; review the two PNGs')
@@ -228,11 +249,12 @@ async def live(args,fixtures):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--fixture-72',required=True,type=Path);p.add_argument('--fixture-300',required=True,type=Path)
+    p.add_argument('--fixture-72',type=Path);p.add_argument('--fixture-300',type=Path)
     p.add_argument('--live',action='store_true')
     p.add_argument('--dpi',type=int,choices=(72,300))
     p.add_argument('--sample',choices=('undo','appearance'),help='Run one independent evidence sample (default: both)')
     modes=p.add_mutually_exclusive_group()
+    modes.add_argument('--mixed-edit',action='store_true',help='Use the pinned synthetic mixed Chinese/list-v1 edit samples')
     modes.add_argument('--published-prerender',action='store_true',help='Use the two pinned published PDF samples')
     modes.add_argument('--published-control',action='store_true',
                    help='Use the published schema 2 update and save evidence in OUTPUT-published-control')
@@ -241,6 +263,18 @@ def main():
     fixtures={72:args.fixture_72,300:args.fixture_300}
     if args.dpi:fixtures={args.dpi:fixtures[args.dpi]}
     for dpi,path in fixtures.items():
+        if args.mixed_edit:
+            if path:p.error('--mixed-edit uses only the packaged synthetic fixture')
+            path=ROOT/'tools/fixtures/list-v1-mixed';fixtures[dpi]=path
+            assets=mixed_gate.locked_assets(path,dpi)
+            model=json.loads(assets['source.json']);expected=json.loads(assets['expected.json'])
+            edit=mixed_gate.edit_parameters(model,'offline')
+            if edit['value']!=expected['layer']['text']['textKey']:raise ValueError('Fixed mixed edit mismatch')
+            print(json.dumps({'dpi':dpi,'scope':'offline synthetic mixed source and published PDF',
+                'fixture_sha256':mixed_gate.DIGESTS[dpi][0],'published_reference':mixed_gate.DIGESTS[dpi][3]}),
+                file=sys.stderr if args.live else sys.stdout)
+            continue
+        if not path:p.error('Supply the pinned historical PSD for each selected resolution')
         model,digest=fixture_source(path,dpi)
         info={}
         if args.published_prerender:
