@@ -79,19 +79,19 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 if(wake==WAIT_TIMEOUT)frameDirty=true;
                 continue;
             }
-            if (FAILED(device->GetDeviceRemovedReason()) || !target) {
+            if (FAILED(device->GetDeviceRemovedReason()) || !hostSurface.target) {
                 if (!recoverRenderer()) throw std::runtime_error("Unable to recover removed graphics device");
                 continue;
             }
             // Only acquire a presentation slot for a needed frame. Input and
             // IPC still wake this wait without queuing behind v-sync.
-            if(!selfTest && frameLatency && !frameGranted){
-                const DWORD wake=MsgWaitForMultipleObjectsEx(1,&frameLatency,100,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            if(!selfTest && hostSurface.frameLatency && !hostSurface.frameGranted){
+                const DWORD wake=MsgWaitForMultipleObjectsEx(1,&hostSurface.frameLatency,100,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
                 if(wake==WAIT_FAILED)throw std::runtime_error("Frame wait failed");
-                frameGranted=wake==WAIT_OBJECT_0;
+                hostSurface.frameGranted=wake==WAIT_OBJECT_0;
                 continue;
             }
-            frameDirty=false;frameGranted=false;
+            frameDirty=false;hostSurface.frameGranted=false;
             ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();
             if (io.Fonts->Fonts.empty() || !io.Fonts->TexData || io.Fonts->TexData->Width<=0)
                 throw std::runtime_error("Prepared CPU font data unavailable");
@@ -150,10 +150,10 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
             ImGui::Render();
             lastVisibleVertices=ImGui::GetDrawData()->TotalVtxCount;
             ++renderedFrames;
-            if (!target) throw std::runtime_error("DX11 render target lost after window resize");
+            if (!hostSurface.target) throw std::runtime_error("DX11 render target lost after window resize");
             auto bg=ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
             const bool transparent=holdMode || gradientWindow;
-            float clear[]={transparent?0.f:bg.x,transparent?0.f:bg.y,transparent?0.f:bg.z,transparent?0.f:1.f};context->OMSetRenderTargets(1,&target,nullptr);context->ClearRenderTargetView(target,clear);
+            float clear[]={transparent?0.f:bg.x,transparent?0.f:bg.y,transparent?0.f:bg.z,transparent?0.f:1.f};context->OMSetRenderTargets(1,&hostSurface.target,nullptr);context->ClearRenderTargetView(hostSurface.target,clear);
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
             ++frames;
             if (selfTest && frames==20) {
@@ -487,7 +487,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                         {"square_bounds",{perceptualPicker.squareBounds.left,perceptualPicker.squareBounds.top,perceptualPicker.squareBounds.right,perceptualPicker.squareBounds.bottom}}}.dump();}
                 if (!previewLive) break;
             }
-            if (swapChain->Present(1,0)==S_OK){
+            if (hostSurface.swapChain->Present(1,0)==S_OK){
                 if(!gradientWindow && (holdMode || busyFeedback))
                     setOpacity(IsWindowVisible(window) && !holdFinished?pieFrameOpacity:0.f);
                 renderedHit=holdFinished?-1:pendingHit;

@@ -1,30 +1,30 @@
 #pragma once
 
 // DX11 device, render target, and renderer recovery.
-static void releaseTarget() { canvasGlyphTarget.detach();if (target) { target->Release();target=nullptr; } }
-static bool createTarget() {
-    ID3D11Texture2D* buffer=nullptr;
-    if (FAILED(swapChain->GetBuffer(0,IID_PPV_ARGS(&buffer)))) return false;
-    HRESULT result=device->CreateRenderTargetView(buffer,nullptr,&target); buffer->Release();
-    return SUCCEEDED(result);
+#include "HostWindowSurface.h"
+
+static HostWindowSurface hostSurface;
+
+static void releaseTarget() {
+    canvasGlyphTarget.detach();
+    hostSurface.releaseTarget();
 }
+
 static SIZE queuedTypesetResize{};
 static void resizeTargets(UINT width,UINT height){
-    if(!device || !width || !height)return;
+    if(!device || !hostSurface.swapChain || !width || !height)return;
     DXGI_SWAP_CHAIN_DESC desc{};
-    if(SUCCEEDED(swapChain->GetDesc(&desc)) && desc.BufferDesc.Width==width && desc.BufferDesc.Height==height)return;
+    if(SUCCEEDED(hostSurface.swapChain->GetDesc(&desc)) && desc.BufferDesc.Width==width && desc.BufferDesc.Height==height)return;
     context->OMSetRenderTargets(0,nullptr,nullptr);
     releaseTarget();
-    const auto resized=swapChain->ResizeBuffers(0,width,height,DXGI_FORMAT_UNKNOWN,
+    const auto resized=hostSurface.swapChain->ResizeBuffers(0,width,height,DXGI_FORMAT_UNKNOWN,
         DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
     if(FAILED(resized))std::cerr<<"Menu swap chain resize failed: "<<std::hex<<resized<<std::dec<<std::endl;
-    createTarget();
+    hostSurface.createTarget(device);
 }
 static void setOpacity(float opacity) {
     if(opacity==0.f)pieFrameOpacity=0.f;
-    if (compositionVisual && opacity!=compositionOpacity) {
-        compositionEffect->SetOpacity(opacity);composition->Commit();compositionOpacity=opacity;
-    }
+    hostSurface.setOpacity(opacity);
 }
 static bool createDevice(HWND hwnd) {
     D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_0},level;
@@ -35,50 +35,14 @@ static bool createDevice(HWND hwnd) {
         levels,2,D3D11_SDK_VERSION,&device,&level,&context);
     if (FAILED(result)) return false;
     activeRenderMode=hardware?"gpu":"cpu";
-    IDXGIDevice* dxgi=nullptr;IDXGIAdapter* adapter=nullptr;IDXGIFactory2* factory=nullptr;IDXGISwapChain1* chain=nullptr;
-    result=device->QueryInterface(IID_PPV_ARGS(&dxgi));
-    if (SUCCEEDED(result)) result=dxgi->GetAdapter(&adapter);
-    if (SUCCEEDED(result)) {
-        DXGI_ADAPTER_DESC info{};
-        if(SUCCEEDED(adapter->GetDesc(&info))) {
-            std::wstring name(info.Description);std::string ascii(name.begin(),name.end());
-            renderAdapter=ascii;
-            std::cerr<<"DX11 renderer: "<<(hardware?"hardware GPU":"software WARP")<<", adapter="<<ascii<<"\n";
-        }
+    std::string adapterName;
+    const bool opened=hostSurface.open(hwnd,device,&adapterName);
+    pieFrameOpacity=0.f;
+    if(!adapterName.empty()){
+        renderAdapter=adapterName;
+        std::cerr<<"DX11 renderer: "<<(hardware?"hardware GPU":"software WARP")<<", adapter="<<renderAdapter<<"\n";
     }
-    if (SUCCEEDED(result)) result=adapter->GetParent(IID_PPV_ARGS(&factory));
-    RECT bounds{};GetClientRect(hwnd,&bounds);
-    DXGI_SWAP_CHAIN_DESC1 desc{};
-    desc.Width=std::max<LONG>(1,bounds.right);desc.Height=std::max<LONG>(1,bounds.bottom);
-    desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;desc.SampleDesc.Count=1;
-    desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;
-    desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;desc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED;
-    desc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    if (SUCCEEDED(result)) result=factory->CreateSwapChainForComposition(device,&desc,nullptr,&chain);
-    if (SUCCEEDED(result)) {
-        IDXGISwapChain2* lowLatency=nullptr;
-        result=chain->QueryInterface(IID_PPV_ARGS(&lowLatency));
-        if (SUCCEEDED(result)) {
-            result=lowLatency->SetMaximumFrameLatency(1);
-            if (SUCCEEDED(result)) frameLatency=lowLatency->GetFrameLatencyWaitableObject();
-            lowLatency->Release();
-        }
-        if (SUCCEEDED(result) && !frameLatency) result=E_FAIL;
-        if (FAILED(result)) {chain->Release();chain=nullptr;}
-    }
-    if (SUCCEEDED(result)) {swapChain=chain;result=DCompositionCreateDevice(dxgi,__uuidof(IDCompositionDevice),reinterpret_cast<void**>(&composition));}
-    if (SUCCEEDED(result)) result=composition->CreateTargetForHwnd(hwnd,TRUE,&compositionTarget);
-    if (SUCCEEDED(result)) result=composition->CreateVisual(&compositionVisual);
-    if (SUCCEEDED(result)) result=composition->CreateEffectGroup(&compositionEffect);
-    if (SUCCEEDED(result)) result=compositionEffect->SetOpacity(0.f);
-    if (SUCCEEDED(result)) result=compositionVisual->SetEffect(compositionEffect);
-    if (SUCCEEDED(result)) result=compositionVisual->SetContent(swapChain);
-    if (SUCCEEDED(result)) result=compositionTarget->SetRoot(compositionVisual);
-    if (SUCCEEDED(result)) result=composition->Commit();
-    if (factory) factory->Release();if (adapter) adapter->Release();if (dxgi) dxgi->Release();
-    compositionOpacity=0.f;pieFrameOpacity=0.f;
-    frameGranted=false;
-    if(FAILED(result) || !createTarget())return false;
+    if(!opened)return false;
     if(!menuShadow::create(device))std::cerr<<"Shadow atlas unavailable; drawing menu without shadows\n";
     return true;
 }
@@ -88,13 +52,7 @@ static void releaseDevice() {
     simpleGradientPreview::release();
     patternThumbnails::clear();
     releaseTarget();
-    if (frameLatency) {CloseHandle(frameLatency);frameLatency=nullptr;}
-    frameGranted=false;
-    if (compositionEffect) {compositionEffect->Release();compositionEffect=nullptr;}
-    if (compositionVisual) {compositionVisual->Release();compositionVisual=nullptr;}
-    if (compositionTarget) {compositionTarget->Release();compositionTarget=nullptr;}
-    if (composition) {composition->Release();composition=nullptr;}
-    if (swapChain) {swapChain->Release();swapChain=nullptr;}
+    hostSurface.close();
     if (context) {context->Release();context=nullptr;}
     menuTools.clearPreview();
     if (device) {device->Release();device=nullptr;}

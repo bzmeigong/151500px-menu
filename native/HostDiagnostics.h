@@ -47,7 +47,7 @@ static void benchmarkShapeEditor(const Json& fixture) {
             if (!io.Fonts->IsBuilt()) throw std::runtime_error("Font atlas unavailable after core NewFrame");
             drawMenu();ImGui::Render();
             lastVisibleVertices=ImGui::GetDrawData()->TotalVtxCount;
-                context->OMSetRenderTargets(1,&target,nullptr);const float clear[]={0,0,0,0};context->ClearRenderTargetView(target,clear);
+                context->OMSetRenderTargets(1,&hostSurface.target,nullptr);const float clear[]={0,0,0,0};context->ClearRenderTargetView(hostSurface.target,clear);
                 ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
                 const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
                 if(completion){
@@ -79,7 +79,7 @@ static void screenshot(const std::wstring& path) {
     // Capture the texture actually bound for this frame. A flip-chain buffer
     // queried separately can expose a different alias from the rendered RTV.
     ID3D11Resource* rendered=nullptr;
-    if(target)target->GetResource(&rendered);
+    if(hostSurface.target)hostSurface.target->GetResource(&rendered);
     HRESULT sourceResult=rendered?rendered->QueryInterface(IID_PPV_ARGS(&buffer)):E_FAIL;
     if(rendered)rendered->Release();
     if (FAILED(sourceResult)) throw std::runtime_error("Preview render texture unavailable");
@@ -98,7 +98,7 @@ static void screenshot(const std::wstring& path) {
     context->OMSetRenderTargets(1,&captureTarget,nullptr);
     context->ClearRenderTargetView(captureTarget,transparent);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    context->OMSetRenderTargets(1,&target,nullptr);
+    context->OMSetRenderTargets(1,&hostSurface.target,nullptr);
     captureTarget->Release();buffer->Release();buffer=capture;
     desc.Usage=D3D11_USAGE_STAGING;
     desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;desc.MiscFlags=0;

@@ -11,7 +11,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
     if (!composed || !(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_NOREDIRECTIONBITMAP) || !holdMode || pieReady)
         throw std::runtime_error("Hiding a pie must keep transparency and cancel hit testing");
     setHoldMode(false);
-    if (!(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_NOREDIRECTIONBITMAP) || compositionOpacity!=1.f)
+    if (!(GetWindowLongPtrW(window,GWL_EXSTYLE)&WS_EX_NOREDIRECTIONBITMAP) || hostSurface.opacity!=1.f)
         throw std::runtime_error("Regular menu must retain compositor and restore opacity");
     ShowWindow(window,SW_HIDE);
     finishPlatformFrame();
@@ -206,9 +206,9 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         gradientWindow=true;
         for(int cycle=0;cycle<3;++cycle){
             ShowWindow(window,SW_HIDE);
-            if(compositionOpacity!=0.f)throw std::runtime_error("Hidden gradient retained opacity");
+            if(hostSurface.opacity!=0.f)throw std::runtime_error("Hidden gradient retained opacity");
             SetWindowPos(window,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);
-            if(compositionOpacity!=0.f)throw std::runtime_error("Gradient opened before presenting a verified frame");
+            if(hostSurface.opacity!=0.f)throw std::runtime_error("Gradient opened before presenting a verified frame");
         }
         gradientWindow=false;
         const auto gradient=Json::parse(R"({"kind":"gradient","method":"perceptual","stops":[{"location":0,"midpoint":30,"rgb":[24,60,92]},{"location":4096,"midpoint":50,"rgb":[255,255,255]}],"opacity_stops":[{"location":0,"midpoint":40,"opacity":90},{"location":4096,"midpoint":50,"opacity":100}],"options":{"style":"linear","angle":90,"scale":100,"smoothness":4096,"reverse":false,"dither":true,"align":true}})");
@@ -1836,7 +1836,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
     SetWindowPos(window,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);
     numberFrame(ImGuiKey_4,true);numberFrame(ImGuiKey_4,false);
     if (!busyFeedback || pieReady || pendingHit!=-1 || renderedHit!=-1 || canExecute() ||
-        pieFrameOpacity!=1.f || compositionOpacity!=0.f || !IsWindowVisible(window) || ImGui::GetDrawData()->TotalVtxCount<=0)
+        pieFrameOpacity!=1.f || hostSurface.opacity!=0.f || !IsWindowVisible(window) || ImGui::GetDrawData()->TotalVtxCount<=0)
         throw std::runtime_error("Busy feedback did not render alone through production show path");
     for (const auto& r:holdRows) if (r.right || r.bottom)
         throw std::runtime_error("Busy feedback retained action hit regions");
@@ -2998,7 +2998,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         procedure(window,WM_RBUTTONDOWN,MK_RBUTTON,MAKELPARAM(2,2));
         procedure(window,WM_RBUTTONUP,0,MAKELPARAM(2,2));
         finishHold({LONG(pieCenter.x),LONG(pieCenter.y)});
-        if(!holdFinished || pieReady || testedActions.size()!=before+1 || testedActions.back()!="hide" || compositionOpacity!=0.f)
+        if(!holdFinished || pieReady || testedActions.size()!=before+1 || testedActions.back()!="hide" || hostSurface.opacity!=0.f)
             throw std::runtime_error("Blank right-click failed cancellation or allowed a late release");
     }
     panelKind=2;layerAware=true;layerKind=6;layerCount=1;layerLocked=layerBackground=false;

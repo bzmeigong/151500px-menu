@@ -13,15 +13,7 @@ static std::string renderMode="cpu",activeRenderMode="",renderAdapter,benchmarkR
 static bool rendererDirty=false;
 static bool benchmarkRenderCompletion=false,benchmarkMenuOnly=false;
 static Json graphicsInfo(){return Json{{"requested",renderMode},{"active",activeRenderMode},{"adapter",renderAdapter}};}
-static IDXGISwapChain* swapChain;
-static HANDLE frameLatency=nullptr;
-static bool frameGranted=false;
-static IDCompositionDevice* composition;
-static IDCompositionTarget* compositionTarget;
-static IDCompositionVisual* compositionVisual;
-static IDCompositionEffectGroup* compositionEffect;
-static float compositionOpacity=-1,pieFrameOpacity=0;
-static ID3D11RenderTargetView* target;
+static float pieFrameOpacity=0;
 static bool running=true,opened=false,contextMode=false,focusSearch=false;
 static bool allowed=false,capable=false,rightHide=false;
 static std::string document="连接中…",notice;

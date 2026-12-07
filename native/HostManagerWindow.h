@@ -55,7 +55,7 @@ static int runManagerWindow(DWORD parent,const std::function<void()>& loadFont){
                 setOpacity(1.f);
             }
             io.FontDefault=menuFont(MenuTextRole::Body);
-            if((!target || FAILED(device->GetDeviceRemovedReason())) && !recoverRenderer())return 1;
+            if((!hostSurface.target || FAILED(device->GetDeviceRemovedReason())) && !recoverRenderer())return 1;
             setOpacity(1.f);
             frameDirty=false;
             ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
@@ -64,10 +64,10 @@ static int runManagerWindow(DWORD parent,const std::function<void()>& loadFont){
             if(!IsWindow(window))return 0;
             const auto& bg=ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
             const float clear[]={bg.x,bg.y,bg.z,1.f};
-            context->OMSetRenderTargets(1,&target,nullptr);
-            context->ClearRenderTargetView(target,clear);
+            context->OMSetRenderTargets(1,&hostSurface.target,nullptr);
+            context->ClearRenderTargetView(hostSurface.target,clear);
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-            if(FAILED(swapChain->Present(1,0))){
+            if(FAILED(hostSurface.swapChain->Present(1,0))){
                 if(!recoverRenderer())return 1;
                 frameDirty=true;continue;
             }

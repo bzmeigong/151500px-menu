@@ -300,7 +300,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==WM_APP+27){
         if(!stabilityInspection || static_cast<LPARAM>(wp)!=menuEpoch)return 0;
         return (layerMask&15)|((quickMask&127)<<4)|(canExecute()?1<<11:0)|
-            (lastVisibleVertices>0?1<<12:0)|(compositionOpacity>.05f?1<<13:0)|(panelKind==2?1<<14:0)|(rowEnabled(1)?1<<15:0);
+            (lastVisibleVertices>0?1<<12:0)|(hostSurface.opacity>.05f?1<<13:0)|(panelKind==2?1<<14:0)|(rowEnabled(1)?1<<15:0);
     }
     if(msg==WM_COPYDATA){
         auto* data=reinterpret_cast<COPYDATASTRUCT*>(lp);
@@ -380,7 +380,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     }
     if (msg==WM_APP+11) return renderedFrames;
     // Read-only diagnostic used by the real SetWindowPos lifecycle regression.
-    if (msg==WM_APP+18) return static_cast<LRESULT>(std::lround(compositionOpacity*1000));
+    if (msg==WM_APP+18) return static_cast<LRESULT>(std::lround(hostSurface.opacity*1000));
     if (msg==WM_APP+19) return (busyFeedback?1:0)|(taskBusy?2:0);
     // Read-only success feedback expiry. The backend waits for preview/guard
     // release, then hides this window without querying Photoshop or replaying actions.

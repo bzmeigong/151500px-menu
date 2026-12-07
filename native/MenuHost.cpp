@@ -536,11 +536,11 @@ int main() {
             for (int cycle=0;cycle<100;++cycle) {
                 setOpacity(1.f);
                 procedure(window,WM_APP+17,16,cycle);
-                if (compositionOpacity!=0.f) throw std::runtime_error("Pie prepare exposed previous frame");
+                if (hostSurface.opacity!=0.f) throw std::runtime_error("Pie prepare exposed previous frame");
                 procedure(window,WM_SHOWWINDOW,TRUE,0);
-                if (compositionOpacity!=0.f) throw std::runtime_error("Pie show exposed previous frame");
+                if (hostSurface.opacity!=0.f) throw std::runtime_error("Pie show exposed previous frame");
                 procedure(window,WM_SHOWWINDOW,FALSE,0);
-                if (compositionOpacity!=0.f || !holdFinished)
+                if (hostSurface.opacity!=0.f || !holdFinished)
                     throw std::runtime_error("Pie hide retained visible content");
             }
             procedure(window,WM_APP+17,8,74);
