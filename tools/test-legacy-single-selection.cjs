@@ -13,7 +13,7 @@ function fixture(){
  const context={doc,request:{target:{document_id:59,active_layer_id:26}},anchor:{id:26,typename:'Document'},
   app:{get activeDocument(){return {id:document};},refresh(){events.push('refresh');f.onRefresh?.();}},
   selected:()=>[active],originalHistory:'original',originalMask:{},prepared:{raw:{vector:false}},
-  restoring:false,changed:true,redraws:0,baseline:{style:'original'},layerDescriptor:()=>({style}),
+  restoring:false,changed:true,redraws:0,baselineRaw:'original',layerDescriptor:()=>({style}),
   raw:v=>v.style,same:(a,b)=>a===b,mask:()=>({}),maskClose:()=>true,progress(){},
   c:v=>v,s:v=>v,DialogModes:{NO:0},ActionReference:class{
    constructor(){this.parts=[];}putIdentifier(k,v){this.parts.push([k,v]);}},

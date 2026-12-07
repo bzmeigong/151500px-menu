@@ -1,0 +1,82 @@
+#pragma once
+
+// Native management window lifetime and message loop.
+static HANDLE managerParent=nullptr;
+static LRESULT CALLBACK managerWindowProcedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+    if(msg==WM_TIMER && wp==1 && managerParent && WaitForSingleObject(managerParent,0)!=WAIT_TIMEOUT)
+        msg=WM_CLOSE;
+    if(msg==WM_CLOSE){ManagerPanel::cancelDialog();DestroyWindow(hwnd);return 0;}
+    if(msg==WM_DESTROY){PostQuitMessage(0);return 0;}
+    if(msg==WM_GETMINMAXINFO){
+        const UINT ownerDpi=GetDpiForWindow(hwnd),dpi=ownerDpi?ownerDpi:96;
+        auto* info=reinterpret_cast<MINMAXINFO*>(lp);
+        info->ptMinTrackSize={MulDiv(int(ManagerPanel::minWidth),dpi,96),MulDiv(int(ManagerPanel::minHeight),dpi,96)};
+        return 0;
+    }
+    if(msg==WM_DPICHANGED){
+        const auto& rect=*reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(hwnd,nullptr,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,SWP_NOZORDER|SWP_NOACTIVATE);
+        frameDirty=true;return 0;
+    }
+    if(msg==WM_SIZE && wp!=SIZE_MINIMIZED)resizeTargets(LOWORD(lp),HIWORD(lp));
+    if(msg!=WM_TIMER)frameDirty=true;
+    if(ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd,msg,wp,lp))return 1;
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+static int runManagerWindow(DWORD parent,const std::function<void()>& loadFont){
+    if(GetFileType(GetStdHandle(STD_INPUT_HANDLE))!=FILE_TYPE_PIPE ||
+        GetFileType(GetStdHandle(STD_OUTPUT_HANDLE))!=FILE_TYPE_PIPE || !SetTimer(window,1,250,nullptr))return 2;
+    ManagerPanel::Panel panel(window,parent);
+    auto& io=ImGui::GetIO();
+    SetWindowTextW(window,ManagerPanel::title);
+    ShowWindow(window,SW_SHOW);
+    setOpacity(1.f);
+    while(WaitForSingleObject(managerParent,0)==WAIT_TIMEOUT){
+        MSG message;
+        while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){
+            if(message.message==WM_QUIT)return 0;
+            TranslateMessage(&message);DispatchMessageW(&message);
+        }
+        if(!IsWindow(window))return 0;
+        const bool visible=!IsIconic(window) && IsWindowVisible(window);
+        frameDirty=panel.tick(visible) || frameDirty;
+        if(visible && frameDirty){
+            const auto nextTheme=panel.currentTheme(),nextFont=panel.fontSize();
+            const float dpi=ImGui_ImplWin32_GetDpiScaleForHwnd(window);
+            const bool reapply=(knownTheme(nextTheme) && uiTheme!=nextTheme) || std::abs(dpi-scale)>.01f;
+            if(knownTheme(nextTheme))uiTheme=nextTheme;
+            if(nextFont=="small" || nextFont=="medium" || nextFont=="large")uiFontSize=nextFont;
+            if(reapply){scale=dpi;theme();}
+            if(reapply || fontDirty){
+                ImGui_ImplDX11_InvalidateDeviceObjects();
+                loadFont();
+                if(!prepareRendererResources() && !recoverRenderer())return 1;
+                setOpacity(1.f);
+            }
+            io.FontDefault=menuFont(MenuTextRole::Body);
+            if((!hostSurface.target || FAILED(device->GetDeviceRemovedReason())) && !recoverRenderer())return 1;
+            setOpacity(1.f);
+            frameDirty=false;
+            ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
+            panel.render(io.DisplaySize,scale);
+            ImGui::Render();
+            if(!IsWindow(window))return 0;
+            const auto& bg=ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
+            const float clear[]={bg.x,bg.y,bg.z,1.f};
+            context->OMSetRenderTargets(1,&hostSurface.target,nullptr);
+            context->ClearRenderTargetView(hostSurface.target,clear);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            if(FAILED(hostSurface.swapChain->Present(1,0))){
+                if(!recoverRenderer())return 1;
+                frameDirty=true;continue;
+            }
+            // A real input may request glyphs or advance a visible caret.
+            frameDirty=frameDirty || fontDirty || ImGui::IsAnyItemActive();
+        }
+        const DWORD delay=visible?(frameDirty?125:30):250;
+        const DWORD wake=MsgWaitForMultipleObjectsEx(1,&managerParent,delay,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if(wake==WAIT_FAILED)return 1;
+    }
+    return 0;
+}

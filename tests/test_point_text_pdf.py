@@ -70,3 +70,99 @@ class PointTextPdfTests(unittest.TestCase):
         second['textStyle']['size']['_value'] = 30
         rows.append(second)
         self.assertIsNone(point_text_pdf.layout(model))
+
+    def test_trial_exact_fonts_mixed_runs_tracking_pairs_and_utf16(self):
+        model = point_source()
+        raw = model['layer']['text']
+        raw['textKey'] = 'AV 中𠀀\rB'
+        style = raw['textStyleRange'][0]['textStyle']
+        variant = {**style, 'fontPostScriptName':'CustomDisplay-BoldItalic', 'tracking':23,
+                   'color':{'_obj':'RGBColor','red':255,'grain':0,'blue':0},
+                   'size':{'_unit':'pointsUnit','_value':18}}
+        raw['textStyleRange'] = [
+            {'from':0,'to':2,'textStyle':{**style,'autoKern':'manual'}},
+            {'from':2,'to':7,'textStyle':variant},
+            {'from':7,'to':9,'textStyle':{**style,'autoKern':'manual'}},
+        ]
+        raw['paragraphStyleRange'][0]['to'] = 9
+        raw['kerningRange'] = [
+            {'_obj':'kerningRange','from':0,'to':1,'kerning':0},
+            {'_obj':'kerningRange','from':1,'to':2,'kerning':-85},
+            {'_obj':'kerningRange','from':7,'to':8,'kerning':0},
+        ]
+        self.assertIsNone(point_text_pdf.layout(model,extended=False))
+        plan = point_text_pdf.layout(model,extended=True)
+        first, second = plan.lines
+        self.assertEqual(first.shape['text'],'AV 中𠀀')
+        self.assertEqual(first.shape['kerns'],[[0,-85]])
+        self.assertEqual(second.shape['kerns'],[])
+        self.assertEqual([(run['from'],run['to']) for run in first.shape['runs']],[(0,2),(2,6)])
+        self.assertEqual(first.shape['runs'][1]['font'],'CustomDisplay-BoldItalic')
+        self.assertEqual(first.shape['runs'][1]['tracking'],23)
+        self.assertAlmostEqual(first.shape['runs'][1]['size'],75)
+        self.assertAlmostEqual(first.baseline,80)
+        self.assertAlmostEqual(second.baseline,155)
+        shape={'bounds':[0,2,100,30],'advance':104,'baseline':35}
+        outlines=[{**shape,'runs':[{'run':0,'path':'m f'},{'run':1,'path':'l f'}]},
+                  {**shape,'runs':[{'run':0,'path':'c f'}]}]
+        with patch.object(point_text_pdf,'_point_glyphs',return_value=outlines) as glyphs, patch.object(
+                point_text_pdf,'_save_pdf',return_value=[98,45,202,154]) as save:
+            self.assertEqual(point_text_pdf.render(model,plan,Path('out.pdf'),directory=Path('ps-fonts')),
+                             [98,45,202,154])
+        glyphs.assert_called_once_with([first.shape,second.shape],Path('ps-fonts'))
+        self.assertEqual(save.call_args.args[2], [
+            'q 1 0 0 1 100 45 cm','0 0 0 rg','m f','1 0 0 rg','l f','Q',
+            'q 1 0 0 1 100 120 cm','0 0 0 rg','c f','Q'])
+
+    def test_trial_preserves_host_fallback_for_unavailable_or_complex_composition(self):
+        model = point_source()
+        raw = model['layer']['text']
+        raw['textStyleRange'][0]['textStyle']['fontPostScriptName'] = 'PrivateFont'
+        plan = point_text_pdf.layout(model,extended=True)
+        with patch.object(point_text_pdf,'_point_glyphs',return_value=None), patch.object(
+                point_text_pdf,'_save_pdf') as save:
+            self.assertIsNone(point_text_pdf.render(model,plan,Path('no-output.pdf')))
+            save.assert_not_called()
+        for key, value in (
+                ('orientation','vertical'), ('textKey','العربية'), ('textKey','A\ufe00'),
+                ('textShape',[{'char':'box'}]), ('warp',{'warpStyle':'warpArc'}),
+                ('kerningRange',[{'_obj':'kerningRange','from':0,'to':1,'kerning':20}]),
+                ('kerningRange',[{'_obj':'kerningRange','from':5,'to':6,'kerning':20}])):
+            candidate=copy.deepcopy(model)
+            candidate['layer']['text'][key]=value
+            self.assertIsNone(point_text_pdf.layout(candidate,extended=True))
+        for key, value in (('kinsoku','burasagariStandard'),('mojiKumiName','Unverified'),('startIndent',2)):
+            candidate=copy.deepcopy(model)
+            paragraph=candidate['layer']['text']['paragraphStyleRange'][0]['paragraphStyle']
+            paragraph['burasagari' if key=='kinsoku' else key]=value
+            self.assertIsNone(point_text_pdf.layout(candidate,extended=True))
+
+    def test_trial_rejects_style_split_inside_surrogate_pair(self):
+        model = point_source()
+        raw = model['layer']['text']
+        raw['textKey'] = 'A𠀀B'
+        style = raw['textStyleRange'][0]
+        raw['textStyleRange'] = [{**style,'to':2},{**style,'from':2,'to':5}]
+        raw['paragraphStyleRange'][0]['to'] = 5
+        self.assertIsNone(point_text_pdf.layout(model,extended=True))
+
+    def test_trial_cjk_private_face_with_tracking_and_manual_pair_at_both_resolutions(self):
+        for dpi in (72,300):
+            with self.subTest(dpi=dpi):
+                model = point_source()
+                model['canvas']['resolution'] = dpi
+                raw = model['layer']['text']
+                raw['textKey'] = '中文'
+                raw['textStyleRange'][0]['to'] = raw['paragraphStyleRange'][0]['to'] = 3
+                raw['textStyleRange'][0]['textStyle'].update({
+                    'fontPostScriptName':'AdobeSongStd-Light','fontName':'Adobe Song Std',
+                    'tracking':31,'autoKern':'manual','textLanguage':{'_value':'chineseLanguage'}})
+                raw['kerningRange'] = [{'_obj':'kerningRange','from':1,'to':2,'kerning':-120}]
+                plan = point_text_pdf.layout(model,extended=True)
+                shape = plan.lines[0].shape
+                self.assertEqual(shape['text'],'中文')
+                self.assertEqual(shape['kerns'],[[0,-120]])
+                self.assertEqual(shape['runs'],[
+                    {'from':0,'to':2,'font':'AdobeSongStd-Light','size':12*dpi/72,
+                     'tracking':31,'locale':'zh-CN'}])
+                self.assertIsNone(point_text_pdf.layout(model,extended=False))

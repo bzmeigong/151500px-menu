@@ -20,6 +20,7 @@ from .layer_labels import LabelPalette
 from .commands import PAINT_CLIPBOARD, command_contracts, validate_command
 from .desktop import Desktop, Tray
 from .control_window import ControlWindow
+from .manager_protocol import ManagerProtocol
 from .settings import Settings
 from .plugins import Plugins, MAX_PACKAGE
 from .paths import ROOT, runtime_dir
@@ -36,6 +37,7 @@ from .filter_install import FilterInstall, PLUGIN_ID as FILTER_ID
 from .diagnostics import Diagnostics,input_report
 from .version_health import VersionHealth
 from .stability import StabilityTest
+from .capabilities import UxpCapabilities
 from . import input_service
 
 APP_ID = "photoshop-menu"
@@ -206,7 +208,7 @@ class Application(web.Application):
         self.stop_event = asyncio.Event()
         self.status_wake = asyncio.Event()
         self.desktop = self.tray = None
-        self.control = ControlWindow(f"http://127.0.0.1:{port}", self.runtime)
+        self.control = ControlWindow(f"http://127.0.0.1:{port}", self.runtime, ManagerProtocol(self))
         self.panel_lock = asyncio.Lock()
         self.operation_lock = asyncio.Lock()
         self.filter_lock = asyncio.Lock()
@@ -668,6 +670,8 @@ class Application(web.Application):
             label_colors=await asyncio.to_thread(self.label_palette.refresh,status)
             if isinstance(self.bridge,UxpBridge) and not uxp['enabled']:
                 status={**status,'uxp_ready':False,'message':'UXP 执行已禁用'}
+            capabilities=UxpCapabilities.from_status(status).public_status(ready=status.get('uxp_ready') is True)
+            status={**status,'capabilities':capabilities}
             gradient = getattr(self,'gradient_editor',None)
             value = {"photoshop": status, "actions": ACTIONS, 'recent_documents':recent,
                      'gradient_clipboard':bool(gradient and gradient.clipboard),
@@ -912,7 +916,7 @@ class Application(web.Application):
             return await self.dispatch("status", {})
         if action == "control.open":
             async with self.panel_lock:
-                return await asyncio.to_thread(self.control.open)
+                return await asyncio.to_thread(self.control.open, asyncio.get_running_loop())
         if action == "menu.settings.save":
             if not self.desktop or not self.desktop.visible or args.get("menu_epoch") != self.desktop.menu_epoch:
                 raise RuntimeError("请从当前 Caps 菜单保存设置")

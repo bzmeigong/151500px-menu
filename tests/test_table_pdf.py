@@ -1,7 +1,8 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pypdf import PdfReader
 
@@ -79,12 +80,108 @@ class TablePdfTests(unittest.TestCase):
 
     def test_warm_cache_requests_only_missing_cells_and_keeps_font_modes_separate(self):
         shapes=[{'path':'first'},{'path':'second'}]
-        with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(table_pdf,'_worker_glyphs',side_effect=[[shapes[0]], [shapes[1]], [shapes[0]]]) as native:
+        with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(
+                table_pdf,'_request_wpf',side_effect=[[shapes[0]], [shapes[1]], [shapes[0]]]) as native:
             first=table_pdf._glyphs(['𠀀','𠀀'])
             second=table_pdf._glyphs(['𠀀','new'])
             styled=table_pdf._glyphs(['𠀀'],text_family='Microsoft YaHei')
             self.assertEqual(first,[shapes[0],shapes[0]])
             self.assertEqual(second,shapes)
             self.assertEqual(styled,[shapes[0]])
-            self.assertEqual([call.args[1:] for call in native.call_args_list],
-                             [(['𠀀'],None),(['new'],None),(['𠀀'],'Microsoft YaHei')])
+            self.assertEqual([call.args[0] for call in native.call_args_list], [
+                {'cells':['𠀀'],'family':None}, {'cells':['new'],'family':None},
+                {'cells':['𠀀'],'family':'Microsoft YaHei'}])
+    def test_table_trial_keeps_reference_fallback_and_engine_cache_separate(self):
+        reference = [{'path':'reference'}]
+        directwrite = [{'path':'native'}]
+        with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(table_pdf,'_request_outlines',
+                side_effect=[None,directwrite]) as native, patch.object(table_pdf,'_request_wpf',
+                return_value=reference) as wpf:
+            self.assertEqual(table_pdf._glyphs(['中']),reference)
+            native.assert_not_called()
+            with self.assertLogs(table_pdf.log,level='WARNING'):
+                self.assertEqual(table_pdf._glyphs(['中'],try_directwrite=True),reference)
+            with self.assertLogs(table_pdf.log,level='INFO'):
+                self.assertEqual(table_pdf._glyphs(['中'],try_directwrite=True),directwrite)
+                self.assertEqual(table_pdf._glyphs(['中'],try_directwrite=True),directwrite)
+            self.assertEqual(table_pdf._glyphs(['中']),reference)
+        self.assertEqual(native.call_count,2)
+        self.assertEqual(wpf.call_count,1)
+
+    def test_glyph_protocol_checks_metrics_paths_styles_and_missing_face(self):
+        path='0 0 m\n1 1 l\n2 4 6 2 8 0 c\nh\nf*\n'
+        base={'bounds':[0,0,8,4],'advance':9,'baseline':10}
+        table={'cells':['𠀀'],'family':'Microsoft YaHei'}
+        text={'directory':'','lines':[{'text':'A','runs':[{}],'kerns':[]}]}
+        def read(outline, payload=table):
+            return table_pdf._read_glyph_response(json.dumps({'status':0,'outlines':[outline]}),
+                                                 payload,missing_ok=True)
+        self.assertEqual(read({**base,'path':path})[0]['path'],path)
+        self.assertEqual(read({**base,'runs':[{'run':0,'path':path}]},text)[0]['runs'][0]['run'],0)
+        with self.assertRaisesRegex(ValueError,'度量'):
+            read({**base,'bounds':[0,0,float('nan'),4],'path':path})
+        with self.assertRaisesRegex(ValueError,'指令'):
+            read({**base,'path':path+'0 0 0 rg\n'})
+        with self.assertRaisesRegex(ValueError,'样式'):
+            read({**base,'runs':[{'run':1,'path':path}]},text)
+        with patch.object(table_pdf,'_worker_request',return_value=b'{"status":3}'), patch.object(
+                table_pdf.subprocess,'run') as spawn:
+            self.assertIsNone(table_pdf._request_outlines(text,missing_ok=True))
+            spawn.assert_not_called()
+
+    def test_point_cache_binds_exact_styles_spacing_and_host_font_directory(self):
+        first={'text':'AV','runs':[{'font':'ArialMT','tracking':0}],'kerns':[]}
+        spaced={**first,'kerns':[[0,32]]}
+        shape={'bounds':[0,1,2,3]}
+        with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(
+                table_pdf,'_request_outlines',return_value=[shape]) as native:
+            self.assertEqual(table_pdf._point_glyphs([first,first], 'directory-A'), [shape,shape])
+            self.assertEqual(table_pdf._point_glyphs([spaced], 'directory-A'), [shape])
+            self.assertEqual(table_pdf._point_glyphs([first], 'directory-B'), [shape])
+            self.assertEqual(table_pdf._point_glyphs([first], 'directory-A'), [shape])
+        self.assertEqual([call.args[0] for call in native.call_args_list], [
+            {'directory':'directory-A','lines':[first]}, {'directory':'directory-A','lines':[spaced]},
+            {'directory':'directory-B','lines':[first]}])
+
+    def test_cell_weight_defaults_to_regular_and_has_a_distinct_cache_key(self):
+        regular = [{'path':'regular'}]
+        bold = [{'path':'bold'}]
+        with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(
+                table_pdf,'_request_wpf',side_effect=[regular,bold]) as worker:
+            self.assertEqual(table_pdf._glyphs(['中文','中文']),regular*2)
+            self.assertEqual(table_pdf._glyphs(['中文'],bold=True),bold)
+            self.assertEqual(table_pdf._glyphs(['中文'],bold=False),regular)
+            self.assertEqual(table_pdf._glyphs(['中文'],bold=True),bold)
+        self.assertEqual([call.args[0] for call in worker.call_args_list], [
+            {'cells':['中文'],'family':None}, {'cells':['中文'],'family':None,'bold':True}])
+        with self.assertRaisesRegex(ValueError,'字重'):
+            table_pdf._glyphs(['中文'],bold=1)
+
+    def test_old_worker_reply_cannot_satisfy_bold_request(self):
+        shape = {'bounds':[0,0,8,4],'advance':9,'baseline':10,'path':'0 0 m\n4 4 l\nh\nf\n'}
+        regular = {'cells':['中文'],'family':None}
+        bold = {**regular,'bold':True}
+        old_reply = json.dumps({'status':0,'outlines':[shape]}).encode('ascii')
+        bold_reply = json.dumps({'status':0,'outlines':[shape],'bold':True}).encode('ascii')
+        self.assertEqual(table_pdf._read_glyph_response(old_reply,regular,missing_ok=False),[shape])
+        self.assertEqual(table_pdf._read_glyph_response(bold_reply,bold,missing_ok=False),[shape])
+        with self.assertRaisesRegex(ValueError,'字重'):
+            table_pdf._read_glyph_response(old_reply,bold,missing_ok=False)
+        with self.assertRaisesRegex(ValueError,'字重'):
+            table_pdf._read_glyph_response(bold_reply,regular,missing_ok=False)
+        with patch.object(table_pdf,'_worker_request',return_value=old_reply), patch.object(
+                table_pdf,'_stop_glyph_worker'), patch.object(table_pdf.subprocess,'run',
+                    return_value=Mock(returncode=0,stdout=bold_reply)) as retry:
+            self.assertEqual(table_pdf._request_wpf(bold),[shape])
+        self.assertEqual(retry.call_args.args[0][-1],'--table-glyphs-daemon')
+        self.assertEqual(json.loads(retry.call_args.kwargs['input']),bold)
+
+    def test_directwrite_bold_trial_can_fall_back_to_bold_wpf(self):
+        shape = [{'path':'bold-wpf'}]
+        request = {'cells':['标题'],'family':None,'bold':True}
+        with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(table_pdf,'_request_outlines',
+                return_value=None) as native, patch.object(table_pdf,'_request_wpf',return_value=shape) as wpf:
+            with self.assertLogs(table_pdf.log,level='WARNING'):
+                self.assertEqual(table_pdf._glyphs(['标题'],try_directwrite=True,bold=True),shape)
+            native.assert_called_once_with(request,missing_ok=True)
+            wpf.assert_called_once_with(request)

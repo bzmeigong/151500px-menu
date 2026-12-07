@@ -1,16 +1,6 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const vm = require('node:vm');
-
-const source = fs.readFileSync('uxp/offline-probe/labels.js', 'utf8');
-const segment = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
-const [scope, clipboardLayerWritable] = vm.runInNewContext([
-  segment('  function clipboardLayerWritable(', '  function hasKnownStyleClipboard('),
-  segment('function sameDescriptor(', 'function createPaintClipboard('),
-  segment('async function readLayerEffects(', 'function createLayerMove('),
-  segment('function createCapsActions(', 'function createBatchMasks('),
-  '[createCapsActions, clipboardLayerWritable]'
-].join('\n'));
+const {createCapsActions} = require('../uxp/offline-probe/src/labels-sort.js');
+const {clipboardLayerWritable} = require('../uxp/offline-probe/src/clipboard.js');
 
 function fixture(fault = '', knownStyle = false) {
   const layer = id => ({id, itemIndex: id, kind: 'PIXEL', visible: true, allLocked: false, positionLocked: false,
@@ -88,7 +78,7 @@ function fixture(fault = '', knownStyle = false) {
     }}
   };
   const capture = async () => {stats.captures++; return target();};
-  const caps = scope(ps, 's', capture, target, () => {throw Error('unneeded document-wide scan');}, capture,
+  const caps = createCapsActions(ps, 's', capture, target, () => {throw Error('unneeded document-wide scan');}, capture,
     false, clipboardLayerWritable);
   const paste = (target = bound) => caps.execute({command: 'pasteStyle', target, expires_at_ms: Date.now()+2000,
     ...(knownStyle ? {known_style_paste:true} : {})});

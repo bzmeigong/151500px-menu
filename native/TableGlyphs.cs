@@ -54,17 +54,21 @@ static class TableGlyphs
         public string[] cells { get; set; }
     }
 
-    static int Shape(string[] cells, string family, List<string> records)
+    static int Shape(string[] cells, string family, List<string> records, bool bold = false)
     {
         if (cells==null || cells.Length>96 || (family!=null && (family.Length==0 || family.Length>256))) return 2;
-        var face = new Typeface(family ?? "Microsoft YaHei");
+        var name = family ?? "Microsoft YaHei";
+        var face = bold ? new Typeface(new FontFamily(name),FontStyles.Normal,FontWeights.Bold,FontStretches.Normal)
+                        : new Typeface(name);
         GlyphTypeface glyphFace = null;
-        if (family!=null && (!face.TryGetGlyphTypeface(out glyphFace) ||
-            !new List<string>(glyphFace.Win32FamilyNames.Values).Contains(family))) return 3;
+        if ((family!=null || bold) && !face.TryGetGlyphTypeface(out glyphFace)) return 3;
+        if (family!=null && !new List<string>(glyphFace.Win32FamilyNames.Values).Contains(family)) return 3;
+        if (bold && glyphFace.Weight.ToOpenTypeWeight()<FontWeights.Bold.ToOpenTypeWeight() &&
+            (glyphFace.StyleSimulations & StyleSimulations.BoldSimulation)==0) return 3;
         int bytes=0;
         foreach (var cell in cells) {
             if (cell==null || cell.Length>(family==null?256:2048)) return 2;
-            if (glyphFace!=null) {
+            if (family!=null) {
                 for (int i=0; i<cell.Length; i++) {
                     int codepoint=char.IsHighSurrogate(cell[i]) ? char.ConvertToUtf32(cell,i) : cell[i];
                     if (codepoint>0xffff) i++;
@@ -110,11 +114,19 @@ static class TableGlyphs
                 var pending = Task.Run(() => input.ReadLine());
                 if (!pending.Wait(TimeSpan.FromSeconds(60)) || pending.Result==null) return 0;
                 try {
-                    var request=json.Deserialize<Request>(pending.Result);
+                    var fields=json.Deserialize<Dictionary<string,object>>(pending.Result);
+                    object weight=null;
+                    if (fields==null || fields.TryGetValue("bold",out weight) && !(weight is bool)) {
+                        output.WriteLine("{\"status\":2,\"message\":\"表格字重无效\"}");
+                        continue;
+                    }
+                    var bold=weight is bool && (bool)weight;
+                    fields.Remove("bold");
+                    var request=json.ConvertToType<Request>(fields);
                     var records=new List<string>();
-                    int status=Shape(request.cells,request.family,records);
+                    int status=Shape(request.cells,request.family,records,bold);
                     if (status==0)
-                        output.WriteLine("{\"status\":0,\"outlines\":["+String.Join(",",records)+"]}");
+                        output.WriteLine("{\"status\":0,"+(bold?"\"bold\":true,":"")+"\"outlines\":["+String.Join(",",records)+"]}");
                     else
                         output.WriteLine("{\"status\":"+status+",\"message\":\"表格字形请求或字体无效\"}");
                 } catch (Exception failure) {

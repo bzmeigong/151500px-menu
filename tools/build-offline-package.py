@@ -4,6 +4,7 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from backend.version import APP_VERSION
+from backend.uxp_files import FILES
 from offline_package_check import verify_installer
 parser=argparse.ArgumentParser()
 parser.add_argument('--exe',type=Path,default=ROOT/'dist/151500px-menu.exe')
@@ -18,9 +19,11 @@ if (info['FileVersionMS'],info['FileVersionLS'])!=((parts[0]<<16)|parts[1],(part
 stage=ROOT/'.runtime/offline-payload/payload'
 (stage/'plugin').mkdir(parents=True,exist_ok=True)
 shutil.copy2(args.exe,stage/'151500px-menu.exe')
-for name in ('manifest.json','main.js','labels.js'):
-    shutil.copy2(ROOT/'uxp/offline-probe'/name,stage/'plugin'/name)
-allowed=['151500px-menu.exe','plugin/manifest.json','plugin/main.js','plugin/labels.js']
+for name in FILES:
+    target=stage/'plugin'/name
+    target.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copy2(ROOT/'uxp/offline-probe'/name,target)
+allowed=['151500px-menu.exe',*('plugin/'+name for name in FILES)]
 extras=[p for p in stage.rglob('*') if p.is_file() and p.relative_to(stage).as_posix() not in allowed+['SHA256.json']]
 if extras:raise RuntimeError('Unexpected payload files; clean the staging folder: '+str(extras))
 (stage/'SHA256.json').write_text(json.dumps({p:hashlib.sha256((stage/p).read_bytes()).hexdigest() for p in allowed},indent=2),'utf-8')

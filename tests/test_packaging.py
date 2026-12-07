@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from backend.paths import ROOT, resource_root, runtime_dir, overlay_command
+from backend.uxp_files import FILES, MODULES, source_files
 
 
 class PackagingTests(unittest.TestCase):
@@ -11,6 +12,10 @@ class PackagingTests(unittest.TestCase):
         spec=(ROOT/'151500px-menu.spec').read_text('utf-8')
         for name in ('manifest.json','main.js','labels.js'):
             self.assertIn('uxp/offline-probe/'+name,spec)
+        self.assertIn('for name in MODULES',spec)
+        self.assertEqual(source_files(ROOT/'uxp/offline-probe'),FILES)
+        self.assertEqual(set(MODULES),{str(path.relative_to(ROOT/'uxp/offline-probe')).replace('\\','/')
+                                      for path in (ROOT/'uxp/offline-probe/src').glob('*.js')})
         self.assertNotIn('probe-config.js',spec)
         self.assertNotIn('uxp-config.json',spec)
 
@@ -21,6 +26,18 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('build-input-context.ps1',build)
         self.assertNotIn('inputservice.dll',spec)
         self.assertNotIn('build-input-service.ps1',build)
+
+    def test_wave_two_artifacts_include_both_existing_and_trial_runtime_dependencies(self):
+        spec=(ROOT/'151500px-menu.spec').read_text('utf-8')
+        build=(ROOT/'build-exe.ps1').read_text('utf-8')
+        package=(ROOT/'tools/build-backend-package.py').read_text('utf-8')
+        for component in ('native/MenuHost.exe','native/GlyphOutlineHost.exe','native/control/ControlHost.exe'):
+            self.assertIn(component,spec)
+            self.assertIn(component,package)
+        self.assertIn('frontend/dist',spec)
+        self.assertIn('backend.text_object_render',spec)
+        for helper in ('build-control-host.ps1','build-menu-host.ps1','build-glyph-outlines.ps1'):
+            self.assertIn(helper,build)
 
     def test_installed_entry_uses_its_own_data_root(self):
         with tempfile.TemporaryDirectory() as folder:

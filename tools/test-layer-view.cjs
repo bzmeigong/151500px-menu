@@ -1,5 +1,5 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const source=fs.readFileSync('uxp/offline-probe/labels.js','utf8').slice(fs.readFileSync('uxp/offline-probe/labels.js','utf8').lastIndexOf('function createLayerView('));
+const source=fs.readFileSync(require.resolve('../uxp/offline-probe/src/layer-view.js'),'utf8');
 function fixture(){
  const state={zoom:1,x:200,y:100,edge:false,extras:true,writes:0,fail:false,badMenu:false,failToggle:false,captures:0,modal:false};
  const target={session:'s',document_id:9,active_layer_id:11,layer_ids:[11]};const doc={id:9,width:900,height:650,activeLayers:[{id:11,visible:true,parent:null,boundsNoEffects:{left:400,top:200,right:500,bottom:250}}]};
@@ -22,7 +22,7 @@ function fixture(){
   if(c._obj==='set'&&c.to._obj==='center'){state.x=c.to.horizontal._value;state.y=c.to.vertical._value;return {};}
   throw Error('unexpected action');
  })}};
- let clock=Date.now();const context={Date:{now:()=>clock},setTimeout:fn=>{clock+=40;fn();},ps,session:'s',capture:async()=>{state.captures++;return {...target,layer_ids:[...target.layer_ids]};}};vm.createContext(context);vm.runInContext(source+'\nthis.tool=createLayerView(ps,session,capture);',context);
+ let clock=Date.now();const context={module:{exports:{}},Date:{now:()=>clock},setTimeout:fn=>{clock+=40;fn();},ps,session:'s',capture:async()=>{state.captures++;return {...target,layer_ids:[...target.layer_ids]};}};vm.createContext(context);vm.runInContext(source+'\nthis.tool=module.exports(ps,session,capture);',context);
  return {state,target,doc,ps,tool:context.tool,request:()=>({id:'f',session:'s',token:'t',target:structuredClone(target),expires_at_ms:Date.now()+5000})};
 }
 (async()=>{

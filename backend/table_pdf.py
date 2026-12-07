@@ -2,7 +2,10 @@
 import atexit
 from collections import OrderedDict
 import json
+import logging
 import math
+import os
+import re
 from queue import Empty, Queue
 import subprocess
 from threading import Lock, Thread
@@ -16,26 +19,36 @@ from .text_object import source
 
 
 
+_GLYPH_TOOL = ROOT / 'native/GlyphOutlineHost.exe'
+_WPF_TOOL = ROOT / 'native/control/ControlHost.exe'
+log = logging.getLogger(__name__)
+_MAX_GLYPH_RESPONSE = 32 * 1024 * 1024
+_PDF_COORDINATE = re.compile(r'-?\d+(?:\.\d+)?')
+_PATH_OPERANDS = {'m': 2, 'l': 2, 'c': 6, 'h': 0, 'f': 0, 'f*': 0}
 _glyph_lock = Lock()
 _glyph_cache = OrderedDict()
 _glyph_process = None
 _glyph_responses = None
+_glyph_worker_wpf = False
 
 
 def _receive_glyphs(stream, responses):
     try:
-        while line := stream.readline(32 * 1024 * 1024 + 1):
+        while line := stream.readline(_MAX_GLYPH_RESPONSE + 1):
             responses.put(line)
-    except OSError:
+            if len(line) > _MAX_GLYPH_RESPONSE:
+                break
+    except (OSError, ValueError):
         pass
     finally:
         responses.put(None)
 
 
-def close_glyph_worker():
-    global _glyph_process, _glyph_responses
+def _stop_glyph_worker():
+    global _glyph_process, _glyph_responses, _glyph_worker_wpf
     process = _glyph_process
     _glyph_process = _glyph_responses = None
+    _glyph_worker_wpf = False
     if process is None:
         return
     try:
@@ -51,37 +64,155 @@ def close_glyph_worker():
         process.stdout.close()
 
 
+def close_glyph_worker():
+    with _glyph_lock:
+        _stop_glyph_worker()
+
+
 atexit.register(close_glyph_worker)
 
 
-def _worker_glyphs(tool, cells, family):
-    global _glyph_process, _glyph_responses
-    if _glyph_process is None or _glyph_process.poll() is not None:
-        close_glyph_worker()
-        _glyph_process = subprocess.Popen([str(tool), '--table-glyphs-daemon'],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW)
-        _glyph_responses = Queue()
-        Thread(target=_receive_glyphs, args=(_glyph_process.stdout, _glyph_responses),
-               name='photoshop-table-glyphs', daemon=True).start()
-    payload = {'family': family, 'cells': cells}
-    _glyph_process.stdin.write(json.dumps(payload).encode('ascii') + b'\n')
-    _glyph_process.stdin.flush()
-    line = _glyph_responses.get(timeout=30)
-    if line is None or len(line) > 32 * 1024 * 1024:
-        raise ValueError('表格字形响应不完整或超出大小限制')
-    value = json.loads(line)
+def _request_bytes(payload):
+    return json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode('ascii') + b'\n'
+
+
+def _read_outline_path(path):
+    if not isinstance(path, str) or not path:
+        raise ValueError('字形路径无效')
+    for row in path.splitlines():
+        *coordinates, command = row.split() or ('',)
+        if (command not in _PATH_OPERANDS or len(coordinates) != _PATH_OPERANDS[command] or
+                any(not _PDF_COORDINATE.fullmatch(value) for value in coordinates)):
+            raise ValueError('字形路径含有无效指令')
+    return path
+
+
+def _read_glyph_response(raw, payload, *, missing_ok):
+    if not raw or len(raw) > _MAX_GLYPH_RESPONSE:
+        raise ValueError('字形响应不完整或超出大小限制')
+    value = json.loads(raw)
     if not isinstance(value, dict) or type(value.get('status')) is not int:
-        raise ValueError('表格字形响应格式无效')
+        raise ValueError('字形响应格式无效')
     status = value['status']
-    if status == 3 and family:
+    if status == 3 and missing_ok:
         return None
     if status:
-        raise RuntimeError(value.get('message', '表格字形排版失败'))
-    outlines = value.get('outlines')
-    if not isinstance(outlines, list) or len(outlines) != len(cells):
-        raise ValueError('表格字形数与草稿不一致')
+        message = value.get('message')
+        raise RuntimeError(f'字形排版失败 {message[:500]}' if isinstance(message, str) else '字形排版失败')
+    if value.get('bold', False) is not payload.get('bold', False):
+        raise ValueError('字形组件返回的字重与请求不符')
+    return _validate_outlines(value.get('outlines'), payload)
+
+
+def _validate_outlines(outlines, payload):
+    point = 'lines' in payload
+    samples = payload['lines'] if point else payload['cells']
+    if not isinstance(outlines, list) or len(outlines) != len(samples):
+        raise ValueError('字形数与草稿不一致')
+    for outline, sample in zip(outlines, samples, strict=True):
+        bounds = outline.get('bounds') if isinstance(outline, dict) else None
+        if (not isinstance(bounds, list) or len(bounds) != 4 or
+                any(type(v) not in (int, float) or not -10000000 <= v <= 10000000
+                    for v in (*bounds, outline.get('advance'), outline.get('baseline'))) or
+                min(bounds[2:]) <= 0 or min(outline['advance'], outline['baseline']) < 0):
+            raise ValueError('字形度量无效')
+        if point:
+            runs = outline.get('runs')
+            if not isinstance(runs, list) or not runs:
+                raise ValueError('文字轮廓缺少样式')
+            for run in runs:
+                index = run.get('run') if isinstance(run, dict) else None
+                if type(index) is not int or not 0 <= index < len(sample['runs']):
+                    raise ValueError('文字轮廓样式无效')
+                _read_outline_path(run.get('path'))
+        else:
+            _read_outline_path(outline.get('path'))
     return outlines
+
+
+def _worker_request(payload, *, wpf=False):
+    global _glyph_process, _glyph_responses, _glyph_worker_wpf
+    if _glyph_process is None or _glyph_process.poll() is not None or _glyph_worker_wpf != wpf:
+        _stop_glyph_worker()
+        tool, mode = (_WPF_TOOL, '--table-glyphs-daemon') if wpf else (_GLYPH_TOOL, '--glyph-outlines-daemon')
+        _glyph_process = subprocess.Popen([str(tool), mode], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        _glyph_worker_wpf = wpf
+        _glyph_responses = Queue()
+        Thread(target=_receive_glyphs, args=(_glyph_process.stdout, _glyph_responses),
+               name='photoshop-glyph-outlines', daemon=True).start()
+    _glyph_process.stdin.write(_request_bytes(payload))
+    _glyph_process.stdin.flush()
+    return _glyph_responses.get(timeout=30)
+
+
+def _request_outlines(payload, *, missing_ok):
+    try:
+        return _read_glyph_response(_worker_request(payload), payload, missing_ok=missing_ok)
+    except (Empty, OSError, ValueError):
+        _stop_glyph_worker()
+    # The worker is isolated and read-only. A failed transport may be retried
+    # once in a fresh process. A confirmed unsupported face is never retried.
+    result = subprocess.run([str(_GLYPH_TOOL), '--glyph-outlines'], input=_request_bytes(payload),
+                            capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise ValueError('DirectWrite 字形组件未能完成排版')
+    return _read_glyph_response(result.stdout, payload, missing_ok=missing_ok)
+
+
+def _request_wpf(payload):
+    family = payload['family']
+    try:
+        return _read_glyph_response(_worker_request(payload,wpf=True), payload, missing_ok=bool(family))
+    except (Empty, OSError, ValueError):
+        _stop_glyph_worker()
+    bold = payload.get('bold') is True
+    options = ['--table-glyphs-daemon'] if bold else ['--text-glyphs', family] if family else ['--table-glyphs']
+    result = subprocess.run([str(_WPF_TOOL), *options], input=_request_bytes(payload if bold else payload['cells']),
+                            capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    if family and result.returncode == 3:
+        return None
+    if result.returncode:
+        raise ValueError('表格字形排版失败 ' + result.stderr.decode('utf-8','replace')[:500])
+    if len(result.stdout) > _MAX_GLYPH_RESPONSE:
+        raise ValueError('表格字形响应超出大小限制')
+    if bold:
+        return _read_glyph_response(result.stdout, payload, missing_ok=bool(family))
+    return _validate_outlines([json.loads(row) for row in result.stdout.splitlines()], payload)
+
+
+def _cached_glyphs(keys, request):
+    if not keys:
+        return []
+    with _glyph_lock:
+        additions = list(dict.fromkeys(key for key in keys if key not in _glyph_cache))
+        if additions:
+            outlines = request(additions)
+            if outlines is None:
+                return None
+            _glyph_cache.update(zip(additions, outlines, strict=True))
+        found = []
+        for key in keys:
+            found.append(_glyph_cache[key])
+            _glyph_cache.move_to_end(key)
+        while len(_glyph_cache) > 512:
+            _glyph_cache.popitem(last=False)
+        return found
+
+
+def _point_glyphs(lines, directory):
+    # Include style ranges, tracking, explicit pairs and the verified host
+    # private-font location in the key. Point and table records cannot mix.
+    keys = [('point', str(directory or ''), _request_bytes(line)) for line in lines]
+
+    def request(items):
+        payload = {'directory': items[0][1], 'lines': [json.loads(line) for _, _, line in items]}
+        return _request_outlines(payload, missing_ok=True)
+
+    try:
+        return _cached_glyphs(keys, request)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        return None  # Before any PDF exists, the original compositor can render.
 
 
 def _number(value):
@@ -129,53 +260,40 @@ def _cell_insets(style, width, height, density, rule, tags):
     return (top,right,bottom,left),tuple(max(cell_rule,n) for n in content),cell_rule
 
 
-def _one_shot_glyphs(tool, cells, text_family):
-    try:
-        options = ['--text-glyphs', text_family] if text_family else ['--table-glyphs']
-        result = subprocess.run([str(tool), *options], input=json.dumps(cells).encode(),
-                                capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
-    except subprocess.TimeoutExpired as error:
-        raise ValueError('表格排版超时') from error
-    except FileNotFoundError as error:
-        raise ValueError('缺少表格字形排版组件 ControlHost.exe') from error
-    if text_family and result.returncode == 3:
-        return None  # The selected physical font cannot render every character.
-    if result.returncode:
-        raise ValueError('表格字形排版失败 ' + result.stderr.decode('utf-8', 'replace')[:500])
-    outlines = [json.loads(row) for row in result.stdout.splitlines()]
-    if len(outlines) != len(cells):
-        raise ValueError('表格字形数与草稿不一致')
-    return outlines
-
-
-def _glyphs(cells, *, text_family=None):
+def _glyphs(cells, *, text_family=None, try_directwrite=False, bold=False):
+    if type(bold) is not bool:
+        raise ValueError('表格字重无效')
     if not cells:
         return []
-    tool = ROOT / 'native/control/ControlHost.exe'
-    if not tool.is_file():
-        raise ValueError('缺少表格字形排版组件 ControlHost.exe')
-    with _glyph_lock:
-        keys = [(text_family, text) for text in cells]
-        additions = list(dict.fromkeys(key for key in keys if key not in _glyph_cache))
-        found = {key: _glyph_cache[key] for key in keys if key in _glyph_cache}
-        if additions:
-            missing = [text for _, text in additions]
-            try:
-                outlines = _worker_glyphs(tool, missing, text_family)
-            except (Empty, OSError, ValueError):
-                close_glyph_worker()
-                outlines = _one_shot_glyphs(tool, missing, text_family)
-            except RuntimeError as error:
-                raise ValueError(str(error)) from error
-            if outlines is None:
-                return None
-            found.update(zip(additions, outlines))
-        for key in keys:
-            _glyph_cache[key] = found[key]
-            _glyph_cache.move_to_end(key)
-        while len(_glyph_cache) > 512:
-            _glyph_cache.popitem(last=False)
-        return [found[key] for key in keys]
+
+    def cached(engine, reader):
+        keys = [(engine, text_family, bold, cell) for cell in cells]
+
+        def request(items):
+            payload = {'family': text_family, 'cells': [cell for _, _, _, cell in items]}
+            if bold:
+                payload['bold'] = True
+            return reader(payload)
+
+        return _cached_glyphs(keys, request)
+
+    if try_directwrite:
+        try:
+            result = cached('table-directwrite', lambda payload: _request_outlines(payload, missing_ok=True))
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            result = None
+        if result is not None:
+            log.info('DirectWrite 表格试验使用原生字形')
+            return result
+        log.warning('DirectWrite 表格试验回退到已验证的 WPF 字形')
+    try:
+        return cached('table-wpf', _request_wpf)
+    except FileNotFoundError as error:
+        raise ValueError('缺少表格字形排版组件 ControlHost.exe') from error
+    except subprocess.TimeoutExpired as error:
+        raise ValueError('表格排版超时') from error
+    except RuntimeError as error:
+        raise ValueError(str(error)) from error
 
 
 def _visible_cell(value):
@@ -197,7 +315,10 @@ def render(model, path, progress=None):
     if progress:
         progress('正在生成表格字形')
     family = style.get('font_family')
-    outlines = _glyphs(unique, text_family=family) if family else _glyphs(unique)
+    glyph_options = {'text_family': family} if family else {}
+    if os.environ.get('PX_MENU_DIRECTWRITE_TABLE_TRIAL') == '1':
+        glyph_options['try_directwrite'] = True
+    outlines = _glyphs(unique, **glyph_options)
     if outlines is None:
         raise ValueError('所选表格字体无法生成全部单元格的矢量字形，请选择包含这些字符的字体')
     for i, (value, outline) in enumerate(zip(unique, outlines, strict=True)):

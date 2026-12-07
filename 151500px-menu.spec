@@ -5,6 +5,8 @@ import sys
 from comtypes.client import GetModule
 
 root = Path(SPECPATH)
+sys.path.insert(0, str(root))
+from backend.uxp_files import MODULES
 GetModule('UIAutomationCore.dll')
 subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', str(root/'tests'),
                 '-p', 'test_menu_ui_contract.py'], cwd=root, check=True)
@@ -16,6 +18,7 @@ a = Analysis(
                       (str(root / 'frontend/public/tray-update.ico'), 'frontend/public'),
                       (str(root / 'native/HotkeyHost.exe'), 'native'),
                       (str(root / 'native/MenuHost.exe'), 'native'),
+                      (str(root / 'native/GlyphOutlineHost.exe'), 'native'),
                       (str(root / 'native/InputContext.dll'), 'native'),
                       (str(root / 'native/control/ControlHost.exe'), 'native/control'),
                       (str(root / 'native/fonts'), 'native/fonts'),
@@ -28,7 +31,8 @@ a = Analysis(
                       (str(root / 'tools/photoshop-filter-probe/uxp'), 'tools/photoshop-filter-probe/uxp'),
                       (str(root / 'uxp/offline-probe/main.js'), 'uxp/offline-probe'),
                       (str(root / 'uxp/offline-probe/labels.js'), 'uxp/offline-probe'),
-                      (str(root / 'jsx'), 'jsx')],
+                      (str(root / 'jsx'), 'jsx')]+[
+                      (str(root / 'uxp/offline-probe' / name), 'uxp/offline-probe/src') for name in MODULES],
     # Retain the historical renderer until both old PSDs pass Photoshop migration acceptance.
     hiddenimports=['win32timezone', 'backend.overlay', 'backend.text_object_render', 'comtypes.gen.UIAutomationClient'],
     hookspath=[], runtime_hooks=[], excludes=['tkinter', 'matplotlib', 'dearpygui'], noarchive=False,

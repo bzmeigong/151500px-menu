@@ -34,14 +34,15 @@ class FontSampleRaster {
     };
     std::map<std::wstring,Face> draftFaces;
     std::filesystem::path photoshopFonts;
-    bool initialize(){
+    bool initializeFonts(){
         if(fonts)return true;
-        if(FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory3),reinterpret_cast<IUnknown**>(write.ReleaseAndGetAddressOf()))) ||
-           FAILED(write->GetSystemFontSet(fonts.ReleaseAndGetAddressOf())) ||
-           FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,draw.ReleaseAndGetAddressOf())) || !imagingFactory()){
-            fonts.Reset();return false;
-        }
-        return true;
+        return SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory3),
+                   reinterpret_cast<IUnknown**>(write.ReleaseAndGetAddressOf()))) &&
+               SUCCEEDED(write->GetSystemFontSet(fonts.ReleaseAndGetAddressOf()));
+    }
+    bool initialize(){
+        return initializeFonts() && (draw || SUCCEEDED(
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,draw.ReleaseAndGetAddressOf()))) && imagingFactory();
     }
     bool findPhotoshopFace(const std::wstring& name,const DWRITE_FONT_PROPERTY& identity,Ptr<IDWriteFontSet>& match){
         if(photoshopFonts.empty() || name.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.")!=std::wstring::npos)
@@ -122,7 +123,7 @@ public:
     }
     bool outlineFace(const std::wstring& name,const std::filesystem::path& directory,
                      Ptr<IDWriteFontFace3>& physical,Ptr<IDWriteFactory3>& factory,Ptr<IDWriteTextFormat>& format) {
-        if(!initialize())return false;
+        if(!initializeFonts())return false;
         if(directory!=photoshopFonts){photoshopFonts=directory;draftFaces.clear();}
         const auto& face=draftFace(name);
         if(!face.physical || face.family.empty() || FAILED(write->CreateTextFormat(face.family.c_str(),

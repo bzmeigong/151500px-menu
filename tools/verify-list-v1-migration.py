@@ -133,8 +133,9 @@ def collect_visual(directory,detail,dpi):
     return result
 
 
-def evidence_root(output,published_control,prerender=False,mixed=False):
+def evidence_root(output,published_control,prerender=False,mixed=False,native_route=False):
     path=output.resolve()
+    if native_route:return path.with_name(path.name+'-native-route')
     if mixed:return path.with_name(path.name+'-mixed-edit')
     if prerender:return path.with_name(path.name+'-published-prerender')
     return path.with_name(path.name+'-published-control') if published_control else path
@@ -168,7 +169,7 @@ async def live(args,fixtures):
     guard()
     from PIL import Image
     Image.init()  # Require the offline comparator before requesting Photoshop work.
-    root=evidence_root(args.output,args.published_control,args.published_prerender,args.mixed_edit)
+    root=evidence_root(args.output,args.published_control,args.published_prerender,args.mixed_edit,args.native_route)
     root.mkdir(parents=True,exist_ok=False)
     staged=data/'acceptance-fixtures'/('list-v1-mixed' if args.mixed_edit else 'list-v1')
     staged.mkdir(parents=True,exist_ok=True)
@@ -204,7 +205,8 @@ async def live(args,fixtures):
                 guard();verify_resources()
                 started=time.monotonic()
                 prefix='text-object-list-v1-'
-                profile=prefix+('mixed-' if args.mixed_edit else 'prerender-' if args.published_prerender else 'control-' if args.published_control else '')
+                profile=prefix+('native-' if args.native_route else 'mixed-' if args.mixed_edit else
+                                'prerender-' if args.published_prerender else 'control-' if args.published_control else '')
                 profile+=('appearance-' if sample=='appearance' else '')+str(dpi)
                 state={'phase':'start-submitted','request_id':uuid.uuid4().hex,'session':hello['session'],'pid':pid,'service':service,'profile':profile,'resources':mode,'dpi':dpi,'resend':False}
                 atomic_json(directory/'driver.json',state)
@@ -236,6 +238,10 @@ async def live(args,fixtures):
         if args.mixed_edit and (info.get('expected_pdf')!=mixed_gate.DIGESTS[dpi][3] or
                 detail.get('legacy_source_comparison',{}).get('edited_source_verified') is not True):
             raise RuntimeError('Missing mixed-style source or reference verification')
+        if args.native_route:
+            exported=detail.get('legacy_source_comparison',{})
+            if (exported.get('mode'),exported.get('before_schema'),exported.get('after_schema'))!=('native-only',2,1):
+                raise RuntimeError('Missing native-only legacy source migration proof')
         if sample=='appearance':
             if comparison is None or not comparison['pass']:
                 raise RuntimeError('Source and updated appearance differ or are missing; review the two PNGs')
@@ -255,6 +261,7 @@ def main():
     p.add_argument('--sample',choices=('undo','appearance'),help='Run one independent evidence sample (default: both)')
     modes=p.add_mutually_exclusive_group()
     modes.add_argument('--mixed-edit',action='store_true',help='Use the pinned synthetic mixed Chinese/list-v1 edit samples')
+    modes.add_argument('--native-route',action='store_true',help='Require the normal native writer without Edge fallback')
     modes.add_argument('--published-prerender',action='store_true',help='Use the two pinned published PDF samples')
     modes.add_argument('--published-control',action='store_true',
                    help='Use the published schema 2 update and save evidence in OUTPUT-published-control')

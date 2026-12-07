@@ -171,9 +171,13 @@ class LegacyMigrationTests(unittest.TestCase):
         from backend.text_list_migration_acceptance import undo_migration
         root=Path(__file__).resolve().parents[1]
         evidence=run_path(str(root/'tools/verify-list-v1-migration.py'))['evidence_root']
-        self.assertEqual(len({evidence(root,False),evidence(root,True),evidence(root,False,True)}),3)
+        native=evidence(root,False,native_route=True)
+        self.assertEqual(native.name,root.name+'-native-route')
+        self.assertEqual(len({evidence(root,False),evidence(root,True),evidence(root,False,True),native}),4)
         for dpi in (72,300):
             self.assertIn(f'text-object-list-v1-prerender-{dpi}',TEXT_OBJECT_PROFILES)
+            self.assertIn(f'text-object-list-v1-native-{dpi}',TEXT_OBJECT_PROFILES)
+            self.assertIn(f'text-object-list-v1-native-appearance-{dpi}',TEXT_OBJECT_PROFILES)
         action=undo_migration('',{},2)
         self.assertEqual(action.count("executeAction(stringIDToTypeID('undoEvent')"),1)
         self.assertNotIn('d.activeHistoryState=',action)

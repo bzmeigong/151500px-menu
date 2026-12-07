@@ -2,32 +2,36 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
 const source=fs.readFileSync('uxp/offline-probe/labels.js','utf8');
-const options=source.slice(source.indexOf('  function clipboardWritable('),source.indexOf('  const stability=createStabilityFixture'));
+const {createClipboardRoutes,paintClipboardPart}=require('../uxp/offline-probe/src/clipboard.js');
 
 async function run(mode,{shape=true,effects=false,shapeSaved=false,styleSaved=false,part='Paint',last,strokeKind='solidColorLayer',locked=false,changed=false,multi=false,legacyMask=false,reads}={}){
   let captures=0, layerReads=0;
   const layer={id:1,kind:shape?'SOLIDFILL':'PIXEL',allLocked:locked};
   const ids=multi?[1,2]:[1];
   const box={
-    session:'s',lastPasteCommand:last??(shapeSaved?'shape.paste'+part:styleSaved?'pasteStyle':''),
     ps:{app:{activeDocument:{id:11,mode:'RGB',bitsPerChannel:8,get activeLayers(){
       const live=++layerReads===2 && changed && !multi?[9]:ids;
       return live.map(id=>({...layer,id}));
     }}},
       constants:{LayerKind:{SOLIDFILL:'SOLIDFILL',GRADIENTFILL:'GRADIENTFILL',PATTERNFILL:'PATTERNFILL'},
         DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16}},
-      action:{batchPlay:async commands=>{reads?.push('mask');return commands.map(()=>({hasVectorMask:shape}));}}},
+      action:{batchPlay:async commands=>{
+        if(commands[0]._obj!=='multiGet'){
+          reads?.push('mask');return commands.map(()=>({hasVectorMask:shape}));
+        }
+        const includeMask=commands[0].extendedReference[0].includes('hasVectorMask');
+        reads?.push(includeMask?'effects+mask':'effects');
+        return commands.map(command=>({layerID:command._target._ref[0]._id,...(!legacyMask && includeMask?{hasVectorMask:shape}:{}),
+          AGMStrokeStyleInfo:shape?{strokeStyleContent:{_obj:strokeKind,color:{red:12}}}:null,
+          layerEffects:effects?{_obj:'layerEffects',dropShadow:{}}:{_obj:'layerEffects',scale:100}}));
+      }}},
     captureSelection:async()=>({session:'s',document_id:11,active_layer_id:++captures===2 && changed?9:1,layer_ids:ids}),
     paintClipboard:{available:()=>shapeSaved,contents:()=>shapeSaved?{part}:null},caps:{styleClipboard:()=>styleSaved},
-    readLayerEffects:async(_ps,_doc,_ids,includeMask)=>{
-      reads?.push(includeMask?'effects+mask':'effects');
-      return [{...(!legacyMask && includeMask?{hasVectorMask:shape}:{}),
-        AGMStrokeStyleInfo:shape?{strokeStyleContent:{_obj:strokeKind,color:{red:12}}}:null,
-        layerEffects:effects?{_obj:'layerEffects',dropShadow:{}}:{_obj:'layerEffects',scale:100}}];
-    }
   };
-  vm.runInNewContext(options+'this.run=clipboardOptions;',box);
-  const result=await box.run(mode);
+  const routes=createClipboardRoutes(box.ps,'s',box.captureSelection,box.paintClipboard,box.caps);
+  const saved=last??(shapeSaved?'shape.paste'+part:styleSaved?'pasteStyle':'');
+  if(saved)routes.rememberClipboardCopy(saved.replace('paste','copy'),{verified:true,count:1});
+  const result=await routes.clipboardOptions(mode);
   return Array.from(result.commands);
 }
 
@@ -249,16 +253,20 @@ async function testKnownFillBinding(){
   assert.deepEqual(await run('paste',{shapeSaved:true,styleSaved:true,last:'pasteStyle'}),['pasteStyle']);
   assert.deepEqual(await run('paste',{shapeSaved:true,styleSaved:true,part:'FillStyle'}),['shape.pasteFillStyle']);
   const dispatch=source.slice(source.indexOf('  async function setLabel('),source.indexOf("    if(request.command==='shape.paint'"));
-  const state={paintClipboardPart:cmd=>/^shape\.(?:copy|paste)(.+)$/.exec(cmd)?.[1],lastPasteCommand:'',clipboardChoice:null,
-    caps:{commands:['copyStyle'],execute:async()=>({verified:true,count:1})},
-    paintClipboard:{execute:async()=>({verified:true,count:1})}};
-  vm.runInNewContext(options+dispatch+'} this.dispatch=setLabel',state);
-  await state.dispatch({command:'copyStyle'});assert.equal(state.lastPasteCommand,'pasteStyle');
-  await state.dispatch({command:'shape.copyStroke'});assert.equal(state.lastPasteCommand,'shape.pasteStroke');
+  const state={paintClipboardPart,caps:{commands:['copyStyle'],styleClipboard:()=>true,execute:async()=>({verified:true,count:1})},
+    paintClipboard:{available:()=>true,contents:()=>({part:'Stroke'}),execute:async()=>({verified:true,count:1})}};
+  const {doc}=smartFixture();
+  const ps={app:{activeDocument:doc},constants:{LayerKind:{SOLIDFILL:'SOLIDFILL'},DocumentMode:{RGB:'RGB'},
+    BitsPerChannelType:{EIGHT:8,SIXTEEN:16}},action:{batchPlay:async()=>[{hasVectorMask:true}]}};
+  Object.assign(state,createClipboardRoutes(ps,'s',null,state.paintClipboard,state.caps));
+  vm.runInNewContext(dispatch+'} this.dispatch=setLabel',state);
+  const options=async()=>((await state.clipboardOptions('paste')).commands);
+  await state.dispatch({command:'copyStyle'});assert.deepEqual(await options(),['pasteStyle']);
+  await state.dispatch({command:'shape.copyStroke'});assert.deepEqual(await options(),['shape.pasteStroke']);
   state.caps.execute=async()=>({verified:true,cancelled:true,count:0});
-  await state.dispatch({command:'copyStyle'});assert.equal(state.lastPasteCommand,'shape.pasteStroke');
+  await state.dispatch({command:'copyStyle'});assert.deepEqual(await options(),['shape.pasteStroke']);
   state.caps.execute=async()=>{throw Error('copy failed')};
-  await assert.rejects(state.dispatch({command:'copyStyle'}));assert.equal(state.lastPasteCommand,'shape.pasteStroke');
+  await assert.rejects(state.dispatch({command:'copyStyle'}));assert.deepEqual(await options(),['shape.pasteStroke']);
   await testSmartCopy();
   await testKnownFillBinding();
   console.log('PASS Caps clipboard: direct/choice, single descriptor, native style, expiry, changed target/history/locks, and one-shot cache');

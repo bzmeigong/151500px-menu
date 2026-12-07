@@ -11,9 +11,10 @@ import time
 import threading
 from .photoshop_bridge import PhotoshopBridge, worker_deadline
 from .photoshop_com_default import running_application
+from .capabilities import UxpCapabilities, compatible_executor as compatible, legacy_preview_available
 from .commands import PAINT_CLIPBOARD, SHAPE_TOOLS, validate_command
 from .tasks import TaskCancelled
-from .photoshop_version import MIN_PHOTOSHOP_TEXT, require_version, version_tuple
+from .photoshop_version import MIN_PHOTOSHOP_TEXT, require_version
 from .plugins import version
 from .paths import file_stamp
 from .plugin_data_watcher import PluginDataWatcher
@@ -24,24 +25,6 @@ SMART_CLIPBOARD_VERSION = (0, 3, 179)
 SMART_PASTE = 'clipboard.smartPaste'
 READ_ONLY_PAINT_COPY = frozenset(('shape.copyFill','shape.copyStroke','shape.copyStrokeColor','shape.copyPaint'))
 DIRECT_CAPS=frozenset(('selectAbove','selectBelow','extendAbove','extendBelow','copyStyle','pasteStyle'))
-
-def compatible(value):
-    try:return version(value)[:2]==(0,3)
-    except ValueError:return False
-
-def legacy_preview_available(heartbeat):
-    """Select the standalone engine only from this host's explicit capability.
-
-    UXP44 first advertises support for 24.0.0. An older executor must keep
-    its existing draft behavior rather than borrowing another host's support.
-    """
-    host=version_tuple(heartbeat.get('photoshop_version'))
-    try:executor=version(heartbeat.get('probe_version'))
-    except (ValueError,TypeError):return False
-    minimum=(0,3,44) if host<(24,0,1) else (0,3,32)
-    return ((24,0,0)<=host<(24,1,0) and executor>=minimum and
-            heartbeat.get('legacy_preview_available') is True and
-            heartbeat.get('document_redraw_available') is False)
 
 def read_heartbeat(folder):
     """Read current metadata through UXP's brief in-place overwrite window.
@@ -220,7 +203,7 @@ class UxpTransport:
                 modifying=operation in ('set_label','new_document')
                 if ('layer_move' in payload or payload.get('command')=='layer.moveToTarget') and version(heartbeat.get('probe_version'))<(0,3,169):
                     raise RuntimeError('剪切移动需要加载 UXP 0.3.169 或更新版本')
-                if 'gradient_view_target' in payload and version(heartbeat.get('probe_version'))<(0,3,110):
+                if 'gradient_view_target' in payload and not UxpCapabilities.from_heartbeat(heartbeat).gradient_view:
                     raise RuntimeError('读取渐变画布需要正常重启PS加载UXP0.3.110')
                 if payload.get('table_only') and version(heartbeat.get('probe_version'))<(0,3,161):
                     raise RuntimeError('画布表格需要加载 UXP 0.3.161')
@@ -257,8 +240,9 @@ class UxpTransport:
                 if payload.get('command')=='text.split' and version(heartbeat.get('probe_version'))<(0,3,80):
                     raise RuntimeError('文字基线修复需要正常重启PS加载UXP0.3.80；未提交修改')
                 if payload.get('command') in (None,'label') and payload.get('color') in ('seafoam','indigo','magenta','fuchsia'):
-                    if version(heartbeat.get('probe_version'))<(0,3,79):raise RuntimeError('新增标签需要正常重启PS加载UXP0.3.79；未提交修改')
-                    if version_tuple(heartbeat.get('photoshop_version'))<(25,2,0) or heartbeat.get('extended_label_colors') is not True:raise RuntimeError('当前PS执行端未确认支持此标签颜色；未提交修改')
+                    capabilities=UxpCapabilities.from_heartbeat(heartbeat)
+                    if not capabilities.extended_label_executor:raise RuntimeError('新增标签需要正常重启PS加载UXP0.3.79；未提交修改')
+                    if not capabilities.extended_label_colors:raise RuntimeError('当前PS执行端未确认支持此标签颜色；未提交修改')
                 if payload.get('command')=='layer.thumbnail':
                     raise RuntimeError('非静默缩略图已停用，未提交操作')
                 if payload.get('command')=='layer.frame' and version(heartbeat.get('probe_version'))<(0,3,99):raise RuntimeError('F聚焦需要正常重启PS加载UXP0.3.99')
@@ -310,7 +294,7 @@ class UxpTransport:
                     raise RuntimeError('请更新并重新加载 UXP 0.3.20，以支持形状羽化／密度；未提交操作')
                 if payload.get('command')=='shape.preview' and (preview is None or version(heartbeat.get('probe_version'))<(0,3,31)):
                     raise RuntimeError('请更新并重新加载 UXP 0.3.31，以支持颜色及蒙版实时预览；未提交操作')
-                if payload.get('command')=='shape.preview' and (version_tuple(heartbeat.get('photoshop_version'))<(24,1,0) or heartbeat.get('document_redraw_available') is not True):
+                if payload.get('command')=='shape.preview' and not UxpCapabilities.from_heartbeat(heartbeat).redraw_document:
                     raise RuntimeError('当前PS使用本地草稿，实时预览需要PS24.1及官方重绘API；未提交修改')
                 if (payload.get('command')=='text.proof' or 'proof_history' in payload) and version(heartbeat.get('probe_version'))<(0,3,121):
                     raise RuntimeError('草稿画布需要 UXP 0.3.121')
@@ -1026,7 +1010,7 @@ class UxpBridge(PhotoshopBridge):
             if proof_frame:proof_frame[0].close()
             raise
 
-    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,_published_list_control=None,progress=None):
+    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,_published_list_control=None,_require_native_list=False,progress=None):
         from .text_tools import replace_parameters,split_parameters
         from . import text_list,text_object
         params=dict(params);existing=params.pop('object_source',None);render=params.pop('object_render',None)
@@ -1070,6 +1054,10 @@ class UxpBridge(PhotoshopBridge):
             from .legacy_mixed_acceptance import verify_dispatch
             verify_dispatch(existing,render,params)
         legacy_list=historical and not _migrate_legacy
+        if _require_native_list and (_fixture_guard is None or not legacy_list or _published_list_control is not None):
+            raise ValueError('旧版原生排版验收需要已核验的隔离列表')
+        native_list_required=legacy_list and _published_list_control is None and (
+            _require_native_list or _fixture_guard is None and os.environ.get('PX_MENU_LIST_V1_NATIVE_TRIAL')=='1')
         if _published_list_control is not None:
             from .text_list_migration_acceptance import PublishedListControl
             if type(_published_list_control) is not PublishedListControl or _fixture_guard is None or not legacy_list:
@@ -1120,12 +1108,13 @@ class UxpBridge(PhotoshopBridge):
                             raise ValueError('旧版文字对象或插件身份不匹配，请更新插件并重新读取')
                         if model['layer']['xmp']!=dispatch.get('list_xmp',existing['layer']['xmp']):
                             raise ValueError('旧版列表信息已改变，请重新读取')
-                        if (legacy_list and _fixture_guard is None and
+                        if legacy_list and (native_list_required or _fixture_guard is None and
                                 params.get('list_xmp',existing['layer']['xmp'])==existing['layer']['xmp']):
                             from .legacy_list_update import candidate
                             public_started=int(time.time()*1000)
                             if public_started>request['expires_at_ms']:raise ValueError('历史文字对象确认已过期')
-                            native_list=candidate(application,folder,request,prepared,existing,params)
+                            native_list=candidate(application,folder,request,prepared,existing,params,
+                                                  allow_list_change=native_list_required)
                         if native_list is not None:
                             model,content=native_list
                             output=folder/('text-object-'+request['id']+'.pdf')
@@ -1133,6 +1122,8 @@ class UxpBridge(PhotoshopBridge):
                             prepared.update(source=model,vector_pdf_sha256=hashlib.sha256(content).hexdigest(),
                                 render_started_ms=public_started,render_finished_ms=int(time.time()*1000),
                                 external_text_bounds=[0,0,round(model['canvas']['width']),round(model['canvas']['height'])])
+                        elif native_list_required:
+                            raise ValueError('当前历史列表未能核验原生排版，旧文字源已保留')
                         elif legacy_list:
                             model={**model,'schema':2,'renderer':'list-v1',
                                    'layer':{**model['layer'],'xmp':params.get('list_xmp',existing['layer']['xmp'])}}
@@ -1189,7 +1180,17 @@ class UxpBridge(PhotoshopBridge):
                             previous=prepared.get('before_pdf_bounds')
                             if existing and not previous:
                                 previous=[0,0,round(model['canvas']['width']),round(model['canvas']['height'])]
-                            bounds=point_text_pdf.render(model,point_plan,pdf,previous,progress)
+                            options={}
+                            if isinstance(point_plan,point_text_pdf.PointPlan):
+                                import pywintypes
+                                # This is the COM instance checked against the active Photoshop process.
+                                try:
+                                    installed=Path(application.Path)
+                                    if installed.is_absolute():
+                                        options['directory']=installed/'Required/PDFL/Resource/Fonts'
+                                except (AttributeError,OSError,TypeError,ValueError,pywintypes.com_error):
+                                    pass  # System faces and the Photoshop compositor are still available.
+                            bounds=point_text_pdf.render(model,point_plan,pdf,previous,progress,**options)
                             if bounds:
                                 prepared['external_text_bounds']=bounds
                             else:

@@ -83,3 +83,91 @@ class HistoricalPublicUpdateTests(unittest.TestCase):
         data=self.assets['source.pdf']
         self.assertEqual(render_verified(data,source,source,hashlib.sha256(data).hexdigest()),data)
         self.assertEqual(render_verified(data,before,source,hashlib.sha256(data).hexdigest()),data)
+
+    def test_list_option_changes_require_explicit_trial_and_derive_metadata_from_the_saved_source(self):
+        before=self.model['layer']['xmp']
+        changed_options={**text_list.read(before),'start':12}
+        authored=text_list.write(before,changed_options)
+        app=self.application(self.assets['source.pdf'])
+        params={**self.params,'list_xmp':authored}
+        self.assertIsNone(update.candidate(app,self.folder,self.request,self.prepared,self.model,params))
+        app.DoJavaScript.assert_not_called()
+        with patch.object(update,'render_verified',return_value=self.assets['expected.pdf']) as proof:
+            updated=update.candidate(app,self.folder,self.request,self.prepared,self.model,params,allow_list_change=True)
+        self.assertIsNotNone(updated)
+        model,pdf=updated
+        self.assertEqual(model['schema'],1)
+        self.assertEqual(model['layer']['text'],self.changed['layer']['text'])
+        self.assertEqual(text_list.read(model['layer']['xmp']),changed_options)
+        self.assertIsNotNone(text_list.layout(model['layer']['xmp']))
+        self.assertTrue(text_list.legacy_vector(model))
+        self.assertEqual(proof.call_args.args[:4],(self.assets['source.pdf'],self.model,model,DIGESTS[72][2]))
+        self.assertEqual(pdf,self.assets['expected.pdf'])
+        app.DoJavaScript.assert_called_once()
+
+    def test_trial_rejects_foreign_metadata_without_reading_the_photoshop_document(self):
+        xml=self.model['layer']['xmp']
+        options={**text_list.read(xml),'start':12}
+        authored=text_list.write(xml,options).replace('</rdf:RDF>',
+            '<rdf:Description xmlns:foreign="urn:foreign"><foreign:owner>foreign</foreign:owner></rdf:Description></rdf:RDF>')
+        self.assertEqual(text_list.read(authored),options)
+        app=Mock()
+        with patch.object(update,'render_verified') as proof:
+            self.assertIsNone(update.candidate(app,self.folder,self.request,self.prepared,self.model,
+                {**self.params,'list_xmp':authored},allow_list_change=True))
+        app.DoJavaScript.assert_not_called()
+        proof.assert_not_called()
+
+    def test_trial_can_remove_list_metadata_from_an_already_migrated_source(self):
+        from copy import deepcopy
+        from backend.text_tools import prepare_list_update
+        previous=deepcopy(self.model)
+        authored_text=previous['layer']['text']['textKey']
+        stable={'value':authored_text,'origins':list(range(len(authored_text.encode('utf-16-le'))//2+1)),'count':0}
+        current=prepare_list_update({'object_source':previous,'list_xmp':previous['layer']['xmp']},stable,migrate_legacy=True)
+        previous['schema']=1
+        previous.pop('renderer')
+        previous['layer']['xmp']=text_list.mark_vector(current['list_xmp'])
+        self.assertIsNotNone(text_list.layout(previous['layer']['xmp']))
+        authored=text_list.write(previous['layer']['xmp'],None)
+        app=self.application(self.assets['source.pdf'])
+        with patch.object(update,'render_verified',return_value=self.assets['expected.pdf']):
+            result=update.candidate(app,self.folder,self.request,self.prepared,previous,
+                {**self.params,'list_xmp':authored},allow_list_change=True)
+        self.assertIsNotNone(result)
+        xml=result[0]['layer']['xmp']
+        self.assertIsNone(text_list.read(xml))
+        self.assertIsNone(text_list.layout(xml))
+        self.assertTrue(text_list.legacy_vector(result[0]))
+
+    def test_trial_prepares_a_renumbered_page_using_already_proven_vector_glyphs(self):
+        from io import BytesIO
+        from pypdf import PdfReader
+        from backend.legacy_list_pdf import _words_from_runs
+        from tests.test_legacy_list_pdf import pdf,source
+
+        data=pdf()
+        previous=source('8.\tA B\r9.\tB A')
+        final_text='9.\tB A'
+        planned=source(final_text)
+        planned['schema']=1
+        planned.pop('renderer')
+        options={**text_list.read(previous['layer']['xmp']),'start':9}
+        authored=text_list.write(previous['layer']['xmp'],options)
+        prepared={**self.prepared,'source':planned,'before_render':hashlib.sha256(data).hexdigest()}
+        raw=previous['layer']['text']['textKey']
+        params={'revision':'r','value':final_text,'count':1,'origins':list(range(raw.index('9.'),len(raw)+1)),
+                'list_xmp':authored}
+        app=self.application(data)
+        with patch.object(update,'local_outlines',side_effect=AssertionError('every new glyph is already embedded')):
+            model,result=update.candidate(app,self.folder,self.request,prepared,previous,params,allow_list_change=True)
+        page=PdfReader(BytesIO(result),strict=True).pages[0]
+        rows=_words_from_runs(page)[0]
+        self.assertEqual([[(row['text'],row['x'],row['y']) for row in group] for group in rows],
+                         [[('9.',10,140)],[('B A',34,140)]])
+        self.assertEqual((page.mediabox.width,page.mediabox.height),(200,160))
+        self.assertEqual(model['layer']['text']['textKey'],final_text)
+        self.assertEqual(text_list.read(model['layer']['xmp']),options)
+        self.assertTrue(text_list.legacy_vector(model))
+        self.assertNotEqual(result,data)
+        app.DoJavaScript.assert_called_once()

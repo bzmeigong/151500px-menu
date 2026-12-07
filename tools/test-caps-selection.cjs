@@ -104,11 +104,10 @@ async function run(command){return labels.setLabel({command,target:await labels.
   large();afterWrite=corrupt;await assert.rejects(run('selectAbove'),/order changed|identity changed|readback mismatch/);afterWrite=null;
  }
  // Native feedback is prepared by main.js after modal exit, never twice.
- const source=require('node:fs').readFileSync('uxp/offline-probe/labels.js','utf8'),box={};
- require('node:vm').runInNewContext(source.slice(source.indexOf('function createCapsActions('),source.indexOf('// Selected vector masks only.'))+'this.make=createCapsActions;',box);
+ const {createCapsActions}=require('../uxp/offline-probe/src/labels-sort.js');
  nodes.splice(0,nodes.length,...[1,2,3,4].map(id=>({id,kind:'pixel',parent:null,allLocked:false,positionLocked:false})));selected=[2];active=2;
  let feedbackCalls=0;
- const make=native=>box.make(ps,'test',labels.capture,()=>{feedbackCalls++;return labels.selectionContext();},async()=>({order:nodes.map(l=>l.id)}),labels.captureSelection,native);
+ const make=native=>createCapsActions(ps,'test',labels.capture,()=>{feedbackCalls++;return labels.selectionContext();},async()=>({order:nodes.map(l=>l.id)}),labels.captureSelection,native);
  const nativeCaps=make(true);
  for(const command of ['selectAbove','selectBelow','extendAbove','extendBelow']){
   selected=[2];active=2;

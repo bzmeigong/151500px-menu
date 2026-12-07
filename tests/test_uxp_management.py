@@ -12,6 +12,7 @@ from tornado.websocket import websocket_connect
 from tornado.httpclient import HTTPRequest
 from backend.paths import ROOT
 from backend.uxp_management import UxpManager, FILES, OWNED, digest
+from backend.uxp_files import MODULES
 from backend.uxp_bridge import UxpBridge, compatible
 from backend.main import Application
 
@@ -83,9 +84,23 @@ class UxpManagementTests(unittest.TestCase):
             return b.getvalue()
         with self.assertRaises(ValueError):self.manager.prepare(package({**files,'../escape':b'x'}))
         with self.assertRaises(ValueError):self.manager.prepare(package({**files,'main.js':b'changed'}))
+        with self.assertRaises(ValueError):self.manager.prepare(package({**files,MODULES[0]:b'changed'}))
+        with self.assertRaises(ValueError):self.manager.prepare(package({n:data for n,data in files.items() if n not in MODULES}))
         prepared=self.manager.prepare(package(files))
-        (self.manager.source(prepared['token'])/'labels.js').write_text('changed')
+        (self.manager.source(prepared['token'])/MODULES[0]).write_text('changed')
         with self.assertRaises(ValueError):self.manager.install(prepared['token'])
+
+    def test_owned_modules_detect_drift_and_preserve_unmanaged_files(self):
+        self.manager.install()
+        path=self.manager.plugin/MODULES[0]
+        original=path.read_bytes()
+        path.write_bytes(b'changed')
+        self.assertFalse(self.manager.status()['matches_builtin'])
+        with self.assertRaisesRegex(RuntimeError,'外部修改'):self.manager.install()
+        path.write_bytes(original)
+        extra=path.parent/'notes.txt';extra.write_bytes(b'keep')
+        with self.assertRaisesRegex(RuntimeError,'非管理文件'):self.manager.uninstall()
+        self.assertEqual(extra.read_bytes(),b'keep')
     def test_legacy_install_adoption_checks_receipt_and_updates_ownership(self):
         self.manager.install();receipt=self.manager.runtime/'offline-install.json'
         receipt.write_text(json.dumps({'owned':{str(self.manager.plugin/n):'wrong' for n in (*FILES,'probe-config.js')}}))

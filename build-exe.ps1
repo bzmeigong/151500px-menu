@@ -11,6 +11,7 @@ Push-Location $PSScriptRoot
 try {
     & (Join-Path $PSScriptRoot 'tools\build-hotkey-host.ps1')
     & (Join-Path $PSScriptRoot 'tools\build-menu-host.ps1')
+    & (Join-Path $PSScriptRoot 'tools\build-glyph-outlines.ps1')
     & (Join-Path $PSScriptRoot 'tools\build-input-context.ps1')
     & (Join-Path $PSScriptRoot 'tools\build-control-host.ps1')
     if (-not $SkipFrontend) {

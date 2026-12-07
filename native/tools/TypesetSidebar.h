@@ -1,0 +1,325 @@
+#pragma once
+
+// Text split, find, cleanup, list controls and their draft parameters.
+// Included by ToolsPanelHost.h after the shared editor declaration.
+
+inline bool MenuToolsPanel::listParagraphsManaged()const{return draftListChanged?draftList.is_object():managedList;}
+
+inline void MenuToolsPanel::restoreList(const Json& value) {
+    if(!value.is_object())return;
+    const auto kind=value.value("kind",std::string()),marker=value.value("marker",std::string()),numbering=value.value("numbering",std::string());
+    const auto k=std::find(std::begin(listKinds),std::end(listKinds),kind),m=std::find(std::begin(listMarkers),std::end(listMarkers),marker),n=std::find(std::begin(listStyles),std::end(listStyles),numbering);
+    if(k==std::end(listKinds) || k-std::begin(listKinds)>1 || m==std::end(listMarkers) || n==std::end(listStyles) || !value.contains("start") || !value.at("start").is_number_integer())return;
+    const auto start=value.at("start").get<int64_t>();const auto custom=value.value("custom_marker",std::string());
+    if(start<1 || start>9999 || custom.size()>=sizeof(listCustom))return;
+    listMode=int(k-std::begin(listKinds));listMarker=int(m-std::begin(listMarkers));listNumbering=int(n-std::begin(listStyles));
+    std::snprintf(listStart,sizeof(listStart),"%d",int(start));std::snprintf(listCustom,sizeof(listCustom),"%s",custom.c_str());textTab=4;
+}
+
+inline std::string MenuToolsPanel::textStatus()const {
+    if(!error.empty())return textTab==3 && mode!="typeset"?error+"；仍可写回当前文字":error;
+    if(!fontCandidate.empty() || !fontPreview.empty())return "字体预览 · 点击候选可选定";
+    if(pending && pendingAction=="text.preview")return "正在自动预览 · 可继续编辑，尚未写入PS";
+    if(pending && (pendingAction=="text.write" || pendingAction=="text.apply" || pendingAction=="text.vector"))return pendingAction=="text.apply" && resultKind=="split"?"正在拆成多个图层…":pendingAction=="text.vector" || vectorObject?"正在生成矢量文字对象…":"正在写回文字…";
+    if(planId.empty()) {
+        if(textTab==1 && !find[0])return "请输入查找内容后自动预览";
+        if(textTab==3 && splitMode!=0 && !separator[0])return "请输入分隔符或正则；仍可写回当前文字";
+        return "等待自动预览 · 尚未写入PS";
+    }
+    return resultKind=="split"?"拆分预览 · "+std::to_string(resultCount)+(vectorObject?" 个智能对象":" 个文字层"):"处理结果 · 确认后写入PS";
+}
+
+inline Json MenuToolsPanel::textParams()const {
+    Json args={{"revision",revision},{"draft",draft},{"operation","edit"}};
+    if(textTab==1 && !editingCanvasResult){args["operation"]="replace";args["find"]=find;args["replacement"]=replacement;args["regex"]=replaceMode==1;args["ignore_case"]=caseMode==1;}
+    if(textTab==2 && !editingCanvasResult){const char* operations[]={"trim","remove-empty","space","join","upper","lower"};args["operation"]=operations[tidyMode];if(tidyMode==3)args["separator"]=joiner;}
+    if(textTab==3){const char* modes[]={"lines","literal","regex"};args["operation"]="split";args["mode"]=modes[splitMode];args["groups"]=grouping[0]?std::string(grouping):menuDefaultGroups(draft);args["separator"]=separator;args["layout"]=splitLayout==0?"original":"lines";}
+    if(textTab==4){args["operation"]="list";args["kind"]=listKinds[listMode];args["marker"]=listMarkers[listMarker];args["custom_marker"]=listMarker==6?listCustom:"";args["numbering"]=listStyles[listNumbering];args["start"]=listMode==1?listStart:"1";}
+    else if(textTab!=3 && draftListChanged)args["list_options"]=draftList;
+    if(textTab!=3 || splitTypographySupported){
+        if(scopedStyles){
+            auto styles=styleDraft.serialize(int(std::strlen(draft)),[&](int at){return draftUnits(at);});
+            if(!styles.empty())args["typography_runs"]=std::move(styles);
+        }else{
+            const auto styles=styleChanges();
+            if(!styles.empty())args["typography"]=styles;
+            if(!fontPreview.empty())args["font_preview"]=true;
+        }
+    }
+    if(textTab!=3 && (sourceBoxSize!=draftBoxSize || draftBoxOffset!=0)){
+        args["box_size"]=draftBoxSize;
+        if(draftBoxOffset!=0)args["box_shift_x"]=draftBoxOffset;
+    }
+    if(textTab==0 && !kerningEdits.empty()){
+        auto pairs=Json::array();
+        for(const auto& [at,value]:kerningEdits)pairs.push_back({draftUnits(at),value});
+        args["kerning"]=std::move(pairs);
+    }
+    return args;
+}
+
+inline void MenuToolsPanel::regroup(){split=menuSplitPreview(source,grouping[0]?std::string(grouping):menuDefaultGroups(source));}
+
+inline void MenuToolsPanel::continueTextResult(bool keepTool){
+    checkpointDraft();
+    if(textTab==4){
+        const auto params=textParams();
+        draftList=nullptr;
+        if(listMode!=2){
+            draftList=Json::object();
+            for(const char* key:{"kind","marker","custom_marker","numbering","start"})draftList[key]=params.at(key);
+        }
+        draftListChanged=true;
+    }
+    const auto value=resultValue;
+    int caret=0,first=0,last=0;
+    if(!resultDraftOrigins.empty()){
+        const auto before=textUnitPositions(draft),after=textUnitPositions(value);
+        const auto remap=[&](int byte,bool){return mapResultByte(byte,before,after);};
+        caret=remap(cursorPos,false);first=remap(selectionStart,false);last=remap(selectionEnd,true);
+        if(scopedStyles){
+            styleDraft.remap(remap);nextCharacterStyles.clear();nextCharacterAt=-1;
+            editorStyleRange={-1,-1,-1,-1};
+        }else if(styleBytes[0]>=0){styleBytes={remap(styleBytes[0],false),remap(styleBytes[1],true)};}
+        styleAnchor=value;
+    }
+    setDraft(value);if(!keepTool)textTab=0;
+    editingCanvasResult=keepTool;
+    cursorPos=caret;selectionStart=first;selectionEnd=last;
+    restoreDraftFocus=true;
+}
+
+inline void MenuToolsPanel::applyToTextFrame(int tool){
+    // A tool acts once on the current draft. Its parameters stay in the inspector.
+    directTextTool=-1;textTab=tool;
+    showCanvasSource=true;editingCanvasResult=false;
+    changedText();directTextTool=tool;
+    if(!pending){textDirty=false;submit("text.preview",textParams());}
+}
+
+inline void MenuToolsPanel::textFrameAction(int tool,const char* label,float scale){
+    ImGui::BeginDisabled((pending && !tableReadPending()) || composingText() ||
+        (tool==1 && !find[0]) || !kerningEdits.empty());
+    if(MenuControls::button(label,scale))applyToTextFrame(tool);
+    ImGui::EndDisabled();
+}
+
+inline void MenuToolsPanel::drawFindBar(float scale,bool wide){
+    const float gap=ImGui::GetStyle().ItemSpacing.x;
+    const float width=ImGui::GetContentRegionAvail().x;
+    const float field=wide?std::max(1.f,(width-gap)*.5f):-1.f;
+    const float findWidth=wide?field:width;
+    const float countWidth=std::min(findWidth*.47f,ImGui::CalcTextSize("20000 处匹配").x+2*gap);
+    bool edited=false;
+    if(focusFind){ImGui::SetKeyboardFocusHere();focusFind=false;}
+    const bool jump=MenuControls::input("##find","查找内容",find,sizeof(find),MenuControls::Emphasis::Neutral,
+        std::max(1.f,findWidth-countWidth-gap));
+    findInputActive=ImGui::IsItemActive();
+    edited|=ImGui::IsItemEdited();
+    ImGui::SameLine();
+    const auto count=findCount<0?std::string(find[0]?"查找中…":"匹配数"):std::to_string(findCount)+" 处匹配";
+    MenuControls::countLabel(findError.empty()?count.c_str():"查找失败",countWidth,scale);
+    if(!findError.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip(findError.c_str(),scale);
+    if(wide)ImGui::SameLine();
+    const bool enter=MenuControls::input("##replacement","替换为（可留空）",replacement,sizeof(replacement),MenuControls::Emphasis::Neutral,field);
+    findInputActive|=ImGui::IsItemActive();
+    edited|=ImGui::IsItemEdited();
+    const char* labels[]={"正则","区分大小写"};
+    MenuControls::textSegments("##find-options",labels,scale,[&](size_t i){return i?caseMode==0:replaceMode==1;},
+        [&](size_t i){if(i)caseMode=1-caseMode;else replaceMode=1-replaceMode;edited=true;},true);
+    if(edited && directTextTool>=0){directTextTool=-1;textTab=0;changedText();}
+    const int flags=replaceMode|caseMode<<1;
+    if(findTracked!=find || findDraft!=draftGeneration || findFlags!=flags){
+        findTracked=find;findDraft=draftGeneration;findFlags=flags;++findEpoch;
+        findRanges.clear();findError.clear();findCount=findIndex=-1;
+        findDirty=bool(find[0]);findJump=false;findChanged=ImGui::GetTime();
+    }
+    if(jump && find[0] && !composingText())findJump=true;
+    if(findDirty && !pending && !composingText() && !(GImGui->CurrentItemFlags&ImGuiItemFlags_Disabled) &&
+       (findJump || ImGui::GetTime()-findChanged>=.18)){
+        findDirty=false;requestedFindEpoch=findEpoch;
+        submit("text.find",Json{{"revision",revision},{"draft",draft},{"find",find},{"regex",replaceMode==1},{"ignore_case",caseMode==1}});
+    }
+    if(findJump && findCount>=0){
+        findJump=false;
+        if(!findRanges.empty()){
+            findIndex=(findIndex+1)%int(findRanges.size());
+            selectionStart=findRanges[findIndex].first;selectionEnd=cursorPos=findRanges[findIndex].second;
+            showCanvasSource=true;restoreDraftFocus=true;
+        }
+    }
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("正则表达式支持捕获组",scale);
+    ImGui::SameLine();
+    if(enter && find[0] && !pending && !composingText() && kerningEdits.empty())applyToTextFrame(1);
+    textFrameAction(1,"替换到文字框",scale);
+}
+
+inline void MenuToolsPanel::drawListStyle(float scale,bool unified){
+    if(unified)MenuControls::sectionHeading("列表",scale);
+    const auto updateTool=[&]{
+        if(unified){
+            if(directTextTool>=0){directTextTool=-1;textTab=0;changedText();}
+        }else{textTab=4;editingCanvasResult=false;changedText();}
+    };
+    const char* lists[]={"项目列表","编号列表","移除列表"};const int listGlyphs[]={83,84,85};
+    if(MenuControls::iconSegments("##list-mode",lists,listGlyphs,listMode,scale))updateTool();
+    if(listMode==0) {
+        const char* markers[]={"随层级 • ◦ ▪","•","◦","▪","–","✓","自定义"};if(MenuControls::segments("##list-markers",markers,listMarker,scale))updateTool();
+        if(listMarker==6){MenuControls::input("##list-custom","项目符号（一个字符）",listCustom,sizeof(listCustom));if(ImGui::IsItemEdited())updateTool();}
+    } else if(listMode==1) {
+        const char* styles[]={"1.","1)","(1)","a)","A)","i)","I)","1.1","1.a.i"};if(MenuControls::segments("##list-numbering",styles,listNumbering,scale))updateTool();
+        MenuControls::input("##list-start","起始编号 1—9999",listStart,sizeof(listStart));if(ImGui::IsItemEdited())updateTool();
+    }
+    int indent=-1;const char* actions[]={"减少缩进","增加缩进"};const int indentGlyphs[]={99,100};
+    if(MenuControls::iconSegments("##list-indent",actions,indentGlyphs,indent,scale)){
+        const int delta=indent==0?-1:1;
+        if(showsCanvasResult()){
+            const auto changed=menuIndentLines(draft,selectionStart,selectionEnd,cursorPos,delta);
+            if(!changed.error.empty()){error=changed.error;requireText(error);}
+            else if(changed.text!=draft && changed.text.size()<sizeof(draft)){
+                checkpointDraft();++draftBufferId;
+                std::snprintf(draft,sizeof(draft),"%s",changed.text.c_str());
+                selectionStart=changed.start;selectionEnd=changed.end;cursorPos=changed.cursor;
+                changedText();
+            }
+        }else{indentCommand=delta;restoreDraftFocus=true;}
+    }
+    MenuControls::detailLine("Tab / Shift+Tab 调级，最多 6 级",scale);
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("调整选中行或当前行。每级写入 4 个空格，保留空行，写回 Photoshop 后不自动续号。",scale);
+    if(unified)textFrameAction(4,"应用列表到文字框",scale);
+}
+
+inline void MenuToolsPanel::drawText(float scale,bool available,bool pinnedAction) {
+    if(!revision.empty()){
+        MenuControls::detailLine(layerName.c_str(),scale,ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.x);
+        ImGui::SameLine();
+    }
+    ImGui::BeginDisabled(pending || !available);
+    const bool reload=revision.empty()?MenuControls::button("重新读取文字",scale):
+        MenuControls::iconButton("重新读取 Photoshop 文字（将覆盖当前草稿）",88,scale);
+    if(reload){
+        source.clear();revision.clear();canvasState=CanvasState::idle;canvasMessage.clear();
+        clearPreview();clearProof();changedText();submit("text.read",Json::object());
+    }
+    ImGui::EndDisabled();
+    if(revision.empty()){
+        MenuTextStyle text(MenuTextRole::Secondary);
+        ImGui::TextWrapped("%s",error.empty()?"正在读取文字…":error.c_str());
+        return;
+    }
+    const char* tabs[]={"编辑","查找替换","整理","拆分","列表"};
+    const char* styleTabs[]={"编辑","查找替换","整理","拆分","列表","排版"};
+    const bool unified=mode=="typeset" && !tableObject;
+    if(mode!="typeset"){
+        if(canvasAvailable){
+            ImGui::BeginDisabled(pending || draft!=sourceDisplay || hasStyles() || draftListChanged);
+            if(MenuControls::button("打开画布排版",scale)){open("typeset");ImGui::EndDisabled();return;}
+            ImGui::EndDisabled();
+        }
+        if(tableObject)return;
+        if(sourceStyles.is_object()?MenuControls::segments("##text-tabs",styleTabs,textTab,scale):MenuControls::segments("##text-tabs",tabs,textTab,scale))changedText();
+    }
+    if(textTab==6 && !unified){
+        if(!error.empty()){
+            {MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("%s",error.c_str());}
+        }
+        drawTable(scale);
+        if(!pinnedAction)drawTypesetAction(scale,available);
+        return;
+    }
+    sideTextActive=false;
+    if(!hasSplitFields() && !editingOnCanvas() && !draftInCanvas()){
+        {MenuTextStyle text(MenuTextRole::Body);ImGui::TextUnformatted("编辑文字");}
+        sideTextActive=drawDraft(110*scale,scale);
+        markEditable(available);
+    }
+    if(unified){
+        const char* modes[]={"编辑文字","拆分模式"};
+        int selected=textTab==3?1:0;
+        if(MenuControls::segments("##text-edit-mode",modes,selected,scale)){
+            directTextTool=-1;textTab=selected?3:0;showCanvasSource=true;editingCanvasResult=false;changedText();
+        }
+    }
+    int editingTool=textTab;
+    const auto section=[&](int tool,const char* label){
+        editingTool=tool;
+        if(!unified)return textTab==tool;
+        if((textTab==3)!=(tool==3))return false;
+        MenuControls::sectionHeading(label,scale);
+        return true;
+    };
+    const auto updateTool=[&]{
+        if(unified && editingTool!=3){
+            if(directTextTool>=0){directTextTool=-1;textTab=0;changedText();}
+            return;
+        }
+        textTab=editingTool;editingCanvasResult=false;changedText();
+    };
+    if(!unified && section(1,"查找替换")) {
+        const char* modes[]={"普通查找","正则表达式"};if(MenuControls::segments("##replace-mode",modes,replaceMode,scale))updateTool();
+        const char* cases[]={"区分大小写","忽略大小写"};if(MenuControls::segments("##replace-case",cases,caseMode,scale))updateTool();
+        MenuControls::input("##find","查找内容",find,sizeof(find));if(ImGui::IsItemEdited())updateTool();
+        MenuControls::input("##replacement","替换为（可留空）",replacement,sizeof(replacement));if(ImGui::IsItemEdited())updateTool();
+        if(replaceMode==1){MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("Python 正则；替换可用 \\1 或 \\g<名称> 引用分组");}
+    }
+    if(section(2,"整理")) {
+        const char* tidy[]={"去首尾空白","删空行","合并空格","合并行","大写","小写"};
+        if(MenuControls::segments("##tidy",tidy,tidyMode,scale))updateTool();
+        if(tidyMode==3){MenuControls::input("##joiner","合并行的连接符（可留空）",joiner,sizeof(joiner));if(ImGui::IsItemEdited())updateTool();}
+        if(unified){ImGui::Spacing();textFrameAction(2,"整理文本框",scale);}
+    }
+    if(section(3,"拆分")) {
+        const char* modes[]={"按行分组","分隔符","正则分隔"};if(MenuControls::segments("##split-mode",modes,splitMode,scale)){
+            splitLayout=splitMode==0 && std::string_view(draft).find_first_of("\r\n")!=std::string_view::npos?0:1;
+            updateTool();
+        }
+        if(splitMode==0){MenuControls::input("##groups","如 1-2,3",grouping,sizeof(grouping));if(ImGui::IsItemEdited())updateTool();}
+        else {MenuControls::input("##separator",splitMode==1?"输入分隔符":"如 [,，]",separator,sizeof(separator));if(ImGui::IsItemEdited())updateTool();}
+        const char* layouts[]={"保留位置","逐行排列"};if(MenuControls::segments("##split-layout",layouts,splitLayout,scale))updateTool();
+        MenuControls::detailLine("留空按行拆分，最多 64 组",scale);
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("分组示例：1-2,3。保留位置需要原有换行边界。",scale);
+    }
+    if(!unified && textTab==4)drawListStyle(scale,false);
+    if(textTab==5)drawTypography(scale);
+    if(available && textDue(ImGui::GetTime())){textDirty=false;submit("text.preview",textParams());}
+    if(textTab==1 && !planId.empty()) {
+        {MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("匹配 %d 处 · 强调色为匹配内容",resultCount);}
+        MenuControls::textPreview("##text-matches",matchSource.c_str(),80*scale,textMatches);
+    }
+    {
+        MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("%s",textStatus().c_str());
+        if(unified && textTab==3 && !planId.empty()){
+            if(vectorObject && !objectSplitSupported)ImGui::TextWrapped("此对象缺少可核验的文字源或拆分能力");
+            else if(hasStyles())ImGui::TextWrapped("请先在编辑文字模式写入当前排版改动");
+        }
+    }
+    const bool showResult=mode!="typeset";
+    if(showResult)
+        MenuControls::textPreview("##text-result",planId.empty()?draft:resultPreview.c_str(),130*scale,{},textTab==4 && !planId.empty() && listMode!=2);
+    const bool processed=textTab!=3 && !planId.empty() && resultKind=="replace";
+    const bool typeset=mode=="typeset";
+    ImGui::BeginDisabled(!processed || pending);
+    if(textTab!=3 && (showResult || (usesCanvasResult() && directTextTool<0)) && MenuControls::button("将结果继续编辑",scale))
+        continueTextResult(usesCanvasResult());
+    ImGui::EndDisabled();
+    if(typeset){
+        if(!pinnedAction)drawTypesetAction(scale,available);
+        return;
+    }
+    ImGui::BeginDisabled(!available || !fontCandidate.empty() || !fontPreview.empty() || !canWriteText() ||
+        (hasStyles() && !processed) || (!kerningEdits.empty() && textTab!=0));
+    if(MenuControls::button(vectorObject?"更新矢量文字对象":processed?"写回预览结果":"写回当前文字",scale)){
+        if(processed)submit("text.apply",Json{{"revision",revision},{"plan_id",planId}});
+        else {Json args={{"revision",revision},{"draft",draft}};if(draftListChanged)args["list_options"]=draftList;submit("text.write",args);}
+    }
+    if(!vectorObject && textTab!=3 && MenuControls::button("生成矢量智能对象",scale)){
+        if(processed)submit("text.vector",Json{{"revision",revision},{"plan_id",planId}});
+        else {Json args={{"revision",revision},{"draft",draft}};if(draftListChanged)args["list_options"]=draftList;submit("text.vector",args);}
+    }
+    ImGui::EndDisabled();
+    if(textTab==3) {
+        ImGui::BeginDisabled((vectorObject && !objectSplitSupported) || splitDraftBlockReason() || planId.empty() || resultKind!="split" || pending);
+        if(MenuControls::button("拆成多个图层",scale))submit("text.apply",Json{{"revision",revision},{"plan_id",planId}});
+        ImGui::EndDisabled();
+    }
+}

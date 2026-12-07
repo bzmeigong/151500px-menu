@@ -370,7 +370,8 @@ def split_parameters(value):
 
 def prepare_list_update(snapshot,params,proof=False,*,migrate_legacy=False):
     model=snapshot.get('object_source')
-    if migrate_legacy and model and model['schema']==2 and 'cells' not in params and 'list_options' not in params and not proof:
+    legacy=migrate_legacy and model and (model['schema']==2 or text_list.legacy_vector(model))
+    if legacy and 'cells' not in params and 'list_options' not in params and not proof:
         # list-v1 computed hanging indents in its PDF, outside the descriptor.
         # Measure the saved list on the explicit update that migrates it.
         options=text_list.read(model['layer']['xmp'])
@@ -386,8 +387,7 @@ def prepare_list_update(snapshot,params,proof=False,*,migrate_legacy=False):
         if 'list_xmp' not in snapshot:raise ValueError('列表保存需要正常重启PS加载UXP0.3.81')
         enabled=params['list_options'] is not None
         xml=text_list.write(snapshot['list_xmp'],params['list_options'])
-        model=snapshot.get('object_source')
-        if not model or model['schema']==1 and not text_list.legacy_vector(model) or migrate_legacy and model['schema']==2:
+        if not model or model['schema']==1 and not text_list.legacy_vector(model) or legacy:
             current=snapshot.get('list_paragraphs')
             if current is None and model:
                 rows=model['layer']['text']['paragraphStyleRange']

@@ -8,6 +8,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from backend.version import APP_VERSION
 from backend.uxp_management import UxpManager
+from backend.uxp_files import FILES
 from backend.filter_install import NATIVE, RECEIVER, REVISIONS, digest
 from PyInstaller.archive.readers import CArchiveReader
 import win32api
@@ -25,14 +26,15 @@ info=win32api.GetFileVersionInfo(str(exe),'\\')
 assert (info['FileVersionMS'],info['FileVersionLS'])==((parts[0]<<16)|parts[1],parts[2]<<16)
 archive=CArchiveReader(str(exe));names={n.replace(chr(92),'/'):n for n in archive.toc}
 resources={n for n in names if n.startswith('uxp/offline-probe/')}
-assert resources=={'uxp/offline-probe/'+n for n in ('manifest.json','main.js','labels.js')},resources
+assert resources=={'uxp/offline-probe/'+n for n in FILES},resources
 for n in resources:assert archive.extract(names[n])==(ROOT/n).read_bytes()
 for folder, files in [('bin', NATIVE), ('uxp', RECEIVER)]:
     for filename in files:
         path = f'tools/photoshop-filter-probe/{folder}/{filename}'
         assert digest(filename, archive.extract(names[path])) == REVISIONS[filename][-1], path
 assert not any(Path(name).name.lower()=='inputservice.dll' for name in names), 'Retired machine-wide TIP in package'
-for n in ('native/MenuHost.exe','native/HotkeyHost.exe','native/InputContext.dll'):assert archive.extract(names[n])==(ROOT/n).read_bytes(),n
+for n in ('native/MenuHost.exe','native/HotkeyHost.exe','native/InputContext.dll','native/GlyphOutlineHost.exe'):
+    assert archive.extract(names[n])==(ROOT/n).read_bytes(),n
 control = 'native/control/ControlHost.exe'
 assert archive.extract(names[control]) == (ROOT/control).read_bytes(), control
 assert not any('webview2' in name.lower() for name in names)

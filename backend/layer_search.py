@@ -3,6 +3,7 @@ import asyncio
 import json
 import secrets
 import time
+from .capabilities import UxpCapabilities
 from .plugins import version
 from .uxp_bridge import UxpBridge, read_heartbeat, publish_request
 
@@ -65,7 +66,7 @@ class LayerSearch:
         transport=self.app.bridge.transport
         folder,heartbeat=transport._discover()
         if version(heartbeat.get('probe_version'))<(0,3,57):raise RuntimeError('请更新并正常重启PS加载UXP0.3.57')
-        if preview is not None and version(heartbeat.get('probe_version'))<(0,3,70):raise RuntimeError('请更新执行插件以读取图层预览')
+        if preview is not None and not UxpCapabilities.from_heartbeat(heartbeat).layer_pixel_preview_protocol:raise RuntimeError('请更新执行插件以读取图层预览')
         token=json.loads(transport.config.read_text('utf-8-sig'))['token']
         identity=secrets.token_hex(16)
         lifetime=15000 if preview is not None else 30000
@@ -108,7 +109,7 @@ class LayerSearch:
         if key in self.previews:return self.previews[key]
         status=await self.app.bridge.status()
         self.available()
-        if not status.get('layer_preview_available'):
+        if not UxpCapabilities.from_status(status).imaging_get_pixels:
             raise RuntimeError('当前PS版本不支持静默图层预览')
         if row.get('type') in ('group','adjustment'):
             return {'available':False,'reason':'此图层类型不支持静默像素预览'}
