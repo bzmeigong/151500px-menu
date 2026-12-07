@@ -20,7 +20,7 @@ from .stability_failures import describe
 
 class Stopped(RuntimeError):pass
 
-TEXT_OBJECT_PROFILES=('text-object','text-object-in-place')
+TEXT_OBJECT_PROFILES=('text-object','text-object-in-place','text-object-list-v1-72','text-object-list-v1-300')
 
 STAGE_LABELS={'fixture':'正在创建隔离临时文档','idle-read':'正在检查闲置后的图层读取',
     'isolated-read':'正在检查隔离文档的图层读取','shape-commit-undo':'正在核验形状写入与一次撤销',

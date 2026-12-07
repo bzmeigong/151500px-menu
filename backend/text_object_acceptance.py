@@ -149,6 +149,9 @@ async def native(test,code):
 
 
 async def run(test):
+    if test.report.get('profile','').startswith('text-object-list-v1-'):
+        from .text_list_migration_acceptance import run as run_migration
+        return await run_migration(test)
     bridge=test.app.bridge
     in_place=test.report.get('profile')=='text-object-in-place'
     files=native_test_files(test.report['run_id'])

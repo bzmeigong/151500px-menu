@@ -368,6 +368,45 @@ def split_parameters(value):
     return {'revision':value['revision'],'breaks':list(value['breaks'])}
 
 
+def prepare_list_update(snapshot,params,proof=False):
+    model=snapshot.get('object_source')
+    if model and model['schema']==2 and 'list_options' not in params and not proof:
+        # list-v1 computed hanging indents in its PDF, outside the descriptor.
+        # Measure the saved list on the explicit update that migrates it.
+        options=text_list.read(model['layer']['xmp'])
+        if options is not None:
+            if 'find' in params:
+                original=model['layer']['text']['textKey']
+                replacement=compute(original,{'revision':params['revision'],'draft':original,'operation':'replace',
+                    'regex':False,'ignore_case':False,'find':params['find'],'replacement':params['replacement']})
+                params={key:value for key,value in params.items() if key not in ('find','replacement')}
+                params.update({key:replacement[key] for key in ('value','origins','count')})
+            params={**params,'list_options':options}
+    if 'list_options' in params:
+        if 'list_xmp' not in snapshot:raise ValueError('列表保存需要正常重启PS加载UXP0.3.81')
+        enabled=params['list_options'] is not None
+        xml=text_list.write(snapshot['list_xmp'],params['list_options'])
+        model=snapshot.get('object_source')
+        if not model or model['schema'] in (1,2):
+            current=snapshot.get('list_paragraphs')
+            if current is None and model:
+                rows=model['layer']['text']['paragraphStyleRange']
+                base=rows[0]['paragraphStyle'].get('baseParentStyle',{})
+                def points(value):
+                    if value==0:return 0
+                    return value['_value']*(72/model['canvas']['resolution'] if value['_unit']=='pixelsUnit' else 1)
+                current=[]
+                for row in rows:
+                    style=row['paragraphStyle'];inherited={**base,**style.get('baseParentStyle',{}),**style}
+                    current.append({'from':row['from'],'to':row['to'],'start':points(inherited.get('startIndent',0)),
+                                    'first':points(inherited.get('firstLineIndent',0))})
+            if current is None:raise ValueError('请重新读取支持列表排版的图层')
+            formatting,xml=text_list.formatting(params['value'],params['origins'],current,xml,enabled)
+            params={**params,'list_layout':formatting}
+        params={**{key:value for key,value in params.items() if key!='list_options'},'list_xmp':xml}
+    return params
+
+
 class TextTools:
     def __init__(self,app):
         self.app=app
@@ -681,34 +720,7 @@ class TextTools:
         if snapshot.get('vector_object'):
             if command=='text.split' and not snapshot.get('object_split_supported'):raise ValueError('当前对象的文字排版尚不能核对拆分位置')
             params={**params,'object_source':snapshot['object_source'],'object_render':snapshot['object_render']}
-        model=snapshot.get('object_source')
-        if model and model['schema']==2 and 'list_options' not in params and not proof:
-            # list-v1 computed hanging indents in its PDF, outside the descriptor.
-            # Measure the saved list on the explicit update that migrates it.
-            options=text_list.read(model['layer']['xmp'])
-            if options is not None:params={**params,'list_options':options}
-        if 'list_options' in params:
-            if 'list_xmp' not in snapshot:raise ValueError('列表保存需要正常重启PS加载UXP0.3.81')
-            enabled=params['list_options'] is not None
-            xml=text_list.write(snapshot['list_xmp'],params['list_options'])
-            model=snapshot.get('object_source')
-            if not model or model['schema'] in (1,2):
-                current=snapshot.get('list_paragraphs')
-                if current is None and model:
-                    rows=model['layer']['text']['paragraphStyleRange']
-                    base=rows[0]['paragraphStyle'].get('baseParentStyle',{})
-                    def points(value):
-                        if value==0:return 0
-                        return value['_value']*(72/model['canvas']['resolution'] if value['_unit']=='pixelsUnit' else 1)
-                    current=[]
-                    for row in rows:
-                        style=row['paragraphStyle'];inherited={**base,**style.get('baseParentStyle',{}),**style}
-                        current.append({'from':row['from'],'to':row['to'],'start':points(inherited.get('startIndent',0)),
-                                        'first':points(inherited.get('firstLineIndent',0))})
-                if current is None:raise ValueError('请重新读取支持列表排版的图层')
-                formatting,xml=text_list.formatting(params['value'],params['origins'],current,xml,enabled)
-                params={**params,'list_layout':formatting}
-            params={**{key:value for key,value in params.items() if key!='list_options'},'list_xmp':xml}
+        params=prepare_list_update(snapshot,params,proof)
         if 'cells' in params and 'origins' in params:
             table_keys={'revision','cells','position','layout','style'}
             edit={key:value for key,value in params.items() if key not in table_keys or key=='revision'}
