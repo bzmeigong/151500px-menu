@@ -1,0 +1,561 @@
+const {sameDescriptor,documentLayerCount,readLayerEffects}=require('./core.js');
+
+function createLayerMove(ps,session,capture,readNativeTree) {
+  const valid=ids=>Array.isArray(ids) && ids.length>0 && ids.length<=512 &&
+    ids.every(id=>Number.isSafeInteger(id) && id>0) && new Set(ids).size===ids.length;
+  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const matches=(a,b)=>a && b && a.session===session && b.session===session &&
+    a.document_id===b.document_id && a.active_layer_id===b.active_layer_id && same(a.layer_ids,b.layer_ids);
+
+  function domSnapshot(doc,checkClipping) {
+    const byId=new Map(),children=new Map();
+    function walk(layers,parent) {
+      const siblings=[];children.set(parent,siblings);
+      for(const layer of layers){
+        const id=layer.id;
+        if(!Number.isSafeInteger(id) || id<=0 || byId.has(id))throw Error('图层树身份无效');
+        byId.set(id,{id,parent,layer,clipped:checkClipping?layer.isClippingMask:undefined});siblings.push(id);
+        if(layer.kind===ps.constants.LayerKind.GROUP)walk(layer.layers,id);
+      }
+    }
+    walk(doc.layers,null);
+    return {byId,children};
+  }
+
+  async function snapshot(doc,{minimum=32,clipping=false,preferNative=true,moveInfo=false}={}) {
+    let native;
+    if(preferNative)try{native=await readNativeTree(doc,{minimum,clipping,moveInfo});}catch(_){}
+    if(!native)return domSnapshot(doc,clipping);
+    const byId=new Map(),children=new Map([[null,[]]]);
+    for(const row of native.rows){
+      const id=row.layerID,parent=row.parentLayerID>0?row.parentLayerID:null,siblings=children.get(parent);
+      const info=moveInfo?{isBackgroundLayer:row.background,allLocked:row.layerLocking.protectAll,
+        positionLocked:row.layerLocking.protectPosition,name:row.name}:null;
+      byId.set(id,{id,parent,index:siblings.length,clipped:row.group,info});
+      siblings.push(id);
+      if(native.groups.get(id))children.set(id,[]);
+    }
+    return {byId,children,native:true};
+  }
+
+  function plan(doc,tree,sourceIds,target) {
+    const collections=new Map();
+    function resolve(entry) {
+      if(entry.layer)return entry.layer;
+      if(!collections.has(entry.parent)){
+        const owner=entry.parent===null?doc:resolve(tree.byId.get(entry.parent));
+        const layers=owner.layers;
+        if(layers?.length!==tree.children.get(entry.parent).length)throw Error('移动前图层树已改变');
+        collections.set(entry.parent,layers);
+      }
+      const layer=collections.get(entry.parent)[entry.index];
+      if(layer?.id!==entry.id)throw Error('移动前图层树已改变');
+      entry.layer=layer;
+      return layer;
+    }
+    const attributes=entry=>entry.info??resolve(entry);
+    if(!valid(sourceIds) || !valid(target.layer_ids))throw Error('图层选择数量或身份无效');
+    const selected=new Set(sourceIds),roots=[];
+    for(const id of selected)if(!tree.byId.has(id))throw Error('标记图层已删除');
+    for(const entry of tree.byId.values()){
+      if(!selected.has(entry.id))continue;
+      let nested=false;
+      for(let at=entry;at;at=tree.byId.get(at.parent)){
+        const layer=attributes(at);
+        if(layer.isBackgroundLayer || layer.allLocked || layer.positionLocked)
+          throw Error('请先解锁标记图层及父组，背景图层无法移动');
+        if(at!==entry && selected.has(at.id))nested=true;
+      }
+      if(!nested)roots.push(entry);
+    }
+    const targets=target.layer_ids.map(id=>tree.byId.get(id));
+    if(targets.some(e=>!e))throw Error('目标图层已删除');
+    const parent=targets[0].parent;
+    let reason=targets.some(e=>e.parent!==parent)?'请选择同一父组内的目标图层':'';
+    for(const entry of targets)for(let at=entry;at;at=tree.byId.get(at.parent)){
+      const layer=attributes(at);
+      if(selected.has(at.id))reason='不能移动到自身或其子树内';
+      if(at!==entry && (layer.allLocked || layer.positionLocked))reason='目标父组已锁定';
+    }
+    const targetSet=new Set(target.layer_ids);
+    const ordered=tree.children.get(parent).filter(id=>targetSet.has(id));
+    const top=tree.byId.get(ordered[0]),bottom=tree.byId.get(ordered.at(-1));
+    const afterReason=reason || (attributes(bottom).isBackgroundLayer?'不能移动到背景层下方':'');
+    return {roots,parent,top,bottom,resolve,info:{source_ids:roots.map(e=>e.id),target,
+      target_name:String(attributes(top).name || '').slice(0,100),can_before:!reason,can_after:!afterReason,
+      reason_before:reason,reason_after:afterReason}};
+  }
+
+  async function inspect(query) {
+    if(!query || !['mark','target'].includes(query.mode))throw Error('无效的移动观察');
+    const current=await capture();
+    if(query.mode==='target' && (query.session!==session || query.document_id!==current.document_id))return {changed_document:true};
+    let result,failure;
+    try {
+      const doc=ps.app.activeDocument;
+      if(doc.id!==current.document_id){
+        if(query.mode==='target')return {changed_document:true};
+        throw Error('读取期间文档已改变');
+      }
+      const tree=await snapshot(doc,{minimum:1,moveInfo:true});
+      result=plan(doc,tree,query.mode==='mark'?current.layer_ids:query.source_ids,current).info;
+    } catch(error) {failure=error;}
+    const latest=await capture();
+    if(!matches(current,latest)){
+      if(query.mode==='target')return latest.document_id===current.document_id && latest.session===current.session?
+        {changed_selection:true}:{changed_document:true};
+      throw Error('读取期间选区已改变');
+    }
+    if(failure)throw failure;
+    return result;
+  }
+
+  async function execute(request) {
+    const p=request.move;
+    if(!p || Object.keys(p).sort().join(',')!=='placement,source_ids,target_ids' || !valid(p.source_ids) ||
+        !valid(p.target_ids) || !['before','after'].includes(p.placement) || !same(p.target_ids,request.target?.layer_ids))
+      throw Error('无效的移动参数');
+    let uncertain=false;
+    try{return await ps.core.executeAsModal(async context=>{
+      const check=()=>{if(context.isCancelled || !Number.isFinite(request.expires_at_ms) || Date.now()>request.expires_at_ms)throw Error('移动已取消或超时');};
+      check();
+      const current=await capture();
+      if(!matches(current,request.target))throw Error('移动目标已改变');
+      const doc=ps.app.activeDocument;
+      if(doc.id!==current.document_id)throw Error('移动目标已改变');
+      // Inside the modal transaction the batched descriptors contain current
+      // locks, topology and clipping flags. Older hosts use a complete DOM tree.
+      const before=await snapshot(doc,{clipping:true,moveInfo:true});
+      const {roots,parent,top,bottom,resolve,info}=plan(doc,before,p.source_ids,current);
+      const above=p.placement==='before',reason=above?info.reason_before:info.reason_after;
+      if(reason)throw Error(reason);
+      const anchor=above?top:bottom,moving=new Set(roots.map(e=>e.id)),expected=new Map();
+      for(const [id,siblings] of before.children)expected.set(id,siblings.filter(n=>!moving.has(n)));
+      const destination=expected.get(parent),anchorIndex=destination.indexOf(anchor.id);
+      // Photoshop 24.0.1 can place a group outside the destination when the
+      // anchor is its last child. Enter above that anchor, verify the actual
+      // parent, then place below it from inside the same group.
+      const entering=!above && parent!==null && anchorIndex===destination.length-1?
+        roots.filter(entry=>before.children.has(entry.id) && entry.parent!==parent):[];
+      let staged;
+      if(entering.length){
+        const groupIds=new Set(entering.map(entry=>entry.id));
+        staged=new Map([...before.children].map(([id,siblings])=>[id,siblings.filter(n=>!groupIds.has(n))]));
+        const siblings=staged.get(parent);
+        siblings.splice(siblings.indexOf(anchor.id),0,...groupIds);
+      }
+      destination.splice(anchorIndex+(above?0:1),0,...moving);
+      // A clipped layer keeps the same base even when sources cross parent groups.
+      const clipping=(tree,order)=>{
+        const bases=new Map();
+        for(const siblings of order.values()){
+          let base=null;
+          for(let i=siblings.length-1;i>=0;--i){
+            const id=siblings[i],clipped=tree.byId.get(id).clipped;
+            if(typeof clipped!=='boolean')throw Error('无法核验图层的剪贴关系');
+            if(clipped)bases.set(id,base);else base=id;
+          }
+        }
+        return bases;
+      };
+      const links=clipping(before,before.children);
+      const preservesClipping=(tree,order)=>{
+        const now=clipping(tree,order);
+        return now.size===links.size && [...links].every(([id,base])=>now.has(id) && now.get(id)===base);
+      };
+      if(!preservesClipping(before,expected) || staged && !preservesClipping(before,staged))
+        throw Error('移动会改变剪贴关系，请一并标记剪贴层和底层');
+      // Resolve the actual move references before the first move changes any index.
+      // Ancestors need only an exact ID and the indexed child collection.
+      const bind=entry=>{
+        const layer=resolve(entry);
+        if(before.native && (layer.kind===ps.constants.LayerKind.GROUP)!==before.children.has(entry.id))
+          throw Error('移动前图层树已改变');
+        return layer;
+      };
+      const anchorLayer=bind(anchor),movingLayers=(above?roots:[...roots].reverse()).map(bind),enteringLayers=entering.map(bind);
+      const equalTree=(tree,order)=>tree.children.size===order.size && [...order].every(([id,ids])=>same(tree.children.get(id),ids));
+      async function verifyPlacement(order, label){
+        check();
+        if(ps.app.activeDocument.id!==doc.id)throw Error(label+'文档已改变');
+        let afterTree=await snapshot(doc,{clipping:true,preferNative:before.native===true});
+        // Confirm any unexpected native readback independently before rolling
+        // back. The DOM snapshot verifies both order and clipping in the same
+        // modal scope without repeating the move.
+        if(afterTree.native && (!equalTree(afterTree,order) || !preservesClipping(afterTree,order)))
+          afterTree=domSnapshot(doc,true);
+        if(!equalTree(afterTree,order)){
+          for(const [parent,siblings] of order){
+            const actual=afterTree.children.get(parent)??[];
+            let index=0;
+            while(index<Math.min(siblings.length,actual.length) && siblings[index]===actual[index])index++;
+            if(index<Math.max(siblings.length,actual.length))
+              throw Error(label+'父组或层序读回不符：父组 '+(parent??'文档根')+'，第 '+(index+1)+' 层预期 '+(siblings[index]??'无')+'，实际 '+(actual[index]??'无'));
+          }
+          throw Error(label+'父组数量读回不符');
+        }
+        if(!preservesClipping(afterTree,order))throw Error(label+'剪贴关系读回不符');
+        check();
+      }
+      if(!matches(current,await capture()))throw Error('移动前选区已改变');
+      check();
+      if(equalTree(before,expected))return {verified:true,unchanged:true,count:roots.length};
+      const history=await context.hostControl.suspendHistory({documentID:doc.id,name:'剪切移动图层'});
+      uncertain=true;
+      try {
+        for(const layer of enteringLayers){
+          check();
+          await layer.move(anchorLayer,ps.constants.ElementPlacement.PLACEBEFORE);
+        }
+        if(staged)await verifyPlacement(staged,'入组时的');
+        for(const layer of movingLayers){
+          check();
+          await layer.move(anchorLayer,above?ps.constants.ElementPlacement.PLACEBEFORE:ps.constants.ElementPlacement.PLACEAFTER);
+        }
+        await verifyPlacement(expected,'移动后的');
+        const descriptors=roots.map((entry,i)=>({_obj:'select',_target:[{_ref:'layer',_id:entry.id},{_ref:'document',_id:doc.id}],
+          ...(i?{selectionModifier:{_enum:'selectionModifierType',_value:'addToSelection'}}:{}),makeVisible:false,_options:{dialogOptions:'dontDisplay'}}));
+        const selected=await ps.action.batchPlay(descriptors,{}),after=await capture();
+        if(selected.length!==descriptors.length || selected.some(r=>r._obj==='error') ||
+            after.document_id!==doc.id || !same(after.layer_ids,[...moving].sort((a,b)=>a-b)))throw Error('移动后的选区读回不符');
+        check();
+      } catch(error) {
+        try{
+          await context.hostControl.resumeHistory(history,false);
+          const restored=await snapshot(doc,{clipping:true,preferNative:before.native===true});
+          if(!matches(current,await capture()) || !equalTree(restored,before.children) || !preservesClipping(restored,before.children))throw Error('回滚读回不符');
+          uncertain=false;
+        }catch(_){error.resultUnknown=true;}
+        throw error;
+      }
+      try{await context.hostControl.resumeHistory(history,true);}catch(error){error.resultUnknown=true;throw error;}
+      return {verified:true,count:roots.length};
+    },{commandName:'剪切移动图层',timeOut:0});}catch(error){
+      if(uncertain){const unknown=Error('移动或回滚结果待核对');unknown.resultUnknown=true;throw unknown;}
+      throw error;
+    }
+  }
+  return {inspect,execute};
+}
+
+// Fixed reference-Caps actions. No menu letters, synthetic keys or IME changes.
+function createCapsActions(ps,session,capture,selectionContext,readNativeTree,captureSelection,nativeSelection=false) {
+  let styleClipboard=false;
+  // The native strategy prepares fresh feedback after modal exit; its DOM copy is discarded.
+  const readFeedback=()=>nativeSelection?null:selectionContext();
+  const commands=['moveDocumentTop','moveDocumentBottom','selectAbove','selectBelow','extendAbove','extendBelow','moveUp','moveDown','copyStyle','pasteStyle','editStyle','convertSmartObject','convertSmartObjectsIndividually'];
+  async function readOrder(doc,minimum=32,includeParents=false) {
+    // Photoshop's AM count includes nested layers and section markers.
+    try {
+      const native=await readNativeTree(doc,{minimum});
+      if(native)return includeParents?native.rows.map(row=>[row.layerID,row.parentLayerID>0?row.parentLayerID:null]):native.order;
+    }catch(_){}
+    const order=[];
+    function walk(layers,parent){for(const layer of layers){
+      const id=layer.id;order.push(includeParents?[id,parent]:id);
+      if(layer.kind===ps.constants.LayerKind.GROUP)walk(layer.layers,id);
+    }}
+    walk(doc.layers,null);return order;
+  }
+  async function styles(request,source) {
+    const {command,target}=request,copying=command==='copyStyle';
+    // Some UXP hosts rethrow modal errors without custom fields.
+    let uncertain=false,committed=false;
+    try{return await ps.core.executeAsModal(async context=>{
+      const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
+      const sameTarget=value=>value.session===session && value.document_id===target.document_id &&
+        value.active_layer_id===target.active_layer_id && value.layer_ids.join(',')===target.layer_ids?.join(',');
+      check();if(!sameTarget(await capture()))throw Error('Caps target changed');
+      const doc=ps.app.activeDocument,selected=Array.from(doc.activeLayers),ids=target.layer_ids;
+      if(doc.id!==target.document_id || selected.length!==ids.length || !ids.includes(target.active_layer_id) ||
+          selected.some(l=>!ids.includes(l.id)))throw Error('Caps target missing');
+      if(copying && ids.length!==1)throw Error('此操作需要单选图层');
+      if(!copying && selected.some(l=>l.isBackgroundLayer || l.allLocked || l.positionLocked))throw Error('请先解锁目标图层');
+      async function snapshot(useTree=false) {
+        const rows=await readLayerEffects(ps,doc,ids,false,!copying && !useTree);
+        const effects=rows.map(row=>row.layerEffects??null);
+        if(copying)return {effects};
+        let total;
+        if(!useTree)try {total=(await ps.action.batchPlay([documentLayerCount(doc.id)],{}))[0]?.numberOfLayers;}catch(_){}
+        if(Number.isInteger(total) && total>=ids.length && rows.every(row=>Number.isInteger(row.itemIndex) &&
+            row.itemIndex>0 && row.itemIndex<=total+1 && Number.isInteger(row.parentLayerID)))
+          return {effects,position:[total,rows.map(row=>[row.layerID,row.itemIndex,row.parentLayerID])]};
+        const tree=await readOrder(doc);
+        if(ids.some(id=>!tree.includes(id)))throw Error('Caps target missing');
+        return {effects,tree};
+      }
+      const before=copying && source?{effects:[source.effects]}:await snapshot();
+      if(copying && !before.effects[0])throw Error('当前图层没有可复制的样式');
+      if(!sameTarget(await capture()))throw Error('Caps target changed');
+      check();
+      let history=null;
+      if(!copying)history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu '+command});
+      let feedback;
+      try {
+        check();if(copying && source)source.check();
+        const [result]=await ps.action.batchPlay([{_obj:copying?'copyEffects':'pasteEffects',_options:{dialogOptions:'dontDisplay'}}],{});
+        if(!result || result._obj==='error'){
+          const error=Error(result?.message || 'Photoshop rejected command');error.cancelled=result?.result===-128;throw error;
+        }
+        if(!copying){
+          const after=await snapshot(!!before.tree);
+          if(after.effects.some(value=>!value) || !sameDescriptor(after.position,before.position) || !sameDescriptor(after.tree,before.tree))
+            throw Error('粘贴样式未通过读回核验');
+        }
+        if(!sameTarget(await capture()))throw Error('Caps selection changed');
+        if(copying && source){source.check();feedback=null;}
+        else feedback=readFeedback();
+        if(!copying){check();uncertain=true;await context.hostControl.resumeHistory(history,true);committed=true;uncertain=false;}
+        else styleClipboard=true;
+      }catch(error){
+        if(!uncertain && history!==null)try {
+          await context.hostControl.resumeHistory(history,false);
+          if(!sameDescriptor(await snapshot(!!before.tree),before) || !sameTarget(await capture()))throw Error('样式回滚读回不符');
+        }catch(_){uncertain=true;}
+        uncertain=uncertain || !!error.resultUnknown;
+        if(error.cancelled && !uncertain)return {verified:true,cancelled:true,count:0,command,selection_context:readFeedback()};
+        throw error;
+      }
+      return {verified:true,count:ids.length,command,selection_context:feedback};
+    },{commandName:'Menu '+command,timeOut:0});}
+    catch(error){
+      if(!uncertain && !committed)throw error;
+      const wrapped=Error(error?.message??String(error));wrapped.resultUnknown=true;throw wrapped;
+    }
+  }
+  async function convertIndividually(request) {
+    return ps.core.executeAsModal(async context=>{
+      const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
+      check();const actual=await capture(),expected=request.target;
+      const sameTarget=value=>value.document_id===actual.document_id && value.active_layer_id===actual.active_layer_id && value.layer_ids.join(',')===actual.layer_ids.join(',');
+      if(expected?.session!==session || !sameTarget(expected))throw Error('Smart object target changed');
+      const doc=ps.app.activeDocument,k=ps.constants.LayerKind;
+      function tree(layers,parent=null){return Array.from(layers).flatMap(l=>[{layer:l,id:l.id,parent},...(l.kind===k.GROUP?tree(l.layers,l.id):[])]);}
+      const before=tree(doc.layers),selected=before.filter(l=>actual.layer_ids.includes(l.id)),byId=new Map(before.map(l=>[l.id,l]));
+      if(!selected.length || selected.length!==actual.layer_ids.length)throw Error('Smart object target missing');
+      for(const item of selected){
+        for(let at=item;at;at=byId.get(at.parent)){
+          if(at.layer.isBackgroundLayer || at.layer.allLocked || at.layer.positionLocked)throw Error('请先解锁目标图层及父组');
+          if(at!==item && actual.layer_ids.includes(at.id))throw Error('不能同时选择父组和其子图层逐层转换');
+        }
+      }
+      const pending=selected.filter(l=>l.layer.kind!==k.SMARTOBJECT),mapping=new Map(selected.map(l=>[l.id,l.id]));
+      if(!pending.length)return {verified:true,unchanged:true,count:selected.length,converted_count:0,command:request.command,selection_context:readFeedback()};
+      const bounds=l=>{const b=l.boundsNoEffects;return ['left','top','right','bottom'].map(key=>b[key]);};
+      const positions=new Map(pending.map(l=>[l.id,bounds(l.layer)]));
+      if([...positions.values()].some(b=>b.some(v=>!Number.isFinite(v))))throw Error('逐层转换位置尚未确认');
+      const removedById=new Map(pending.map(item=>{
+        const ids=new Set([item.id]);for(const l of before)if(ids.has(l.parent))ids.add(l.id);return [item.id,ids];
+      }));
+      const pairs=rows=>rows.map(l=>[l.id,l.parent]);
+      const original=pairs(before);let expectedTree=original;
+      const history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu convert each smart object'});
+      async function batch(descriptors){const values=await ps.action.batchPlay(descriptors,{});if(values.some(v=>v._obj==='error'))throw Error('Photoshop 拒绝逐层转换智能对象');}
+      const selectId=id=>({_obj:'select',_target:[{_ref:'layer',_id:id},{_ref:'document',_id:doc.id}],makeVisible:false,_options:{dialogOptions:'dontDisplay'}});
+      try {
+        for(const item of pending){
+          check();await batch([selectId(item.id)]);
+          const current=await capture();
+          if(current.document_id!==doc.id || current.active_layer_id!==item.id || current.layer_ids.join(',')!==String(item.id))throw Error('逐层转换选择核验失败');
+          await batch([{_obj:'newPlacedLayer',_options:{dialogOptions:'dontDisplay'}}]);
+          const after=await capture(),now=tree(doc.layers),made=now.find(l=>l.id===after.active_layer_id);
+          if(after.document_id!==doc.id || after.layer_ids.length!==1 || !made || made.layer.kind!==k.SMARTOBJECT || made.parent!==item.parent || before.some(l=>l.id===made.id))
+            throw Error('逐层转换类型／父组／身份核验失败');
+          const removed=removedById.get(item.id),position=bounds(made.layer),previous=positions.get(item.id);
+          // Native Smart Objects rasterize fractional edges to pixel bounds.
+          if(position.some((v,i)=>!Number.isFinite(v) || Math.abs(v-previous[i])>1))throw Error('逐层转换改变了画面位置');
+          expectedTree=expectedTree.filter(([id])=>id===item.id || !removed.has(id)).map(([id,parent])=>[id===item.id?made.id:id,parent]);
+          if(JSON.stringify(pairs(now))!==JSON.stringify(expectedTree))throw Error('逐层转换改变了原父组或层序');
+          mapping.set(item.id,made.id);
+        }
+        check();const ids=actual.layer_ids.filter(id=>id!==actual.active_layer_id).concat(actual.active_layer_id).map(id=>mapping.get(id));
+        await batch(ids.map((id,i)=>({...selectId(id),...(i?{selectionModifier:{_enum:'selectionModifierType',_value:'addToSelection'}}:{})})));
+        const after=await capture(),wanted=ids.slice().sort((a,b)=>a-b);
+        if(after.document_id!==doc.id || after.active_layer_id!==mapping.get(actual.active_layer_id) || after.layer_ids.join(',')!==wanted.join(',') || JSON.stringify(pairs(tree(doc.layers)))!==JSON.stringify(expectedTree))
+          throw Error('逐层转换最终选择／层序核验失败');
+        const selection=readFeedback();await context.hostControl.resumeHistory(history,true);
+        return {verified:true,count:selected.length,converted_count:pending.length,unchanged_count:selected.length-pending.length,command:request.command,smart_object_ids:ids,selection_context:selection};
+      }catch(error){
+        try{
+          await context.hostControl.resumeHistory(history,false);
+          if(!sameTarget(await capture()) || JSON.stringify(pairs(tree(doc.layers)))!==JSON.stringify(original))throw Error('Rollback readback mismatch');
+        }catch(_){error.resultUnknown=true;}
+        throw error;
+      }
+    },{commandName:'Menu convert each smart object',timeOut:0});
+  }
+  async function convert(request) {
+    return ps.core.executeAsModal(async context=>{
+      if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+      const expected=request.target,actual=await capture();
+      if(expected?.session!==session || actual.document_id!==expected.document_id || actual.active_layer_id!==expected.active_layer_id || actual.layer_ids.join(',')!==expected.layer_ids?.join(','))
+        throw Error('Smart object target changed');
+      const doc=ps.app.activeDocument,k=ps.constants.LayerKind;
+      function tree(layers,parent=null) {return Array.from(layers).flatMap(l=>[{layer:l,id:l.id,parent},...(l.kind===k.GROUP?tree(l.layers,l.id):[])]);}
+      const before=tree(doc.layers),selected=before.filter(l=>actual.layer_ids.includes(l.id));
+      if(selected.length!==actual.layer_ids.length)throw Error('Smart object target missing');
+      const parent=selected[0].parent;
+      if(selected.some(l=>l.parent!==parent))throw Error('请在同一父组内选择要转换的图层');
+      if(selected.length===1 && selected[0].layer.kind===k.SMARTOBJECT)
+        return {verified:true,unchanged:true,count:1,command:'convertSmartObject',selection_context:readFeedback()};
+      const removed=new Set();
+      function packed(l){removed.add(l.id);if(l.kind===k.GROUP)for(const child of l.layers)packed(child);}
+      for(const item of selected)packed(item.layer);
+      const unchanged=before.filter(l=>!removed.has(l.id)).map(l=>[l.id,l.parent]);
+      if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+      const history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu convert smart object'});
+      try {
+        const results=await ps.action.batchPlay([{_obj:'newPlacedLayer',_options:{dialogOptions:'dontDisplay'}}],{});
+        if(results.some(v=>v._obj==='error'))throw Error('Photoshop 拒绝转换智能对象');
+        const after=await capture(),now=tree(doc.layers),made=now.find(l=>l.id===after.active_layer_id);
+        if(after.document_id!==actual.document_id || after.layer_ids.length!==1 || !made || made.layer.kind!==k.SMARTOBJECT || made.parent!==parent ||
+           JSON.stringify(now.filter(l=>l.id!==made.id).map(l=>[l.id,l.parent]))!==JSON.stringify(unchanged))
+          throw Error('智能对象类型／选择／原图层顺序读回不符，已回滚');
+        const selection=readFeedback();
+        await context.hostControl.resumeHistory(history,true);
+        return {verified:true,count:selected.length,command:'convertSmartObject',smart_object_id:made.id,selection_context:selection};
+      } catch(error) {
+        try {await context.hostControl.resumeHistory(history,false);}catch(_){error.resultUnknown=true;}
+        throw error;
+      }
+    },{commandName:'Menu convert smart object',timeOut:0});
+  }
+  async function select(request) {
+    const timings={},started=Date.now();
+    return ps.core.executeAsModal(async context=>{
+      timings.modal_wait_ms=Date.now()-started;
+      const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
+      check();let at=Date.now();
+      const actual=await captureSelection(),expected=request.target;
+      if(actual.document_id!==expected.document_id || actual.active_layer_id!==expected.active_layer_id || actual.layer_ids.join(',')!==expected.layer_ids?.join(','))throw Error('Caps target changed');
+      timings.target_ms=Date.now()-at;
+      const doc=ps.app.activeDocument;
+      const order=()=>readOrder(doc,8);
+      at=Date.now();const before=await order(),members=new Set(before);
+      if(!actual.layer_ids.length || !actual.layer_ids.includes(actual.active_layer_id) || actual.layer_ids.some(id=>!members.has(id)))throw Error('Caps target missing');
+      timings.before_tree_ms=Date.now()-at;check();
+      const command=request.command,extend=command.startsWith('extend');
+      const step={_obj:'select',_target:[{_ref:'layer',_enum:'ordinal',_value:command.endsWith('Above')?'forwardEnum':'backwardEnum'}],makeVisible:false,_options:{dialogOptions:'dontDisplay'}};
+      if(extend)step.selectionModifier={_enum:'selectionModifierType',_value:'addToSelection'};
+      const descriptors=[];
+      if(!extend && actual.layer_ids.length>1)descriptors.push({_obj:'select',_target:[{_ref:'layer',_id:actual.active_layer_id}],makeVisible:false,_options:{dialogOptions:'dontDisplay'}});
+      descriptors.push(step);at=Date.now();
+      let rejected;
+      try {rejected=(await ps.action.batchPlay(descriptors,{})).find(v=>v._obj==='error');}
+      catch(error) {rejected=error;}
+      if(rejected) {
+        try {
+          const sameTarget=value=>value.document_id===actual.document_id && value.active_layer_id===actual.active_layer_id && value.layer_ids.join(',')===actual.layer_ids.join(',');
+          const current=await captureSelection(),currentOrder=await order();
+          if(current.document_id!==actual.document_id || currentOrder.join(',')!==before.join(','))throw Error('Selection recovery target changed');
+          if(!sameTarget(current)) {
+            // Only undo our verified multi-selection collapse, never a later target change.
+            if(descriptors.length!==2 || current.active_layer_id!==actual.active_layer_id || current.layer_ids.join(',')!==String(actual.active_layer_id))throw Error('Selection recovery identity changed');
+            const ids=actual.layer_ids.filter(id=>id!==actual.active_layer_id).concat(actual.active_layer_id);
+            const restore=ids.map((id,i)=>({_obj:'select',_target:[{_ref:'layer',_id:id},{_ref:'document',_id:actual.document_id}],makeVisible:false,
+              ...(i?{selectionModifier:{_enum:'selectionModifierType',_value:'addToSelection'}}:{}),_options:{dialogOptions:'dontDisplay'}}));
+            const results=await ps.action.batchPlay(restore,{});
+            if(results.some(v=>v._obj==='error') || !sameTarget(await captureSelection()) || (await order()).join(',')!==before.join(','))throw Error('Selection recovery readback mismatch');
+          }
+        } catch(error) {
+          const unknown=Error('选层失败，原选择恢复结果待核对；不重发');unknown.resultUnknown=true;throw unknown;
+        }
+        if(rejected.result===-128 || rejected.cancelled===true)return {verified:true,cancelled:true,rollback_verified:true,count:0,command,selection_context:readFeedback(),selection_timings_ms:timings};
+        throw Error(rejected.message||'Photoshop rejected selection');
+      }
+      timings.select_ms=Date.now()-at;at=Date.now();
+      const after=await captureSelection(),now=await order();
+      if(after.document_id!==actual.document_id || now.length!==before.length || now.some(id=>!members.has(id)))throw Error('Caps document/layer identity changed');
+      if(extend?actual.layer_ids.some(id=>!after.layer_ids.includes(id)):after.layer_ids.length!==1)throw Error('Layer selection readback mismatch');
+      if(now.join(',')!==before.join(','))throw Error('Caps layer order changed');
+      timings.after_tree_ms=Date.now()-at;at=Date.now();
+      const feedback=readFeedback();
+      // No deferred old snapshot: complete only with current capabilities.
+      if(feedback && (feedback.document_id!==after.document_id || feedback.layer_ids.join(',')!==after.layer_ids.join(',')))throw Error('Caps feedback identity changed');
+      timings.feedback_ms=Date.now()-at;
+      return {verified:true,count:actual.layer_ids.length,command,selection_context:feedback,selection_timings_ms:timings};
+    },{commandName:'Menu '+request.command,timeOut:0});
+  }
+  async function execute(request,source=null) {
+    const command=request.command,expected=request.target;
+    if(!commands.includes(command) || expected?.session!==session)throw Error('Unsupported Caps command/session');
+    if(command==='convertSmartObject')return convert(request);
+    if(command==='convertSmartObjectsIndividually')return convertIndividually(request);
+    if(['selectAbove','selectBelow','extendAbove','extendBelow'].includes(command))return select(request);
+    if(command==='copyStyle' || command==='pasteStyle')return styles(request,source);
+    return ps.core.executeAsModal(async context=>{
+      if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+      const actual=await capture();
+      if(actual.document_id!==expected.document_id || actual.active_layer_id!==expected.active_layer_id || actual.layer_ids.join(',')!==expected.layer_ids?.join(','))throw Error('Caps target changed');
+      const doc=ps.app.activeDocument;
+      const toDocumentEdge=command==='moveDocumentTop' || command==='moveDocumentBottom';
+      const before=await readOrder(doc,32,toDocumentEdge);
+      const order=toDocumentEdge?before.map(([id])=>id):before,membership=new Set(order);
+      const selected=Array.from(doc.activeLayers),active=selected.find(l=>l.id===actual.active_layer_id);
+      if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+      if(!active || selected.length!==actual.layer_ids.length || selected.some(l=>!actual.layer_ids.includes(l.id) || !membership.has(l.id)))throw Error('Caps target missing');
+      if(command==='editStyle' && selected.length!==1)throw Error('此操作需要单选图层');
+      if(selected.some(l=>l.isBackgroundLayer || l.allLocked || l.positionLocked))throw Error('请先解锁目标图层');
+      async function batch(descriptors){const values=await ps.action.batchPlay(descriptors,{});if(values.some(v=>v._obj==='error')){const v=values.find(v=>v._obj==='error');const e=Error(v.message || 'Photoshop rejected command');e.cancelled=v.result===-128;throw e;}return values;}
+      async function effects(){return (await readLayerEffects(ps,doc,[active.id]))[0].layerEffects;}
+      let history=null;
+      if(command!=='editStyle')history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu '+command});
+      try {
+        let verifyOrder=null;
+        if(command==='moveUp' || command==='moveDown') {
+          const parent=active.parent,parentId=parent?.id??null;
+          if(selected.some(l=>(l.parent?.id??null)!==parentId))throw Error('请在同一父组内移动');
+          const siblings=Array.from(parent?parent.layers:doc.layers),indices=siblings.map((l,i)=>actual.layer_ids.includes(l.id)?i:-1).filter(i=>i>=0);
+          if(indices.length!==selected.length || indices.at(-1)-indices[0]+1!==indices.length)throw Error('请先选择相邻图层');
+          const up=command==='moveUp',anchor=siblings[up?indices[0]-1:indices.at(-1)+1];
+          if(anchor && !anchor.isBackgroundLayer){const chosen=siblings.filter(l=>actual.layer_ids.includes(l.id));for(const layer of up?chosen:chosen.reverse())await layer.move(anchor,up?ps.constants.ElementPlacement.PLACEBEFORE:ps.constants.ElementPlacement.PLACEAFTER);}
+          const next=Array.from(parent?parent.layers:doc.layers,l=>l.id),expectedOrder=siblings.map(l=>l.id);
+          if(anchor && !anchor.isBackgroundLayer){const chosen=expectedOrder.filter(id=>actual.layer_ids.includes(id)),others=expectedOrder.filter(id=>!actual.layer_ids.includes(id));let at=others.indexOf(anchor.id)+(up?0:1);others.splice(at,0,...chosen);if(next.join(',')!==others.join(','))throw Error('Step order readback mismatch');}
+        } else if(toDocumentEdge) {
+          const parentId=l=>l.parent?.id===doc.id?null:l.parent?.id??null;
+          const parent=parentId(active);
+          if(selected.some(l=>parentId(l)!==parent))throw Error('请在同一父组内选择图层');
+          for(let p=active.parent;p && p.id!==doc.id;p=p.parent)if(p.allLocked || p.positionLocked)throw Error('请先解锁父组');
+          const ids=new Set(actual.layer_ids),moving=new Set(ids);
+          for(const [id,parent] of before)if(moving.has(parent))moving.add(id);
+          const siblings=Array.from(active.parent?.layers??doc.layers),chosen=siblings.filter(l=>ids.has(l.id));
+          if(chosen.length!==selected.length)throw Error('文档排序目标不完整');
+          const top=command==='moveDocumentTop',roots=Array.from(doc.layers),others=roots.filter(l=>!ids.has(l.id));
+          const anchor=top?others[0]:others.at(-1),background=anchor?.isBackgroundLayer;
+          if(anchor)for(const l of top || background?chosen:[...chosen].reverse()) {
+            if(context.isCancelled)throw Error('Cancelled');
+            await l.move(anchor,top || background?ps.constants.ElementPlacement.PLACEBEFORE:ps.constants.ElementPlacement.PLACEAFTER);
+          }
+          verifyOrder=now=>{
+            const expected=chosen.map(l=>l.id),rootIds=Array.from(doc.layers).filter(l=>!l.isBackgroundLayer).map(l=>l.id);
+            const edge=top?rootIds.slice(0,chosen.length):rootIds.slice(-chosen.length);
+            if(edge.join(',')!==expected.join(',') || chosen.some(l=>parentId(l)!==null) ||
+               !sameDescriptor(now.filter(([id])=>!moving.has(id)),before.filter(([id])=>!moving.has(id))) ||
+               !sameDescriptor(now.filter(([id])=>moving.has(id)),before.filter(([id])=>moving.has(id)).map(([id,parent])=>[id,ids.has(id)?null:parent])))
+              throw Error('文档排序父组／层序读回不符，已回滚');
+          };
+        } else {
+          // Photoshop edits the current effects object in its own dialog.
+          // Never replace existing effects with an empty object before showing.
+          const value=await effects() || {_obj:'layerEffects',scale:{_unit:'percentUnit',_value:100}};
+          await batch([{_obj:'set',_target:[{_ref:'property',_property:'layerEffects'},{_ref:'layer',_id:active.id}],to:value,_options:{dialogOptions:'display'}}]);
+        }
+        const after=await capture(),afterOrder=await readOrder(doc,32,toDocumentEdge);
+        const now=toDocumentEdge?afterOrder.map(([id])=>id):afterOrder;
+        if(after.document_id!==actual.document_id || now.length!==order.length || now.some(id=>!membership.has(id)))throw Error('Caps document/layer identity changed');
+        if(after.layer_ids.join(',')!==actual.layer_ids.join(','))throw Error('Caps selection changed');
+        if(!['moveUp','moveDown','moveDocumentTop','moveDocumentBottom'].includes(command) && now.join(',')!==order.join(','))throw Error('Caps layer order changed');
+        if(verifyOrder)verifyOrder(afterOrder);
+        if(history)await context.hostControl.resumeHistory(history,true);
+        return {verified:true,count:selected.length,command,selection_context:readFeedback()};
+      } catch(error) {
+        if(history){try{await context.hostControl.resumeHistory(history,false);}catch(_){error.resultUnknown=true;}}
+        if(error.cancelled)return {verified:true,cancelled:true,count:0,command,selection_context:readFeedback()};
+        throw error;
+      }
+    },{commandName:'Menu '+command,interactive:command==='editStyle',timeOut:0});
+  }
+  return {commands,execute,styleClipboard:()=>styleClipboard};
+}
+
+module.exports={createLayerMove,createCapsActions};

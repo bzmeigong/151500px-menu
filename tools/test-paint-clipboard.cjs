@@ -1,6 +1,6 @@
-const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
-const source=fs.readFileSync('uxp/offline-probe/labels.js','utf8');
-const code=source.slice(source.indexOf('function implicitShapeStroke('),source.indexOf('async function readLayerEffects('));
+const assert=require('node:assert/strict');
+const {createPaintClipboard}=require('../uxp/offline-probe/src/clipboard.js');
+const createShapePaint=require('../uxp/offline-probe/src/shape-gradient.js');
 const copy=v=>JSON.parse(JSON.stringify(v));
 function fixture(n=3){
  let nativeEffects=null;
@@ -49,10 +49,9 @@ function fixture(n=3){
    }
    throw Error(c._obj);
   });}}};
- const box={createBatchMasks:()=>({})};vm.runInNewContext(code+'this.create=createPaintClipboard;this.shape=createShapePaint;',box);
  const tree=async()=>{treeReads++;return {rows:[...store.keys()].map(id=>({layerID:id,parentLayerID:-1})),groups:new Map([...store.keys()].map(id=>[id,false]))};};
  const context=()=>({kind:'shape-fill'});
- const api=box.create(ps,'s',capture,context,tree,box.shape(ps,'s',capture,context));
+ const api=createPaintClipboard(ps,'s',capture,context,tree,createShapePaint(ps,'s',capture,context));
  async function run(command,extra={}){return api.execute({command,target:await capture(),expires_at_ms:Date.now()+10000,...extra});}
  return {api,run,select(v){ids=v.slice();active=v.at(-1);},row:id=>store.get(id),pathReads:()=>pathReads,treeReads:()=>treeReads,countReads:()=>countReads,
   state:()=>({histories,rollbacks,writes,selectCalls,combinedReads,data:copy([...store]),ids:ids.slice(),active}),

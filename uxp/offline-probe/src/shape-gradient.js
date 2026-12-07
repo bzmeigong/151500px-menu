@@ -1,0 +1,752 @@
+const {implicitShapeStroke}=require('./core.js');
+
+function createShapePaint(ps,session,capture,selectionContext,legacyPreview=false) {
+  const batchMasks=createBatchMasks(ps,session,capture,selectionContext,legacyPreview);
+  let cache=null,serial=0,catalog=[],catalogAt=0,catalogInfo={};
+  const clone=value=>JSON.parse(JSON.stringify(value));
+  // Native menu serialization sorts keys. Preserve exact protected values
+  // and array order while ignoring object insertion order across IPC.
+  const valueKey=value=>JSON.stringify(value,(_,v)=>v && !Array.isArray(v) && typeof v==='object'?
+    Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
+  const rgb=color=>{
+    if(color?._obj!=='RGBColor')return null;
+    // Converted fills can retain normalized, out-of-gamut RGB; clamp only the menu value, preserving the raw descriptor.
+    const floating=['redFloat','greenFloat','blueFloat'].some(key=>Object.prototype.hasOwnProperty.call(color,key));
+    const values=floating?[color.redFloat,color.greenFloat,color.blueFloat]:[color.red,color.grain??color.green,color.blue];
+    return values.every(v=>typeof v==='number' && Number.isFinite(v) && (floating || v>=0 && v<=255))?
+      values.map(v=>Math.round(Math.max(0,Math.min(255,floating?v*255:v)))):null;
+  };
+  const nativeModels={CMYKColorClass:['cmyk',['cyan','magenta','yellowColor','black'],[[0,100],[0,100],[0,100],[0,100]]],
+    labColor:['lab',['luminance','a','b'],[[0,100],[-128,127],[-128,127]]],grayscale:['gray',['gray'],[[0,100]]]};
+  function channels(color) {
+    const value=rgb(color);if(value)return {rgb:value};
+    const model=nativeModels[color?._obj];if(!model)return null;
+    const values=model[1].map(k=>color[k]);
+    return values.every((v,i)=>typeof v==='number' && Number.isFinite(v) && v>=model[2][i][0] && v<=model[2][i][1])?
+      {native:{model:model[0],values}}:null;
+  }
+  function colorDescriptor(value) {
+    if(!value.native)return {_obj:'RGBColor',red:value.rgb[0],grain:value.rgb[1],blue:value.rgb[2]};
+    const [name,model]=Object.entries(nativeModels).find(([,v])=>v[0]===value.native.model);
+    return {_obj:name,...Object.fromEntries(model[1].map((key,i)=>[key,value.native.values[i]]))};
+  }
+  function documentColor(doc) {
+    let profile=null;try{profile=doc.colorProfileName ?? null;}catch(_){}
+    return {mode:doc.mode,depth:doc.bitsPerChannel,profile};
+  }
+  function paint(raw) {
+    if(raw?._obj==='solidColorLayer') {const c=channels(raw.color);return c?{kind:'solid',...c}:null;}
+    if(raw?._obj==='gradientLayer') {
+      const colors=raw.gradient?.colors;
+      if(!Array.isArray(colors) || colors.length<1 || colors.length>32)return null;
+      const stops=colors.map(v=>({...(channels(v.color) || {}),location:Math.round(v.location)}));
+      const method=raw.gradientsInterpolationMethod?._value ?? 'classic';
+      return stops.every(v=>v.rgb || v.native) && ['classic','linear','perceptual'].includes(method)?{kind:'gradient',stops,method}:null;
+    }
+    if(raw?._obj==='patternLayer' && typeof raw.pattern?.name==='string')return {kind:'pattern',name:raw.pattern.name};
+    return null;
+  }
+  const gradientStyles=['linear','radial','angle','reflected','diamond'];
+  const extendedGradient=value=>value?.kind==='gradient' && (value.options!==undefined || value.opacity_stops!==undefined || value.stops?.some(s=>s.midpoint!==undefined || s.source!==undefined || s.origin!==undefined));
+  const extendedPaint=params=>extendedGradient(params.fill) || extendedGradient(params.stroke);
+  function gradientDetail(value,raw) {
+    if(value.kind!=='gradient')return value;
+    const g=raw.gradient;
+    return {...value,stops:value.stops.map((stop,i)=>({...stop,origin:i,midpoint:g.colors[i].midpoint ?? 50,source:g.colors[i].type?._value ?? 'userStop'})),
+      opacity_stops:(g.transparency || [0,4096].map(location=>({location,opacity:{_value:100},midpoint:50}))).map(stop=>({location:stop.location,opacity:stop.opacity._value,midpoint:stop.midpoint ?? 50})),
+      options:{style:raw.type?._value ?? 'linear',angle:raw.angle?._value ?? 0,scale:raw.scale?._value ?? 100,
+        offset_x:raw.offset?.horizontal?._value ?? 0,offset_y:raw.offset?.vertical?._value ?? 0,
+        reverse:raw.reverse===true,dither:raw.dither===true,align:raw.align!==false,smoothness:g.interfaceIconFrameDimmed ?? 4096}};
+  }
+  async function patterns() {
+    if(Date.now()-catalogAt<30000)return catalog;
+    try {
+      const [v]=await ps.action.batchPlay([{_obj:'get',_target:[{_ref:'property',_property:'presetManager'},
+        {_ref:'application',_enum:'ordinal',_value:'targetEnum'}],_options:{dialogOptions:'dontDisplay'}}],{});
+      catalogInfo={keys:Object.keys(v),groups:(v.presetManager || []).map(x=>({kind:x._obj,keys:Object.keys(x),count:Array.isArray(x.name)?x.name.length:0}))};
+      const group=v.presetManager?.find(x=>/pattern|PttR/i.test(x._obj || ''));
+      catalog=Array.isArray(group?.name)?group.name.filter(v=>typeof v==='string' && v.length<=128).slice(0,128):[];
+      catalogAt=Date.now();
+    } catch(error) {catalogInfo={error:String(error)};}
+    return catalog;
+  }
+  async function readCore(doc,id,checkpoint=null) {
+    const keys=['layerKind','hasVectorMask','adjustment','AGMStrokeStyleInfo'];
+    const descriptors=keys.map(key=>({_obj:'get',_target:[{_ref:'property',_property:key},
+      {_ref:'layer',_id:id},{_ref:'document',_id:doc.id}],_options:{dialogOptions:'dontDisplay'}}));
+    const result=[];
+    if(checkpoint){for(const descriptor of descriptors){await checkpoint(true);result.push(...await ps.action.batchPlay([descriptor],{}));}await checkpoint(true);}
+    else result.push(...await ps.action.batchPlay(descriptors,{}));
+    const vector=result[1]?.hasVectorMask===true;
+    const fill=result[2]?.adjustment?.[0],stroke=result[3]?.AGMStrokeStyleInfo;
+    if(!paint(fill))return null;
+    const defaultStroke={_obj:'strokeStyle',strokeStyleVersion:2,strokeEnabled:false,fillEnabled:true,
+      strokeStyleLineWidth:{_unit:'pixelsUnit',_value:1},strokeStyleContent:{_obj:'solidColorLayer',color:{_obj:'RGBColor',red:0,grain:0,blue:0}}};
+    const actualStroke=vector?(stroke || defaultStroke):defaultStroke;
+    if(actualStroke.strokeStyleLineWidth && !['pixelsUnit','pointsUnit'].includes(actualStroke.strokeStyleLineWidth._unit))return null;
+    if(!paint(actualStroke.strokeStyleContent))return null;
+    const raw={fill,stroke:actualStroke,vector,strokeMissing:vector && !stroke};
+    if(vector) {
+      // Read only while enriching an eligible shape, never on the basic
+      // snapshot path or ordinary fill layers. Unknown values stay unavailable.
+      const layer=doc.activeLayers[0];
+      if(!layer || layer.id!==id)return null;
+      try {
+        const feather=layer.vectorMaskFeather,density=layer.vectorMaskDensity;
+        if(typeof feather==='number' && Number.isFinite(feather) && feather>=0 && feather<=1000 &&
+           typeof density==='number' && Number.isFinite(density) && density>=0 && density<=100)
+          raw.mask={feather,density};
+      } catch(_) {}
+    }
+    return raw;
+  }
+  async function observe(context,force=false,frozenCatalog=null,checkpoint=null,gradientDetails=false) {
+    if(context.layer_ids?.length>1)return batchMasks.observe(context,checkpoint);
+    if(context.kind!=='shape-fill' || context.layer_ids?.length!==1 || context.locked || !ps.app.documents.length)
+      return {available:false};
+    const doc=ps.app.activeDocument,id=context.layer_ids[0],key=doc.id+':'+id;
+    if(context.document_id!==undefined && context.document_id!==doc.id)return {available:false};
+    if(!force && !gradientDetails && cache?.key===key && Date.now()-cache.at<500)return cache.data;
+    if(!['RGB','CMYK','LAB','GRAYSCALE'].some(key=>ps.constants.DocumentMode[key]!==undefined && doc.mode===ps.constants.DocumentMode[key]) || ![ps.constants.BitsPerChannelType.EIGHT,ps.constants.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel))
+      return {available:false};
+    if(checkpoint)await checkpoint();
+    const raw=await readCore(doc,id,checkpoint);
+    if(!raw) {cache={key,at:Date.now(),data:{available:false}};return cache.data;}
+    if(ps.app.activeDocument.id!==doc.id || doc.activeLayers.length!==1 || doc.activeLayers[0].id!==id)
+      return {available:false};
+    const signature=JSON.stringify({raw,color:documentColor(doc)}),revision=cache?.key===key && cache.signature===signature?cache.data.revision:session+':'+(++serial);
+    const fill={...paint(raw.fill),enabled:raw.stroke.fillEnabled!==false};
+    const stroke={...paint(raw.stroke.strokeStyleContent),enabled:!!raw.stroke.strokeEnabled,
+      width:Number(raw.stroke.strokeStyleLineWidth?._value ?? 1)*(raw.stroke.strokeStyleLineWidth?._unit==='pointsUnit'?doc.resolution/72:1)};
+    // A live transaction needs only the frozen editor catalog. Refreshing
+    // application-wide presets mid-drag adds unrelated host work, and cannot
+    // make a newly added pattern valid for the original frozen editor anyway.
+    if(checkpoint)await checkpoint();
+    const nativePaint=p=>!!p.native || p.stops?.some(s=>s.native);
+    const live=doc.mode===ps.constants.DocumentMode.RGB && !nativePaint(fill) && !nativePaint(stroke);
+    const data={available:true,vector:raw.vector,gradient_editor:true,native_model:({[ps.constants.DocumentMode.CMYK]:'cmyk',[ps.constants.DocumentMode.LAB]:'lab',[ps.constants.DocumentMode.GRAYSCALE]:'gray'})[doc.mode] || '',live_preview:live && (typeof ps.core.redrawDocument==='function' || legacyPreview),
+      ...(live && legacyPreview && typeof ps.core.redrawDocument!=='function'?{preview_engine:'legacy-com'}:{}),revision,fill,stroke,
+      patterns:frozenCatalog?frozenCatalog.patterns:await patterns(),
+      pattern_catalog:frozenCatalog?frozenCatalog.pattern_catalog:catalogInfo};
+    if(checkpoint)await checkpoint();
+    if(raw.mask)data.mask=clone(raw.mask);
+    cache={key,at:Date.now(),signature,raw,data};
+    if(!gradientDetails)return data;
+    const expanded={...data,fill:gradientDetail(fill,raw.fill),stroke:gradientDetail(stroke,raw.stroke.strokeStyleContent)};
+    if(gradientDetails!=='inspect')return expanded;
+    let documentPath='';try{if(typeof doc.path==='string')documentPath=doc.path;}catch(_){}
+    return {...expanded,baseline:signature,document_path:documentPath,document_name:doc.name,layer_name:doc.activeLayers[0].name};
+  }
+  function validatePaint(value) {
+    if(!value || !['solid','gradient','pattern'].includes(value.kind) || typeof value.enabled!=='boolean')throw Error('Invalid paint type');
+    const color=v=>{
+      if(Object.prototype.hasOwnProperty.call(v,'native')){const n=v.native,model=n && Object.values(nativeModels).find(m=>m[0]===n.model);return !v.rgb && model && Object.keys(n).sort().join(',')==='model,values' && Array.isArray(n.values) && n.values.length===model[1].length && n.values.every((x,i)=>typeof x==='number' && Number.isFinite(x) && x>=model[2][i][0] && x<=model[2][i][1]);}
+      return Array.isArray(v.rgb) && v.rgb.length===3 && v.rgb.every(x=>typeof x==='number' && Number.isFinite(x) && x>=0 && x<=255);
+    };
+    if(value.kind==='solid' && !color(value))throw Error('Invalid paint color');
+    if(value.kind==='gradient' && (!Array.isArray(value.stops) || value.stops.length<1 || value.stops.length>32 ||
+      value.stops.some((s,i)=>!color(s) || !Number.isInteger(s.location) || s.location<0 || s.location>4096 || i && s.location<value.stops[i-1].location)))throw Error('Invalid gradient stops');
+    if(value.kind==='pattern' && (typeof value.name!=='string' || !value.name || value.name.length>128))throw Error('Invalid pattern name');
+    if(value.kind==='gradient' && value.method!==undefined && !['classic','linear','perceptual'].includes(value.method))throw Error('Invalid gradient interpolation');
+    if(value.kind==='gradient') {
+      const midpoint=x=>Number.isInteger(x) && x>=0 && x<=100;
+      if(value.stops.some(s=>s.midpoint!==undefined && !midpoint(s.midpoint) || s.source!==undefined && !['userStop','foregroundColor','backgroundColor'].includes(s.source) ||
+        s.origin!==undefined && (!Number.isInteger(s.origin) || s.origin<0 || s.origin>=32)))throw Error('Invalid gradient stop details');
+      const opacity=value.opacity_stops;
+      if(opacity!==undefined && (!Array.isArray(opacity) || opacity.length<1 || opacity.length>32 || opacity.some((s,i)=>!s || !Number.isInteger(s.location) ||
+        s.location<0 || s.location>4096 || i && s.location<opacity[i-1].location || typeof s.opacity!=='number' || !Number.isFinite(s.opacity) || s.opacity<0 || s.opacity>100 ||
+        s.midpoint!==undefined && !midpoint(s.midpoint))))throw Error('Invalid gradient opacity stops');
+      const o=value.options;
+      if(o!==undefined && (!o || typeof o!=='object' || Array.isArray(o) || Object.entries(o).some(([k,v])=>!(
+        k==='style' && gradientStyles.includes(v) || ['reverse','dither','align'].includes(k) && typeof v==='boolean' ||
+        typeof v==='number' && Number.isFinite(v) && (k==='angle' && Math.abs(v)<=360 || k==='scale' && v>=1 && v<=1000 ||
+          ['offset_x','offset_y'].includes(k) && Math.abs(v)<=1000 ||
+          k==='smoothness' && Number.isInteger(v) && v>=0 && v<=4096)))))throw Error('Invalid gradient options');
+    }
+  }
+  function build(value,previous) {
+    if(value.kind==='solid')return {_obj:'solidColorLayer',color:colorDescriptor(value)};
+    if(value.kind==='pattern') {
+      if(!catalog.includes(value.name) && previous?.pattern?.name!==value.name)throw Error('图案预设已改变，请重新打开菜单');
+      const next=previous?._obj==='patternLayer'?clone(previous):{_obj:'patternLayer'};
+      next.pattern=previous?.pattern?.name===value.name?clone(previous.pattern):{_obj:'pattern',name:value.name};return next;
+    }
+    const next=previous?._obj==='gradientLayer'?clone(previous):{_obj:'gradientLayer',type:{_enum:'gradientType',_value:'linear'},
+      angle:{_unit:'angleUnit',_value:0},scale:{_unit:'percentUnit',_value:100}};
+    const old=next.gradient || {};
+    const options=value.options || {};
+    if(options.style!==undefined)next.type={_enum:'gradientType',_value:options.style};
+    for(const [key,unit] of [['angle','angleUnit'],['scale','percentUnit']])if(options[key]!==undefined)next[key]={_unit:unit,_value:options[key]};
+    for(const [key,axis] of [['offset_x','horizontal'],['offset_y','vertical']])if(options[key]!==undefined){
+      next.offset={_obj:'paint',...next.offset,[axis]:{_unit:'percentUnit',_value:options[key]}};
+    }
+    for(const key of ['reverse','dither','align'])if(options[key]!==undefined)next[key]=options[key];
+    if(value.method!==undefined)next.gradientsInterpolationMethod={_enum:'gradientInterpolationMethodType',_value:value.method};
+    next.gradient={...old,_obj:'gradientClassEvent',name:old.name || 'Menu gradient',gradientForm:{_enum:'gradientForm',_value:'customStops'},
+      interfaceIconFrameDimmed:options.smoothness ?? old.interfaceIconFrameDimmed ?? 4096,colors:value.stops.map((s,i)=>{
+        const prior=old.colors?.[s.origin ?? i],color=s.native?{native:s.native}:{rgb:s.rgb};
+        return {...prior,_obj:'colorStop',color:prior && valueKey(channels(prior.color))===valueKey(color)?clone(prior.color):colorDescriptor(s),
+          type:{_enum:'colorStopType',_value:s.source ?? 'userStop'},location:s.location,midpoint:s.midpoint ?? prior?.midpoint ?? 50};
+      }),
+      transparency:value.opacity_stops?.map(s=>({_obj:'transferSpec',opacity:{_unit:'percentUnit',_value:s.opacity},location:s.location,midpoint:s.midpoint ?? 50})) ||
+        old.transparency || [0,4096].map(location=>({_obj:'transferSpec',opacity:{_unit:'percentUnit',_value:100},location,midpoint:50}))};
+    return next;
+  }
+  function samePaint(actual,wanted) {
+    if(!actual || actual.kind!==wanted.kind || actual.enabled!==wanted.enabled)return false;
+    const close=(a,b)=>a.length===b.length && a.every((v,i)=>Math.abs(v-b[i])<=1);
+    const sameColor=(a,b)=>a.native || b.native?a.native?.model===b.native?.model && !!a.native && !!b.native && a.native.values.length===b.native.values.length && a.native.values.every((v,i)=>Math.abs(v-b.native.values[i])<=.01):close(a.rgb,b.rgb);
+    if(actual.kind==='solid')return sameColor(actual,wanted);
+    if(actual.kind==='pattern')return actual.name===wanted.name;
+    if(wanted.options && (!actual.options || Object.entries(wanted.options).some(([k,v])=>{
+      const read=actual.options[k];
+      if(typeof v!=='number')return read!==v;
+      if(typeof read!=='number' || !Number.isFinite(read))return true;
+      const distance=Math.abs(read-v);
+      return (k==='angle'?Math.min(distance%360,360-distance%360):distance)>.01;
+    })))return false;
+    if(wanted.opacity_stops && (!actual.opacity_stops || actual.opacity_stops.length!==wanted.opacity_stops.length || actual.opacity_stops.some((s,i)=>{
+      const other=wanted.opacity_stops[i],quantized=Math.round(other.opacity*255/100)*100/255;
+      return s.location!==other.location || Math.min(Math.abs(s.opacity-other.opacity),Math.abs(s.opacity-quantized))>.01 || s.midpoint!==(other.midpoint ?? 50);
+    })))return false;
+    return (wanted.method===undefined || actual.method===wanted.method) && actual.stops.length===wanted.stops.length && actual.stops.every((s,i)=>{
+      const other=wanted.stops[i];return s.location===other.location && sameColor(s,other) && (other.midpoint===undefined || s.midpoint===other.midpoint) && (other.source===undefined || s.source===other.source);
+    });
+  }
+  function gradientPaste(member,wanted) {
+    const value={...wanted.paint,enabled:true};
+    validatePaint(value);
+    const onStroke=wanted.channel==='stroke';
+    const previous=onStroke?member.stroke?.strokeStyleContent:member.fill;
+    const next=build(value,previous);
+    if(!member.path)return next;
+    if(onStroke) {
+      if(!member.stroke)throw Error('所选形状缺少原生描边，请先设置描边；未修改');
+      return {_obj:'shapeStyle',strokeStyle:{...member.stroke,strokeEnabled:true,strokeStyleContent:next}};
+    }
+    return {_obj:'shapeStyle',fillContents:next,
+      ...(member.stroke?.fillEnabled===false?{strokeStyle:{...member.stroke,fillEnabled:true}}:{})};
+  }
+  function gradientPasted(before,after,wanted) {
+    const onStroke=wanted.channel==='stroke';
+    if(onStroke){
+      if(!after.stroke || valueKey(before.fill)!==valueKey(after.fill))return false;
+      const {strokeStyleContent,strokeEnabled,...rest}=after.stroke;
+      const {strokeStyleContent:oldContent,strokeEnabled:oldEnabled,...original}=before.stroke;
+      if(valueKey(rest)!==valueKey(original))return false;
+    }else if(!before.stroke && after.stroke){
+      // The shapeStyle setter can initialize Photoshop's previously implicit,
+      // disabled stroke when writing the fill for the first time.
+      if(!implicitShapeStroke(after.stroke))return false;
+    }else if(valueKey(after.stroke)!==valueKey(before.stroke?.fillEnabled===false?
+        {...before.stroke,fillEnabled:true}:before.stroke))return false;
+    const raw=onStroke?after.stroke.strokeStyleContent:after.fill;
+    const parsed=paint(raw);
+    const enabled=onStroke?after.stroke.strokeEnabled===true:after.stroke?.fillEnabled!==false;
+    return parsed?.kind==='gradient' && samePaint({...gradientDetail(parsed,raw),enabled},{...wanted.paint,enabled:true});
+  }
+  function validateParams(params) {
+    if(!params || typeof params.revision!=='string' || params.revision.length>128)throw Error('Missing shape revision');
+    validatePaint(params.fill);validatePaint(params.stroke);
+    if(typeof params.stroke.width!=='number' || !Number.isFinite(params.stroke.width) || params.stroke.width<0 || params.stroke.width>1000)throw Error('Invalid stroke width');
+    if(Object.prototype.hasOwnProperty.call(params,'mask') && (!params.mask || typeof params.mask!=='object' ||
+      Object.keys(params.mask).sort().join(',')!=='density,feather' ||
+      typeof params.mask.feather!=='number' || !Number.isFinite(params.mask.feather) || params.mask.feather<0 || params.mask.feather>1000 ||
+      typeof params.mask.density!=='number' || !Number.isFinite(params.mask.density) || params.mask.density<0 || params.mask.density>100))throw Error('Invalid vector mask');
+  }
+  async function redrawPreview(identity,io) {
+    // Use only the host document redraw API (PS24.1+). Nested JSX refresh
+    // under PS24.0 can remain blocked, even after Cancel Plugin Command.
+    const started=Date.now();
+    if(io?.stage)await io.stage('redraw-target');
+    const [value]=await ps.action.batchPlay([{_obj:'get',_target:[
+      {_ref:'property',_property:'layerID'},{_ref:'layer',_id:identity.layerID},
+      {_ref:'document',_id:identity.documentID}],_options:{dialogOptions:'silent'}}],{});
+    if(value?._obj==='error' || value?.layerID!==identity.layerID)throw Error('Photoshop 预览刷新目标校验失败');
+    if(ps.app.activeDocument.id!==identity.documentID || ps.app.activeDocument.activeLayers.length!==1 ||
+        ps.app.activeDocument.activeLayers[0].id!==identity.layerID)throw Error('Preview target changed before redraw');
+    if(typeof ps.core.redrawDocument!=='function')throw Error('当前PS使用本地草稿，实时预览需要PS24.1及官方重绘API');
+    if(io?.stage)await io.stage('redraw-native');
+    await ps.core.redrawDocument({documentID:identity.documentID});
+    const method='core.redrawDocument';
+    return {redraw_method:method,redraw_ms:Date.now()-started};
+  }
+  async function previewMask(context,request,before,doc,anchor,identity,io,applyPaint) {
+    if(!io || typeof io.read!=='function')throw Error('Missing preview mailbox');
+    let seq=0,lease=Date.now()+4000,applied=before.mask?clone(before.mask):undefined,updates=0,maxWriteMs=0;
+    const close=(a,b)=>!a&&!b || !!a&&!!b&&Math.abs(a.feather-b.feather)<=.01 && Math.abs(a.density-b.density)<=100/255+.001;
+    const read=()=>({feather:anchor.vectorMaskFeather,density:anchor.vectorMaskDensity});
+    const target=()=>ps.app.activeDocument.id===identity.documentID && doc.activeLayers.length===1 &&
+      doc.activeLayers[0].id===identity.layerID && !anchor.allLocked;
+    while(true) {
+      let frameMs=null;
+      if(context.isCancelled)throw Error('Photoshop cancelled preview');
+      if(io.stage)await io.stage('read-control',seq);
+      const packet=await io.read(),now=Date.now();
+      if(packet) {
+        if(packet.id!==request.id || packet.session!==request.session || packet.token!==request.token ||
+          !Number.isSafeInteger(packet.seq) || packet.seq<seq ||
+          !Number.isFinite(packet.lease_until_ms) || packet.lease_until_ms>now+5000 ||
+          !['preview','commit','cancel'].includes(packet.phase))throw Error('Invalid preview identity or lease');
+        lease=packet.lease_until_ms;
+        if(lease<now)return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'lease-expired'};
+        if(!target())throw Error('Preview target changed');
+        if(packet.phase==='cancel')return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'cancel'};
+        validateParams(packet.paint);
+        if(packet.paint.revision!==before.revision || !!packet.paint.mask!==!!request.paint.mask)throw Error('Preview revision changed');
+        if(applied && !close(read(),applied))throw Error('Vector mask changed outside preview');
+        if(packet.seq>seq || packet.phase==='commit') {
+          if(io.stage)await io.stage('validate-frame',packet.seq);
+          const wanted=packet.paint.mask || before.mask,started=Date.now();
+          const maskChanged=!close(applied,wanted);
+          const {changed:colorChanged,...colors}=await applyPaint(packet.paint);
+          if(packet.phase==='commit')return {paint:packet.paint,updates,max_write_ms:Math.max(maxWriteMs,Date.now()-started)};
+          if(wanted && maskChanged) {
+            // Same properties/units as Adobe's DOM setters, with an async
+            // modifying batch so PS24.0 can flush the final combined frame.
+            const to={_obj:'layer'};
+            if(wanted.feather!==applied.feather)to.vectorMaskFeather={_unit:'pixelsUnit',_value:wanted.feather};
+            if(wanted.density!==applied.density)to.vectorMaskDensity={_unit:'percentUnit',_value:wanted.density};
+            // Photoshop's layer setter processes these mask properties one at
+            // a time. Keep both descriptors in one batch and redraw once.
+            const descriptors=Object.entries(to).filter(([key])=>key!=='_obj').map(([key,value])=>({
+              _obj:'set',_target:[{_ref:'layer',_id:identity.layerID},{_ref:'document',_id:identity.documentID}],
+              to:{_obj:'layer',[key]:value},_options:{dialogOptions:'silent'}}));
+            if(io.stage)await io.stage('write-mask');
+            const responses=await ps.action.batchPlay(descriptors,{});
+            for(const response of responses)if(response?._obj==='error')throw Error(response.message || 'Photoshop 拒绝蒙版预览');
+            if(io.stage)await io.stage('read-mask');
+            applied=read();
+          }
+          if(!target() || !close(applied,wanted))throw Error('Preview mask readback mismatch');
+          const redrawCompleted=!!(colorChanged || maskChanged);
+          const redraw=redrawCompleted?await redrawPreview(identity,io):{};
+          if(!target())throw Error('Preview target changed during redraw');
+          updates++;maxWriteMs=Math.max(maxWriteMs,Date.now()-started);seq=packet.seq;
+          if(io.stage)await io.stage('publish-frame');
+          if(io.applied)await io.applied({seq,...colors,...(applied?{mask:applied}:{}),updates,max_write_ms:maxWriteMs,redraw_completed:redrawCompleted,...redraw});
+          frameMs=Date.now()-started;
+        }
+      }
+      // A slow Photoshop redraw may outlast the previously read lease. Read
+      // the current mailbox before expiring a still-renewed live session.
+      if(!packet && Date.now()>lease)return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'lease-expired'};
+      await new Promise(resolve=>setTimeout(resolve,frameMs===null?40:Math.max(8,20-frameMs)));
+    }
+  }
+  async function rollbackGeometry(doc,id,vector) {
+    const scope=[{_ref:'layer',_id:id},{_ref:'document',_id:doc.id}];
+    const keys=['hasUserMask','userMaskFeather','userMaskDensity'];
+    const commands=keys.map(key=>({_obj:'get',_target:[{_ref:'property',_property:key},...scope],_options:{dialogOptions:'dontDisplay'}}));
+    if(vector)commands.push({_obj:'get',_target:[{_ref:'property',_property:'pathContents'},
+      {_ref:'path',_enum:'path',_value:'vectorMask'},...scope],_options:{dialogOptions:'dontDisplay'}});
+    const values=await ps.action.batchPlay(commands,{});
+    const exists=values[0]?.hasUserMask;
+    if(values.length!==commands.length || typeof exists!=='boolean' ||
+       exists && (values[1]?.userMaskFeather==null || values[2]?.userMaskDensity==null) ||
+       vector && !values[3]?.pathContents)return null;
+    return valueKey({exists,feather:exists?values[1].userMaskFeather:null,density:exists?values[2].userMaskDensity:null,
+      path:vector?values[3].pathContents:null});
+  }
+  function sameDescriptorNumbers(a,b) {
+    if(a===b)return true;
+    if(typeof a==='number' && typeof b==='number')return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a-b)<=.000001;
+    if(!a || !b || typeof a!=='object' || typeof b!=='object' || Array.isArray(a)!==Array.isArray(b))return false;
+    const keys=Object.keys(a);
+    return keys.length===Object.keys(b).length && keys.every(key=>Object.prototype.hasOwnProperty.call(b,key) &&
+      sameDescriptorNumbers(a[key],b[key]));
+  }
+  async function apply(request,previewIO=null) {
+    if(request.paint?.mask_batch)return batchMasks.apply(request,previewIO);
+    let params=request.paint;validateParams(params);
+    const preview=request.command==='shape.preview';
+    if(preview && typeof ps.core.redrawDocument!=='function')
+      throw Error('当前PS使用本地草稿，实时预览需要PS24.1及官方重绘API');
+    const stage=async name=>{if(previewIO?.stage)await previewIO.stage(name);};
+    await stage('enter-modal');
+    // Photoshop may recreate thrown errors across the native modal boundary,
+    // dropping custom fields. Keep uncertainty outside that boundary.
+    let uncertain=false;
+    try {return await ps.core.executeAsModal(async context=>{
+      await stage('capture-target');
+      if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+      const actual=await capture(),expected=request.target;
+      if(expected?.session!==session || actual.document_id!==expected.document_id || actual.active_layer_id!==expected.active_layer_id || actual.layer_ids.join(',')!==expected.layer_ids?.join(','))throw Error('Document or layer target changed');
+      await stage('read-initial-paint');
+      const details=extendedPaint(params),eligibility=selectionContext(true),before=await observe(eligibility,true,null,null,details);
+      if(!before.available || before.revision!==params.revision)throw Error('填充／描边已改变，请重新打开菜单；本次未修改');
+      if(preview && !before.live_preview)throw Error('原生颜色通道使用本地草稿，确认后写入');
+      if(params.mask && (!before.vector || !before.mask))throw Error('当前图层不支持矢量蒙版羽化／密度；本次未修改');
+      if(!before.vector && params.fill.kind!==before.fill.kind)throw Error('普通填充层保持PS原生类型；本次未修改');
+      if(!before.vector && (!params.fill.enabled || valueKey(params.stroke)!==valueKey(before.stroke)))
+        throw Error('普通填充层不支持形状描边或禁用填充；本次未修改');
+      const original=cache.raw,originalSignature=cache.signature,doc=ps.app.activeDocument,anchor=doc.activeLayers[0];
+      // A first shapeStyle write can materialize PS's previously absent, disabled stroke in the document model.
+      const strokeMatches=value=>samePaint(value,params.stroke) || original.strokeMissing &&
+        valueKey(params.stroke)===valueKey(before.stroke) && value?.enabled===false && Math.abs(value.width-before.stroke.width)<=.01;
+      const originalColor=valueKey(documentColor(doc));
+      const identity={documentID:doc.id,layerID:anchor.id};
+      const target=()=>ps.app.activeDocument.id===identity.documentID && doc.activeLayers.length===1 &&
+        doc.activeLayers[0].id===identity.layerID && !anchor.allLocked;
+      const parent=anchor.parent,parentId=parent?.id ?? null,order=Array.from(parent?parent.layers:doc.layers,l=>l.id);
+      let originalGeometry=null;
+      if(preview)try{originalGeometry=await rollbackGeometry(doc,anchor.id,before.vector);}catch(_){}
+      let appliedPaint=before,liveColors=before,appliedRaw=original,paintTouched=false;
+      const rawKey=raw=>JSON.stringify([raw.fill,raw.stroke,raw.vector]);
+      let appliedRawKey=rawKey(original);
+      const preparePaint=()=>{
+        const key=valueKey;
+        const fillChanged=key(params.fill)!==key(appliedPaint.fill),strokeChanged=key(params.stroke)!==key(appliedPaint.stroke);
+        const paintChanged=fillChanged || strokeChanged;
+        // Vector-backed content must use Photoshop's shapeStyle setter.
+        // Direct solidColorLayer writes are unavailable in some real shapes,
+        // including vector masks inherited by a newly created solid fill.
+        const to=before.vector?{_obj:'shapeStyle'}:build(params.fill,original.fill);
+        if(before.vector) {
+          if(fillChanged)to.fillContents=build(params.fill,original.fill);
+          if(strokeChanged || params.fill.enabled!==appliedPaint.fill.enabled) {
+            to.strokeStyle={...clone(appliedRaw.stroke),strokeStyleVersion:2,fillEnabled:params.fill.enabled};
+            if(strokeChanged)Object.assign(to.strokeStyle,{strokeEnabled:params.stroke.enabled,
+              strokeStyleContent:build(params.stroke,original.stroke.strokeStyleContent)});
+            if(params.stroke.width!==appliedPaint.stroke.width)
+              to.strokeStyle.strokeStyleLineWidth={_unit:'pixelsUnit',_value:params.stroke.width};
+          }
+        }
+        return {paintChanged,to};
+      };
+      let prepared=preparePaint();
+      const applyPreviewPaint=async value=>{
+        if(!target())throw Error('Preview target changed');
+        params=value;
+        if(!before.vector && (params.fill.kind!==before.fill.kind || !params.fill.enabled ||
+          params.stroke.kind!==before.stroke.kind || params.stroke.enabled!==before.stroke.enabled ||
+          params.stroke.width!==before.stroke.width || JSON.stringify(params.stroke.rgb)!==JSON.stringify(before.stroke.rgb)))
+          throw Error('普通填充层保持PS原生类型与描边');
+        const next=preparePaint();
+        // Mask-only updates retain the cheap DOM path. Colors use four targeted
+        // properties, never a document tree or per-frame pattern enumeration.
+        if(next.paintChanged || paintTouched) {
+          await stage('read-color-before');
+          const raw=await readCore(doc,identity.layerID);
+          if(!raw || rawKey(raw)!==appliedRawKey)throw Error('Fill or stroke changed outside preview');
+        }
+        if(!target())throw Error('Preview target changed during read');
+        if(next.paintChanged) {
+          await stage('write-color');
+          if(!target())throw Error('Preview target changed before write');
+          // PS24 contentLayer setters require the current content reference.
+          // ID references can reject or silently do nothing. The frozen target
+          // is checked immediately above, with no intervening await, and the
+          // actual color/identity is checked again after the write.
+          const [response]=await ps.action.batchPlay([{_obj:'set',_target:[{_ref:'contentLayer',_enum:'ordinal',_value:'targetEnum'}],
+            to:next.to,_options:{dialogOptions:'silent'}}],{});
+          if(response?._obj==='error')throw Error(response.message || 'Photoshop 拒绝颜色预览');
+          await stage('read-color-after');
+          // Paint validation needs fresh identity/type/ancestor locks, not
+          // sibling adjacency and sort capabilities on every color frame.
+          const actual=await observe(selectionContext(true),true,before,null,details);
+          if(!target() || !actual.available || actual.vector!==before.vector || !samePaint(actual.fill,params.fill) ||
+            !strokeMatches(actual.stroke) || Math.abs(actual.stroke.width-params.stroke.width)>.01)
+            throw Error('Fill or stroke preview readback mismatch');
+          appliedPaint=clone(params);liveColors=actual;appliedRaw=cache.raw;appliedRawKey=rawKey(appliedRaw);paintTouched=true;
+        }
+        return {fill:liveColors.fill,stroke:liveColors.stroke,changed:next.paintChanged};
+      };
+      if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+      await stage('suspend-history');
+      const history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu shape paint'});
+      let historyOpen=true,committed=false;
+      const verifyRollback=async()=>{
+        const after=await observe(selectionContext(true),true,before,null,details);
+        const restored=cache;
+        const structure=()=>target() && (anchor.parent?.id ?? null)===parentId &&
+          Array.from(parent?parent.layers:doc.layers,l=>l.id).join(',')===order.join(',');
+        if(!after.available || !restored || !structure())return false;
+        if(originalGeometry!==null && (await rollbackGeometry(doc,anchor.id,before.vector))!==originalGeometry)return false;
+        if(!structure())return false;
+        if(restored.signature===originalSignature)return true;
+        if(originalGeometry===null || valueKey(documentColor(doc))!==originalColor ||
+           restored.raw.vector!==original.vector || restored.raw.strokeMissing!==original.strokeMissing ||
+           !sameDescriptorNumbers(restored.raw.fill,original.fill) || !sameDescriptorNumbers(restored.raw.stroke,original.stroke) ||
+           !samePaint(after.fill,before.fill) || !samePaint(after.stroke,before.stroke) ||
+           Math.abs(after.stroke.width-before.stroke.width)>.01)return false;
+        return !before.mask&&!after.mask || !!before.mask&&!!after.mask &&
+          Math.abs(before.mask.feather-after.mask.feather)<=.01 && Math.abs(before.mask.density-after.mask.density)<=100/255+.001;
+      };
+      try {
+        let previewStats=null;
+        if(preview) {
+          previewStats=await previewMask(context,request,before,doc,anchor,identity,previewIO,applyPreviewPaint);
+          if(previewStats.cancelled) {
+            await stage('rollback-history');
+            historyOpen=false;uncertain=true;
+            await context.hostControl.resumeHistory(history,false);cache=null;
+            await redrawPreview(identity,previewIO);
+            await stage('verify-rollback');
+            if(!await verifyRollback())
+              {const error=Error('预览回滚结果待核对');error.resultUnknown=true;throw error;}
+            uncertain=false;
+            return {cancelled:true,verified:true,rollback_verified:true,preview:previewStats,selection_context:selectionContext()};
+          }
+          params=previewStats.paint;
+          prepared=preparePaint();
+        }
+        const {paintChanged,to}=prepared;
+        if(context.isCancelled || !preview && Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+        if(!target())throw Error('Paint target changed before final write');
+
+        if(paintChanged) {
+          const [response]=await ps.action.batchPlay([{_obj:'set',_target:[{_ref:'contentLayer',_enum:'ordinal',_value:'targetEnum'}],
+            to,_options:{dialogOptions:'silent'}}],{});
+          if(response?._obj==='error')throw Error(response.message || 'Photoshop 拒绝修改形状颜色');
+        }
+        if(params.mask) {
+          if(params.mask.feather!==anchor.vectorMaskFeather)anchor.vectorMaskFeather=params.mask.feather;
+          if(params.mask.density!==anchor.vectorMaskDensity)anchor.vectorMaskDensity=params.mask.density;
+        }
+        await stage('verify-final');
+        const after=await observe(selectionContext(true),true,preview?before:null,null,details);
+        const wantedMask=params.mask || before.mask;
+        if(wantedMask && (!after.mask || Math.abs(after.mask.feather-wantedMask.feather)>.01 ||
+          Math.abs(after.mask.density-wantedMask.density)>100/255+.001))throw Error('矢量蒙版羽化／密度读回不符，已回滚');
+        if(valueKey(documentColor(doc))!==originalColor || !after.available || after.vector!==before.vector || !samePaint(after.fill,params.fill) || !strokeMatches(after.stroke) || Math.abs(after.stroke.width-params.stroke.width)>.01 ||
+          doc.activeLayers.length!==1 || doc.activeLayers[0].id!==anchor.id || (anchor.parent?.id ?? null)!==parentId ||
+          Array.from(parent?parent.layers:doc.layers,l=>l.id).join(',')!==order.join(','))throw Error('形状颜色／图层身份读回不符，已回滚');
+        await stage('commit-history');
+        historyOpen=false;uncertain=true;
+        await context.hostControl.resumeHistory(history,true);committed=true;uncertain=false;
+        return {count:1,verified:true,placement_moves:0,fill_kind:after.fill.kind,stroke_kind:after.stroke.kind,
+          ...(after.mask?{mask:after.mask}:{}),...(previewStats?{preview:previewStats}:{}),selection_context:selectionContext()};
+      } catch(error) {
+        await stage('rollback-error');
+        uncertain=uncertain || !!error.resultUnknown || committed;
+        if(historyOpen) {
+          try {
+            historyOpen=false;
+            await context.hostControl.resumeHistory(history,false);cache=null;
+            await stage('verify-error-rollback');
+            if(!await verifyRollback())uncertain=true;
+          } catch(_) {uncertain=true;}
+        }
+        throw error;
+      }
+    },{commandName:preview?'Menu paint preview':'Menu shape paint',timeOut:0,...(preview?{interactive:true}:{})});
+    } catch(error) {
+      if(uncertain) {
+        const result=Error(String(error));result.resultUnknown=true;throw result;
+      }
+      throw error;
+    }
+  }
+  async function prepareLegacy(request) {
+    if(!legacyPreview || typeof ps.core.redrawDocument==='function')throw Error('Legacy preview channel unavailable');
+    if(request.paint?.mask_batch)return batchMasks.prepareLegacy(request);
+    validateParams(request.paint);
+    const actual=await capture(),expected=request.target;
+    if(Date.now()>request.expires_at_ms || expected?.session!==session || actual.document_id!==expected.document_id ||
+      actual.active_layer_id!==expected.active_layer_id || actual.layer_ids.join(',')!==expected.layer_ids?.join(','))throw Error('Legacy preview target changed');
+    const before=await observe(selectionContext(true),true,null,null,extendedPaint(request.paint));
+    if(!before.available || before.revision!==request.paint.revision)throw Error('填充／描边已改变，请重新打开菜单；本次未修改');
+    if(!before.live_preview)throw Error('原生颜色通道使用本地草稿，确认后写入');
+    if(request.paint.mask && (!before.vector || !before.mask))throw Error('Vector mask unavailable');
+    if(!before.vector && (request.paint.fill.kind!==before.fill.kind || !request.paint.fill.enabled ||
+      valueKey(request.paint.stroke)!==valueKey(before.stroke)))throw Error('Ordinary fill type must remain unchanged');
+    const doc=ps.app.activeDocument,anchor=doc.activeLayers[0];
+    if(doc.id!==actual.document_id || doc.activeLayers.length!==1 || anchor?.id!==actual.active_layer_id)throw Error('Legacy prepare selection changed');
+    return {before:clone(before),raw:clone(cache.raw),parent_id:anchor.parent?.id??null,
+      order:Array.from(anchor.parent?anchor.parent.layers:doc.layers,l=>l.id)};
+  }
+  async function finishLegacy(request,prepared,response) {
+    if(request.paint?.mask_batch)return batchMasks.finishLegacy(request,prepared,response);
+    if(response.phase!=='completed') {const error=Error(response.error || 'Legacy preview failed');error.resultUnknown=response.result_unknown===true;throw error;}
+    let uncertain=true;
+    try {
+      const result=response.result;
+      if(!result || result.verified!==true || typeof result.cancelled!=='undefined' && typeof result.cancelled!=='boolean')throw Error('Invalid native preview result');
+      const wanted=result.cancelled?prepared.before:result.paint;
+      validateParams(wanted);
+      if(wanted.revision!==request.paint.revision || result.preview?.engine!=='standalone-extendscript' || !Number.isInteger(result.preview.last_seq) || result.preview.last_seq<0 ||
+        !result.cancelled && (result.placement_moves!==0 || ![0,1].includes(result.count)) || result.cancelled && result.rollback_verified!==true)throw Error('Native preview proof incomplete');
+      // The native transaction read back its target, paint, vector path, pixel
+      // mask and sibling order BEFORE publishing this authenticated terminal.
+      // Do not reinterpret a later user selection as an unknown old write, or
+      // add a duplicate paint query. Fresh selection feedback is separate.
+      cache=null;
+      uncertain=false;
+      const {paint,...summary}=result;
+      try {summary.selection_context=selectionContext();}catch(_){}
+      return summary;
+    } catch(error) {if(uncertain)error.resultUnknown=true;throw error;}
+  }
+  return {observe,apply,prepareLegacy,finishLegacy,documentColor,gradientPaste,gradientPasted};
+}
+
+// Selected vector masks only. No selection changes, paint setters or per-frame history.
+function createBatchMasks(ps,session,capture,selectionContext,legacyPreview) {
+  const clone=v=>JSON.parse(JSON.stringify(v)),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  let cache=null,serial=0;
+  const contentKeys=['layerKind','adjustment','AGMStrokeStyleInfo','hasVectorMask','hasUserMask','userMaskFeather','userMaskDensity'];
+  const close=(a,b)=>Math.abs(a.feather-b.feather)<.01 && Math.abs(a.density-b.density)<=100/255+.001;
+  function validate(p) {
+    if(!p || p.mask_batch!==true || Object.keys(p).sort().join(',')!=='mask,mask_batch,revision' || typeof p.revision!=='string' || !p.revision || p.revision.length>128 ||
+        !p.mask || !Object.keys(p.mask).length || Object.keys(p.mask).some(k=>!['feather','density'].includes(k) || typeof p.mask[k]!=='number' || !Number.isFinite(p.mask[k]) || p.mask[k]<0 || p.mask[k]>(k==='feather'?1000:100)))throw Error('Invalid batch mask parameters');
+  }
+  function locked(layer) {for(let p=layer;p;p=p.parent)if(p.locked || p.allLocked || p.pixelsLocked || p.positionLocked || p.transparentPixelsLocked || p.isBackgroundLayer)return true;return false;}
+  function targetSame(a,b) {return a.session===b?.session && a.document_id===b.document_id && a.active_layer_id===b.active_layer_id && same(a.layer_ids,b.layer_ids);}
+  async function snapshot(expected=null,checkpoint=null) {
+    const identity=await capture();if(expected && !targetSame(identity,expected))throw Error('批量蒙版选择已改变');
+    const doc=ps.app.activeDocument,layers=Array.from(doc.activeLayers).sort((a,b)=>a.id-b.id);
+    async function checkLocks(){for(let i=0;i<layers.length;i++){if(checkpoint && i%4===0)await checkpoint();if(locked(layers[i]))return false;}return true;}
+    if(layers.length<2 || layers.length>128 || !await checkLocks())throw Error('请选择2至128个未锁定的矢量蒙版图层');
+    async function read(descriptors){
+      if(!checkpoint)return ps.action.batchPlay(descriptors,{});
+      const values=[];for(let i=0;i<descriptors.length;i+=4){await checkpoint(true);values.push(...await ps.action.batchPlay(descriptors.slice(i,i+4),{}));}await checkpoint(true);return values;
+    }
+    const descriptors=await read(layers.map(l=>({_obj:'get',_target:[{_ref:'layer',_id:l.id},{_ref:'document',_id:doc.id}],_options:{dialogOptions:'dontDisplay'}})));
+    if(descriptors.length!==layers.length || descriptors.some((v,i)=>v?._obj==='error' || v?.layerID!==layers[i].id || v.hasVectorMask!==true))throw Error('所有选中图层都必须有矢量蒙版');
+    const paths=await read(layers.map(l=>({_obj:'get',_target:[{_ref:'property',_property:'pathContents'},
+      {_ref:'path',_enum:'path',_value:'vectorMask'},{_ref:'layer',_id:l.id},{_ref:'document',_id:doc.id}],_options:{dialogOptions:'dontDisplay'}})));
+    const parents=new Map();
+    const members=[];for(let i=0;i<layers.length;i++){
+      if(checkpoint && i%4===0)await checkpoint();
+      const l=layers[i];
+      const mask={feather:l.vectorMaskFeather,density:l.vectorMaskDensity},parent=l.parent?.id??null;
+      if(!Number.isFinite(mask.feather)||mask.feather<0||mask.feather>1000||!Number.isFinite(mask.density)||mask.density<0||mask.density>100 || !paths[i]?.pathContents)throw Error('矢量蒙版读回不可用');
+      if(!parents.has(parent)){
+        const siblings=l.parent?l.parent.layers:doc.layers;
+        if(!checkpoint)parents.set(parent,Array.from(siblings,x=>x.id));
+        else {const order=[],count=siblings.length;for(let j=0;j<count;j++){if(j%8===0)await checkpoint();order.push(siblings[j].id);}parents.set(parent,order);}
+      }
+      members.push({id:l.id,mask,content:Object.fromEntries(contentKeys.map(k=>[k,descriptors[i][k]??null])),path:paths[i].pathContents,parent_id:parent,order:parents.get(parent)});
+    }
+    if(!targetSame(await capture(),identity) || !await checkLocks())throw Error('批量蒙版读取期间选择已改变');
+    return {identity,members};
+  }
+  async function observe(context,checkpoint=null) {
+    try {
+      if(context.locked || context.background || !Array.isArray(context.layer_ids) || context.layer_ids.length<2 || context.layer_ids.length>128)return {available:false};
+      if(checkpoint)await checkpoint();
+      const snap=await snapshot(null,checkpoint);
+      if(snap.identity.document_id!==context.document_id || !same(snap.identity.layer_ids,context.layer_ids))return {available:false};
+      const signature=JSON.stringify(snap);if(signature.length>524288)throw Error('所选矢量路径过于复杂，请减少批量图层');
+      const revision=cache?.signature===signature?cache.data.revision:session+':batch:'+ ++serial;
+      const mask=clone(snap.members[0].mask),mixed=Object.fromEntries(['feather','density'].map(k=>[k,snap.members.some(v=>Math.abs(v.mask[k]-mask[k])>(k==='feather'?.01:100/255+.001))]));
+      const data={available:true,mask_batch:true,vector:true,revision,mask,mixed,layer_ids:snap.identity.layer_ids,active_layer_id:snap.identity.active_layer_id,
+        live_preview:typeof ps.core.redrawDocument==='function'||legacyPreview,...(legacyPreview && typeof ps.core.redrawDocument!=='function'?{preview_engine:'legacy-com'}:{})};
+      cache={signature,data,snap};return data;
+    } catch(error) {if(error.menuReadInterrupted)throw error;return {available:false,reason:String(error).slice(0,200)};}
+  }
+  async function prepare(request) {
+    validate(request.paint);
+    if(Date.now()>request.expires_at_ms)throw Error('Batch request expired');
+    const before=await observe(selectionContext(true));
+    if(!before.available || before.revision!==request.paint.revision || !targetSame(cache.snap.identity,request.target))throw Error('批量蒙版或选择已改变，请重新打开菜单');
+    return {before:clone(before),members:clone(cache.snap.members),identity:clone(cache.snap.identity)};
+  }
+  async function prepareLegacy(request) {
+    // Older backends do not promise the exact native baseline check. Keep
+    // their original complete preparation, including after a plugin-only update.
+    if(request.native_batch_validation!==2)return prepare(request);
+    validate(request.paint);
+    const observed=cache;
+    if(Date.now()>request.expires_at_ms || !observed || observed.data.revision!==request.paint.revision ||
+        !targetSame(observed.snap.identity,request.target))throw Error('批量蒙版预览已失效，请重新打开菜单');
+    // The observed snapshot supplies the expected values, never authority to
+    // write. The standalone executor rereads every member/content/path/order
+    // and checks exact original masks before opening history or mutating PS.
+    // Do not duplicate that complete host read here or start a second modal.
+    if(!targetSame(await capture(),request.target) || Date.now()>request.expires_at_ms)throw Error('批量蒙版选择已改变');
+    // Preserve the observed double without decimal parsing in ExtendScript.
+    // Its number-to-string/parser precision differs from the UXP runtime.
+    const doubleHex=value=>{const view=new DataView(new ArrayBuffer(8));view.setFloat64(0,value,false);
+      return Array.from({length:8},(_,i)=>view.getUint8(i).toString(16).padStart(2,'0')).join('');};
+    const members=clone(observed.snap.members).map(m=>({...m,mask_exact:{feather:doubleHex(m.mask.feather),density:Math.round(m.mask.density*255/100)}}));
+    return {before:clone(observed.data),members,identity:clone(observed.snap.identity),native_batch_validation:2};
+  }
+  function check(actual,baseline,masks) {
+    if(!targetSame(actual.identity,baseline.identity) || actual.members.length!==baseline.members.length)throw Error('Batch identity changed');
+    for(let i=0;i<actual.members.length;i++){
+      const {mask:a,...rest}=actual.members[i],{mask:b,...base}=baseline.members[i];
+      if(!same(rest,base) || !close(a,masks[i]))throw Error('Batch mask/content/path/order readback mismatch');
+    }
+  }
+  async function finishLegacy(request,prepared,response) {
+    if(response.phase!=='completed'){const e=Error(response.error||'Batch native preview failed');e.resultUnknown=response.result_unknown===true;throw e;}
+    try {
+      const v=response.result;validate(v.paint);
+      if(v.verified!==true || v.mask_batch!==true || !same(v.layer_ids,request.target.layer_ids) || !Number.isInteger(v.count) || v.count<0 || v.count>prepared.members.length || v.placement_moves!==0 ||
+          v.paint.revision!==request.paint.revision || v.preview?.engine!=='standalone-extendscript' || !Number.isInteger(v.preview.last_seq) ||
+          v.cancelled && v.rollback_verified!==true || !Array.isArray(v.masks) || v.masks.length!==prepared.members.length)throw Error('Incomplete batch proof');
+      for(let i=0;i<v.masks.length;i++)if(v.masks[i].id!==prepared.members[i].id || !close(v.masks[i].mask,{...prepared.members[i].mask,...(v.cancelled?{}:v.paint.mask)}))throw Error('Batch final mask mismatch');
+      cache=null;const {paint,...result}=v;try{result.selection_context=selectionContext();}catch(_){}return result;
+    } catch(error){error.resultUnknown=true;throw error;}
+  }
+  async function apply(request,io) {
+    validate(request.paint);const preview=request.command==='shape.preview';
+    if(preview && (typeof ps.core.redrawDocument!=='function' || !io))throw Error('Batch live preview unavailable');
+    let progressFrame=0;const progress=async(stage,done=0,total=0)=>{if(io?.progress)await io.progress(stage,done,total,progressFrame);};
+    let uncertain=false;
+    try {return await ps.core.executeAsModal(async context=>{
+      await progress('read');const prepared=await prepare(request),baseline={identity:prepared.identity,members:prepared.members};
+      let applied=baseline.members.map(v=>clone(v.mask)),params=request.paint,seq=0,updates=0,changed=false,cancelled=false;
+      let historyOpen=false,committed=false,history;const touched=new Set();
+      const verify=async masks=>{await progress('verify');check(await snapshot(baseline.identity),baseline,masks);await progress('verify',masks.length,masks.length);};
+      async function restoreSelection() {
+        const actual=await capture();if(actual.document_id!==baseline.identity.document_id)throw Error('Batch document changed during rollback');
+        if(targetSame(actual,baseline.identity))return;
+        const ids=baseline.identity.layer_ids.filter(id=>id!==baseline.identity.active_layer_id).concat(baseline.identity.active_layer_id);
+        const results=await ps.action.batchPlay(ids.map((id,i)=>({_obj:'select',_target:[{_ref:'layer',_id:id},{_ref:'document',_id:baseline.identity.document_id}],
+          makeVisible:false,...(i?{selectionModifier:{_enum:'selectionModifierType',_value:'addToSelection'}}:{}),_options:{dialogOptions:'dontDisplay'}})),{});
+        if(results.some(v=>v?._obj==='error'))throw Error('Batch selection restoration failed');
+      }
+      async function frame(p) {
+        validate(p);if(p.revision!==prepared.before.revision)throw Error('Batch revision changed');
+        if(context.isCancelled)throw Error('Cancelled');
+        await verify(applied);const wanted=baseline.members.map(v=>({...v.mask,...p.mask})),commands=[];
+        for(let i=0;i<wanted.length;i++)for(const k of ['feather','density'])if(Math.abs(wanted[i][k]-applied[i][k])>(k==='feather'?.00001:100/255+.001)){
+          commands.push({_obj:'set',_target:[{_ref:'layer',_id:baseline.members[i].id},{_ref:'document',_id:baseline.identity.document_id}],
+            to:{_obj:'layer',[k==='feather'?'vectorMaskFeather':'vectorMaskDensity']:{_unit:k==='feather'?'pixelsUnit':'percentUnit',_value:wanted[i][k]}},_options:{dialogOptions:'silent'}});touched.add(baseline.members[i].id);
+        }
+        if(commands.length){await progress('write');changed=true;const results=await ps.action.batchPlay(commands,{});if(results.length!==commands.length || results.some(v=>v?._obj==='error'))throw Error('Batch mask setter failed');await progress('write',wanted.length,wanted.length);}
+        await verify(wanted);applied=wanted;params=p;updates++;
+        if(preview && commands.length){await progress('redraw');await ps.core.redrawDocument({documentID:baseline.identity.document_id});await verify(applied);}await progress('ready',wanted.length,wanted.length);
+      }
+      try {
+        history=await context.hostControl.suspendHistory({documentID:baseline.identity.document_id,name:'批量羽化／密度'});historyOpen=true;
+        if(!preview)await frame(params);
+        else {
+          let lease=Date.now()+4000;
+          while(true){
+            let frameMs=null;
+            if(context.isCancelled)throw Error('Cancelled');
+            const packet=await io.read(),now=Date.now();
+            if(packet){
+              if(packet.id!==request.id||packet.session!==request.session||packet.token!==request.token||!Number.isSafeInteger(packet.seq)||packet.seq<seq||!Number.isFinite(packet.lease_until_ms)||packet.lease_until_ms>now+5000||!['preview','commit','cancel'].includes(packet.phase))throw Error('Invalid batch mailbox');
+              lease=packet.lease_until_ms;if(lease<now || packet.phase==='cancel'){cancelled=true;break;}
+              validate(packet.paint);if(packet.paint.revision!==prepared.before.revision || packet.seq===seq && !same(packet.paint,params))throw Error('Batch sequence payload changed');
+              if(packet.seq>seq){
+                const started=Date.now();progressFrame=packet.seq;await frame(packet.paint);seq=packet.seq;
+                if(io.applied)await io.applied({seq,updates,count:baseline.members.length,mask_batch:true,redraw_completed:true});
+                frameMs=Date.now()-started;
+              }
+              if(packet.phase==='commit')break;
+            } else if(now>lease){cancelled=true;break;}
+            await new Promise(resolve=>setTimeout(resolve,frameMs===null?40:Math.max(8,20-frameMs)));
+          }
+        }
+        await verify(applied);await progress(cancelled?'restore':'commit');historyOpen=false;uncertain=true;await context.hostControl.resumeHistory(history,!cancelled);committed=!cancelled;uncertain=false;
+        if(cancelled){await restoreSelection();await verify(baseline.members.map(v=>v.mask));if(changed){await progress('restore-redraw');await ps.core.redrawDocument({documentID:baseline.identity.document_id});}await verify(baseline.members.map(v=>v.mask));}
+        cache=null;return {verified:true,mask_batch:true,count:cancelled?0:touched.size,placement_moves:0,layer_ids:baseline.identity.layer_ids,
+          ...(cancelled?{cancelled:true,rollback_verified:true}:{}),preview:{updates,last_seq:seq},selection_context:selectionContext()};
+      } catch(error){
+        uncertain=uncertain||committed||!!error.resultUnknown;
+        if(historyOpen){historyOpen=false;try{await progress('restore');await context.hostControl.resumeHistory(history,false);await restoreSelection();await verify(baseline.members.map(v=>v.mask));if(preview&&changed){await progress('restore-redraw');await ps.core.redrawDocument({documentID:baseline.identity.document_id});}await verify(baseline.members.map(v=>v.mask));}catch(_){uncertain=true;}}
+        cache=null;throw error;
+      }
+    },{commandName:'批量羽化／密度',timeOut:0,...(preview?{interactive:true}:{})});}
+    catch(error){if(uncertain){const e=Error(String(error));e.resultUnknown=true;throw e;}throw error;}
+  }
+  return {observe,apply,prepare,prepareLegacy,finishLegacy};
+}
+
+module.exports=createShapePaint;

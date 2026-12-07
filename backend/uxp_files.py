@@ -1,11 +1,13 @@
 """Fixed UXP payload layouts shared by the freezer, manager and installer."""
 from functools import lru_cache
 from pathlib import Path
+import re
 import stat
 
 
 LEGACY_FILES = ('manifest.json', 'main.js', 'labels.js')
-MODULES = ('src/layer-context.js', 'src/search.js')
+MODULES = ('src/layer-context.js', 'src/search.js', 'src/core.js', 'src/labels-sort.js',
+           'src/shape-gradient.js', 'src/clipboard.js')
 FILES = (*LEGACY_FILES, *MODULES)
 OWNED = (*FILES, 'probe-config.js')
 
@@ -27,10 +29,12 @@ def check_module_paths(folder):
 @lru_cache(maxsize=24)
 def _source_files(labels, stamp):
     # Existing 0.3.x installations have a standalone labels.js. A modular
-    # driver always declares its local imports at the beginning of this file.
+    # driver declares every owned module as a top-level import in this file.
     with labels.open('rb') as stream:
-        modular = b"require('./src/" in stream.read(2048)
-    return FILES if modular else LEGACY_FILES
+        required = {name.decode('ascii') for name in re.findall(rb"require\('\./(src/[a-z-]+\.js)'\)", stream.read(2048))}
+    if required.difference(MODULES):
+        raise ValueError('UXP 执行入口引用了未登记的模块')
+    return (*LEGACY_FILES, *(name for name in MODULES if name in required))
 
 
 def source_files(folder):

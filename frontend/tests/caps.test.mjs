@@ -1,8 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
-import vm from 'node:vm';
-const source=readFileSync(new URL('../../uxp/offline-probe/labels.js',import.meta.url),'utf8');
+import capsModule from '../../uxp/offline-probe/src/labels-sort.js';
 function setup(){
  const state={selected:2,order:[1,2,3],writes:[],history:[],effects:{_obj:'layerEffects',scale:{_unit:'percentUnit',_value:100},stroke:{enabled:true}},cancel:false,failPaste:false};
  const doc={id:10,get layers(){return state.order.map(id=>layers[id]);},get activeLayers(){return [layers[state.selected]];}};
@@ -16,9 +14,8 @@ function setup(){
   if(d._obj==='pasteEffects' && state.failPaste)state.effects=null;
   return {};
  })}};
- const factory=vm.runInNewContext(source.slice(source.indexOf('async function readLayerEffects'))+'\ncreateCapsActions;');
  const capture=async()=>target();
- const caps=factory(ps,'s',capture,()=>({document_id:10,layer_ids:[state.selected]}),undefined,capture);
+ const caps=capsModule.createCapsActions(ps,'s',capture,()=>({document_id:10,layer_ids:[state.selected]}),undefined,capture);
  return {state,run:command=>caps.execute({command,target:target(),expires_at_ms:Date.now()+10000}),caps};
 }
 test('Caps select preserves layer topology and copy does not add document history',async()=>{

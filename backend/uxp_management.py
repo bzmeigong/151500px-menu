@@ -198,7 +198,7 @@ class UxpManager:
             with zipfile.ZipFile(io.BytesIO(payload)) as archive:
                 entries=archive.namelist()
                 names=set(entries)
-                if len(entries)!=len(names) or names not in ({*FILES,'package.json'},{*LEGACY_FILES,'package.json'}):
+                if len(entries)!=len(names) or not {*LEGACY_FILES,'package.json'}<=names<={*FILES,'package.json'}:
                     raise ValueError('UXP ZIP 包含未知路径、重复文件或不完整的模块清单')
                 if sum(i.file_size for i in archive.infolist())>MAX_PACKAGE:raise ValueError('解压后的更新包过大')
                 folder.mkdir(parents=True)

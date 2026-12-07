@@ -56,7 +56,8 @@ class OfflineInstall:
             raise RuntimeError('Backup path is outside this installation')
         data=json.loads((backup/'snapshot.json').read_text('utf-8'))
         files=[str(p) for p in self.files]
-        if data['files'] not in (files,files[:-len(MODULES)]):
+        previous=data['files']
+        if len(previous)<len(files)-len(MODULES) or previous!=files[:len(previous)]:
             raise RuntimeError('Backup belongs to a different installation')
         check_module_paths(self.plugin)
         for i,path in enumerate(self.files):
