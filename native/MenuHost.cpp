@@ -83,7 +83,7 @@ static int lastVisibleVertices=0;
 static bool taskBusy=false,taskFailed=false,taskHasResult=false;
 static bool maskPreviewStarted=false,shapeDraftOnly=false;
 static bool busyFeedback=false;
-static bool continueTypesetAfterWrite=false;
+static bool retainTypesetOnCompletion=false;
 static bool showingTextProof();
 // Only a Caps menu explicitly opened while a task was running requests wakeup.
 // Ordinary submitted-action feedback keeps its existing close behavior.
@@ -148,7 +148,7 @@ static int selection=0;
 static bool holdMode=false;
 static bool holdFinished=false;
 static bool completionReady() {
-    return busyFeedback && !continueTypesetAfterWrite && !taskBusy && taskHasResult && !taskFailed && taskRecovery.empty() &&
+    return busyFeedback && !retainTypesetOnCompletion && !taskBusy && taskHasResult && !taskFailed && taskRecovery.empty() &&
         completionStarted && GetTickCount64()-completionStarted>=450;
 }
 static std::array<RECT,4> holdRows{};
@@ -943,7 +943,7 @@ static bool recoverRenderer() {
 static void resetMenu() {
     hoverTip.reset();tipVisual.reset();
     busyFeedback=taskBusy;
-    continueTypesetAfterWrite=false;
+    retainTypesetOnCompletion=false;
     feedbackStarted=0;
     renderedHit=pendingHit=-1;
     search[0]=0;selection=0;focusSearch=!contextMode;
@@ -1172,14 +1172,17 @@ static void accept(const Json& event) {
     }
     if(type=="menu.tools.opened" || type=="menu.tools.result" || type=="menu.tools.preview.result" || type=="menu.tools.styles" || type=="menu.tools.progress"){
         const bool current=event.value("epoch",LPARAM(-1))==menuEpoch && IsWindowVisible(window);
-        if(current && type=="menu.tools.opened")continueTypesetAfterWrite=false;
         const bool pending=menuTools.previewPending;menuTools.receive(event);
+        // A fresh editor owns this window even if it opened while layers.focus was
+        // still busy. Its old completion must not take over the first editor frame.
+        if(current && type=="menu.tools.opened")
+            retainTypesetOnCompletion=event.value("ok",true) && menuTools.ready && menuTools.mode=="typeset";
         // The backend has verified the new selected layer in this document and epoch.
         // Its transaction can finish while a separate native read is still loading.
         if(current && type=="menu.tools.result" && menuTools.active && menuTools.mode=="typeset" &&
            !menuTools.standaloneTable && event.value("ok",false) && event.contains("result") &&
            event.at("result").is_object() && event.at("result").value("continue_editing",false))
-            continueTypesetAfterWrite=true;
+            retainTypesetOnCompletion=true;
         if(type=="menu.tools.preview.result" && pending && !menuTools.previewPending && !taskBusy)busyFeedback=false;
         return;
     }
@@ -1252,7 +1255,7 @@ static void accept(const Json& event) {
         for (int i=0;i<4;++i) shortcuts[i]=shortcut(settings.at("shortcuts").value(actions[i],""));
     } else if (type=="operation") {
         if (event.value("busy",false) && event.contains("action")) {
-            continueTypesetAfterWrite=false;
+            retainTypesetOnCompletion=false;
             std::string action=event.value("action","");taskName=action;
             for (int i=0;i<4;++i) if (action==actions[i]) taskName=labels[i];
             if (action=="document.recent")taskName="按最近预设新建文档";
@@ -2822,7 +2825,7 @@ static void drawMenu() {
     // while busy and replace the terminal feedback as soon as it clears.
     const bool clipboardReady=holdMode && clipboardChoice.active && !taskBusy && taskRecovery.empty() && !maskPreviewStarted;
     if(clipboardChoice.active && !clipboardReady)clipboardChoice.drawn=false;
-    const bool typesetReady=continueTypesetAfterWrite && !taskBusy && !taskFailed && taskRecovery.empty() && !maskPreviewStarted;
+    const bool typesetReady=retainTypesetOnCompletion && !taskBusy && !taskFailed && taskRecovery.empty() && !maskPreviewStarted;
     if((clipboardReady || typesetReady) && busyFeedback){
         busyFeedback=taskHasResult=taskFailed=false;
         completionStarted=0;notice.clear();taskError.clear();previewProgress.clear();
@@ -6931,6 +6934,24 @@ int main() {
                     if(!MenuToolsPanel::canReturnFocus(window,window) ||
                        MenuToolsPanel::canReturnFocus(window,GetDesktopWindow()) || MenuToolsPanel::canReturnFocus(window,nullptr))
                         throw std::runtime_error("Continuation focus can leave the bound Photoshop workspace");
+                    accept({{"type","operation"},{"action","layers.focus"},{"busy",true}});
+                    numberFrame(ImGuiKey_None,false);
+                    Json opening={{"type","menu.tools.opened"},{"epoch",menuEpoch-1},{"mode","typeset"}};
+                    accept(opening);
+                    if(retainTypesetOnCompletion || !busyFeedback)throw std::runtime_error("Stale tool open changed the busy owner");
+                    opening["epoch"]=menuEpoch;accept(opening);
+                    numberFrame(ImGuiKey_None,false);
+                    if(!retainTypesetOnCompletion || !taskBusy || !busyFeedback)
+                        throw std::runtime_error("Fresh editor unlocked a running layer focus");
+                    accept({{"type","operation"},{"busy",false}});
+                    completionStarted=GetTickCount64()-600;
+                    if(SendMessageW(window,WM_APP+24,0,0))
+                        throw std::runtime_error("Previous layer focus closed the new typeset window");
+                    numberFrame(ImGuiKey_None,false);
+                    if(busyFeedback || !menuTools.active || !menuTools.ready || menuTools.mode!="typeset" ||
+                       window!=editorWindow || menuEpoch!=editorEpoch)
+                        throw std::runtime_error("Idle fresh editor is covered by the previous busy ring");
+                    std::cout<<"Fresh typeset open passed: stale open rejected, active focus guarded, previous busy ring cleared in current HWND/epoch\n";
                     for(bool nativeWrite:{true,false}){
                         menuTools.reset();menuTools.active=menuTools.ready=true;menuTools.mode="typeset";
                         menuTools.submit("text.apply",Json::object());
@@ -6940,9 +6961,9 @@ int main() {
                         Json result={{"type","menu.tools.result"},{"epoch",menuEpoch},{"request",applyRequest+(nativeWrite?0:1000)},
                             {"action","text.apply"},{"ok",true},{"result",{{"continue_editing",true}}}};
                         result["epoch"]=menuEpoch-1;accept(result);
-                        if(continueTypesetAfterWrite)throw std::runtime_error("Stale split result retained a different editor");
+                        if(retainTypesetOnCompletion)throw std::runtime_error("Stale split result retained a different editor");
                         result["epoch"]=menuEpoch;accept(result);
-                        if(!continueTypesetAfterWrite || !taskBusy || menuTools.pendingAction!=(nativeWrite?"text.read":"text.apply"))
+                        if(!retainTypesetOnCompletion || !taskBusy || menuTools.pendingAction!=(nativeWrite?"text.read":"text.apply"))
                             throw std::runtime_error("Split handoff changed native request ownership or unlocked an active write");
                         accept({{"type","notice"},{"scope","operation"},{"ok",true},{"message","split finished"}});
                         accept({{"type","operation"},{"busy",false}});
