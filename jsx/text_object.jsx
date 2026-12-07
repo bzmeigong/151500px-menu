@@ -157,6 +157,23 @@
         var a=new ActionDescriptor(),r=new ActionReference();r.putEnumerated(s('textLayer'),s('ordinal'),s('targetEnum'));a.putReference(s('null'),r);a.putObject(s('to'),s('textLayer'),descriptor(to));executeAction(s('set'),a,DialogModes.NO);
     }
     function signature(style){var o={},key;if(style.baseParentStyle)o=signature(style.baseParentStyle);for(key in style)if(style.hasOwnProperty(key)&&key!=='_obj'&&key!=='baseParentStyle'&&key!=='styleSheetHasParent'&&key!=='fontAvailable'&&key!=='fontName'&&key!=='fontStyleName'&&key.indexOf('implied')!==0)o[key]=style[key];return o;}
+    function nearestSingle(exact){
+        // Photoshop stores selected typography values as IEEE binary32, rounded to nearest-even.
+        var magnitude=Math.abs(exact);
+        if(!isFinite(magnitude)||magnitude<Math.pow(2,-126)||magnitude>=Math.pow(2,128))return null;
+        var exponent=Math.floor(Math.log(magnitude)/Math.LN2);
+        if(Math.pow(2,exponent)>magnitude)exponent--;
+        else if(Math.pow(2,exponent+1)<=magnitude)exponent++;
+        var step=Math.pow(2,exponent-23),count=magnitude/step,lower=Math.floor(count),fraction=count-lower;
+        if(fraction>.5||(fraction===.5&&lower%2))lower++;
+        return (exact<0?-1:1)*lower*step;
+    }
+    function matchesSingleReadback(actual, wanted){
+        if(typeof actual!=='number'||typeof wanted!=='number'||!isFinite(actual)||!isFinite(wanted))return false;
+        var rounded=nearestSingle(wanted);
+        // ExtendScript can serialize the host double with 15 significant digits.
+        return rounded!==null&&(actual===rounded||actual===Number(rounded.toPrecision(15)));
+    }
     function checkText(actual,wanted,original,edit){
         if(actual.textKey!==wanted.textKey)throw Error('Text source content readback mismatch');
         function pairs(value){
@@ -230,24 +247,11 @@
             if(pixels===exact)return true;
             return pixels===nearestSingle(exact);
         }
-        function nearestSingle(exact){
-            // Photoshop stores selected typography values as IEEE binary32, rounded to nearest-even.
-            var magnitude=Math.abs(exact);
-            if(!isFinite(magnitude)||magnitude<Math.pow(2,-126)||magnitude>=Math.pow(2,128))return null;
-            var exponent=Math.floor(Math.log(magnitude)/Math.LN2);
-            if(Math.pow(2,exponent)>magnitude)exponent--;
-            else if(Math.pow(2,exponent+1)<=magnitude)exponent++;
-            var step=Math.pow(2,exponent-23),count=magnitude/step,lower=Math.floor(count),fraction=count-lower;
-            if(fraction>.5||(fraction===.5&&lower%2))lower++;
-            return (exact<0?-1:1)*lower*step;
-        }
         function sameLeadingRatio(actualRatio,wantedRatio){
             if(actualRatio===undefined||wantedRatio===undefined)return actualRatio===wantedRatio;
             if(typeof actualRatio!=='number'||typeof wantedRatio!=='number'||!isFinite(actualRatio)||!isFinite(wantedRatio))return false;
             if(actualRatio===wantedRatio)return true;
-            var rounded=nearestSingle(wantedRatio);
-            // ExtendScript can serialize the host double with 15 significant digits.
-            return rounded!==null&&(actualRatio===rounded||actualRatio===Number(rounded.toPrecision(15)));
+            return matchesSingleReadback(actualRatio,wantedRatio);
         }
         var keys=['textStyleRange','paragraphStyleRange'];
         for(var k=0;k<keys.length;k++){
@@ -366,6 +370,28 @@
     }
     function layout(value){var shape=value.textShape&&value.textShape[0];return {orientation:value.orientation,transform:value.transform,warp:value.warp&&value.warp.warpStyle&&value.warp.warpStyle._value==='warpNone'?value.warp.warpStyle:value.warp,shape:{'char':shape['char'],orientation:shape.orientation,transform:shape.transform,bounds:shape['char']._value==='box'?shape.bounds:null}};}
     function near(a,b){if(typeof a==='number'&&typeof b==='number')return Math.abs(a-b)<.00001;if(a===b)return true;if(!a||!b||typeof a!=='object'||typeof b!=='object')return false;var k,keys=0;for(k in a)if(a.hasOwnProperty(k)){keys++;if(!b.hasOwnProperty(k)||!near(a[k],b[k]))return false;}for(k in b)if(b.hasOwnProperty(k))keys--;return keys===0;}
+    function checkSourceLayout(actual,wanted){
+        function label(value){return value===undefined?'missing':typeof value==='number'?String(value):encode(value);}
+        function changed(path,left,right){return path+' actual='+label(left)+' expected='+label(right);}
+        function compare(left,right,path){
+            if(near(left,right))return '';
+            // Photoshop stores boxed text edges as single-precision pixel coordinates.
+            if(/^shape\.bounds\.(left|top|right|bottom)$/.test(path)&&matchesSingleReadback(left,right))return '';
+            if(!left||!right||typeof left!=='object'||typeof right!=='object')return changed(path,left,right);
+            var key,field,mismatch,prefix=path?path+'.':'';
+            for(key in left)if(left.hasOwnProperty(key)){
+                field=prefix+key;
+                if(!right.hasOwnProperty(key))return changed(field,left[key],undefined);
+                mismatch=compare(left[key],right[key],field);
+                if(mismatch)return mismatch;
+            }
+            for(key in right)if(right.hasOwnProperty(key)&&!left.hasOwnProperty(key))
+                return changed(prefix+key,undefined,right[key]);
+            return '';
+        }
+        var mismatch=compare(layout(actual),layout(wanted),'');
+        if(mismatch)throw Error('Text source layout readback mismatch: '+mismatch);
+    }
     function embeddedId(layer){
         var r=new ActionReference(),key=s('smartObjectMore');
         r.putProperty(s('property'),key);
@@ -785,7 +811,7 @@
         var edit=request.edit;
         var original=prepared.before_text||(edit&&typeof edit.original_text==='string'&&{textKey:edit.original_text});
         var actualText=rawText();fontFallbacks=checkText(actualText,raw,original,edit);
-        if(!near(layout(actualText),layout(raw)))throw Error('Text source layout readback mismatch');
+        checkSourceLayout(actualText,raw);
         if(Math.abs(actualText.textClickPoint.horizontal._value-click.horizontal._value)>.00001||Math.abs(actualText.textClickPoint.vertical._value-click.vertical._value)>.00001)throw Error('Text anchor readback mismatch');
         pdfBounds=compactBounds(copy);
         saveSourcePdf(layers,copy,preparingPdf?null:pdfBounds);

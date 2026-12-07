@@ -115,6 +115,41 @@ const name = '151500px text acceptance ' + 'a'.repeat(32) + ' 72';
     }
 }
 
+// A high-DPI boxed edge can be stored as a binary32. Other layout fields still use their original checks.
+{
+    const encoder = source.slice(source.indexOf('    function encode(v)'), source.indexOf('    function name(id)'));
+    const single = source.slice(source.indexOf('    function nearestSingle('), source.indexOf('    function checkText('));
+    const layout = source.slice(source.indexOf('    function layout('), source.indexOf('    function embeddedId('));
+    const model = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/list-v1-mixed/300/expected.json')));
+    const expected = model.layer.text;
+    const actual = structuredClone(expected);
+    const bottom = expected.textShape[0].bounds.bottom;
+    const rounded = Math.fround(bottom);
+    function verify(wanted = expected) {
+        return vm.runInNewContext(encoder + single + layout + ';checkSourceLayout(actual,wanted)', {actual,wanted});
+    }
+    assert.ok(Math.abs(rounded-bottom) > .00001);
+    for (const allowed of [bottom, rounded, Number(rounded.toPrecision(15))]) {
+        actual.textShape[0].bounds.bottom = allowed;
+        assert.doesNotThrow(() => verify());
+    }
+    const bits = new Uint32Array(new Float32Array([bottom]).buffer)[0];
+    for (const drift of [-1,1]) {
+        actual.textShape[0].bounds.bottom = new Float32Array(new Uint32Array([bits+drift]).buffer)[0];
+        assert.throws(() => verify(), /shape\.bounds\.bottom actual=\d.*expected=1666\.6666666666667/);
+    }
+    actual.textShape[0].bounds.bottom = {_unit:'pixelsUnit',_value:bottom};
+    assert.throws(() => verify(), /shape\.bounds\.bottom actual=.*pixelsUnit/);
+    actual.textShape[0].bounds.bottom = rounded;
+    actual.textShape[0].orientation._value = 'vertical';
+    assert.throws(() => verify(), /shape\.orientation\._value actual="vertical" expected="horizontal"/);
+    actual.textShape[0].orientation._value = 'horizontal';
+    const translated = structuredClone(expected);
+    translated.textShape[0].transform.tx = bottom;
+    actual.textShape[0].transform.tx = rounded;
+    assert.throws(() => verify(translated), /shape\.transform\.tx actual=.*expected=/);
+}
+
 const saveSourcePdf = source.slice(source.indexOf('    function saveSourcePdf('), source.indexOf('    function renderSource('));
 for (const failSave of [false, true]) {
     const layers = [{visible: true}, {visible: true}];
