@@ -133,6 +133,23 @@ int main(int argc,char** argv) {
     if(argc==2 && strcmp(argv[1],"--owned-menu")==0)return childMenu();
     try {
         if(argc==2 && strcmp(argv[1],"--tsf-restore-only")==0){testTsfRestore();return 0;}
+        if(argc==2 && strcmp(argv[1],"--canvas-confirm")==0) {
+            // Message-only handles exercise native state and identity, without foreground or keyboard input.
+            HWND first=CreateWindowW(L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
+            HWND other=CreateWindowW(L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);
+            check(first && other,"private message-only fixture");
+            canvasTextEditing=true;entryPending=true;canvasEntryWindow=first;canvasEntryWallMs=20;
+            check(!(state(nullptr)>>32&1) && (state(nullptr)>>36&1),"click must be pending only");
+            confirmCanvasEntry(first,19);confirmCanvasEntry(other,21);
+            check(entryPending,"stale or unrelated host entered text");
+            confirmCanvasEntry(first,21);
+            check((state(nullptr)>>32&1) && !(state(nullptr)>>36&1),"fresh modal confirmation");
+            clearCanvasState(CanvasCorrectionExit);
+            confirmCanvasEntry(first,21);
+            check(!(state(nullptr)>>32&1) && !(state(nullptr)>>36&1),"ended edit reopened");
+            DestroyWindow(other);DestroyWindow(first);
+            std::puts("Pending, stale, unrelated, confirmed and exited canvas states passed.");return 0;
+        }
         bool low=false,queuedOnly=false;
         for(int i=1;i<argc;++i) {
             if(strcmp(argv[i],"--low")==0)low=true;
@@ -523,7 +540,7 @@ int main(int argc,char** argv) {
         SendMessageW(policyCanvas,WM_LBUTTONDOWN,0,0);
         check(canvasSawContext && associated(policyCanvas)==policyForeignContext && canvasTextEditing && focusCount==0,
               "type-tool click did not restore before PS handled it");
-        check((canvasStatus()>>32&1) && (canvasStatus()>>35&1)==0,"canvas editing state bits");
+        check(!(canvasStatus()>>32&1) && (canvasStatus()>>36&1) && !(canvasStatus()>>35&1),"pending canvas entry state bits");
         compositionTick=GetTickCount64();compositionActive=true;
         SendMessageW(policyCanvas,WM_KEYDOWN,VK_ESCAPE,0);canvasPump();
         check(canvasTextEditing && associated(policyCanvas)==policyForeignContext,"Esc with an active composition left editing");
@@ -566,6 +583,15 @@ int main(int argc,char** argv) {
         check(GetPropW(control,canvasCorrectionsProperty)==reinterpret_cast<HANDLE>(ULONG_PTR(1)),"correction count not published");
         SendMessageW(policyCanvas,WM_LBUTTONDOWN,0,0);
         check(canvasTextEditing,"stale correction fixture entry");
+        check(entryPending && !(state(policyCanvas)&(LRESULT(1)<<32)) && (state(policyCanvas)&(LRESULT(1)<<36)),
+              "unconfirmed canvas click reported a Photoshop text edit");
+        const auto pendingEpoch=canvasEpoch;
+        canvasPush(8,static_cast<LPARAM>(((canvasEntryWallMs-1)<<1)|1));
+        check(entryPending && associated(policyCanvas)==policyForeignContext,"stale text enter confirmed a new click");
+        const auto confirmedAt=(std::max)(canvasEntryWallMs,canvasExitWallMs)+1;
+        canvasPush(8,static_cast<LPARAM>((confirmedAt<<1)|1));
+        check(!entryPending && (state(policyCanvas)&(LRESULT(1)<<32)) && canvasEpoch==pendingEpoch &&
+              associated(policyCanvas)==policyForeignContext,"modal confirmation did not preserve the IME and entry epoch");
         canvasPush(8,static_cast<LPARAM>(((canvasEntryWallMs-10000)<<1)|0));
         check(canvasTextEditing,"late correction hit a newer canvas round");
         SendMessageW(policyCanvas,WM_KEYDOWN,VK_ESCAPE,0);canvasPump();

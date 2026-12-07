@@ -142,6 +142,26 @@ class CanvasControlTests(unittest.TestCase):
         controller.canvas_tick(sample,move)
         controller.ime.canvas_correct.assert_called_once_with(20,False,110)
 
+    def test_pending_click_needs_fresh_modal_proof_for_all_text_tools(self):
+        tools=('typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeMaskTool','typeVerticalMaskTool')
+        for tool in tools:
+            with self.subTest(tool=tool):
+                controller=self.make()
+                sample={'canvas_text_editing':False,'canvas_entry_pending':True,'canvas_entry_wall_ms':100}
+                old={'sequence':1,'classID':tool,'isModal':True,'created_at_ms':99}
+                controller.canvas_tick(sample,old)
+                controller.ime.canvas_correct.assert_not_called()
+                self.assertFalse(controller.report['canvas_text_editing'])
+                self.assertTrue(controller.report['canvas_entry_pending'])
+                current={**old,'sequence':2,'created_at_ms':101}
+                controller.canvas_tick(sample,current)
+                controller.canvas_tick(sample,current)
+                controller.ime.canvas_correct.assert_called_once_with(20,True,101)
+                controller.ime.canvas_correct.reset_mock()
+                controller.canvas_tick({**sample,'canvas_entry_wall_ms':200},current)
+                self.assertFalse(controller.canvas_modal_seen)
+                controller.ime.canvas_correct.assert_not_called()
+
     def test_plugin_session_restart_accepts_a_new_sequence(self):
         controller=self.make()
         controller.canvas_event({'session':'old','sequence':20,'state':'exit','created_at_ms':111}, {})
