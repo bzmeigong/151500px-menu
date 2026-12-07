@@ -134,7 +134,7 @@ function createClipboardRoutes(ps,session,captureSelection,paintClipboard,caps,s
       const result=await setLabel({...request,target,command});
       return {target,executed:true,command,...result};
     }
-    let source,command;
+    let source,command,optionsMs=0;
     if(keys){
       if(keys!=='cache_token,command,target' || typeof payload.cache_token!=='string' ||
           payload.cache_token!==clipboardChoice?.token)throw Error('剪贴板选项已过期');
@@ -144,7 +144,9 @@ function createClipboardRoutes(ps,session,captureSelection,paintClipboard,caps,s
         throw Error('剪贴板选项或目标已改变');
     }else{
       clipboardChoice=null;
+      const started=Date.now();
       source=await clipboardOptions('copy',true);checkExpiry();
+      optionsMs=Date.now()-started;
       const {target,commands}=source;
       if(commands.length===0)return {target,commands};
       if(commands.length>1){
@@ -160,11 +162,14 @@ function createClipboardRoutes(ps,session,captureSelection,paintClipboard,caps,s
     const started=clock?.();
     const paint=part && history!==null?paintClipboard.prepareCopy(row,target,parent):null;
     let guardCount=0,guardMs=0;
+    function checkLease(){
+      checkExpiry();
+      if(source.until!==undefined && Date.now()>source.until)throw Error('剪贴板选项已过期');
+    }
     function checkSource(){
       const before=clock?.();
       try {
-        checkExpiry();
-        if(source.until!==undefined && Date.now()>source.until)throw Error('剪贴板选项已过期');
+        checkLease();
         const doc=ps.app.activeDocument,selected=doc.activeLayers,layer=selected[0];
         if(target.session!==session || doc.id!==target.document_id || selected.length!==1 || layer?.id!==target.active_layer_id)
           throw Error('剪贴板目标或历史已改变');
@@ -185,7 +190,10 @@ function createClipboardRoutes(ps,session,captureSelection,paintClipboard,caps,s
     const fixed={...request,target,command};
     let result;
     if(paint)result=await paintClipboard.copyPrepared(fixed,paint,checkSource);
-    else{
+    else if(command==='copyStyle' && history!==null && /^24\.0\.1(?:\.\d+)*$/.test(hostVersion)){
+      checkLease();
+      result=await caps.execute(fixed,{effects:row.layerEffects,check:checkSource,cachedSelection:true,optionsMs});
+    }else{
       // Missing history or paint data still uses the validated fixed-target path.
       checkSource();
       result=!part && history!==null?await caps.execute(fixed,{effects:row.layerEffects,check:checkSource}):await setLabel(fixed);

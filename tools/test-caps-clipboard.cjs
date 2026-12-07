@@ -56,11 +56,20 @@ function smartFixture({shape=true,mask=true,style=false,history=true,nested=fals
     activeHistoryState:history?{id:81}:null};
   count(doc,'activeHistoryState','history');count(doc,'activeLayers','selection');
   let afterRead,beforeModal,afterEffects,maskReads=0;
+  let inModal=false,cancelled=false,effectsResponse={};
   const ps={app:{documents:[doc],activeDocument:doc},constants:{LayerKind:{NORMAL:'PIXEL',GROUP:'GROUP',SOLIDFILL:'SOLIDFILL',GRADIENTFILL:'GRADIENTFILL',PATTERNFILL:'PATTERNFILL'},
     DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16}},
-    core:{executeAsModal:async fn=>{stats.modal++;beforeModal?.();return fn({isCancelled:false,hostControl:{suspendHistory(){throw Error('Copy must not open history');}}});}},
+    core:{executeAsModal:async fn=>{
+      stats.modal++;inModal=true;
+      const context={get isCancelled(){return cancelled;},hostControl:{suspendHistory(){throw Error('Copy must not open history');}}};
+      try {beforeModal?.();return await fn(context);}
+      finally {inModal=false;}
+    }},
     action:{batchPlay:async commands=>commands.map(d=>{
-      if(d._obj==='copyEffects'){stats.effectCopies++;afterEffects?.();return {};}
+      if(d._obj==='copyEffects'){
+        assert.equal(inModal,true,'Native clipboard copying requires Photoshop modal context');
+        stats.effectCopies++;afterEffects?.();return effectsResponse;
+      }
       if(d._obj==='get' && d._target[0]._property==='hasVectorMask'){
         maskReads++;assert.ok(doc.activeLayers.some(layer=>layer.id===d._target[1]._id));return {hasVectorMask:row.hasVectorMask};
       }
@@ -72,10 +81,11 @@ function smartFixture({shape=true,mask=true,style=false,history=true,nested=fals
     })}};
   const api=require('../uxp/offline-probe/labels.js')(ps,'s',{hostVersion});
   const request=()=>({expires_at_ms:Date.now()+3000});
-  const smart=payload=>api.clipboardSmartCopy(payload,request());
-  const choose=(view,command)=>smart({cache_token:view.cache_token,target:view.target,command});
+  const smart=(payload,lease=request())=>api.clipboardSmartCopy(payload,lease);
+  const choose=(view,command,lease)=>smart({cache_token:view.cache_token,target:view.target,command},lease);
   return {api,doc,layer,other,group,stats,row,smart,choose,dom,maskReads:()=>maskReads,
-    afterRead:fn=>{afterRead=fn;},beforeModal:fn=>{beforeModal=fn;},afterEffects:fn=>{afterEffects=fn;}};
+    afterRead:fn=>{afterRead=fn;},beforeModal:fn=>{beforeModal=fn;},afterEffects:fn=>{afterEffects=fn;},
+    cancel:()=>{cancelled=true;},effectsResult:value=>{effectsResponse=value;}};
 }
 
 async function testSmartCopy(){
@@ -96,13 +106,18 @@ async function testSmartCopy(){
   await assert.rejects(fixed.smart({command:'shape.copyFill',target:fixedTarget}),/目标已改变/);
   assert.deepEqual(fixed.stats,{reads:4,modal:0,effectCopies:0});
 
-  const styles=smartFixture({shape:false,mask:false,style:true});
+  const styles=smartFixture({shape:false,mask:false,style:true,hostVersion:'24.0.1'});
   const style=await styles.smart({});
   assert.equal(style.command,'copyStyle');assert.equal(style.executed,true);
   assert.deepEqual(styles.stats,{reads:1,modal:1,effectCopies:1});
+  assert.equal(styles.dom.selection,4,'Two option reads and the two modal guards');
+  assert.equal(styles.dom.history,4,'Eligibility and native copy are fenced by the same history');
+  assert.equal(style.copy_timing.route,'cached-style');
+  for(const stage of ['options_ms','modal_wait_ms','precheck_ms','native_copy_ms','postcheck_ms'])
+    assert.ok(Number.isFinite(style.copy_timing[stage]) && style.copy_timing[stage]>=0,stage);
 
   for(const command of ['shape.copyFill','shape.copyStroke','shape.copyStrokeColor','shape.copyPaint','shape.copyFillStyle','copyStyle']){
-    const f=smartFixture({style:true,nested:true}),view=await f.smart({});
+    const f=smartFixture({style:true,nested:true,hostVersion:'24.0.1'}),view=await f.smart({});
     assert.equal(view.executed,undefined);assert.ok(view.cache_token);assert.ok(view.commands.includes(command));
     assert.deepEqual(f.stats,{reads:1,modal:0,effectCopies:0});
     const before={...f.dom},chosen=await f.choose(view,command);
@@ -115,6 +130,11 @@ async function testSmartCopy(){
         assert.equal(f.dom[field]-before[field],guards,'Unexpected host reads of '+field+' for '+command);
       assert.equal(chosen.copy_timing.route,'cached');assert.equal(chosen.copy_timing.checks,guards);
       assert.ok(chosen.copy_timing.total_ms>=chosen.copy_timing.guard_ms);
+    }else{
+      assert.equal(f.dom.selection-before.selection,2);
+      assert.equal(f.dom.history-before.history,2);
+      assert.equal(chosen.copy_timing.route,'cached-style');
+      assert.equal(chosen.copy_timing.options_ms,0,'Cached choices do not repeat eligibility reads');
     }
     await assert.rejects(f.choose(view,command),/过期/);
   }
@@ -182,9 +202,56 @@ async function testSmartCopy(){
   assert.equal(styleSource.api.hasKnownStyleClipboard(),true,'Offering the chooser does not change the last successful copy');
   await styleSource.choose(offered,'shape.copyFill');
   assert.equal(styleSource.api.hasKnownStyleClipboard(),false);
-  const old=smartFixture({hostVersion:'23.3.0',shape:false,mask:false,style:true});
-  assert.equal((await old.smart({})).command,'copyStyle');
-  assert.equal(old.api.hasKnownStyleClipboard(),false);
+  for(const hostVersion of ['23.3.0','24.1.0']){
+    const old=smartFixture({hostVersion,shape:false,mask:false,style:true});
+    const style=await old.smart({});
+    assert.equal(style.command,'copyStyle');assert.equal(style.copy_timing,undefined);
+    assert.equal(old.dom.selection,12,'Other hosts retain the existing capture sequence');
+    assert.equal(old.api.hasKnownStyleClipboard(),false);
+  }
+}
+
+async function testCachedStyleGuards(){
+  for(const phase of ['beforeModal','afterEffects']){
+    for(const fault of ['document','layer','multi','history','request','choice','cancel']){
+      const f=smartFixture({hostVersion:'24.0.1',style:true});
+      const now=Date.now;let current=now();
+      Date.now=()=>current;
+      try {
+        const view=await f.smart({});
+        const lease={expires_at_ms:current+(fault==='choice'?20000:3000)};
+        f[phase](()=>{
+          if(fault==='document')f.doc.id=12;
+          if(fault==='layer')f.doc.activeLayers=[f.other];
+          if(fault==='multi')f.doc.activeLayers=[f.layer,f.other];
+          if(fault==='history')f.doc.activeHistoryState={id:82};
+          if(fault==='request')current+=3001;
+          if(fault==='choice')current+=10001;
+          if(fault==='cancel')f.cancel();
+        });
+        await assert.rejects(f.choose(view,'copyStyle',lease),/改变|过期|expired/,phase+' '+fault);
+        assert.equal(f.api.hasKnownStyleClipboard(),false,'A failed copy never records confirmed style');
+        assert.deepEqual(f.stats,{reads:1,modal:1,effectCopies:phase==='afterEffects'?1:0});
+        await assert.rejects(f.choose(view,'copyStyle'),/过期/,'A rejected choice is still consumed');
+      }finally{Date.now=now;}
+    }
+  }
+  const nativeCancel=smartFixture({hostVersion:'24.0.1',shape:false,mask:false,style:true});
+  nativeCancel.effectsResult({_obj:'error',result:-128});
+  const cancelled=await nativeCancel.smart({});
+  assert.equal(cancelled.verified,true);assert.equal(cancelled.cancelled,true);assert.equal(cancelled.count,0);
+  assert.equal(nativeCancel.api.hasKnownStyleClipboard(),false);
+
+  const noHistory=smartFixture({hostVersion:'24.0.1',shape:false,mask:false,style:true,history:false});
+  const fixed=await noHistory.smart({});
+  assert.equal(fixed.command,'copyStyle');assert.equal(fixed.copy_timing,undefined);
+  assert.deepEqual(noHistory.stats,{reads:2,modal:1,effectCopies:1},'Missing history requires the existing fixed-target path');
+
+  const direct=smartFixture({hostVersion:'24.0.1',shape:false,mask:false,style:true});
+  const target={session:'s',document_id:direct.doc.id,active_layer_id:direct.layer.id,layer_ids:[direct.layer.id]};
+  const copied=await direct.api.setLabel({command:'copyStyle',target,expires_at_ms:Date.now()+3000});
+  assert.equal(copied.verified,true);assert.equal(copied.copy_timing,undefined);
+  assert.deepEqual(direct.stats,{reads:1,modal:1,effectCopies:1},'Explicit style copy keeps its original fixed-target path');
 }
 
 async function testKnownFillBinding(){
@@ -268,6 +335,7 @@ async function testKnownFillBinding(){
   state.caps.execute=async()=>{throw Error('copy failed')};
   await assert.rejects(state.dispatch({command:'copyStyle'}));assert.deepEqual(await options(),['shape.pasteStroke']);
   await testSmartCopy();
+  await testCachedStyleGuards();
   await testKnownFillBinding();
   console.log('PASS Caps clipboard: direct/choice, single descriptor, native style, expiry, changed target/history/locks, and one-shot cache');
 })().catch(error=>{console.error(error);process.exit(1);});

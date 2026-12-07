@@ -35,7 +35,9 @@ async function main() {
         copies++;
         if(value.command)assert.deepEqual(JSON.parse(JSON.stringify(value.target)),clipboardTarget);
         else assert.equal(Object.keys(value).length,0);
-        return {target:clipboardTarget,executed:true,command:value.command||'copyStyle',verified:true,count:1};
+        return {target:clipboardTarget,executed:true,command:value.command||'copyStyle',verified:true,count:1,
+          ...(!value.command?{copy_timing:{route:'cached-style',options_ms:3,modal_wait_ms:4,
+            precheck_ms:5,native_copy_ms:6,postcheck_ms:7}}:{})};
       },
       clipboardOptions:async (mode,keepSource,options)=>{
         assert.equal(mode,'paste');
@@ -144,6 +146,8 @@ async function main() {
   assert.equal(badCopy.response,null);assert.equal(copies,0);
   const directCopy=await smart({clipboard_smart_copy:{}});
   assert.equal(directCopy.response.clipboard_result.command,'copyStyle');
+  assert.deepEqual(directCopy.response.clipboard_result.copy_timing,
+    {route:'cached-style',options_ms:3,modal_wait_ms:4,precheck_ms:5,native_copy_ms:6,postcheck_ms:7});
   assert.ok(Number.isFinite(directCopy.response.clipboard_picked_at_ms));
   assert.ok(Number.isFinite(directCopy.response.timings_ms.operation_ms));
   assert.equal(directCopy.durable,undefined,'Read-only copy must not consume a durable write slot');

@@ -422,30 +422,51 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
   async function styles(request,source) {
     const {command,target}=request;
     if(command==='pasteStyle')return pasteStyles(request);
+    const cachedSelection=source?.cachedSelection===true;
+    const timings=cachedSelection?{route:'cached-style',options_ms:source.optionsMs}:null;
+    const modalStarted=timings?Date.now():0;
     let uncertain=false;
     try{return await ps.core.executeAsModal(async context=>{
+      if(timings)timings.modal_wait_ms=Date.now()-modalStarted;
       const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
       const sameTarget=value=>value.session===session && value.document_id===target.document_id &&
         value.active_layer_id===target.active_layer_id && value.layer_ids.join(',')===target.layer_ids?.join(',');
-      check();if(!sameTarget(await capture()))throw Error('Caps target changed');
-      const doc=ps.app.activeDocument,selected=Array.from(doc.activeLayers),ids=target.layer_ids;
-      if(doc.id!==target.document_id || selected.length!==ids.length || !ids.includes(target.active_layer_id) ||
-          selected.some(l=>!ids.includes(l.id)))throw Error('Caps target missing');
-      if(ids.length!==1)throw Error('此操作需要单选图层');
-      const effects=source?source.effects:(await readLayerEffects(ps,doc,ids))[0].layerEffects;
+      const ids=target.layer_ids;
+      let effects=source?.effects;
+      check();
+      if(cachedSelection){
+        if(ids?.length!==1 || ids[0]!==target.active_layer_id)throw Error('此操作需要单选图层');
+      }else{
+        if(!sameTarget(await capture()))throw Error('Caps target changed');
+        const doc=ps.app.activeDocument,selected=Array.from(doc.activeLayers);
+        if(doc.id!==target.document_id || selected.length!==ids.length || !ids.includes(target.active_layer_id) ||
+            selected.some(l=>!ids.includes(l.id)))throw Error('Caps target missing');
+        if(ids.length!==1)throw Error('此操作需要单选图层');
+        if(!source)effects=(await readLayerEffects(ps,doc,ids))[0].layerEffects;
+      }
       if(!effects)throw Error('当前图层没有可复制的样式');
-      if(!sameTarget(await capture()))throw Error('Caps target changed');
+      if(!cachedSelection && !sameTarget(await capture()))throw Error('Caps target changed');
       try {
-        check();if(source)source.check();
+        check();
+        const before=timings?Date.now():0;
+        // This guard reads the exact single selection and its history inside
+        // the modal; capture() would repeat the same document and layer reads.
+        if(source)source.check();
+        const copiedAt=timings?Date.now():0;
+        if(timings)timings.precheck_ms=copiedAt-before;
         const [result]=await ps.action.batchPlay([{_obj:'copyEffects',_options:{dialogOptions:'dontDisplay'}}],{});
+        const after=timings?Date.now():0;
+        if(timings)timings.native_copy_ms=after-copiedAt;
         if(!result || result._obj==='error'){
           const error=Error(result?.message || 'Photoshop rejected command');error.cancelled=result?.result===-128;throw error;
         }
-        if(!sameTarget(await capture()))throw Error('Caps selection changed');
+        if(cachedSelection)check();
+        else if(!sameTarget(await capture()))throw Error('Caps selection changed');
         if(source)source.check();
+        if(timings)timings.postcheck_ms=Date.now()-after;
         const feedback=source?null:readFeedback();
         styleClipboard=true;
-        return {verified:true,count:ids.length,command,selection_context:feedback};
+        return {verified:true,count:ids.length,command,selection_context:feedback,...(timings?{copy_timing:timings}:{})};
       }catch(error){
         uncertain=!!error.resultUnknown;
         if(error.cancelled && !uncertain)return {verified:true,cancelled:true,count:0,command,selection_context:readFeedback()};
