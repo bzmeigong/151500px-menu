@@ -27,6 +27,7 @@ TEXT_OBJECT_PROFILES=('text-object','text-object-in-place','text-object-list-v1-
                       'text-object-list-v1-mixed-72','text-object-list-v1-mixed-300')
 TEXT_OBJECT_PROFILES+=tuple(profile.rsplit('-',1)[0]+'-appearance-'+profile.rsplit('-',1)[1]
                             for profile in TEXT_OBJECT_PROFILES if profile.startswith('text-object-list-v1-'))
+TEXT_OBJECT_PROFILES+=('text-object-list-v1-editor-native-72','text-object-list-v1-editor-native-300')
 
 STAGE_LABELS={'fixture':'正在创建隔离临时文档','idle-read':'正在检查闲置后的图层读取',
     'isolated-read':'正在检查隔离文档的图层读取','shape-commit-undo':'正在核验形状写入与一次撤销',
