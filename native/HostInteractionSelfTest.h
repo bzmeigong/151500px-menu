@@ -234,6 +234,11 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             const double limited=perceptual::sharedToneShift(tones,0,1.);
             if(limited<=0 || limited>=.45)
                 throw std::runtime_error("Batch tone shared lightness was not constrained by all stops");
+            const auto fitted=perceptual::fitRamp({{0,0,0},{64,64,64},{192,192,192},{64,64,64},{0,0,0}},"classic");
+            if(fitted.size()<3 || fitted.size()>8 || fitted.front()!=0 || fitted.back()!=4 ||
+               std::find(fitted.begin(),fitted.end(),2)==fitted.end() ||
+               perceptual::fitRamp({{0,0,0},{127.5,127.5,127.5},{255,255,255}},"classic")!=std::vector<size_t>{0,2})
+                throw std::runtime_error("Canvas gradient fit missed a sampled turn or added redundant linear stops");
             GradientPanel range;
             range.resizeOverview(GradientPanel::viewportLeft,1024);
             range.resizeOverview(GradientPanel::viewportRight,3072);

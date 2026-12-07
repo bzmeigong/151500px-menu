@@ -189,10 +189,10 @@ struct GradientCanvasPanel {
     bool deleteWarning=false,axisPan=false;
     Handle pressedHandle{};
     double dragAngle=0,previousAngle=0;
-    enum Click { noClick, addStop, addOpacity, sampleColor } click=noClick;
+    enum Click { noClick, addStop, addOpacity, sampleColor, fitLine } click=noClick;
     bool vector=false;
     double radialAngle=0;
-    Point pressed{},pressedScreen{};
+    Point pressed{},pressedScreen{},fitTail{};
     Axis startAxis;
     Json startPaint;
     uint64_t lastPaintRevision=0;
@@ -279,7 +279,7 @@ struct GradientCanvasPanel {
                 if(GetCursorPos(&p)){
                     const Point point{double(p.x),double(p.y)};
                     const auto action=self->clickAt(point);
-                    if(action==sampleColor)SetCursor(self->sampleCursor());
+                    if(action==sampleColor || action==fitLine)SetCursor(self->sampleCursor());
                     else if(action!=noClick)SetCursor(LoadCursorW(nullptr,IDC_HAND));
                     else if(self->panel->editable() && self->at(point)>=0)SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));
                     else return DefWindowProcW(hwnd,msg,wp,lp);
@@ -316,6 +316,7 @@ struct GradientCanvasPanel {
                         if(warning!=self->deleteWarning){self->deleteWarning=warning;self->lastPaintRevision=0;}
                     }
                     if(self->click==addStop && self->startAxis.linear)self->panTrack(at);
+                    if(self->click==fitLine){self->fitTail=at;self->lastPaintRevision=0;}
                     if(msg==WM_LBUTTONUP){
                         if(self->dropRemovesStop(at))self->panel->remove();
                         if(!self->axisPan)self->finishClick(at);
@@ -403,7 +404,7 @@ struct GradientCanvasPanel {
         if(!panel->editable() || panel->channel!=channel)return noClick;
         const POINT screen{std::lround(p.x),std::lround(p.y)};
         if(!PtInRect(&view.clip,screen))return noClick;
-        if(GradientNavigation::sampling(editor) && panel->canSampleColor())return sampleColor;
+        if(GradientNavigation::sampling(editor) && panel->canSampleColor())return panel->fitArmed?fitLine:sampleColor;
         if(at(p)>=0)return noClick;
         if(stripLocation(p)>=0)return addStop;
         if(stripLocation(p,0)>=0)return addOpacity;
@@ -423,7 +424,37 @@ struct GradientCanvasPanel {
         const auto* pixels=static_cast<const uint32_t*>(surfaceBits);
         return (pixels[(p.y-bounds.top)*surfaceCapacity.cx+p.x-bounds.left]>>24)!=0;
     }
+    void fitScreenLine(Point first,Point last){
+        if(!foreground() || !view.current() || !panel->editable() || channel!=panel->channel ||
+           !panel->canSampleColor() || navigationKeyHeld() || (last-first).length()<12*view.dpi)return;
+        const Point delta=last-first;
+        const int steps=std::clamp(int(std::lround(delta.length()/(4*view.dpi))),16,64);
+        std::vector<perceptual::Color> colors;
+        colors.reserve(steps+1);
+        ShowWindow(hit,SW_HIDE);ShowWindow(visual,SW_HIDE);lastPaintRevision=0;
+        DwmFlush();
+        if(const HDC screen=GetDC(nullptr)){
+            for(int step=0;step<=steps;++step){
+                const Point at=first+delta*(double(step)/steps);
+                const POINT point{std::lround(at.x),std::lround(at.y)};
+                if(!foreground() || !PtInRect(&view.clip,point))break;
+                const HWND underneath=WindowFromPoint(point);
+                if(underneath!=view.canvas && underneath!=view.image && !IsChild(view.canvas,underneath))break;
+                const COLORREF pixel=GetPixel(screen,point.x,point.y);
+                if(pixel==CLR_INVALID)break;
+                colors.push_back({double(GetRValue(pixel)),double(GetGValue(pixel)),double(GetBValue(pixel))});
+            }
+            ReleaseDC(nullptr,screen);
+        }
+        if(int(colors.size())!=steps+1 || !foreground() || !view.current() || channel!=panel->channel){
+            panel->showNotice("请沿可见的 Photoshop 画布取样");
+            return;
+        }
+        SendMessageW(editor,GradientNavigation::cancelSample,0,0);
+        panel->applyFittedColors(colors);
+    }
     void finishClick(Point p){
+        if(click==fitLine){fitScreenLine(pressedScreen,p);return;}
         if(click==noClick || (p-pressedScreen).length()>4*view.dpi || !foreground() || !view.current() ||
            navigationKeyHeld() || clickAt(p)!=click)return;
         POINT screen{std::lround(p.x),std::lround(p.y)};
@@ -453,6 +484,11 @@ struct GradientCanvasPanel {
             click=clickAt(p);
             if(click==noClick)return;
             pressedScreen=p;
+            if(click==fitLine){
+                fitTail=p;lastPaintRevision=0;
+                SetCapture(hit);
+                if(GetCapture()!=hit)click=noClick;
+            }
             if(click==addStop && axis.linear){
                 pressed=view.fromScreen(p);startPaint=panel->paint();startAxis=axis;
             }else startAxis={};
@@ -688,6 +724,7 @@ struct GradientCanvasPanel {
             include(c-half,margin);include(c+half,margin);
         }
         include(from,margin);include(to,margin);
+        if(click==fitLine){include(pressedScreen,margin);include(fitTail,margin);}
         if(axis.reflected)include(c-(to-c),margin);
         for(const auto& h:handles)include(h.p,h.radius+5*view.dpi);
         const RECT inkBounds{
@@ -713,6 +750,7 @@ struct GradientCanvasPanel {
         {
             Bitmap image(width,height,surfaceCapacity.cx*4,PixelFormat32bppPARGB,static_cast<BYTE*>(surfaceBits));
             Graphics g(&image);g.Clear(Color(0,0,0,0));g.SetSmoothingMode(SmoothingModeAntiAlias);
+            if(click==fitLine)stroke(g,pressedScreen,fitTail);
             for(const auto& rect:{timeline,picker})
                 if(!IsRectEmpty(&rect))g.ExcludeClip(Rect(rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top));
             if(axis.reflected)stroke(g,c-(to-c),c);

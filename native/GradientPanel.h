@@ -13,7 +13,7 @@ struct GradientPanel {
     Json offeredPaint,openedDraft,baseDraft;
     std::vector<Json> history;
     size_t historyIndex=0;
-    bool historyDirty=false,comparing=false;
+    bool historyDirty=false,comparing=false,fitArmed=false;
     int hexIndex=-1,hexChannel=-1;
     char hexBuffer[9]{};
     void checkpoint(){
@@ -127,7 +127,7 @@ struct GradientPanel {
         offeredPaint=nullptr;refreshBar=true;++paintRevision;
         clipboard=state.value("clipboard",Json());
         channel=state.value("channel",std::string())=="stroke" || draft.at("fill").at("kind")!="gradient"?1:0;
-        openedDraft=draft;baseDraft=state.value("base",draft);history={draft};historyIndex=0;historyDirty=comparing=false;
+        openedDraft=draft;baseDraft=state.value("base",draft);history={draft};historyIndex=0;historyDirty=comparing=fitArmed=false;
         receive(state);
     }
     void pasteGradient(){
@@ -169,7 +169,18 @@ struct GradientPanel {
             released=true;paintChanged();
         }
     }
-    float clipboardButtons(float scale,float applyLeft,float y,const ImRect& timelineBounds){
+    void applyFittedColors(const std::vector<perceptual::Color>& samples){
+        const auto fitted=perceptual::fitRamp(samples,paint().value("method",std::string("classic")));
+        if(fitted.size()<2)return;
+        Json stops=Json::array();
+        for(const auto index:fitted)stops.push_back({{"location",std::lround(double(index)*end/(samples.size()-1))},
+            {"midpoint",50},{"rgb",samples[index]},{"source","userStop"}});
+        if(stops==track(1))return;
+        track(1)=std::move(stops);
+        selection={};primaryColor=anchorLane=anchorIndex=-1;gesture=none;picker.key.clear();
+        released=true;paintChanged();checkpoint();flush(true);
+    }
+    float clipboardButtons(float scale,float applyLeft,float y,const ImRect& timelineBounds,HWND window){
         constexpr const char* copyLabel="复制";
         constexpr const char* pasteLabel="粘贴";
         const float padding=2*ImGui::GetStyle().FramePadding.x;
@@ -185,12 +196,16 @@ struct GradientPanel {
         const bool cssEditable=editable() && !clipboardPending && !pending && paint().contains("options") &&
             !paint().at("stops").empty() && paint().at("stops").front().contains("rgb");
         if(cssEditable && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-            MenuControls::tip("右键复制或粘贴 CSS",scale);
+            MenuControls::tip("右键打开渐变剪贴板与画布取样",scale);
         if(cssEditable && ImGui::BeginPopupContextItem("##gradient-css")){
             {
                 MenuControls::PanelStyle popup(scale);
                 if(MenuControls::button("复制 CSS",scale,true)){cssClipboard(true);ImGui::CloseCurrentPopup();}
                 if(MenuControls::button("粘贴 CSS",scale,true)){cssClipboard(false);ImGui::CloseCurrentPopup();}
+                if(overlay && canSampleColor() && MenuControls::button("画布取样拟合",scale,true)){
+                    fitArmed=SetPropW(window,GradientNavigation::sampleProperty,window)!=FALSE;
+                    ImGui::CloseCurrentPopup();
+                }
             }
             ImGui::EndPopup();
         }
@@ -933,7 +948,7 @@ struct GradientPanel {
                 (ImGui::IsKeyPressed(ImGuiKey_Enter,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,false));
             if(MenuControls::primaryButton("应用") || enter)finish(true);
             const float applyLeft=ImGui::GetItemRectMin().x;
-            const float copyLeft=clipboardButtons(scale,applyLeft,header.y,{at,{at.x+size.x,at.y+size.y}});
+            const float copyLeft=clipboardButtons(scale,applyLeft,header.y,{at,{at.x+size.x,at.y+size.y}},window);
             ImGui::EndDisabled();
             ImGui::SetCursorScreenPos(actions);
             ImGui::BeginDisabled(!canEdit);
@@ -1004,7 +1019,8 @@ struct GradientPanel {
             if(ImGui::IsItemActivated())compare(true);
             if(ImGui::IsItemDeactivated())compare(false);
             ImGui::EndDisabled();ImGui::SameLine();
-            const auto hint=phase=="error"?message.c_str():GradientNavigation::sampling(window)?"点击画布取色 · Esc 取消":
+            const auto hint=phase=="error"?message.c_str():fitArmed?"拖线拟合渐变 · Esc 取消":
+                GradientNavigation::sampling(window)?"点击画布取色 · Esc 取消":
                 viewBlocked?"等待 Photoshop 更新画布位置":GetTickCount64()<noticeUntil?noticeText.c_str():
                 !handleHint.empty()?handleHint.c_str():"空格平移 · Z 缩放 · R 旋转 · Enter 应用 · Esc 取消";
             MenuControls::detailLine(hint,scale,0,phase=="error");

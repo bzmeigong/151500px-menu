@@ -60,6 +60,32 @@ inline double sharedToneShift(const std::vector<Color>& tones,int axis,double re
     }
     return requested*valid;
 }
+inline std::vector<size_t> fitRamp(const std::vector<Color>& samples,const std::string& method){
+    if(samples.size()<2)return {};
+    std::vector<Color> measured;
+    measured.reserve(samples.size());
+    for(const auto& sample:samples)measured.push_back(lab(sample));
+    std::vector<size_t> stops{0,samples.size()-1};
+    while(stops.size()<8){
+        double maximum=.008*.008;
+        size_t chosen=0,segment=0;
+        for(size_t target=1;target<stops.size();++target){
+            const auto first=stops[target-1],last=stops[target];
+            for(size_t at=first+1;at<last;++at){
+                const auto expected=lab(mix(samples[first],samples[last],double(at-first)/(last-first),method));
+                double error=0;
+                for(size_t channel=0;channel<3;++channel){
+                    const double difference=measured[at][channel]-expected[channel];
+                    error+=difference*difference;
+                }
+                if(error>maximum){maximum=error;chosen=at;segment=target;}
+            }
+        }
+        if(!chosen)break;
+        stops.insert(stops.begin()+segment,chosen);
+    }
+    return stops;
+}
 // Only visible relationships are selectable; no hidden harmony modes.
 inline constexpr int wheelCount=4;
 inline constexpr std::array<double,wheelCount> wheelOffsets={0,-30,30,180};
