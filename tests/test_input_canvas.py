@@ -23,7 +23,7 @@ class CanvasControlTests(unittest.TestCase):
         return controller
 
     def test_type_tool_names_cover_horizontal_vertical_and_mask(self):
-        for name in ('typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeMaskTool','typeVerticalMaskTool'):
+        for name in ('typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeCreateMaskTool','typeVerticalCreateMaskTool','typeMaskTool','typeVerticalMaskTool'):
             self.assertTrue(type_tool(name),name)
         for name in ('moveTool','typewriterTool','typeToolExtra','TypeTool',''):
             self.assertFalse(type_tool(name),name)
@@ -143,7 +143,7 @@ class CanvasControlTests(unittest.TestCase):
         controller.ime.canvas_correct.assert_called_once_with(20,False,110)
 
     def test_pending_click_needs_fresh_modal_proof_for_all_text_tools(self):
-        tools=('typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeMaskTool','typeVerticalMaskTool')
+        tools=('typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeCreateMaskTool','typeVerticalCreateMaskTool','typeMaskTool','typeVerticalMaskTool')
         for tool in tools:
             with self.subTest(tool=tool):
                 controller=self.make()

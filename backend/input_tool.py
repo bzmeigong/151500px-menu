@@ -188,7 +188,7 @@ class ToolObservation:
             stamp=value.get('created_at_ms')
             if (type(value.get('schema')) is int and value['schema']==1 and value.get('session')==heartbeat['session'] and value.get('token')==token and
                 type(value.get('sequence')) is int and value['sequence']>0 and value.get('state') in ('enter','exit') and
-                value.get('tool') in ('txBx','typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeMaskTool','typeVerticalMaskTool') and value.get('kind')=='tool' and
+                value.get('tool') in ('txBx','typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeCreateMaskTool','typeVerticalCreateMaskTool','typeMaskTool','typeVerticalMaskTool') and value.get('kind')=='tool' and
                 type(stamp) in (int,float) and math.isfinite(stamp) and 0<=time.time()*1000-stamp<=2000):
                 return {'session':value['session'],'sequence':value['sequence'],'state':value['state'],
                         'created_at_ms':stamp}

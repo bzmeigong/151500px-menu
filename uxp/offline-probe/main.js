@@ -79,7 +79,7 @@ async function publishInputToolState(tool,observedAt=Date.now(),observation=++in
     console.log('Input tool state unavailable',String(error));
   } finally {inputToolStateWriting=false;}
 }
-const textToolClassIDs=new Set(['typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeMaskTool','typeVerticalMaskTool']);
+const textToolClassIDs=new Set(['typeCreateOrEditTool','typeVerticalCreateOrEditTool','typeCreateMaskTool','typeVerticalCreateMaskTool','typeMaskTool','typeVerticalMaskTool']);
 let inputToolEventSequence=0,inputToolEventWriting=false,inputToolEventPending=null;
 async function inputToolEvent(event,descriptor) {
   const state=descriptor?.state?._value;
