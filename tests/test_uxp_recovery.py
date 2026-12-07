@@ -210,6 +210,99 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         data.update(changes)
         (self.folder/('result-'+pending['id']+'.json')).write_text(json.dumps(data))
 
+    def clipboard_response(self, temporary, destination, *, chooser=False):
+        publish_request(temporary,destination)
+        request=json.loads(destination.read_text('utf-8'))
+        if request['command']=='clipboard.smartPaste':
+            result={'verified':True,'executed':False,'not_executed':True,'commands':['pasteStyle','shape.pastePaint']} if chooser else {
+                'verified':True,'executed':True,'command':'shape.pasteFill','count':1}
+            self.receipt(result=result,captured_target={'session':'one','document_id':1,'active_layer_id':2,'layer_ids':[2]})
+        else:self.receipt()
+
+    async def smart_paste(self):
+        heartbeat=self.folder/'probe-last.json'
+        ready=json.loads(heartbeat.read_text('utf-8'));ready['probe_version']='0.3.174'
+        heartbeat.write_text(json.dumps(ready),'utf-8')
+        return await self.bridge.paste_clipboard('one',None,lambda:None)
+
+    async def test_verified_paste_can_return_before_history_but_next_write_waits(self):
+        store=self.bridge.tasks
+        flush=store.flush
+        waiting,release=asyncio.Event(),asyncio.Event()
+        async def slow_flush():
+            waiting.set();await release.wait();await flush()
+        next_write=None
+        with patch.object(store,'flush',side_effect=slow_flush),patch('backend.uxp_bridge.publish_request',side_effect=self.clipboard_response) as publish:
+            try:
+                returned=await asyncio.wait_for(self.smart_paste(),2)
+                self.assertTrue(json.loads(returned['result'])['executed'])
+                await asyncio.wait_for(waiting.wait(),2)
+                self.assertTrue(self.bridge.busy)
+                self.assertTrue(self.bridge.transport.pending.path.exists())
+                next_write=asyncio.create_task(self.bridge.execute('label.red'))
+                await asyncio.sleep(0)
+                self.assertFalse(next_write.done());publish.assert_called_once()
+            finally:
+                release.set()
+                if next_write:await next_write
+        self.assertEqual(publish.call_count,2)
+        self.assertFalse(self.bridge.busy)
+        self.assertFalse(self.bridge.transport.pending.path.exists())
+
+    async def test_clipboard_chooser_still_waits_for_durable_history(self):
+        store=self.bridge.tasks
+        flush=store.flush
+        waiting,release=asyncio.Event(),asyncio.Event()
+        async def slow_flush():
+            waiting.set();await release.wait();await flush()
+        with patch.object(store,'flush',side_effect=slow_flush),patch('backend.uxp_bridge.publish_request',
+                side_effect=lambda a,b:self.clipboard_response(a,b,chooser=True)):
+            chooser=asyncio.create_task(self.smart_paste())
+            try:
+                await asyncio.wait_for(waiting.wait(),2)
+                self.assertFalse(chooser.done())
+                self.assertTrue(self.bridge.transport.pending.path.exists())
+            finally:release.set()
+            self.assertFalse(json.loads((await chooser)['result'])['executed'])
+        self.assertFalse(self.bridge.transport.pending.path.exists())
+
+    async def test_closing_waits_for_deferred_terminal_history(self):
+        store=self.bridge.tasks
+        flush=store.flush
+        waiting,release=asyncio.Event(),asyncio.Event()
+        async def slow_flush():
+            waiting.set();await release.wait();await flush()
+        with patch.object(store,'flush',side_effect=slow_flush),patch('backend.uxp_bridge.publish_request',side_effect=self.clipboard_response):
+            await asyncio.wait_for(self.smart_paste(),2)
+            await asyncio.wait_for(waiting.wait(),2)
+            closing=asyncio.create_task(self.bridge.close())
+            try:
+                await asyncio.sleep(0)
+                self.assertFalse(closing.done())
+                self.assertTrue(self.bridge.closed)
+                self.assertTrue(self.bridge.transport.pending.path.exists())
+            finally:release.set()
+            await closing
+        self.assertEqual(json.loads(store.path.read_text('utf-8'))['items'][0]['state'],'succeeded')
+        self.bridge=self.make_bridge()
+        self.assertFalse(self.bridge.busy)
+        self.assertFalse(self.bridge.transport.pending.path.exists())
+
+    async def test_verified_paste_keeps_original_journal_when_deferred_history_fails(self):
+        store=self.bridge.tasks
+        with patch.object(store,'flush',side_effect=RuntimeError('disk full')),patch('backend.uxp_bridge.publish_request',side_effect=self.clipboard_response) as publish:
+            with self.assertLogs(level='ERROR'):
+                returned=await asyncio.wait_for(self.smart_paste(),2)
+                async_reconcile=self.bridge._terminal_reconcile
+                if async_reconcile:await async_reconcile
+            self.assertTrue(json.loads(returned['result'])['executed'])
+            self.assertTrue(self.bridge.busy)
+            pending=self.bridge.transport.pending
+            self.assertTrue(pending.path.exists());self.assertEqual(pending.read_result()['phase'],'completed')
+            with self.assertRaisesRegex(RuntimeError,'disk full'):await self.bridge.execute('label.red')
+            publish.assert_called_once()
+        self.assertFalse((await self.bridge.reconcile_result())['active'])
+
     async def test_late_success_updates_same_task_without_republication(self):
         with patch('backend.uxp_bridge.publish_request',wraps=publish_request) as publish:
             task = await self.unknown()

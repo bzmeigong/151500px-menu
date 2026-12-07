@@ -18,7 +18,7 @@ from .plugins import version
 from .paths import file_stamp
 from .plugin_data_watcher import PluginDataWatcher
 from .layer_context import unavailable,validate,fresh
-from .uxp_recovery import PendingUxp,captured_target,checked_clipboard_reply
+from .uxp_recovery import CLIPBOARD_ACTIONS,PendingUxp,captured_target,checked_clipboard_reply
 
 SMART_CLIPBOARD_VERSION = (0, 3, 174)
 SMART_PASTE = 'clipboard.smartPaste'
@@ -521,6 +521,7 @@ class UxpBridge(PhotoshopBridge):
         self.layer_context=unavailable()
         self.layer_context_folder=None
         self._reconcile_lock=asyncio.Lock()
+        self._terminal_reconcile=None
         self._recovery_feedback=''
         if self.transport.pending.value or self.transport.pending.error:
             self.busy=True
@@ -608,8 +609,44 @@ class UxpBridge(PhotoshopBridge):
     async def _execute_task(self,*args,**kwargs):
         await self.reconcile_result()
         if not self.busy:self._recovery_feedback=''
-        try:return await super()._execute_task(*args,**kwargs)
-        finally:await self.reconcile_result()
+        try:result=await super()._execute_task(*args,**kwargs)
+        except BaseException:
+            await self.reconcile_result()
+            raise
+        if not await self._defer_clipboard_reconcile(result):await self.reconcile_result()
+        return result
+
+    async def _defer_clipboard_reconcile(self, result):
+        pending=self.transport.pending
+        journal=pending.value if isinstance(pending,PendingUxp) else None
+        record=journal.get('task_record') if journal else None
+        if (not record or self.closed or record['id']!=result.get('task_id') or
+                record['action'] not in CLIPBOARD_ACTIONS['pasteStyle']):return False
+        self.busy=True
+        receipt=await asyncio.to_thread(pending.read_result)
+        if pending.value is not journal or not receipt or receipt['phase']!='completed':return False
+        details=receipt['result']
+        if (details.get('verified') is not True or details.get('cancelled') or
+                journal.get('smart_paste') and details.get('executed') is not True):return False
+        task=self.tasks.get(record['id'])
+        if task['state']!='succeeded' or not pending.matches_task(task,receipt):return False
+        # Keep busy and the original journal while completing task history.
+        # The next dispatch still enters reconcile_result's single lock.
+        self._terminal_reconcile=asyncio.create_task(self._finish_clipboard_reconcile())
+        return True
+
+    async def _finish_clipboard_reconcile(self):
+        try:await self.reconcile_result()
+        except Exception as error:
+            self.last_error=str(error)
+            logging.exception('Verified clipboard result retained for recovery')
+        finally:self._terminal_reconcile=None
+
+    async def close(self):
+        self.closed=True
+        try:
+            if self._terminal_reconcile:await asyncio.shield(self._terminal_reconcile)
+        finally:await super().close()
 
     def _transport_token(self):
         if isinstance(self.transport,UxpTransport):return self.transport.token()
