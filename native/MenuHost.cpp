@@ -5115,6 +5115,24 @@ int main() {
                                sample.draftUnits(7)!=3)
                                 throw std::runtime_error("Mixed clipboard boundaries: "+sample.styleDraft.serialize(11,[&](int at){return sample.draftUnits(at);}).dump()+" units="+std::to_string(sample.draftUnits(7)));
                         }
+                        {
+                            MenuToolsPanel sample;sample.mode="typeset";sample.textRgb=true;sample.scopedStyles=true;
+                            sample.setDraft("甲😀\nAB\nZ");sample.textTab=3;
+                            sample.replaceSplitFields({{0,7},{8,10},{11,12}});
+                            sample.styleDraft.set("size",{0,3},12);
+                            sample.styleDraft.set("size",{3,7},48);
+                            const auto mixed=sample.clipboardStyles(0,7);
+                            sample.checkpointDraft();
+                            sample.replaceGroupText(1,"A甲😀B");sample.changedText();
+                            sample.applyClipboardStyles(mixed,9,7,false);
+                            if(sample.groupDraft!="甲😀\nA甲😀B\nZ" || sample.groupFields[2]!=std::array<int,2>{18,19} ||
+                               sample.styleDraft.overrideFor("size",{9,12})!=12 || sample.styleDraft.overrideFor("size",{12,16})!=48)
+                                throw std::runtime_error("Mixed split group paste changed the following group or lost style boundaries");
+                            sample.restoreDraft(false);
+                            if(sample.groupDraft!="甲😀\nAB\nZ" || sample.groupFields[1]!=std::array<int,2>{8,10} ||
+                               sample.groupFields[2]!=std::array<int,2>{11,12} || !sample.styleDraft.overrideFor("size",{9,10}).is_null())
+                                throw std::runtime_error("Undo did not restore split group text, ranges and character styles");
+                        }
                         editor.selectionStart=0;editor.selectionEnd=1;
                         editor.setFont("FirstFont");
                         editor.selectionStart=3;editor.selectionEnd=4;

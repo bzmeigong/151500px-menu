@@ -193,6 +193,21 @@ class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.get('continue_editing',False),expected)
             self.assertEqual(desktop.menu_layer_context['layer_ids'],[5] if expected else original['layer_ids'])
 
+    async def test_smart_split_waits_for_the_first_child_selection_without_resubmitting(self):
+        desktop=self.app.desktop
+        original={**desktop.menu_layer_context,'kind':'smart','plugin_time_ms':int(time.time()*1000)}
+        desktop.visible=True
+        desktop.menu_epoch=7
+        desktop.menu_layer_context=desktop.layer_context=original
+        self.tools.text.apply=AsyncMock(return_value={'message':'OK','result':json.dumps({
+            'verified':True,'count':2,'layer_ids':[5,6],'layer_id':5,'engine':'native-pdf-vector'})})
+        loop=asyncio.get_running_loop()
+        loop.call_later(.01,setattr,desktop,'layer_context',{**original,'layer_ids':[5]})
+        result=await self.tools.request(self.request('text.apply'))
+        self.assertTrue(result['continue_editing'])
+        self.assertEqual(desktop.menu_layer_context['layer_ids'],[5])
+        self.tools.text.apply.assert_awaited_once()
+
     async def test_open_is_epoch_bound_and_never_queues(self):
         await self.tools.open({'menu_epoch':6,'params':{'mode':'split'}})
         self.app.desktop.open_menu_tools.assert_called_once_with('split',6)
