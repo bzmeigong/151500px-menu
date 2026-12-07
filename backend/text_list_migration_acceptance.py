@@ -138,60 +138,71 @@ async def run(test):
     control=prerender or '-control-' in profile
     appearance='-appearance-' in profile
     test.report['round']=1 if dpi==72 else 2
-    fixed=test.app.runtime/'acceptance-fixtures'/'list-v1'/FIXTURES[dpi][0]
-    if fixed.stat().st_size>2000000:raise ValueError('Unexpected fixture size')
-    previous,digest=fixture_source(fixed,dpi)
     name='151500px text acceptance '+test.report['run_id']+' '+str(dpi)
     work=native_test_files(test.report['run_id']);psd=work/(name+'.psd')
-    reopen=not control or prerender
-    input_copy=work/'source-selection.psd' if reopen else psd
-    with input_copy.open('xb') as handle:handle.write(fixed.read_bytes())
-    if fixture_source(input_copy,dpi)!=(previous,digest):raise ValueError('Isolated PSD differs')
+    mixed='-mixed-' in profile
+    if mixed:
+        from . import legacy_mixed_acceptance as mixed_gate
+        assets=mixed_gate.locked_assets(test.app.runtime/'acceptance-fixtures'/'list-v1-mixed',dpi)
+        previous=json.loads(assets['source.json']);expected=json.loads(assets['expected.json'])
+        digest=mixed_gate.DIGESTS[dpi][2];input_digest=mixed_gate.DIGESTS[dpi][0]
+    else:
+        fixed=test.app.runtime/'acceptance-fixtures'/'list-v1'/FIXTURES[dpi][0]
+        if fixed.stat().st_size>2000000:raise ValueError('Unexpected fixture size')
+        previous,digest=fixture_source(fixed,dpi)
+        input_digest=FIXTURES[dpi][1]
+        reopen=not control or prerender
+        input_copy=work/'source-selection.psd' if reopen else psd
+        with input_copy.open('xb') as handle:handle.write(fixed.read_bytes())
+        if fixture_source(input_copy,dpi)!=(previous,digest):raise ValueError('Isolated PSD differs')
     test.report.update(native_test_files=str(work),cleanup='retained-text-object-fixture',
                        text_fixture={'creation_unconfirmed':True,'name':name})
     await test.save()
-    fixture=await test.step('legacy-fixture',lambda:native(test,"""
-        var s=stringIDToTypeID,r=new ActionReference();r.putProperty(s('property'),s('modalToolLevel'));
-        r.putEnumerated(s('application'),s('ordinal'),s('targetEnum'));
-        if(executeActionGet(r).getInteger(s('modalToolLevel'))!==0)throw Error('Active modal edit');
-        var ids=[],original=app.documents.length?app.activeDocument.id:null,tool=app.currentTool;
-        for(var i=0;i<app.documents.length;i++)ids.push(app.documents[i].id);
-        var file=new File("""+json.dumps(str(input_copy))+"""),dest=new File("""+json.dumps(str(psd))+""");
-        var d=null,initialLayer=null,chosenId=null,reopen="""+json.dumps(reopen)+""";
-        if(reopen&&dest.exists)throw Error('Derived fixture already exists');
-        try{
-            d=app.open(file);
-            for(var i=0;i<ids.length;i++)if(ids[i]===d.id)throw Error('Preexisting document');
-            initialLayer=d.activeLayer.id;var found=null;
-            if(d.fullName.fsName!==file.fsName||app.activeDocument.id!==d.id)throw Error('Wrong fixture file');
-            for(var j=0;j<d.layers.length;j++){
-                var layer=d.layers[j];if(layer.kind!==LayerKind.SMARTOBJECT)continue;
-                var meta=layer.xmpMetadata.rawData;
-                if(meta.indexOf("""+json.dumps(digest)+""")>=0){
-                    if(found)throw Error('Ambiguous legacy source');found=layer;
+    if mixed:
+        fixture=await mixed_gate.create_fixture(test,name,work,assets,previous,dpi)
+    else:
+        fixture=await test.step('legacy-fixture',lambda:native(test,"""
+            var s=stringIDToTypeID,r=new ActionReference();r.putProperty(s('property'),s('modalToolLevel'));
+            r.putEnumerated(s('application'),s('ordinal'),s('targetEnum'));
+            if(executeActionGet(r).getInteger(s('modalToolLevel'))!==0)throw Error('Active modal edit');
+            var ids=[],original=app.documents.length?app.activeDocument.id:null,tool=app.currentTool;
+            for(var i=0;i<app.documents.length;i++)ids.push(app.documents[i].id);
+            var file=new File("""+json.dumps(str(input_copy))+"""),dest=new File("""+json.dumps(str(psd))+""");
+            var d=null,initialLayer=null,chosenId=null,reopen="""+json.dumps(reopen)+""";
+            if(reopen&&dest.exists)throw Error('Derived fixture already exists');
+            try{
+                d=app.open(file);
+                for(var i=0;i<ids.length;i++)if(ids[i]===d.id)throw Error('Preexisting document');
+                initialLayer=d.activeLayer.id;var found=null;
+                if(d.fullName.fsName!==file.fsName||app.activeDocument.id!==d.id)throw Error('Wrong fixture file');
+                for(var j=0;j<d.layers.length;j++){
+                    var layer=d.layers[j];if(layer.kind!==LayerKind.SMARTOBJECT)continue;
+                    var meta=layer.xmpMetadata.rawData;
+                    if(meta.indexOf("""+json.dumps(digest)+""")>=0){
+                        if(found)throw Error('Ambiguous legacy source');found=layer;
+                    }
                 }
-            }
-            if(!found)throw Error('Legacy layer not found');d.activeLayer=found;
-            chosenId=found.id;
-            if(reopen){
-                var opts=new PhotoshopSaveOptions();opts.layers=true;opts.embedColorProfile=true;
-                d.saveAs(dest,opts,false,Extension.LOWERCASE);
-                if(d.fullName.fsName!==dest.fsName||d.activeLayer.id!==chosenId)throw Error('Derived file mismatch');
-                d.close(SaveOptions.DONOTSAVECHANGES);d=null;
-                d=app.open(dest);
-                if(d.fullName.fsName!==dest.fsName||app.activeDocument.id!==d.id||!d.saved||d.activeLayer.id!==chosenId)
-                    throw Error('Saved fixture selection was not preserved on reopen');
-            }
-            return {document_id:d.id,layer_id:chosenId,layer_name:d.activeLayer.name,original:original,documents:ids,tool:tool,
-                opened_layer:initialLayer,reopened:reopen,saved_at_start:d.saved};
-        }catch(e){
-            if(d&&app.documents.length&&d.id===app.activeDocument.id){
-                var own=d.fullName.fsName===file.fsName||d.fullName.fsName===dest.fsName;
-                for(var k=0;k<ids.length;k++)if(d.id===ids[k])own=false;
-                if(own)d.close(SaveOptions.DONOTSAVECHANGES);
-            }
-            throw e;
-        }"""))
+                if(!found)throw Error('Legacy layer not found');d.activeLayer=found;
+                chosenId=found.id;
+                if(reopen){
+                    var opts=new PhotoshopSaveOptions();opts.layers=true;opts.embedColorProfile=true;
+                    d.saveAs(dest,opts,false,Extension.LOWERCASE);
+                    if(d.fullName.fsName!==dest.fsName||d.activeLayer.id!==chosenId)throw Error('Derived file mismatch');
+                    d.close(SaveOptions.DONOTSAVECHANGES);d=null;
+                    d=app.open(dest);
+                    if(d.fullName.fsName!==dest.fsName||app.activeDocument.id!==d.id||!d.saved||d.activeLayer.id!==chosenId)
+                        throw Error('Saved fixture selection was not preserved on reopen');
+                }
+                return {document_id:d.id,layer_id:chosenId,layer_name:d.activeLayer.name,original:original,documents:ids,tool:tool,
+                    opened_layer:initialLayer,reopened:reopen,saved_at_start:d.saved};
+            }catch(e){
+                if(d&&app.documents.length&&d.id===app.activeDocument.id){
+                    var own=d.fullName.fsName===file.fsName||d.fullName.fsName===dest.fsName;
+                    for(var k=0;k<ids.length;k++)if(d.id===ids[k])own=false;
+                    if(own)d.close(SaveOptions.DONOTSAVECHANGES);
+                }
+                throw e;
+            }"""))
     test.report['text_fixture']=fixture;await test.save()
     published=PublishedListControl(fixed.parent,dpi,previous,digest,layer_name=fixture['layer_name']) if prerender else None
     owned=owned_document(fixture['document_id'],[name+'.psd'])
@@ -204,15 +215,24 @@ async def run(test):
     original_png=work/'before.png';updated_png=work/'after.png'
     test.report['legacy_sample']={'purpose':'appearance' if appearance else 'undo','dpi':dpi,
         'profile':profile,'session':before['target']['session'],'document_id':fixture['document_id'],
-        'layer_id':fixture['layer_id'],'input_sha256':FIXTURES[dpi][1],'original_render':digest,
+        'layer_id':fixture['layer_id'],'input_sha256':input_digest,'original_render':digest,
         'original_source_sha256':hashlib.sha256(text_object.source(previous)).hexdigest()}
+    if mixed:
+        test.report['legacy_sample'].update(source_kind='synthetic-list-v1-mixed-edit',
+            expected_source=mixed_gate.DIGESTS[dpi][1],expected_pdf=mixed_gate.DIGESTS[dpi][3])
+        if appearance:
+            await native(test,mixed_gate.select_layer(owned,fixture['reference_id']))
+            await test.step('mixed-published-reference-png',lambda:native(test,render_layer(owned,work/'expected.png')))
+            await native(test,mixed_gate.select_layer(owned,fixture['layer_id']))
     if appearance:await test.step('legacy-before-png',lambda:native(test,render_layer(owned,original_png)))
     baseline=await native(test,owned+FIXTURE_LAYER_STATE+'return fixtureState(d);')
     test.report['legacy_history_before']=await native(test,owned+HISTORY+'return traceHistory(d);')
     await test.save()
     raw=previous['layer']['text'];length=len(raw['textKey'].encode('utf-16-le'))//2
+    edit=(mixed_gate.edit_parameters(previous,before['revision']) if mixed else
+          {'value':raw['textKey'],'count':0,'origins':list(range(length+1))})
     params=prepare_list_update({'object_source':previous,'list_xmp':previous['layer']['xmp']},
-        {'revision':before['revision'],'value':raw['textKey'],'count':0,'origins':list(range(length+1)),
+        {**edit,'revision':before['revision'],
          'object_source':previous,'object_render':digest},migrate_legacy=not control)
     def guard():
         test.check()
@@ -253,15 +273,21 @@ async def run(test):
             raise ValueError('预渲染对照图层的实际读回与 XMP 不符')
         test.report['legacy_source_comparison'].update(embedded_readback_sha256=render_after,embedded_size=size)
     if (migrated['schema']!=(2 if control else 1) or migrated['canvas']!=previous['canvas'] or
-            migrated['layer']['text']['textKey']!=raw['textKey'] or not render_after or
+            migrated['layer']['text']['textKey']!=edit['value'] or not render_after or
             text_list.read(migrated['layer']['xmp'])!=text_list.read(previous['layer']['xmp']) or
             (control and migrated.get('renderer')!='list-v1') or
             (not control and (not text_list.legacy_vector(migrated) or text_list.layout(migrated['layer']['xmp']) is None))):
         raise ValueError('Migrated source or hanging-indent metadata differs')
+    if mixed:
+        if mixed_gate.style_signature(migrated)!=mixed_gate.style_signature(expected):
+            raise ValueError('混排源字符、段落范围或样式未按固定编辑保留')
+        test.report['legacy_source_comparison'].update(edited_source_verified=True,
+            expected_text=edit['value'],requested_styles=edit['typography_runs'])
     if appearance:
         await test.step('legacy-after-png',lambda:native(test,render_layer(owned,updated_png)))
-        test.report['legacy_layout']={'dpi':dpi,'input_sha256':FIXTURES[dpi][1],'original_render':digest,
+        test.report['legacy_layout']={'dpi':dpi,'input_sha256':input_digest,'original_render':digest,
             'before_png':str(original_png),'after_png':str(updated_png),'visual_comparison':'pending-driver'}
+        if mixed:test.report['legacy_layout']['expected_png']=str(work/'expected.png')
     else:
         test.report['legacy_single_undo']=await test.step('legacy-single-undo',
             lambda:native(test,undo_migration(owned,baseline,result['layer_id'])))

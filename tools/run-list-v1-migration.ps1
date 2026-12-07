@@ -1,6 +1,6 @@
 ﻿param(
-    [Parameter(Mandatory)][string]$Fixture72,
-    [Parameter(Mandatory)][string]$Fixture300,
+    [string]$Fixture72,
+    [string]$Fixture300,
     [Parameter(Mandatory)][string]$Python,
     [Parameter(Mandatory)][string]$Version,
     [Parameter(Mandatory)][string]$Uxp,
@@ -9,26 +9,33 @@
     [ValidateSet(72,300)][int]$Dpi,
     [ValidateSet('undo','appearance')][string]$Sample,
     [switch]$PublishedControl,
-    [switch]$PublishedPrerender
+    [switch]$PublishedPrerender,
+    [switch]$MixedEdit
 )
 $ErrorActionPreference='Stop'
 if($PSVersionTable.PSEdition -ne 'Desktop' -or [Threading.Thread]::CurrentThread.ApartmentState -ne 'STA'){throw 'Use system Windows PowerShell -STA'}
 $driver=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'verify-list-v1-migration.py')).Path
 $Python=(Resolve-Path -LiteralPath $Python).Path
-$Fixture72=(Resolve-Path -LiteralPath $Fixture72).Path
-$Fixture300=(Resolve-Path -LiteralPath $Fixture300).Path
+$fixtureArgs=@()
+if($MixedEdit){
+    if($Fixture72 -or $Fixture300 -or $PublishedControl -or $PublishedPrerender){throw 'Mixed mode uses only its pinned fixtures'}
+}else{
+    if(!$Fixture72 -or !$Fixture300){throw 'Both historical PSD sources are required'}
+    $fixtureArgs=@('--fixture-72',(Resolve-Path -LiteralPath $Fixture72).Path,'--fixture-300',(Resolve-Path -LiteralPath $Fixture300).Path)
+}
 $Output=[IO.Path]::GetFullPath($Output)
 $Backup=(Resolve-Path -LiteralPath $Backup).Path
 if($PublishedPrerender -and $PublishedControl){throw 'Choose a single control profile'}
-$evidencePath=if($PublishedPrerender){$Output.TrimEnd('\','/')+'-published-prerender'}elseif($PublishedControl){$Output.TrimEnd('\','/')+'-published-control'}else{$Output}
+$evidencePath=if($MixedEdit){$Output.TrimEnd('\','/')+'-mixed-edit'}elseif($PublishedPrerender){$Output.TrimEnd('\','/')+'-published-prerender'}elseif($PublishedControl){$Output.TrimEnd('\','/')+'-published-control'}else{$Output}
 if(Test-Path -LiteralPath $evidencePath){throw "Use a fresh evidence directory: $evidencePath"}
 if($Version -notmatch '^\d+\.\d+\.\d+$' -or $Uxp -notmatch '^\d+\.\d+\.\d+$'){throw 'Invalid candidate versions'}
 # Verify both snapshots before looking up Photoshop or taking resource leases.
 $modeArgs=@()
 if($Dpi){$modeArgs+=@('--dpi',[string]$Dpi)}
+if($MixedEdit){$modeArgs+='--mixed-edit'}
 if($Sample){$modeArgs+=@('--sample',$Sample.ToLowerInvariant())}
 if($PublishedPrerender){$modeArgs+='--published-prerender'}elseif($PublishedControl){$modeArgs+='--published-control'}
-& $Python -B -X utf8 $driver --fixture-72 $Fixture72 --fixture-300 $Fixture300 @modeArgs
+& $Python -B -X utf8 $driver @fixtureArgs @modeArgs
 if($LASTEXITCODE -ne 0){throw 'Pinned fixture preflight failed'}
 $owned=@(Get-Process -Name Photoshop)
 if($owned.Count -ne 1){throw 'Require a single Photoshop process'}
@@ -65,8 +72,9 @@ function End-Lease {
 # only a read-only document snapshot or the bounded resource operations.
 $app=[Runtime.InteropServices.Marshal]::GetActiveObject('Photoshop.Application.170')
 if($app.Version -ne '24.0.1'){throw 'Photoshop version mismatch'}
-$arglist=@('-B','-X','utf8',$driver,'--live','--fixture-72',$Fixture72,'--fixture-300',$Fixture300,
+$arglist=@('-B','-X','utf8',$driver,'--live',
            '--version',$Version,'--uxp',$Uxp,'--backup-receipt',$Backup,'--output',$Output)
+$arglist+=$fixtureArgs
 $arglist+=$modeArgs
 $quoted=foreach($value in $arglist){
     if($value.Contains('"') -or $value.EndsWith('\')){throw 'Unexpected command-line path'}
