@@ -20,6 +20,7 @@ from .layer_labels import LabelPalette
 from .commands import PAINT_CLIPBOARD, command_contracts, validate_command
 from .desktop import Desktop, Tray
 from .control_window import ControlWindow
+from .manager_protocol import ManagerProtocol
 from .settings import Settings
 from .plugins import Plugins, MAX_PACKAGE
 from .paths import ROOT, runtime_dir
@@ -206,7 +207,7 @@ class Application(web.Application):
         self.stop_event = asyncio.Event()
         self.status_wake = asyncio.Event()
         self.desktop = self.tray = None
-        self.control = ControlWindow(f"http://127.0.0.1:{port}", self.runtime)
+        self.control = ControlWindow(f"http://127.0.0.1:{port}", self.runtime, ManagerProtocol(self))
         self.panel_lock = asyncio.Lock()
         self.operation_lock = asyncio.Lock()
         self.filter_lock = asyncio.Lock()
@@ -901,7 +902,7 @@ class Application(web.Application):
             return await self.dispatch("status", {})
         if action == "control.open":
             async with self.panel_lock:
-                return await asyncio.to_thread(self.control.open)
+                return await asyncio.to_thread(self.control.open, asyncio.get_running_loop())
         if action == "menu.settings.save":
             if not self.desktop or not self.desktop.visible or args.get("menu_epoch") != self.desktop.menu_epoch:
                 raise RuntimeError("请从当前 Caps 菜单保存设置")

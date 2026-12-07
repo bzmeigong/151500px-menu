@@ -44,12 +44,14 @@
 #include "MenuShadow.h"
 static constexpr int pieRightInset=int(menuQuickGroupOffset+menuQuickGroupMaxCount*figmaDisplayIconWidth+menuShadow::extent);
 static std::string uiFontSize="small";
+static bool managerAppearance=false;
 #include "MenuTypography.h"
 static void requireText(const std::string& text);
 #include "MenuControls.h"
 #include "ActivityIndicator.h"
 
 using Json=nlohmann::json;
+#include "ManagerPanel.h"
 #include "LegacyListGlyphs.h"
 #include "DiagnosticHint.h"
 #include "IsolationHintPanel.h"
@@ -1942,7 +1944,7 @@ static ImU32 photoshopPasteboardColor() {
 static void theme() {
     // Menu controls use the next brighter palette, wrapping light to dark.
     // Pasteboard and layer label colors still follow the actual host theme.
-    const int i=(photoshopThemeIndex()+3)%4;
+    const int i=managerAppearance?photoshopThemeIndex():(photoshopThemeIndex()+3)%4;
     auto& style=ImGui::GetStyle();style=ImGuiStyle();
     if (i<2) ImGui::StyleColorsLight();else ImGui::StyleColorsDark();
     auto gray=[](int v){float f=v/255.f;return ImVec4(f,f,f,1);};
@@ -1988,6 +1990,86 @@ static void theme() {
     style.WindowBorderSize=1;
     style.ScrollbarSize=menuScrollbarSize;
     style.ScaleAllSizes(scale);
+}
+
+static HANDLE managerParent=nullptr;
+static LRESULT CALLBACK managerWindowProcedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
+    if(msg==WM_TIMER && wp==1 && managerParent && WaitForSingleObject(managerParent,0)!=WAIT_TIMEOUT)
+        msg=WM_CLOSE;
+    if(msg==WM_CLOSE){ManagerPanel::cancelDialog();DestroyWindow(hwnd);return 0;}
+    if(msg==WM_DESTROY){PostQuitMessage(0);return 0;}
+    if(msg==WM_GETMINMAXINFO){
+        const UINT ownerDpi=GetDpiForWindow(hwnd),dpi=ownerDpi?ownerDpi:96;
+        auto* info=reinterpret_cast<MINMAXINFO*>(lp);
+        info->ptMinTrackSize={MulDiv(int(ManagerPanel::minWidth),dpi,96),MulDiv(int(ManagerPanel::minHeight),dpi,96)};
+        return 0;
+    }
+    if(msg==WM_DPICHANGED){
+        const auto& rect=*reinterpret_cast<const RECT*>(lp);
+        SetWindowPos(hwnd,nullptr,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,SWP_NOZORDER|SWP_NOACTIVATE);
+        frameDirty=true;return 0;
+    }
+    if(msg==WM_SIZE && wp!=SIZE_MINIMIZED)resizeTargets(LOWORD(lp),HIWORD(lp));
+    if(msg!=WM_TIMER)frameDirty=true;
+    if(ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd,msg,wp,lp))return 1;
+    return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+static int runManagerWindow(DWORD parent,const std::function<void()>& loadFont){
+    if(GetFileType(GetStdHandle(STD_INPUT_HANDLE))!=FILE_TYPE_PIPE ||
+        GetFileType(GetStdHandle(STD_OUTPUT_HANDLE))!=FILE_TYPE_PIPE || !SetTimer(window,1,250,nullptr))return 2;
+    ManagerPanel::Panel panel(window,parent);
+    auto& io=ImGui::GetIO();
+    SetWindowTextW(window,ManagerPanel::title);
+    ShowWindow(window,SW_SHOW);
+    setOpacity(1.f);
+    while(WaitForSingleObject(managerParent,0)==WAIT_TIMEOUT){
+        MSG message;
+        while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){
+            if(message.message==WM_QUIT)return 0;
+            TranslateMessage(&message);DispatchMessageW(&message);
+        }
+        if(!IsWindow(window))return 0;
+        const bool visible=!IsIconic(window) && IsWindowVisible(window);
+        frameDirty=panel.tick(visible) || frameDirty;
+        if(visible && frameDirty){
+            const auto nextTheme=panel.currentTheme(),nextFont=panel.fontSize();
+            const float dpi=ImGui_ImplWin32_GetDpiScaleForHwnd(window);
+            const bool reapply=(knownTheme(nextTheme) && uiTheme!=nextTheme) || std::abs(dpi-scale)>.01f;
+            if(knownTheme(nextTheme))uiTheme=nextTheme;
+            if(nextFont=="small" || nextFont=="medium" || nextFont=="large")uiFontSize=nextFont;
+            if(reapply){scale=dpi;theme();}
+            if(reapply || fontDirty){
+                ImGui_ImplDX11_InvalidateDeviceObjects();
+                loadFont();
+                if(!prepareRendererResources() && !recoverRenderer())return 1;
+                setOpacity(1.f);
+            }
+            io.FontDefault=menuFont(MenuTextRole::Body);
+            if((!target || FAILED(device->GetDeviceRemovedReason())) && !recoverRenderer())return 1;
+            setOpacity(1.f);
+            frameDirty=false;
+            ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
+            panel.render(io.DisplaySize,scale);
+            ImGui::Render();
+            if(!IsWindow(window))return 0;
+            const auto& bg=ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
+            const float clear[]={bg.x,bg.y,bg.z,1.f};
+            context->OMSetRenderTargets(1,&target,nullptr);
+            context->ClearRenderTargetView(target,clear);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            if(FAILED(swapChain->Present(1,0))){
+                if(!recoverRenderer())return 1;
+                frameDirty=true;continue;
+            }
+            // A real input may request glyphs or advance a visible caret.
+            frameDirty=frameDirty || fontDirty || ImGui::IsAnyItemActive();
+        }
+        const DWORD delay=visible?(frameDirty?125:30):250;
+        const DWORD wake=MsgWaitForMultipleObjectsEx(1,&managerParent,delay,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if(wake==WAIT_FAILED)return 1;
+    }
+    return 0;
 }
 
 static float basicLabelSize() {return menuFont(MenuTextRole::Control)->LegacySize;}
@@ -3165,10 +3247,11 @@ int main() {
         const int code=LegacyListGlyphs::run();
         CoUninitialize();return code;
     }
-    std::wstring iconPath;DWORD parent=0;POINT testOrigin{100,100};
+    std::wstring iconPath;DWORD parent=0;POINT testOrigin{100,100};bool managerWindow=false;
     for (int i=1;i<argc;++i) {
         std::wstring arg=argv[i];
         if (arg==L"--gradient-window") gradientWindow=true;
+        else if (arg==L"--manager-window") managerWindow=true;
         else if(i+1<argc && arg==L"--paint-history")PaintHistory::path=argv[++i];
         else if (i+1<argc && arg==L"--gradient-anchor") gradientAnchor=reinterpret_cast<HWND>(std::stoull(argv[++i]));
         else if (i+1<argc && arg==L"--gradient-owner") gradientOwner.hwnd=reinterpret_cast<HWND>(std::stoull(argv[++i]));
@@ -3249,14 +3332,31 @@ int main() {
     }
     LocalFree(argv);CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     backendParent=parent;
+    managerAppearance=managerWindow;
     ImGui_ImplWin32_EnableDpiAwareness();
-    WNDCLASSEXW wc{sizeof(WNDCLASSEXW)};wc.style=CS_CLASSDC;wc.lpfnWndProc=procedure;wc.hInstance=GetModuleHandleW(nullptr);
-    wc.lpszClassName=gradientWindow?L"PhotoshopGradientImGui":L"PhotoshopMenuImGui";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+    WNDCLASSEXW wc{sizeof(WNDCLASSEXW)};wc.style=CS_CLASSDC;
+    wc.lpfnWndProc=managerWindow?managerWindowProcedure:procedure;wc.hInstance=GetModuleHandleW(nullptr);
+    wc.lpszClassName=managerWindow?L"151500pxMenuManagerImGui":gradientWindow?L"PhotoshopGradientImGui":L"PhotoshopMenuImGui";
+    wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     HICON iconHandle=iconPath.empty()?nullptr:static_cast<HICON>(LoadImageW(nullptr,iconPath.c_str(),IMAGE_ICON,32,32,LR_LOADFROMFILE));
     wc.hIcon=wc.hIconSm=iconHandle;RegisterClassExW(&wc);
     contextMode=previewKind=="context";
     RECT bounds={100,100,100+(contextMode?260:360),100+(contextMode?240:300)};
-    if(gradientWindow){
+    if(managerWindow){
+        if(gradientWindow || selfTest || !preview.empty() || !parent)return 2;
+        managerParent=OpenProcess(SYNCHRONIZE,FALSE,parent);
+        if(!managerParent || WaitForSingleObject(managerParent,0)!=WAIT_TIMEOUT)return 2;
+        POINT cursor{};GetCursorPos(&cursor);
+        const auto monitor=MonitorFromPoint(cursor,MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO info{sizeof(info)};
+        if(!GetMonitorInfoW(monitor,&info))return 2;
+        const float dpi=ImGui_ImplWin32_GetDpiScaleForMonitor(monitor);
+        const auto& work=info.rcWork;
+        const LONG width=std::min<LONG>(work.right-work.left,LONG(760*dpi));
+        const LONG height=std::min<LONG>(work.bottom-work.top,LONG(520*dpi));
+        const LONG x=work.left+(work.right-work.left-width)/2,y=work.top+(work.bottom-work.top-height)/2;
+        bounds={x,y,x+width,y+height};
+    }else if(gradientWindow){
         if(!gradientOwner.bind()){std::cerr<<"Photoshop gradient owner unavailable\n";return 1;}
         POINT cursor{};GetCursorPos(&cursor);
         const auto monitor=gradientAnchor?MonitorFromWindow(gradientAnchor,MONITOR_DEFAULTTONEAREST):MonitorFromPoint(cursor,MONITOR_DEFAULTTONEAREST);
@@ -3264,8 +3364,9 @@ int main() {
         if(!GetMonitorInfoW(monitor,&info))return 1;
         bounds=gradientWindowBounds(info.rcWork,UINT(std::lround(96*ImGui_ImplWin32_GetDpiScaleForMonitor(monitor))));
     }
-    window=CreateWindowExW(gradientWindow?gradientExStyle:WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,wc.lpszClassName,gradientWindow?L"151500px-menu — 渐变编辑":preview.empty()?L"151500px-menu - Actions":L"151500px-menu - Preview",
-        gradientWindow?gradientStyle:WS_POPUP,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,nullptr,nullptr,wc.hInstance,nullptr);
+    window=CreateWindowExW(managerWindow?WS_EX_APPWINDOW|WS_EX_NOREDIRECTIONBITMAP:gradientWindow?gradientExStyle:WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,
+        wc.lpszClassName,managerWindow?L"":gradientWindow?L"151500px-menu — 渐变编辑":preview.empty()?L"151500px-menu - Actions":L"151500px-menu - Preview",
+        managerWindow?WS_OVERLAPPEDWINDOW:gradientWindow?gradientStyle:WS_POPUP,bounds.left,bounds.top,bounds.right-bounds.left,bounds.bottom-bounds.top,nullptr,nullptr,wc.hInstance,nullptr);
     if(window && gradientWindow){
         const COLORREF border=DWMWA_COLOR_NONE;
         const DWM_WINDOW_CORNER_PREFERENCE corners=DWMWCP_DONOTROUND;
@@ -3275,7 +3376,8 @@ int main() {
     }
     if (!window || !createDevice(window)) {std::cerr<<"DirectX 11 initialization failed\n";return 1;}
     IMGUI_CHECKVERSION();ImGui::CreateContext();auto& io=ImGui::GetIO();
-    io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard|ImGuiConfigFlags_ViewportsEnable;
+    io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;
+    if(!managerWindow)io.ConfigFlags|=ImGuiConfigFlags_ViewportsEnable;
     io.IniFilename=nullptr;io.LogFilename=nullptr;
     // Photoshop owns its tool cursor. The visible overlay must never replace
     // the desktop cursor during renderer frames/status updates. Our window
@@ -3347,6 +3449,14 @@ int main() {
     };
     ImGui_ImplWin32_Init(window);ImGui_ImplDX11_Init(device,context);
     loadFont();
+    if(managerWindow){
+        const int result=prepareRendererResources()?runManagerWindow(parent,loadFont):1;
+        if(IsWindow(window))DestroyWindow(window);
+        ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();
+        releaseDevice();CloseHandle(managerParent);if(iconHandle)DestroyIcon(iconHandle);
+        UnregisterClassW(wc.lpszClassName,wc.hInstance);CoUninitialize();
+        return result;
+    }
     platformShowWindow=ImGui::GetPlatformIO().Platform_ShowWindow;
     ImGui::GetPlatformIO().Platform_ShowWindow=showPopupWindow;
     if (!prepareRendererResources()) {
