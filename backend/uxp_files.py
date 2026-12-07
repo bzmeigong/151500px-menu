@@ -7,7 +7,7 @@ import stat
 
 LEGACY_FILES = ('manifest.json', 'main.js', 'labels.js')
 MODULES = ('src/layer-context.js', 'src/search.js', 'src/core.js', 'src/labels-sort.js',
-           'src/shape-gradient.js', 'src/clipboard.js')
+           'src/shape-gradient.js', 'src/clipboard.js', 'src/layer-view.js')
 FILES = (*LEGACY_FILES, *MODULES)
 OWNED = (*FILES, 'probe-config.js')
 
