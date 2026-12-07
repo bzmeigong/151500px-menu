@@ -30,6 +30,7 @@ class Style:
     em: float
     leading: float
     rgb: tuple
+    tracking: float = 0.
 
 
 @dataclass(frozen=True)
@@ -64,10 +65,11 @@ def rows(model):
     dpi = canvas['resolution']
     raw = model['layer']['text']
     require(canvas['mode'] == 'RGB' and canvas['depth'] == 8 and canvas['profile']=='sRGB IEC61966-2.1'
-            and text_list.read(model['layer']['xmp']) is not None and len(raw['textShape']) == 1)
+            and len(raw['textShape']) == 1)
+    listing=text_list.read(model['layer']['xmp']) is not None
     shape = raw['textShape'][0]
     require(raw['orientation']['_value']=='horizontal' and raw['warp']['warpStyle']['_value']=='warpNone'
-            and shape['char']['_value']=='box' and shape.get('columnCount',1)==shape.get('rowCount',1)==1)
+            and shape['char']['_value'] in ('box','paint') and shape.get('columnCount',1)==shape.get('rowCount',1)==1)
     trans = raw.get('transform', {})
     require(all(abs(trans.get(k,v)-v)<1e-6 for k,v in [('xx',1),('yy',1),('xy',0),('yx',0)]))
     text = raw['textKey']
@@ -80,10 +82,10 @@ def rows(model):
     start = 0
     fonts = raw['textStyleRange']
     for line in text.split('\r'):
-        found = re.fullmatch(r'( *)([^\s]+)\t(.+)', line)
-        require(not line or found and len(found[1])%4==0)
-        marker,body=(found[2],found[3]) if found else ('','')
-        require(body == body.strip() and '  ' not in body)
+        found = re.fullmatch(r'( *)([^\s]+)\t(.+)', line) if listing else None
+        require(not listing or not line or found and len(found[1])%4==0)
+        marker,body=(found[2],found[3]) if found else ('',line)
+        require('\t' not in body)
         body_at=start+found.start(3) if found else min(start,len(text)-1)
         end = start + len(line)
         para = inherited(next(p['paragraphStyle'] for p in raw['paragraphStyleRange'] if p['from']<=start<p['to']))
@@ -93,14 +95,16 @@ def rows(model):
             name=v['fontPostScriptName']
             require(re.fullmatch('[a-zA-Z0-9_-]{1,128}',name) and v.get('fontAvailable') is not False
                     and v.get('horizontalScale',100)==v.get('verticalScale',100)==100
-                    and not any(v.get(k) for k in ('syntheticItalic','syntheticBold','tracking')))
+                    and not any(v.get(k) for k in ('syntheticItalic','syntheticBold')))
             em=css_units(v['size'],dpi)
             lead=em*para.get('autoLeading',120)/100 if v.get('autoLeading',True) else css_units(v['leading'],dpi)
             col=v.get('color',{})
             require(col.get('_obj') in (None,'RGBColor') and 0<em<=2000 and 0<lead<=4000)
             rgb=tuple(n/255 for n in [col.get('red',0),col.get('grain',col.get('green',0)),col.get('blue',0)])
             require(all(0<=v<=1 for v in rgb))
-            return Style(name,em,lead,rgb)
+            tracking=v.get('tracking',0)
+            require(type(tracking) in (int,float) and abs(tracking)<=1000)
+            return Style(name,em,lead,rgb,tracking*em/1000)
         spans=[]
         for run in fonts:
             left=max(body_at,run['from']);right=min(end,run['to'])
@@ -112,7 +116,7 @@ def rows(model):
         anchor=spans[0].style
         marker_style=anchor
         if any(ord(ch)>127 for ch in marker):
-            marker_style=Style('SegoeUISymbol',anchor.em,anchor.leading,anchor.rgb)
+            marker_style=Style('SegoeUISymbol',anchor.em,anchor.leading,anchor.rgb,anchor.tracking)
         lines.append((min(5,len(found[1])//4) if found else 0,Span(marker,marker_style),spans,
                       css_units(para.get('spaceBefore',0),dpi),css_units(para.get('spaceAfter',0),dpi)))
         start=end+1
@@ -147,17 +151,21 @@ def glyph_size(em):
 
 def position(model,paragraphs,faces,strut):
     canvas=model['canvas'];raw=model['layer']['text'];dpi=canvas['resolution']
-    rect=raw['textShape'][0]['bounds']
-    width=css_units(rect['right'],dpi)-css_units(rect['left'],dpi)
-    height=css_units(rect['bottom'],dpi)-css_units(rect['top'],dpi)
-    anchor=raw['textClickPoint']
+    shape=raw['textShape'][0];anchor=raw['textClickPoint']
+    if shape.get('char',{}).get('_value')=='paint':
+        width=(100-anchor['horizontal']['_value'])*canvas['width']*.96/dpi
+        height=(100-anchor['vertical']['_value'])*canvas['height']*.96/dpi
+    else:
+        rect=shape['bounds']
+        width=css_units(rect['right'],dpi)-css_units(rect['left'],dpi)
+        height=css_units(rect['bottom'],dpi)-css_units(rect['top'],dpi)
     require(all(anchor[k]['_unit']=='percentUnit' for k in ('horizontal','vertical')))
     x0=quantize(anchor['horizontal']['_value']*canvas['width']*.96/dpi)
     y0=quantize(anchor['vertical']['_value']*canvas['height']*.96/dpi)
     def cells(run):
         if not run.text:return []
         widths=faces[run.style.font]['positions'][run.text]
-        return [Cell(char,w*glyph_size(run.style.em)/1000,run.style) for char,w in zip(run.text,widths,strict=True)]
+        return [Cell(char,w*glyph_size(run.style.em)/1000+run.style.tracking,run.style) for char,w in zip(run.text,widths,strict=True)]
     def linebox(face,em,leading):
         ceilhalf=lambda x:math.floor(x+.5)
         a=ceilhalf(em*face['ascent']/face['em']);d=ceilhalf(em*face['descent']/face['em'])
@@ -165,7 +173,11 @@ def position(model,paragraphs,faces,strut):
         return top,lead-top
     columns=defaultdict(float)
     for level,marker,spans,_,_ in paragraphs:
-        if marker.text:columns[level]=max(columns[level],quantize(sum(c.advance for c in cells(marker)))+spans[0].style.em/2)
+        if marker.text:
+            # Inline bounding boxes use the enclosing 1/64-CSS-pixel width;
+            # flex sizing and padding then truncate to CSS layout units.
+            width64=math.ceil(sum(c.advance for c in cells(marker))*64-1e-6)
+            columns[level]=max(columns[level],width64/64+spans[0].style.em/2)
     positions=[];y=y0;previous_margin=0
     def put(items,x,baseline):
         origin=x
@@ -193,7 +205,10 @@ def position(model,paragraphs,faces,strut):
             boxes.extend(linebox(faces[s.font],s.em,s.leading) for s in styles)
             top=max(b[0] for b in boxes);bottom=max(b[1] for b in boxes)
             baseline=math.floor(y+top+.5)
-            if not n:put(mark,x-ref.em/2-sum(c.advance for c in mark),baseline)
+            if not n:
+                padding=math.floor(ref.em*32+.00001)/64
+                marker_width=math.ceil(sum(c.advance for c in mark)*64-1e-6)/64
+                put(mark,x-padding-marker_width,baseline)
             put(line,x,baseline);y+=top+bottom
         previous_margin=quantize(after)
     require(y+previous_margin<=y0+height+1 and len(positions)<=20000)
@@ -420,8 +435,21 @@ def reflow(data,previous,changed,directory,exe=None):
         ascent,descent=struct.unpack_from('>hh',tables[b'hhea'],4)
         strut={'ascent':ascent,'descent':-descent,'em':struct.unpack_from('>H',tables[b'head'],18)[0]}
         first=position(previous,source_rows,faces,strut)
-        mapping=source_faces(first,observed,page,faces)
         final=position(changed,new_rows,faces,strut)
+        old_shape=previous['layer']['text']['textShape'][0]['char']['_value']
+        require(changed['layer']['text']['textShape'][0]['char']['_value']==old_shape)
+        if old_shape=='paint':
+            # The published canvas shifts point text by the first run's actual
+            # ascent and half-leading. Measure that translation from the embedded
+            # source, then prove it holds for every glyph before carrying it over.
+            anchor=source_rows[0][2][0].style
+            require(anchor==new_rows[0][2][0].style and first and observed and final)
+            shift=round((observed[0][5]-first[0][3])*64)/64
+            require(-max(anchor.em*3,anchor.leading*2)<=shift<=0)
+            def translate(items):
+                return [(c,style,x,y+shift) for c,style,x,y in items]
+            first=translate(first);final=translate(final)
+        mapping=source_faces(first,observed,page,faces)
         require(all(style.font in mapping for _,style,_,_ in final))
         return write_page(page,final,faces,mapping)
     except (IndexError,KeyError,StopIteration,TypeError,OverflowError,AttributeError,struct.error,OSError,subprocess.TimeoutExpired) as exc:

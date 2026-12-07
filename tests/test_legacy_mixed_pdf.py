@@ -19,6 +19,19 @@ class HistoricalMixedListTests(TestCase):
         self.assertFalse(mixed.source_color_matches(planned,(.549,.119,.392),True))
         self.assertFalse(mixed.source_color_matches((140/255,31/255,100/255),embedded,True))
 
+    def test_point_text_nonlist_whitespace_and_tracking_keep_authored_content(self):
+        import json
+        from pathlib import Path
+        model=json.loads((Path(__file__).resolve().parents[1]/'tools/fixtures/list-v1-mixed/72/source.json').read_bytes())
+        model['layer']['xmp']=''
+        raw=model['layer']['text'];raw['textShape'][0]['char']['_value']='paint'
+        raw['textKey']=raw['textKey'].replace('\t',' ')
+        raw['textStyleRange'][0]['textStyle']['tracking']=35
+        paragraphs=mixed.rows(model)
+        self.assertEqual(''.join(span.text for span in paragraphs[-1][2]),'    1. 缩进后的项目')
+        self.assertEqual(paragraphs[0][1].text,'')
+        self.assertAlmostEqual(paragraphs[0][2][0].style.tracking,20*96/72*.035)
+
     def test_ideograph_breaks_and_position_preserve_inline_advance(self):
         ref=mixed.Style('Test',20,24,(0,0,0))
         color=mixed.Style('Test',20,24,(1,0,0))
