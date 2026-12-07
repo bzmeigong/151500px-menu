@@ -47,7 +47,7 @@ module.exports = function createLabels(ps, session, options={}) {
       [ps.constants.BitsPerChannelType.EIGHT,ps.constants.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel) &&
       layers.every(layer=>[k.SOLIDFILL,k.GRADIENTFILL,k.PATTERNFILL].includes(knownKind??layer.kind));
   }
-  async function clipboardOptions(mode,keepSource=false) {
+  async function clipboardOptions(mode,keepSource=false,{preferKnownFill=false}={}) {
     if(!['copy','paste'].includes(mode))throw Error('无效的剪贴板操作');
     const doc=ps.app.activeDocument,document_id=doc.id,layers=Array.from(doc.activeLayers);
     // A sole selected layer is also the active layer. Reuse the same fresh
@@ -58,7 +58,11 @@ module.exports = function createLabels(ps, session, options={}) {
     const copying=mode==='copy';
     if(!layers.length || copying && layers.length!==1)return {target,commands:[]};
     const k=ps.constants.LayerKind;
-    const kind=keepSource && single?layers[0].kind:undefined;
+    const fillKinds={solidColorLayer:k.SOLIDFILL,gradientLayer:k.GRADIENTFILL,patternLayer:k.PATTERNFILL};
+    const saved=copying || lastPasteCommand==='pasteStyle'?null:paintClipboard.contents();
+    const knownFill=preferKnownFill && single && lastPasteCommand==='shape.pasteFill' && saved?.part==='Fill' &&
+      /^24\.0\.1(?:\.\d+)*$/.test(options.hostVersion);
+    const kind=(keepSource || knownFill) && single?layers[0].kind:undefined;
     const shapeCandidates=(copying || lastPasteCommand!=='pasteStyle' && paintClipboard.available()) && supportsPaintClipboard(doc,layers,kind);
     const writable=(!copying || shapeCandidates) && layers.every(layer=>clipboardWritable(layer));
     const possibleShape=writable && shapeCandidates;
@@ -66,10 +70,13 @@ module.exports = function createLabels(ps, session, options={}) {
     // A copy is single-layer. Ask for effects and vector-mask eligibility in
     // one host call, with a property read fallback on older descriptors.
     const effects=copying?(await readLayerEffects(ps,doc,target.layer_ids,possibleShape,false,keepSource && possibleShape))[0]:null;
-    const saved=copying || lastPasteCommand==='pasteStyle'?null:paintClipboard.contents();
+    // A same-type fill is valid with or without a vector mask. Its modal
+    // transaction still reads the mask and checks the actual layer before writing.
+    const fillKind=knownFill?fillKinds[saved.fill?._obj]:undefined;
+    const directFill=possibleShape && fillKind!==undefined && kind===fillKind;
     let shape=false,strokeColorTarget=true;
     if(possibleShape && typeof effects?.hasVectorMask==='boolean')shape=effects.hasVectorMask;
-    else if(possibleShape){
+    else if(possibleShape && !directFill){
       shape=true;
       for(let start=0;start<target.layer_ids.length;start+=8){
         const ids=target.layer_ids.slice(start,start+8);
@@ -111,13 +118,12 @@ module.exports = function createLabels(ps, session, options={}) {
     }else{
       if(saved && lastPasteCommand==='shape.paste'+saved.part && possibleShape && strokeColorTarget){
         const fillOnly=saved.part==='Fill' || saved.part==='FillStyle';
-        const kinds={solidColorLayer:k.SOLIDFILL,gradientLayer:k.GRADIENTFILL,patternLayer:k.PATTERNFILL};
-        if(shape || fillOnly && layers.every(layer=>layer.kind===kinds[saved.fill._obj]))
+        if(directFill || shape || fillOnly && layers.every(layer=>layer.kind===fillKinds[saved.fill._obj]))
           commands.push('shape.paste'+saved.part);
       }
       if(style && (!lastPasteCommand || lastPasteCommand==='pasteStyle'))commands.push('pasteStyle');
     }
-    return keepSource?{target,commands,history,row:effects,kind,parent}:{target,commands};
+    return keepSource?{target,commands,history,row:effects,kind,parent}:{target,commands,...(directFill?{route:'known-shape-fill'}:{})};
   }
   function rememberClipboardCopy(command,result) {
     if(result.verified && !result.cancelled && result.count>0){

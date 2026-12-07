@@ -752,8 +752,9 @@ async function probe(reason) {
               const {target,binding}=await labels.captureKnownStyleTarget();
               smartPasteOptions={target,commands:['pasteStyle']};
               response.clipboard_binding=binding;
-            }else smartPasteOptions=await labels.clipboardOptions('paste');
+            }else smartPasteOptions=await labels.clipboardOptions('paste',false,{preferKnownFill:true});
           }finally {timings.clipboard_bind_ms=Date.now()-started;}
+          if(smartPasteOptions.route==='known-shape-fill')response.clipboard_route='known-shape-fill';
           const {commands,target}=smartPasteOptions;
           if(target?.session!==session || !Number.isSafeInteger(target.document_id) || target.document_id<=0 ||
               !Array.isArray(target.layer_ids) || !target.layer_ids.length ||

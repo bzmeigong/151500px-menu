@@ -19,7 +19,7 @@ async function main() {
   const manifest = JSON.parse(fs.readFileSync('uxp/offline-probe/manifest.json','utf8'));
   let redrawCalls=0,refreshTokens=0,redrawResult='PSMENU_REDRAW_OK';
   let pasteCommands=['shape.pasteFill'], pasteFault='', copies=0, pastes=0, pasteOptions=0, captures=0, knownStyle=false;
-  let clipboardTarget;
+  let clipboardTarget,knownFill=false;
   function clipboardLabels(session) {
     clipboardTarget={session,document_id:1,active_layer_id:2,layer_ids:[2]};
     return {isolationID:()=>undefined,interfacePreferences:async()=>({}),selectionContext:()=>selection,
@@ -37,11 +37,13 @@ async function main() {
         else assert.equal(Object.keys(value).length,0);
         return {target:clipboardTarget,executed:true,command:value.command||'copyStyle',verified:true,count:1};
       },
-      clipboardOptions:async mode=>{
+      clipboardOptions:async (mode,keepSource,options)=>{
         assert.equal(mode,'paste');
+        assert.equal(keepSource,false);
+        assert.equal(options.preferKnownFill,true);
         pasteOptions++;
         if(pasteFault==='expiry')now+=6000;
-        return {commands:pasteCommands,target:clipboardTarget};
+        return {commands:pasteCommands,target:clipboardTarget,...(knownFill?{route:'known-shape-fill'}:{})};
       },
       setLabel:async request=>{
         pastes++;
@@ -214,6 +216,17 @@ async function main() {
   const unknown=await smart(paste);
   assert.equal(unknown.response.result_unknown,true);assert.equal(unknown.response.not_executed,undefined);
   await tick();assert.equal(pastes,7);assert.equal(captures,5);assert.equal(pasteOptions,6);
+  knownStyle=false;knownFill=true;pasteFault='';
+  const fill=await smart(paste);
+  assert.equal(fill.response.clipboard_route,'known-shape-fill');
+  assert.equal(fill.response.result.executed,true);
+  assert.equal(fill.response.result.command,'shape.pasteFill');
+  assert.deepEqual(JSON.parse(fill.durable).captured_target,clipboardTarget);
+  pasteFault='unknown';
+  const unknownFill=await smart(paste);
+  assert.equal(unknownFill.response.result_unknown,true);
+  assert.equal(unknownFill.response.not_executed,undefined);
+  await tick();assert.equal(pastes,9);assert.equal(captures,5);assert.equal(pasteOptions,8);
   console.log('PASS: network-free startup, token, expiry, operation and duplicate fencing; smart clipboard receipts');
 }
 async function capabilityMatrix() {

@@ -31,30 +31,36 @@ async function run(mode,{shape=true,effects=false,shapeSaved=false,styleSaved=fa
   return Array.from(result.commands);
 }
 
-function smartFixture({shape=true,mask=true,style=false,history=true,nested=false,hostVersion}={}){
+function smartFixture({shape=true,mask=true,style=false,history=true,nested=false,hostVersion,fillType='solidColorLayer'}={}){
   const stats={reads:0,modal:0,effectCopies:0},lock={protectAll:false,protectComposite:false,protectPosition:false,protectTransparency:false};
   const dom={kind:0,parent:0,lock:0,ancestorLock:0,history:0,selection:0};
   const count=(object,key,counter)=>{
     let value=object[key];
     Object.defineProperty(object,key,{get(){dom[counter]++;return value;},set(next){value=next;}});
   };
-  const group={id:9,kind:'GROUP',parent:null},layer={id:1,kind:shape?'SOLIDFILL':'PIXEL',parent:nested?group:null};
+  const fillKind=fillType==='gradientLayer'?'GRADIENTFILL':'SOLIDFILL';
+  const group={id:9,kind:'GROUP',parent:null},layer={id:1,kind:shape?fillKind:'PIXEL',parent:nested?group:null};
   count(layer,'kind','kind');count(layer,'parent','parent');count(layer,'allLocked','lock');count(group,'allLocked','ancestorLock');
   group.layers=[layer];
   const row={layerID:1,parentLayerID:nested?9:-1,hasVectorMask:mask,layerLocking:lock,
-    ...(shape?{adjustment:[{_obj:'solidColorLayer',color:{_obj:'RGBColor',red:15,grain:16,blue:17}}]}:{}),
+    ...(shape?{adjustment:[fillType==='gradientLayer'?{_obj:fillType,angle:{_unit:'angleUnit',_value:15}}:
+      {_obj:fillType,color:{_obj:'RGBColor',red:15,grain:16,blue:17}}]}:{}),
     ...(mask?{AGMStrokeStyleInfo:{_obj:'strokeStyle',strokeStyleContent:{_obj:'solidColorLayer',color:{red:8}}}}:{}),
     ...(style?{layerEffects:{_obj:'layerEffects',dropShadow:{enabled:true}}}:{})};
   const other={id:2,kind:'PIXEL',parent:null};
   const doc={id:11,mode:'RGB',bitsPerChannel:8,layers:[nested?group:layer,other],activeLayers:[layer],
     activeHistoryState:history?{id:81}:null};
   count(doc,'activeHistoryState','history');count(doc,'activeLayers','selection');
-  let afterRead,beforeModal,afterEffects;
+  let afterRead,beforeModal,afterEffects,maskReads=0;
   const ps={app:{documents:[doc],activeDocument:doc},constants:{LayerKind:{NORMAL:'PIXEL',GROUP:'GROUP',SOLIDFILL:'SOLIDFILL',GRADIENTFILL:'GRADIENTFILL',PATTERNFILL:'PATTERNFILL'},
     DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16}},
     core:{executeAsModal:async fn=>{stats.modal++;beforeModal?.();return fn({isCancelled:false,hostControl:{suspendHistory(){throw Error('Copy must not open history');}}});}},
     action:{batchPlay:async commands=>commands.map(d=>{
       if(d._obj==='copyEffects'){stats.effectCopies++;afterEffects?.();return {};}
+      if(d._obj==='get' && d._target[0]._property==='hasVectorMask'){
+        maskReads++;assert.ok(doc.activeLayers.some(layer=>layer.id===d._target[1]._id));return {hasVectorMask:row.hasVectorMask};
+      }
+      if(d._obj==='get' && d._target[0]._property==='layerID')return {layerID:doc.activeLayers[0]?.id};
       assert.equal(d._obj,'multiGet');assert.equal(d._target._ref[0]._id,1);
       stats.reads++;
       const value=Object.fromEntries(d.extendedReference[0].filter(k=>k in row).map(k=>[k,structuredClone(row[k])]));
@@ -64,7 +70,7 @@ function smartFixture({shape=true,mask=true,style=false,history=true,nested=fals
   const request=()=>({expires_at_ms:Date.now()+3000});
   const smart=payload=>api.clipboardSmartCopy(payload,request());
   const choose=(view,command)=>smart({cache_token:view.cache_token,target:view.target,command});
-  return {api,doc,layer,other,group,stats,row,smart,choose,dom,
+  return {api,doc,layer,other,group,stats,row,smart,choose,dom,maskReads:()=>maskReads,
     afterRead:fn=>{afterRead=fn;},beforeModal:fn=>{beforeModal=fn;},afterEffects:fn=>{afterEffects=fn;}};
 }
 
@@ -177,6 +183,49 @@ async function testSmartCopy(){
   assert.equal(old.api.hasKnownStyleClipboard(),false);
 }
 
+async function testKnownFillBinding(){
+  const bind=fixture=>fixture.api.clipboardOptions('paste',false,{preferKnownFill:true});
+  for(const [mask,fillType,differentKind] of [[true,'gradientLayer','SOLIDFILL'],[false,'solidColorLayer','GRADIENTFILL']]){
+    const f=smartFixture({hostVersion:'24.0.1',nested:true,mask,fillType});
+    assert.equal((await bind(f)).route,undefined,'No confirmed fill copy');
+    const copied=await f.smart({});
+    if(mask)await f.choose(copied,'shape.copyFill');
+    else assert.equal(copied.command,'shape.copyFill');
+    f.doc.bitsPerChannel=16;
+    const direct=await bind(f);
+    assert.equal(direct.route,'known-shape-fill');
+    assert.deepEqual(direct.target,{session:'s',document_id:11,active_layer_id:1,layer_ids:[1]});
+    assert.deepEqual(direct.commands,['shape.pasteFill']);
+    assert.equal(f.maskReads(),0);
+    const inspected=await f.api.clipboardOptions('paste');
+    assert.deepEqual(inspected.commands,direct.commands);assert.equal(inspected.route,undefined);
+    assert.equal(f.maskReads(),1,'The read-only options API remains the generic inspector');
+    f.group.allLocked=true;
+    assert.deepEqual((await bind(f)).commands,[]);
+    f.group.allLocked=false;f.layer.positionLocked=true;
+    assert.deepEqual((await bind(f)).commands,[]);
+    f.layer.positionLocked=false;f.doc.bitsPerChannel=32;
+    assert.deepEqual((await bind(f)).commands,[]);
+    f.doc.bitsPerChannel=8;f.doc.mode='CMYK';
+    assert.deepEqual((await bind(f)).commands,[]);
+    f.doc.mode='RGB';f.layer.kind=differentKind;
+    const otherKind=await bind(f);
+    assert.equal(otherKind.route,undefined);
+    assert.deepEqual(otherKind.commands,mask?['shape.pasteFill']:[]);
+    assert.equal(f.maskReads(),2,'Cross-type targets still need a vector mask proof');
+  }
+  const multi=smartFixture({hostVersion:'24.0.1',mask:false});
+  await multi.smart({});
+  multi.doc.activeLayers=[multi.layer,{...multi.layer,id:3}];
+  const multiBinding=await bind(multi);
+  assert.equal(multiBinding.route,undefined);
+  assert.deepEqual(multiBinding.target.layer_ids,[1,3]);
+  const otherHost=smartFixture({hostVersion:'24.2.0',mask:false});
+  await otherHost.smart({});
+  assert.equal((await bind(otherHost)).route,undefined);
+  assert.equal(otherHost.maskReads(),1);
+}
+
 (async()=>{
   assert.deepEqual(await run('copy'),['shape.copyFill','shape.copyPaint','shape.copyStroke','shape.copyStrokeColor']);
   assert.deepEqual(await run('copy',{shape:false,effects:true}),['copyStyle']);
@@ -211,5 +260,6 @@ async function testSmartCopy(){
   state.caps.execute=async()=>{throw Error('copy failed')};
   await assert.rejects(state.dispatch({command:'copyStyle'}));assert.equal(state.lastPasteCommand,'shape.pasteStroke');
   await testSmartCopy();
+  await testKnownFillBinding();
   console.log('PASS Caps clipboard: direct/choice, single descriptor, native style, expiry, changed target/history/locks, and one-shot cache');
 })().catch(error=>{console.error(error);process.exit(1);});
