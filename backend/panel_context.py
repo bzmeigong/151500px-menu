@@ -2,6 +2,7 @@
 import ctypes
 from ctypes import wintypes as W
 import threading
+import time
 import logging
 import re
 import unicodedata
@@ -67,6 +68,8 @@ class PanelContext:
         self.clicked = None
         self.previous_focus = None
         self.current = self.result('generic', 'fallback')
+        self.topology_scope = None
+        self.topology = {}
 
     @staticmethod
     def result(kind, source, hwnd=0):
@@ -79,6 +82,35 @@ class PanelContext:
             self.click_revision += 1
             self.clicked = (hwnd, workspace_root(self.gui, root) or root)
             self.previous_focus = None
+            self.topology.clear()
+
+    def _child_topology(self, root, parent, classes, *, cached=True):
+        gui=self.gui
+        scope=(gui.GetForegroundWindow(),root) if cached else None
+        now=time.monotonic()
+        if cached:
+            with self.lock:
+                if scope!=self.topology_scope:
+                    self.topology_scope=scope
+                    self.topology.clear()
+                revision=self.click_revision
+                entry=self.topology.get((parent,classes))
+                if entry and now<entry[0]:
+                    return entry[1]
+        children=[]
+        def collect(hwnd, _):
+            if gui.GetClassName(hwnd) in classes:
+                children.append(hwnd)
+        gui.EnumChildWindows(parent,collect,None)
+        if cached:
+            with self.lock:
+                if scope==self.topology_scope and revision==self.click_revision:
+                    if len(self.topology)>=8:
+                        self.topology.clear()
+                    # A focus or click change expires topology immediately.
+                    # A short bound covers same-window keyboard layout changes.
+                    self.topology[parent,classes]=(now+.15,tuple(children))
+        return children
 
     def describe(self, hwnd, root):
         gui = self.gui
@@ -102,21 +134,21 @@ class PanelContext:
         if hwnd != root:
             return 'generic'
         labels, controls = [], []
-        if palette:
-            def collect(child, unused):
-                if not gui.IsWindowVisible(child):return
+        if palette and chain[0][0] not in ('Edit','RichEdit20W','RichEdit50W','ComboBox'):
+            classes=('Static','ComboBox','Edit','ScrollBar','PSViewC')
+            for child in self._child_topology(root,palette,classes):
+                if not gui.IsWindow(child) or not gui.IsWindowVisible(child):continue
                 parent, visited = gui.GetParent(child), set()
                 while parent and parent != palette and parent not in visited and len(visited)<32:
                     visited.add(parent)
-                    if gui.GetClassName(parent)=='OWL.Palette':return
+                    if gui.GetClassName(parent)=='OWL.Palette':break
                     parent=gui.GetParent(parent)
-                if parent!=palette:return
+                if parent!=palette:continue
                 name=gui.GetClassName(child)
-                if name == 'Static':
+                if name=='Static':
                     labels.append(gui.GetWindowText(child))
-                elif name in ('ComboBox','Edit','ScrollBar','PSViewC'):
+                elif name in classes:
                     controls.append((name,gui.GetDlgCtrlID(child)))
-            gui.EnumChildWindows(palette, collect, None)
         return classify_chain(chain, labels, controls)
 
     def focus_window(self, root):
@@ -166,15 +198,15 @@ class PanelContext:
         matches=[child for child in candidates if self.layer_list_window(child,root)==child]
         return matches[0] if len(matches)==1 else 0
 
-    def home_visible(self, root):
-        found = False
-        def collect(hwnd, unused):
-            nonlocal found
-            if self.gui.GetClassName(hwnd) == 'OWL.WelcomeScreenView' and self.gui.IsWindowVisible(hwnd):
-                left, top, right, bottom = self.gui.GetWindowRect(hwnd)
-                found = found or (right > left and bottom > top)
-        self.gui.EnumChildWindows(root, collect, None)
-        return found
+    def home_visible(self, root, *, cached=False):
+        window_class='OWL.WelcomeScreenView'
+        for hwnd in self._child_topology(root,root,(window_class,),cached=cached):
+            if (self.gui.IsChild(root,hwnd) and self.gui.GetClassName(hwnd)==window_class and
+                    self.gui.IsWindowVisible(hwnd)):
+                left,top,right,bottom=self.gui.GetWindowRect(hwnd)
+                if right>left and bottom>top:
+                    return True
+        return False
 
     def hover_window(self, root):
         import win32api
@@ -234,7 +266,7 @@ class PanelContext:
             kind, source, hwnd = self.describe(hovered, root), 'hover', hovered
         # Home can be shown even with documents open, and floating palettes
         # can remain above it. Visible Home wins over retained editor context.
-        if kind != 'text' and self.home_visible(root):
+        if kind != 'text' and self.home_visible(root,cached=True):
             kind, source = 'home', 'visible-home'
         if kind == 'generic':
             source = 'fallback'

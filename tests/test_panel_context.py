@@ -207,6 +207,26 @@ class PanelContextTests(unittest.TestCase):
         with patch('backend.panel_context.workspace_root', return_value=0):
             self.assertEqual(PanelContext(gui).describe(1,100), 'generic')
 
+    def test_cached_palette_walk_rechecks_visibility_and_input(self):
+        gui=self.panel_gui()
+        gui.GetForegroundWindow.return_value=100
+        with patch('backend.panel_context.workspace_root',return_value=100), \
+             patch('backend.panel_context.time.monotonic',return_value=10):
+            detector=PanelContext(gui)
+            self.assertEqual(detector.describe(1,100),'layers')
+            self.assertEqual(detector.describe(1,100),'layers')
+            gui.EnumChildWindows.assert_called_once()
+            gui.IsWindowVisible.side_effect=lambda hwnd:hwnd!=4
+            self.assertEqual(detector.describe(1,100),'generic')
+            self.assertEqual(detector.describe(7,100),'text')
+            gui.EnumChildWindows.assert_called_once()
+            detector.record_click(1,100)
+            detector.describe(1,100)
+            self.assertEqual(gui.EnumChildWindows.call_count,2)
+            gui.GetForegroundWindow.return_value=3
+            detector.describe(1,100)
+            self.assertEqual(gui.EnumChildWindows.call_count,3)
+
     def test_nearest_palette_owns_signature_not_outer_dock(self):
         gui = self.panel_gui(nested=True)
         with patch('backend.panel_context.workspace_root', return_value=100):
@@ -231,6 +251,7 @@ class PanelContextTests(unittest.TestCase):
         parents={1:2,7:2,10:2,11:2,12:2,13:2,2:3,3:0}
         ids={1:0,7:6093,10:2490,11:2493,12:6097,13:6098}
         gui.GetClassName.side_effect=classes.__getitem__
+        gui.IsWindow.side_effect=classes.__contains__
         gui.GetParent.side_effect=parents.__getitem__
         gui.GetDlgCtrlID.side_effect=ids.__getitem__
         gui.EnumChildWindows.side_effect=lambda h, cb, _: [cb(c,None) for c in ids]
