@@ -1918,7 +1918,12 @@ function createLayerMove(ps,session,capture) {
     const current=await capture();
     if(query.mode==='target' && (query.session!==session || query.document_id!==current.document_id))return {changed_document:true};
     const result=plan(snapshot(ps.app.activeDocument),query.mode==='mark'?current.layer_ids:query.source_ids,current).info;
-    if(!matches(current,await capture()))throw Error('读取期间选区已改变');
+    const latest=await capture();
+    if(!matches(current,latest)){
+      if(query.mode==='target')return latest.document_id===current.document_id && latest.session===current.session?
+        {changed_selection:true}:{changed_document:true};
+      throw Error('读取期间选区已改变');
+    }
     return result;
   }
 

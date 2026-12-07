@@ -50,10 +50,21 @@ function fixture() {
     return api.setLabel({command:'layer.moveToTarget',target,move:{source_ids:sources,target_ids:target.layer_ids,placement},
       expires_at_ms:Date.now()+60000,...patch});
   };
-  return {state,byId,select,run,api,order:(id)=>Array.from(id?byId.get(id).layers:doc.layers,l=>l.id)};
+  return {state,doc,byId,select,run,api,order:(id)=>Array.from(id?byId.get(id).layers:doc.layers,l=>l.id)};
 }
 
 async function main(){
+  for(const change of ['selection','document']){
+    const f=fixture();
+    f.select([4]);
+    Object.defineProperty(f.byId.get(4),'name',{get(){
+      if(change==='selection')f.select([5]);else f.doc.id=71;
+      return '4';
+    }});
+    const view=await f.api.inspectLayerMove({mode:'target',source_ids:[1],session:'session',document_id:70});
+    assert.deepEqual(view,change==='selection'?{changed_selection:true}:{changed_document:true});
+    assert.equal(f.state.histories,0);
+  }
   let f=fixture();
   f.select([2,3,9]);
   const mark=await f.api.inspectLayerMove({mode:'mark'});

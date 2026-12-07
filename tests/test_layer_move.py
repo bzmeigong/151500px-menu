@@ -85,6 +85,7 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         await self.mark()
         self.assertGreater(self.manager.epoch,epoch)
         self.manager.publish_target(self.targetView)
+        self.desktop.layer_context={**self.targetView['target'],'plugin_time_ms':time.time()*1000}
         await self.manager.execute(dict(epoch=self.manager.epoch,target_ids=[4],placement='before'))
         self.app.bridge.execute_layer_move.assert_awaited_once()
         self.assertFalse(self.desktop.layer_move_active)
@@ -121,6 +122,7 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
     async def test_rejects_busy_and_does_not_retry_unknown(self):
         await self.mark()
         self.manager.publish_target(self.targetView)
+        self.desktop.layer_context={**self.targetView['target'],'plugin_time_ms':time.time()*1000}
         click=dict(epoch=self.manager.epoch,target_ids=[4],placement='before')
         self.app.bridge.busy=True
         with self.assertRaises(RuntimeError):await self.manager.execute(click)
@@ -174,6 +176,59 @@ class IndependentMarkFocusTests(unittest.TestCase):
         worker.path.exists.return_value=True
         with self.assertRaises(RuntimeError):ToolObservation.read_new(worker,self.sample['identity'])
         worker.read.assert_not_called()
+
+class BrowseMoveTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.app=SimpleNamespace(desktop=Mock(photoshop_absent=False,photoshop_foreground=True,settings={'enabled':True}),
+            operation_lock=asyncio.Lock(),bridge=Mock(busy=False),closing=False)
+        self.m=LayerMoveManager(self.app)
+        self.m.sources=[1];self.m.original=selection(7,1);self.m.owner=123
+        self.m.emit=Mock();self.m.inspect=AsyncMock()
+        self.desktop=self.app.desktop
+        self.stamp=time.time()*1000-150
+
+    def context(self,id,seq,doc=7):
+        return {**selection(doc,id),'plugin_time_ms':self.stamp+seq}
+
+    async def browse(self,rows):
+        def tick(_):
+            self.desktop.layer_context=next(rows,None)
+            if self.desktop.layer_context is None:self.m.epoch+=1
+        with patch('backend.layer_move.asyncio.sleep',new=AsyncMock(side_effect=tick)):
+            await self.m.watch(self.m.epoch)
+
+    async def test_completed_read_race_waits_for_new_observation_and_keeps_source(self):
+        self.m.inspect.side_effect=[{'changed_selection':True},view(selection(7,4),[1])]
+        await self.browse(iter([self.context(1,1),self.context(3,2),self.context(3,2),self.context(4,3)]))
+        self.assertEqual(self.m.inspect.await_count,2)
+        self.assertEqual(self.m.target,selection(7,4));self.assertEqual(self.m.sources,[1])
+        self.assertEqual([call.args[0] for call in self.m.emit.call_args_list],['target'])
+
+    async def test_late_target_read_cannot_publish_after_user_chooses_another_row(self):
+        def switched(_):
+            self.desktop.layer_context=self.context(5,8)
+            return view(selection(7,4),[1])
+        self.m.inspect.side_effect=switched
+        await self.browse(iter([self.context(4,1)]))
+        self.m.emit.assert_not_called()
+        self.assertIsNone(self.m.target)
+
+    async def test_unknown_read_and_document_change_end_mark_without_new_request(self):
+        for outcome in (RuntimeError('unknown'),{'changed_document':True}):
+            self.setUp();self.m.inspect.side_effect=[outcome]
+            await self.browse(iter([self.context(4,1),self.context(4,2)]))
+            self.m.inspect.assert_awaited_once()
+            self.assertEqual(self.m.sources,[]);self.assertIsNone(self.m.target)
+
+    async def test_click_rechecks_selection_after_async_focus_check(self):
+        self.m.publish_target(view(selection(7,4),[1]))
+        self.desktop.layer_context=self.context(4,1)
+        self.desktop.visible=False;self.m.workspace=Mock(return_value=123);self.m.ensure_idle=Mock()
+        self.desktop.require_layer_frame.side_effect=lambda:setattr(self.desktop,'layer_context',self.context(5,2))
+        await self.m.execute({'epoch':self.m.epoch,'target_ids':[4],'placement':'before'})
+        self.app.bridge.execute_layer_move.assert_not_called()
+        self.assertIsNone(self.m.target);self.assertEqual(self.m.sources,[1])
+
 
 class CutMoveFocusTests(unittest.TestCase):
     def setUp(self):

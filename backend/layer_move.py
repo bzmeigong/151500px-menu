@@ -21,6 +21,11 @@ def move_params(value):
     return {'source_ids': ids(value['source_ids']), 'target_ids': ids(value['target_ids']), 'placement': value['placement']}
 
 
+def current_selection(snapshot,target):
+    return (isinstance(snapshot,dict) and fresh(snapshot) and
+            all(snapshot.get(k)==target[k] for k in ('session','document_id','layer_ids')))
+
+
 class LayerMoveManager:
     def __init__(self, app):
         self.app = app
@@ -113,6 +118,7 @@ class LayerMoveManager:
 
     async def watch(self, epoch):
         previous = None
+        raced_snapshot = None
         missing_since = None
         while self.epoch == epoch and not self.app.closing:
             await asyncio.sleep(.12)
@@ -153,13 +159,14 @@ class LayerMoveManager:
                 self.clear()
                 return
             key = (tuple(snapshot['layer_ids']),snapshot.get('locked'),snapshot.get('background'),snapshot.get('same_parent'))
-            if key == previous:continue
+            if key == previous and self.target is not None:continue
             if self.target is not None:
                 self.target = self.view = None
                 self.emit('waiting')
-            if not key[0]:
+            if not key[0] or list(key[0])==self.original['layer_ids'] or set(key[0])==set(self.sources):
                 previous = key
                 continue
+            if raced_snapshot==(key,snapshot['plugin_time_ms']):continue
             if self.app.operation_lock.locked() or self.app.bridge.busy:continue
             try:
                 view = await self.inspect({'mode': 'target', 'session': self.original['session'],
@@ -168,8 +175,16 @@ class LayerMoveManager:
                 if view.get('changed_document'):
                     self.clear()
                     return
+                if view.get('changed_selection') is True:
+                    # A completed read saw the user navigate while Photoshop walked the tree.
+                    # Wait for a new host observation before independently inspecting its target.
+                    raced_snapshot=(key,snapshot['plugin_time_ms'])
+                    continue
+                if (not current_selection(desk.layer_context,view['target']) or
+                        tuple(view['target']['layer_ids'])!=key[0] or not desk.photoshop_foreground):
+                    continue
                 self.publish_target(view)
-                previous = key if key[0] == tuple(view['target']['layer_ids']) else None
+                previous = key
             except Exception as error:
                 if self.epoch == epoch:
                     owner = self.owner
@@ -194,6 +209,11 @@ class LayerMoveManager:
                 return
             desk = self.app.desktop
             input_guard = None if desk.visible else await asyncio.to_thread(desk.require_layer_frame)
+            if epoch!=self.epoch or self.target!=target:return
+            if not current_selection(desk.layer_context,target):
+                self.target=self.view=None
+                self.emit('waiting')
+                return
             self.clear()
             async def guard(bound):
                 if input_guard is not None:
