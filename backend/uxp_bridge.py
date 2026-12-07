@@ -1196,7 +1196,17 @@ class UxpBridge(PhotoshopBridge):
                             previous=prepared.get('before_pdf_bounds')
                             if existing and not previous:
                                 previous=[0,0,round(model['canvas']['width']),round(model['canvas']['height'])]
-                            bounds=point_text_pdf.render(model,point_plan,pdf,previous,progress)
+                            options={}
+                            if isinstance(point_plan,point_text_pdf.PointPlan):
+                                import pywintypes
+                                # This is the COM instance checked against the active Photoshop process.
+                                try:
+                                    installed=Path(application.Path)
+                                    if installed.is_absolute():
+                                        options['directory']=installed/'Required/PDFL/Resource/Fonts'
+                                except (AttributeError,OSError,TypeError,ValueError,pywintypes.com_error):
+                                    pass  # System faces and the Photoshop compositor are still available.
+                            bounds=point_text_pdf.render(model,point_plan,pdf,previous,progress,**options)
                             if bounds:
                                 prepared['external_text_bounds']=bounds
                             else:
