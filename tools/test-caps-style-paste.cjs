@@ -14,7 +14,7 @@ function fixture(fault = '', knownStyle = false) {
     for (const child of group.layers) child.parent = group;
     roots = [layers[0], group];
   }
-  const stats = {calls: [], modal: 0, writes: 0, captures: 0, history: []};
+  const stats = {calls: [], modal: 0, writes: 0, captures: 0, selectionCaptures: 0, history: []};
   const doc = {id: 51, layers: roots, activeLayers: layers.slice()};
   let active = 4;
   const bound = {session: 's', document_id: 51, active_layer_id: active, layer_ids: [1, 2, 3, 4, 5]};
@@ -78,7 +78,12 @@ function fixture(fault = '', knownStyle = false) {
     }}
   };
   const capture = async () => {stats.captures++; return target();};
-  const caps = createCapsActions(ps, 's', capture, target, () => {throw Error('unneeded document-wide scan');}, capture,
+  const captureSelection = async () => {
+    stats.selectionCaptures++;
+    const actual = target();
+    return fault === 'captured other session' ? {...actual, session: 'other'} : actual;
+  };
+  const caps = createCapsActions(ps, 's', capture, target, () => {throw Error('unneeded document-wide scan');}, captureSelection,
     false, clipboardLayerWritable);
   const paste = (target = bound) => caps.execute({command: 'pasteStyle', target, expires_at_ms: Date.now()+2000,
     ...(knownStyle ? {known_style_paste:true} : {})});
@@ -95,6 +100,7 @@ function fixture(fault = '', knownStyle = false) {
   assert.equal(native.stats.writes, 1);
   assert.equal(native.stats.modal, 1);
   assert.equal(native.stats.captures, 0);
+  assert.equal(native.stats.selectionCaptures, 1);
   const snapshot = ['numberOfLayers', ...Array(5).fill('multiGet'), 'targetLayersIDs', 'layerID'];
   assert.deepEqual(native.stats.calls, [snapshot, ['pasteEffects'], snapshot]);
   assert.deepEqual(native.target(), native.bound);
@@ -117,6 +123,15 @@ function fixture(fault = '', knownStyle = false) {
   const refused = fixture();
   await assert.rejects(refused.paste({...refused.bound, session: 'another'}), /session/);
   assert.equal(refused.stats.modal, 0);
+  for (const [mismatch, capturedFault] of [
+    [{active_layer_id: 3}, ''], [{layer_ids: [1, 2, 3, 4]}, ''], [{document_id: 50}, ''], [{}, 'captured other session']
+  ]) {
+    const changedBeforeHistory = fixture(capturedFault);
+    await assert.rejects(changedBeforeHistory.paste({...changedBeforeHistory.bound, ...mismatch}), /target changed/);
+    assert.deepEqual(changedBeforeHistory.stats.history, []);
+    assert.deepEqual(changedBeforeHistory.stats.calls, []);
+    assert.equal(changedBeforeHistory.stats.writes, 0);
+  }
 
   for (const mode of ['visibility', 'order']) {
     const restore = fixture(mode), original = restore.snapshot();
@@ -138,6 +153,7 @@ function fixture(fault = '', knownStyle = false) {
   const known = fixture('', true);
   const knownResult = await known.paste();
   assert.ok(Number.isFinite(knownResult.style_timings_ms.before_snapshot_ms));
+  assert.equal(known.stats.selectionCaptures, 0);
   assert.deepEqual(known.stats.calls, [snapshot, ['pasteEffects'], snapshot]);
   for (const mode of ['locked', 'pixelsLocked', 'transparentPixelsLocked', 'locked ancestor']) {
     const blocked = fixture(mode, true);

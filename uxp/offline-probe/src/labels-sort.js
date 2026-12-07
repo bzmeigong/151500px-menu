@@ -374,7 +374,14 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
     try{return await ps.core.executeAsModal(async context=>{
       let at=Date.now();timings.modal_wait_ms=at-startedAt;
       const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
-      check();checkDocument();const doc=ps.app.activeDocument;
+      check();checkDocument();
+      if(!knownStyle){
+        // A direct command already carries a target. Reject a changed
+        // selection before Photoshop reserves any history for it.
+        if(!sameTarget(await captureSelection()))throw Error('Caps target changed');
+        check();checkDocument();at=Date.now();
+      }
+      const doc=ps.app.activeDocument;
       const history=await context.hostControl.suspendHistory({documentID:docID,name:'Menu pasteStyle'});
       timings.history_open_ms=Date.now()-at;at=Date.now();
       let before;
