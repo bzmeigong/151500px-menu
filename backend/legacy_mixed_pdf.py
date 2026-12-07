@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import unicodedata
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DictionaryObject, NameObject
@@ -73,16 +74,17 @@ def rows(model):
     # Keep one glyph per logical character until contextual and vertical runs
     # can independently prove their source glyphs and cluster boundaries.
     require(all(c in '\r\t' or 0x20<=ord(c)<=0x7e or 0x3000<=ord(c)<=0x303f or
-                0x3400<=ord(c)<=0x9fff or 0xff01<=ord(c)<=0xff60 for c in text))
+                0x3400<=ord(c)<=0x9fff or 0xff01<=ord(c)<=0xff60 or
+                0x2000<=ord(c)<=0x2bff and unicodedata.category(c)[0] in ('P','S') for c in text))
     lines = []
     start = 0
     fonts = raw['textStyleRange']
     for line in text.split('\r'):
         found = re.fullmatch(r'( *)([^\s]+)\t(.+)', line)
-        require(found and len(found[1])%4==0)
-        marker, body = found[2], found[3]
+        require(not line or found and len(found[1])%4==0)
+        marker,body=(found[2],found[3]) if found else ('','')
         require(body == body.strip() and '  ' not in body)
-        body_at = start + found.start(3)
+        body_at=start+found.start(3) if found else min(start,len(text)-1)
         end = start + len(line)
         para = inherited(next(p['paragraphStyle'] for p in raw['paragraphStyleRange'] if p['from']<=start<p['to']))
         require(para.get('align',{}).get('_value','left')=='left')
@@ -103,12 +105,15 @@ def rows(model):
         for run in fonts:
             left=max(body_at,run['from']);right=min(end,run['to'])
             if left<right:spans.append(Span(text[left:right],style_at(run['textStyle'])))
+        if not body:
+            ref=next(run for run in fonts if run['from']<=body_at<run['to'])
+            spans=[Span('',style_at(ref['textStyle']))]
         require(spans and ''.join(s.text for s in spans)==body)
         anchor=spans[0].style
         marker_style=anchor
         if any(ord(ch)>127 for ch in marker):
             marker_style=Style('SegoeUISymbol',anchor.em,anchor.leading,anchor.rgb)
-        lines.append((min(5,len(found[1])//4),Span(marker,marker_style),spans,
+        lines.append((min(5,len(found[1])//4) if found else 0,Span(marker,marker_style),spans,
                       css_units(para.get('spaceBefore',0),dpi),css_units(para.get('spaceAfter',0),dpi)))
         start=end+1
     return lines
@@ -150,6 +155,7 @@ def position(model,paragraphs,faces,strut):
     x0=quantize(anchor['horizontal']['_value']*canvas['width']*.96/dpi)
     y0=quantize(anchor['vertical']['_value']*canvas['height']*.96/dpi)
     def cells(run):
+        if not run.text:return []
         widths=faces[run.style.font]['positions'][run.text]
         return [Cell(char,w*glyph_size(run.style.em)/1000,run.style) for char,w in zip(run.text,widths,strict=True)]
     def linebox(face,em,leading):
@@ -159,7 +165,7 @@ def position(model,paragraphs,faces,strut):
         return top,lead-top
     columns=defaultdict(float)
     for level,marker,spans,_,_ in paragraphs:
-        columns[level]=max(columns[level],quantize(sum(c.advance for c in cells(marker)))+spans[0].style.em/2)
+        if marker.text:columns[level]=max(columns[level],quantize(sum(c.advance for c in cells(marker)))+spans[0].style.em/2)
     positions=[];y=y0;previous_margin=0
     def put(items,x,baseline):
         origin=x
@@ -179,10 +185,10 @@ def position(model,paragraphs,faces,strut):
         indent=quantize(level*ref.em*2);column=math.floor(columns[level]*64+.00001)/64
         x=x0+indent+column;available=width-indent-column
         mark=cells(marker);content=[c for span in spans for c in cells(span)]
-        wrapped=wrap(content,available)
+        wrapped=wrap(content,available) if content else [[]]
         for n,line in enumerate(wrapped):
             styles={v.style for v in line}
-            if not n:styles.add(marker.style)
+            if not n and marker.text:styles.add(marker.style)
             boxes=[linebox(strut,ref.em,ref.leading)]
             boxes.extend(linebox(faces[s.font],s.em,s.leading) for s in styles)
             top=max(b[0] for b in boxes);bottom=max(b[1] for b in boxes)
@@ -391,7 +397,7 @@ def reflow(data,previous,changed,directory,exe=None):
         parts=defaultdict(list)
         for paragraphs in (source_rows,new_rows):
             for level,mark,spans,_,_ in paragraphs:
-                for span in [mark,*spans]:parts[span.style.font].append(span.text)
+                for span in [mark,*spans]:parts[span.style.font].append(span.text or ' ')
         faces=directwrite(parts,directory,exe or ROOT/'native/MenuHost.exe')
         page,observed=read_page(data)
         canvas=previous['canvas']

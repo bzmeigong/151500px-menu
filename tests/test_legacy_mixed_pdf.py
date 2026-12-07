@@ -27,6 +27,28 @@ class HistoricalMixedListTests(TestCase):
         self.assertAlmostEqual(pos[3][2]-pos[2][2],10.046875)
         self.assertEqual(pos[4][3]-pos[0][3],31)
 
+    def test_empty_paragraph_keeps_its_strut_and_bullets_use_symbol_font(self):
+        from tests.test_text_object import SOURCE
+        from tests.test_text_list import OPTIONS
+        from backend import text_list
+        from copy import deepcopy
+        model=deepcopy(SOURCE)
+        raw=model['layer']['text'];value='•\t正文\r\r    ◦\t子项'
+        model['layer']['xmp']=text_list.write('',OPTIONS)
+        raw.update(textKey=value,orientation={'_value':'horizontal'},warp={'warpStyle':{'_value':'warpNone'}},
+            textShape=[{'char':{'_value':'box'}}],paragraphStyleRange=[],textStyleRange=[{
+                'from':0,'to':len(value)+1,'textStyle':{'fontPostScriptName':'Body','size':{'_value':20,'_unit':'pointsUnit'}}}])
+        at=0
+        for line in value.split('\r'):
+            raw['paragraphStyleRange'].append({'from':at,'to':at+len(line)+1,'paragraphStyle':{}})
+            at+=len(line)+1
+        groups=mixed.rows(model)
+        self.assertEqual([g[1].text for g in groups],['•','','◦'])
+        self.assertEqual([g[0] for g in groups],[0,0,1])
+        self.assertEqual(groups[0][1].style.font,'SegoeUISymbol')
+        self.assertEqual(groups[1][2][0].text,'')
+        self.assertEqual(groups[1][2][0].style.font,'Body')
+
     def test_original_page_rejects_partial_clip_and_text_position_change(self):
         reader=PdfReader(io.BytesIO(pdf()))
         page=reader.pages[0]
