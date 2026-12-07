@@ -13,6 +13,39 @@ FIXTURES={
 }
 
 
+# Canonical source, historical embedded PDF, published PDF and its length.
+# Published list-v1 renderer Git blob 1694fe8491925a34a270e3f82bdd0a707d634858.
+PUBLISHED = {
+    72: ('5475951c0dc7f1d0c4260fbad587204b36c12a3e419e09647915f5ff2466c063',
+         'e4f98cf12f2f013d2fff83b1ee61eb2aca0116bc1770894badd5872e30796e7a',
+         '36b890c917867c09b14c0fb2e177299881829aa42548f32a6a1bcc702dfe9489',12881),
+    300: ('02a1efe693abb38a07ce8d4ba28234a61d7849fe4ed5d2155db3b2c2b3c66263',
+          '339f8376d2e10d59d1c5da098dcf9d577d85faa3034a18f32bdd68fe49fed7c2',
+          'afb1d44cb3de08a366574636d73e71792621a119bb8229e7c86faf6bc762da1a',12862),
+}
+
+
+class PublishedListControl:
+    def __init__(self,directory,dpi,source,prior):
+        self.dpi=dpi
+        self.verify(source,prior)
+        size=PUBLISHED[dpi][3]
+        with (directory/f'published-{dpi}.pdf').open('rb') as handle:
+            self.pdf=handle.read(size+1)
+        if len(self.pdf)!=size or hashlib.sha256(self.pdf).hexdigest()!=PUBLISHED[dpi][2]:
+            raise ValueError('预渲染对照 PDF 与已发布样本不符')
+
+    def verify(self,source,prior):
+        digest=hashlib.sha256(text_object.source(source)).hexdigest()
+        if source['canvas']['resolution']!=self.dpi or (digest,prior)!=PUBLISHED[self.dpi][:2]:
+            raise ValueError('预渲染对照的排版源或原 PDF 身份不一致')
+
+    def write(self,output,source,prior):
+        self.verify(source,prior)
+        with output.open('xb') as handle:handle.write(self.pdf)
+        return PUBLISHED[self.dpi][2]
+
+
 def fixture_source(path,dpi):
     """Only the two pinned 0.4.290 fixtures are parsed or opened."""
     data=Path(path).read_bytes()
@@ -76,8 +109,7 @@ def undo_migration(owned,baseline,layer_id):
         if(current.layer!=='''+str(layer_id)+'''||current.saved||rows.length!==before.history_count+1||
             rows.length<2||rows[rows.length-1].id!==current.history||rows[rows.length-1].name!=='Vector text object'||
             rows[rows.length-2].id!==before.history)throw Error('No single adjacent migration history state');
-        // DOM history selection addresses this document even with Photoshop in the background.
-        d.activeHistoryState=d.historyStates[rows.length-2];
+        executeAction(stringIDToTypeID('undoEvent'),new ActionDescriptor(),DialogModes.NO);
         var restored=fixtureState(d);
         var xmp=null;
         for(var j=0;j<d.layers.length;j++)if(d.layers[j].id===before.layer)xmp=d.layers[j].xmpMetadata.rawData;
@@ -86,22 +118,25 @@ def undo_migration(owned,baseline,layer_id):
 
 
 def undo_differences(previous,restored):
-    # Photoshop retains an inactive redo entry after Undo. The active history
-    # identity, target, inventory and saved flag must still match exactly.
+    # Compare the active state; the full historical rows on both sides remain in the report.
     keys=('history','saved','layer','selected','layers')
     return {key:{'before':previous[key],'after':restored[key]} for key in keys if previous[key]!=restored[key]}
 
 
 async def run(test):
     profile=test.report['profile']
-    dpi=int(profile.rsplit('-',1)[-1]);control='-control-' in profile
+    dpi=int(profile.rsplit('-',1)[-1]);prerender='-prerender-' in profile
+    control=prerender or '-control-' in profile
+    appearance='-appearance-' in profile
     test.report['round']=1 if dpi==72 else 2
     fixed=test.app.runtime/'acceptance-fixtures'/'list-v1'/FIXTURES[dpi][0]
     if fixed.stat().st_size>2000000:raise ValueError('Unexpected fixture size')
     previous,digest=fixture_source(fixed,dpi)
+    published=PublishedListControl(fixed.parent,dpi,previous,digest) if prerender else None
     name='151500px text acceptance '+test.report['run_id']+' '+str(dpi)
     work=native_test_files(test.report['run_id']);psd=work/(name+'.psd')
-    input_copy=psd if control else work/'source-selection.psd'
+    reopen=not control or prerender
+    input_copy=work/'source-selection.psd' if reopen else psd
     with input_copy.open('xb') as handle:handle.write(fixed.read_bytes())
     if fixture_source(input_copy,dpi)!=(previous,digest):raise ValueError('Isolated PSD differs')
     test.report.update(native_test_files=str(work),cleanup='retained-text-object-fixture',
@@ -114,7 +149,7 @@ async def run(test):
         var ids=[],original=app.documents.length?app.activeDocument.id:null,tool=app.currentTool;
         for(var i=0;i<app.documents.length;i++)ids.push(app.documents[i].id);
         var file=new File("""+json.dumps(str(input_copy))+"""),dest=new File("""+json.dumps(str(psd))+""");
-        var d=null,initialLayer=null,chosenId=null,reopen="""+json.dumps(not control)+""";
+        var d=null,initialLayer=null,chosenId=null,reopen="""+json.dumps(reopen)+""";
         if(reopen&&dest.exists)throw Error('Derived fixture already exists');
         try{
             d=app.open(file);
@@ -158,7 +193,11 @@ async def run(test):
         text_object.read(before['object_xmp'])!=previous or text_object.render_hash(before['object_xmp'])!=digest):
         raise ValueError('Verified source and real UXP selection differ')
     original_png=work/'before.png';updated_png=work/'after.png'
-    await test.step('legacy-before-png',lambda:native(test,render_layer(owned,original_png)))
+    test.report['legacy_sample']={'purpose':'appearance' if appearance else 'undo','dpi':dpi,
+        'profile':profile,'session':before['target']['session'],'document_id':fixture['document_id'],
+        'layer_id':fixture['layer_id'],'input_sha256':FIXTURES[dpi][1],'original_render':digest,
+        'original_source_sha256':hashlib.sha256(text_object.source(previous)).hexdigest()}
+    if appearance:await test.step('legacy-before-png',lambda:native(test,render_layer(owned,original_png)))
     baseline=await native(test,owned+FIXTURE_LAYER_STATE+'return fixtureState(d);')
     test.report['legacy_history_before']=await native(test,owned+HISTORY+'return traceHistory(d);')
     await test.save()
@@ -170,7 +209,9 @@ async def run(test):
         test.check()
         if test.report['text_fixture']!=fixture:raise ValueError('Wrong migration owner')
     write=await test.step('legacy-native-update',lambda:test.app.bridge.execute_text_object(
-        before['target'],params,before_dispatch=test.before_dispatch,_fixture_guard=guard,_migrate_legacy=not control))
+        before['target'],params,before_dispatch=test.before_dispatch,_fixture_guard=guard,_migrate_legacy=not control,
+        _published_list_control=published))
+    test.report['legacy_sample']['task_id']=write['task_id']
     result=json.loads(write['result'])
     if not result.get('verified') or result.get('count')!=1:raise RuntimeError('Missing native confirmation')
     after=await read()
@@ -178,31 +219,55 @@ async def run(test):
             after['target']['layer_ids']!=[result['layer_id']]):raise ValueError('Changed migration target')
     migrated=text_object.read(after['object_xmp'])
     render_after=text_object.render_hash(after['object_xmp'])
-    test.report['legacy_source_comparison']={'mode':'published-control' if control else 'migration',
+    test.report['legacy_source_comparison']={'mode':'published-prerender' if prerender else 'published-control' if control else 'migration',
         'before_schema':previous['schema'],'after_schema':migrated['schema'],'before_render':digest,'after_render':render_after}
+    if published:
+        published.verify(migrated,digest)
+        test.report['legacy_source_comparison'].update(canonical_source_sha256=PUBLISHED[dpi][0],locked_input_sha256=PUBLISHED[dpi][2])
+    if published and appearance:
+        # Photoshop can re-encode an embedded PDF. Compare XMP with a fresh export of the
+        # actual layer and keep the separately locked renderer input digest in the receipt.
+        output=work/'control-embedded.pdf'
+        script=owned+"""
+            var file=new File("""+json.dumps(str(output))+""");
+            if(file.exists||d.activeLayer.id!=="""+str(result['layer_id'])+"""||d.activeLayer.kind!==LayerKind.SMARTOBJECT)
+                throw Error('Wrong vector layer or existing export');
+            var descriptor=new ActionDescriptor();descriptor.putPath(charIDToTypeID('null'),file);
+            executeAction(stringIDToTypeID('placedLayerExportContents'),descriptor,DialogModes.NO);
+            return {size:file.length};
+        """
+        exported=await test.step('legacy-control-embedded-readback',lambda:native(test,script))
+        size=exported['size']
+        if type(size) is not int or not 100<=size<=16777216 or output.stat().st_size!=size:
+            raise ValueError('预渲染对照图层 PDF 读回长度不符')
+        if hashlib.sha256(output.read_bytes()).hexdigest()!=render_after:
+            raise ValueError('预渲染对照图层的实际读回与 XMP 不符')
+        test.report['legacy_source_comparison'].update(embedded_readback_sha256=render_after,embedded_size=size)
     if (migrated['schema']!=(2 if control else 1) or migrated['canvas']!=previous['canvas'] or
             migrated['layer']['text']['textKey']!=raw['textKey'] or not render_after or
             text_list.read(migrated['layer']['xmp'])!=text_list.read(previous['layer']['xmp']) or
             (control and migrated.get('renderer')!='list-v1') or
             (not control and (not text_list.legacy_vector(migrated) or text_list.layout(migrated['layer']['xmp']) is None))):
         raise ValueError('Migrated source or hanging-indent metadata differs')
-    await test.step('legacy-after-png',lambda:native(test,render_layer(owned,updated_png)))
-    test.report['legacy_single_undo']=await test.step('legacy-single-undo',
-        lambda:native(test,undo_migration(owned,baseline,result['layer_id'])))
-    undo=test.report['legacy_single_undo']
-    previous_state=undo['before'];restored_state=undo['restored']
-    xml=undo.pop('restored_xmp',None)
-    undo['source_and_render_restored']=bool(xml and text_object.read(xml)==previous and text_object.render_hash(xml)==digest)
-    differences=undo_differences(previous_state,restored_state)
-    undo['differences']=differences
-    await test.save()
-    if differences or not undo['source_and_render_restored']:
-        raise RuntimeError('Single previous history state did not restore the original document: '+json.dumps(differences))
-    restored=await read()
-    if restored['object_xmp']!=before['object_xmp'] or restored['target']!=before['target']:
-        raise ValueError('Undo did not restore original schema 2 source')
+    if appearance:
+        await test.step('legacy-after-png',lambda:native(test,render_layer(owned,updated_png)))
+        test.report['legacy_layout']={'dpi':dpi,'input_sha256':FIXTURES[dpi][1],'original_render':digest,
+            'before_png':str(original_png),'after_png':str(updated_png),'visual_comparison':'pending-driver'}
+    else:
+        test.report['legacy_single_undo']=await test.step('legacy-single-undo',
+            lambda:native(test,undo_migration(owned,baseline,result['layer_id'])))
+        undo=test.report['legacy_single_undo']
+        previous_state=undo['before'];restored_state=undo['restored']
+        xml=undo.pop('restored_xmp',None)
+        undo['source_and_render_restored']=bool(xml and text_object.read(xml)==previous and text_object.render_hash(xml)==digest)
+        differences=undo_differences(previous_state,restored_state)
+        undo['differences']=differences
+        await test.save()
+        if differences or not undo['source_and_render_restored']:
+            raise RuntimeError('Single previous history state did not restore the original document: '+json.dumps(differences))
+        restored=await read()
+        if restored['object_xmp']!=before['object_xmp'] or restored['target']!=before['target']:
+            raise ValueError('Undo did not restore original schema 2 source')
     await test.step('legacy-cleanup',lambda:cleanup(test))
     test.report['cleanup']='verified-closed-and-original-restored'
-    test.report['legacy_layout']={'dpi':dpi,'input_sha256':FIXTURES[dpi][1],'original_render':digest,
-        'before_png':str(original_png),'after_png':str(updated_png),'visual_comparison':'pending-driver'}
     await test.save()

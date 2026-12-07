@@ -95,6 +95,81 @@ class LegacyMigrationTests(unittest.TestCase):
                                'selected':{'before':[7],'after':[8]}})
         self.assertEqual(undo_differences(before,{**before,'history_count':3}),{})
 
+    def test_pre_render_control_binds_prepared_model_prior_pdf_and_immutable_input(self):
+        from hashlib import sha256
+        from backend import text_object
+        from backend.text_list_migration_acceptance import PublishedListControl,PUBLISHED
+        source=copy.deepcopy(SOURCE)
+        source.update(schema=2,renderer='list-v1')
+        source['canvas']['resolution']=72
+        pins=PUBLISHED[72]
+        pins=(sha256(text_object.source(source)).hexdigest(),*pins[1:])
+        assets=Path(__file__).resolve().parents[1]/'tools/fixtures/list-v1'
+        for dpi,row in PUBLISHED.items():
+            data=(assets/f'published-{dpi}.pdf').read_bytes()
+            self.assertEqual((sha256(data).hexdigest(),len(data)),row[2:])
+        with patch.dict(PUBLISHED,{72:pins}),TemporaryDirectory() as folder:
+            control=PublishedListControl(assets,72,source,pins[1]);out=Path(folder)/'output.pdf'
+            for edited,prior in (({**source,'layer':{**source['layer'],'name':'new'}},pins[1]),(source,'a'*64)):
+                with self.assertRaises(ValueError):control.write(out,edited,prior)
+                self.assertFalse(out.exists())
+            self.assertEqual(control.write(out,source,pins[1]),pins[2])
+            self.assertEqual(sha256(out.read_bytes()).hexdigest(),pins[2])
+            with self.assertRaises(FileExistsError):control.write(out,source,pins[1])
+            swapped=Path(folder)/'published-72.pdf'
+            swapped.write_bytes((assets/'published-300.pdf').read_bytes())
+            with self.assertRaises(ValueError):PublishedListControl(swapped.parent,72,source,pins[1])
+
+    def test_undo_sample_cannot_export_or_duplicate_before_the_single_command(self):
+        from types import SimpleNamespace
+        from backend import text_object,text_list_migration_acceptance as acceptance
+        model=copy.deepcopy(SOURCE);model.update(schema=2,renderer='list-v1')
+        xml=text_object.write('',model).replace('</rdf:Description>',
+            f'<pxText:render xmlns:pxText="{text_object.NAMESPACE}">{"a"*64}</pxText:render></rdf:Description>')
+        target={'session':'fixture','document_id':7,'layer_ids':[3],'active_layer_id':3}
+        snapshot={'text':{'revision':'r','object_xmp':xml,'target':target}}
+        history={'history':2,'saved':True,'layer':3,'selected':[3],'layers':'tree','history_count':2}
+        with TemporaryDirectory() as temp:
+            root=Path(temp);fixed=root/'acceptance-fixtures/list-v1/low.psd'
+            fixed.parent.mkdir(parents=True);fixed.write_bytes(b'fixture')
+            for purpose in ('undo','appearance'):
+                stages=[]
+                async def step(label,action):
+                    stages.append(label)
+                    if label=='legacy-fixture':return {'document_id':7,'layer_id':3,'documents':[]}
+                    if label=='legacy-native-update':return {'task_id':'test-write','result':json.dumps({'verified':True,'count':1,'layer_id':3})}
+                    if label=='legacy-single-undo':
+                        return {'before':history,'restored':history,'restored_xmp':xml,'one_undo':True}
+                    return {}
+                profile='text-object-list-v1-control-'+('appearance-' if purpose=='appearance' else '')+'72'
+                test=SimpleNamespace(app=SimpleNamespace(runtime=root),report={'profile':profile,'versions':{'session':'fixture'},
+                    'run_id':'1'*32},test_read=AsyncMock(return_value=snapshot),save=AsyncMock(),step=step)
+                work=root/purpose;work.mkdir()
+                with patch.object(acceptance,'fixture_source',return_value=(model,'a'*64)), \
+                     patch.object(acceptance,'native_test_files',return_value=work), \
+                     patch.object(acceptance,'native',new=AsyncMock(return_value=history)), \
+                     patch.object(acceptance,'prepare_list_update',return_value={}):
+                    asyncio.run(acceptance.run(test))
+                self.assertEqual(test.report['legacy_sample']['purpose'],purpose)
+                if purpose=='undo':
+                    self.assertEqual(stages,['legacy-fixture','legacy-native-update','legacy-single-undo','legacy-cleanup'])
+                    self.assertEqual(test.test_read.await_count,3)
+                else:
+                    self.assertEqual(stages,['legacy-fixture','legacy-before-png','legacy-native-update','legacy-after-png','legacy-cleanup'])
+                    self.assertEqual(test.test_read.await_count,2)
+
+    def test_control_profiles_have_disjoint_evidence_and_native_undo(self):
+        from backend.stability import TEXT_OBJECT_PROFILES
+        from backend.text_list_migration_acceptance import undo_migration
+        root=Path(__file__).resolve().parents[1]
+        evidence=run_path(str(root/'tools/verify-list-v1-migration.py'))['evidence_root']
+        self.assertEqual(len({evidence(root,False),evidence(root,True),evidence(root,False,True)}),3)
+        for dpi in (72,300):
+            self.assertIn(f'text-object-list-v1-prerender-{dpi}',TEXT_OBJECT_PROFILES)
+        action=undo_migration('',{},2)
+        self.assertEqual(action.count("executeAction(stringIDToTypeID('undoEvent')"),1)
+        self.assertNotIn('d.activeHistoryState=',action)
+
     def test_unknown_fixture_rejected_before_metadata_or_host_access(self):
         with TemporaryDirectory() as folder:
             f=Path(folder)/'low.psd';f.write_bytes(b'8BPS user file')
