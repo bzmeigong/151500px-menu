@@ -258,6 +258,12 @@ class ToolObservation:
             finally:self.lock.release()
         return recheck
 
+    def read_new(self,identity):
+        with self.lock:
+            if self.path.exists():
+                raise RuntimeError('上次输入状态读取仍待确认')
+            return self.read(identity=identity)
+
     def read(self,publish=True,wait=True,identity=None):
         with self.lock:
             try:

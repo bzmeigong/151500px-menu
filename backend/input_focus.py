@@ -14,6 +14,7 @@ class InputFocus(InputLanguage):
         self.thread.name='photoshop-input-focus'
         self.refresh_serial=0
         self.menu_origin=None
+        self.mark_probe=None
         self.verification=None
         self.report={'state':'unknown','tool_reads':0}
 
@@ -29,6 +30,55 @@ class InputFocus(InputLanguage):
 
     def shortcut_context(self):
         with self.lock:return dict(self.current)
+
+    def verify_mark_focus(self,root,focus,epoch):
+        # Use the existing UIA worker. Its COM client belongs to that thread.
+        import threading
+        done=threading.Event()
+        result={}
+        with self.lock:
+            if self.mark_probe or self.native_epoch!=epoch:return None
+            probe=(root,focus,epoch,self.serial,done,result)
+            self.mark_probe=probe
+        self.wake.set()
+        try:
+            if done.wait(2.5):return result.get('identity')
+        finally:
+            with self.lock:
+                if self.mark_probe is probe:self.mark_probe=None
+
+    def complete_mark_probe(self):
+        with self.lock:probe=self.mark_probe
+        if not probe or probe[4].is_set():return
+        root,focus,epoch,serial,done,result=probe
+        stage='native-focus'
+        start=time.monotonic()
+        def current():
+            with self.lock:
+                return self.mark_probe is probe and self.native_epoch==epoch and self.serial==serial
+        def matches(sample):
+            return (sample.get('workspace') and not sample.get('blocked') and sample.get('state')!='input' and
+                    sample.get('root')==root and sample.get('focus')==focus)
+        try:
+            before=self.native_sample()
+            if not current() or not matches(before) or not self.accessibility or self.busy():return
+            stage='new-tool-read'
+            tool=self.desktop.read_new_input_tool(before['identity'])
+            if not isinstance(tool,dict) or tool.get('isModal') is not False or not current():return
+            stage='focused-control'
+            row=self.accessibility.read()
+            if control_state(row,before['pid'],True,tool)!='non-input':return
+            stage='final-native-focus'
+            after=self.native_sample()
+            if (current() and matches(after) and before['identity']==after.get('identity') and
+                    before['layout']==after.get('layout') and not self.user.GetAsyncKeyState(1)&0x8000):
+                result['identity']={'root':root,'focus':focus,'epoch':epoch,'state':'non-input'}
+        except Exception as error:
+            self.report['mark_read_error_type']=type(error).__name__
+        finally:
+            self.report['last_mark_probe']={'root':root,'focus':focus,'epoch':epoch,'stage':stage,
+                'confirmed':'identity' in result,'elapsed_ms':round((time.monotonic()-start)*1000)}
+            done.set()
 
     def read_tool(self,identity):
         reader=getattr(self.desktop,'input_tool_state',None)
@@ -158,6 +208,7 @@ class InputFocus(InputLanguage):
             while not self.desktop.stop.is_set():
                 self.wake.wait(delay);self.wake.clear()
                 if self.desktop.stop.is_set():break
+                self.complete_mark_probe()
                 delay=.05
                 try:
                     if not getattr(self.desktop,'settings',{'enabled':True}).get('enabled',False):

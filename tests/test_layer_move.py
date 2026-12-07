@@ -58,6 +58,7 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
             updating=False,closing=False,photoshop_launcher=Mock(active=False),stability=Mock(active=False),operation_lock=asyncio.Lock())
         self.manager=LayerMoveManager(self.app)
         self.markView=view(selection(7,1,6),[1])
+        self.desktop.layer_context={**self.markView['target'],'plugin_time_ms':time.time()*1000}
         self.targetView=view(selection(7,4),[1],after=False)
 
     async def mark(self):
@@ -101,6 +102,13 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         self.app.bridge.transport.call.assert_called_once_with('inspect',layer_move={'mode':'mark'})
         self.app.bridge.execute_layer_move.assert_not_awaited()
 
+    async def test_missing_initial_context_independently_binds_selection(self):
+        self.desktop.layer_context=None
+        self.app.bridge.transport.call.side_effect=[{'layer_move':self.markView},{'layer_move':self.targetView}]
+        with self.assertRaises(RuntimeError):await self.manager.mark()
+        self.assertEqual(self.app.bridge.transport.call.call_count,2)
+        self.assertFalse(self.desktop.layer_move_active)
+
     async def test_changed_document_and_stale_session_clear_mark(self):
         await self.mark()
         self.manager.publish_target(view(selection(8,4),[1]))
@@ -123,6 +131,49 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         self.app.bridge.execute_layer_move.assert_awaited_once()
         self.assertFalse(self.desktop.layer_move_active)
 
+
+class IndependentMarkFocusTests(unittest.TestCase):
+    def setUp(self):
+        from backend.input_focus import InputFocus
+        self.worker=Mock(lock=threading.RLock(),native_epoch=7,serial=3,report={})
+        self.worker.mark_probe=(110,112,7,3,threading.Event(),{})
+        self.sample=dict(root=110,focus=112,pid=22,workspace=True,blocked=False,
+                         state='unknown',identity=[110,22,'creation',19],layout=2052)
+        self.worker.native_sample.return_value=self.sample
+        self.worker.busy.return_value=False
+        self.worker.user.GetAsyncKeyState.return_value=0
+        self.tool=self.worker.desktop.read_new_input_tool
+        self.tool.return_value={'classID':'moveTool','isModal':False}
+        self.row={30002:22,30003:50033,30008:True,30010:True,30022:False,30040:False,
+                  30043:False,30046:True,30033:False,30048:True}
+        self.worker.accessibility.read.return_value=self.row
+        self.read=lambda:InputFocus.complete_mark_probe(self.worker)
+
+    def test_independent_uia_and_new_tool_both_required(self):
+        self.read()
+        self.tool.assert_called_once_with(self.sample['identity'])
+        self.worker.accessibility.read.assert_called_once()
+        self.assertEqual(self.worker.mark_probe[-1]['identity'],dict(state='non-input',root=110,focus=112,epoch=7))
+
+    def test_modal_returns_zero_evidence_even_with_old_noninput_state(self):
+        self.tool.return_value['isModal']=True
+        self.read();self.assertFalse(self.worker.mark_probe[-1])
+        self.worker.accessibility.read.assert_not_called()
+
+    def test_edit_field_refused_despite_nonmodal_tool(self):
+        self.row[30003]=50004
+        self.read();self.assertFalse(self.worker.mark_probe[-1])
+
+    def test_target_changed_while_reading_tool_or_accessibility(self):
+        self.worker.native_sample.side_effect=[self.sample,{**self.sample,'focus':114}]
+        self.read();self.assertFalse(self.worker.mark_probe[-1])
+
+    def test_pending_tool_read_is_not_reused_or_overwritten(self):
+        from backend.input_tool import ToolObservation
+        worker=Mock(lock=threading.RLock())
+        worker.path.exists.return_value=True
+        with self.assertRaises(RuntimeError):ToolObservation.read_new(worker,self.sample['identity'])
+        worker.read.assert_not_called()
 
 class CutMoveFocusTests(unittest.TestCase):
     def setUp(self):
@@ -164,6 +215,31 @@ class CutMoveFocusTests(unittest.TestCase):
         self.fg=120
         with self.assertRaises(RuntimeError):self.check((120,311,9,129,33))
         self.desk.gui.PostMessage.assert_not_called()
+
+    def test_unknown_requires_matching_independent_read_and_current_guard(self):
+        self.fg=120
+        ticket=(120,311,9,128,33)
+        self.desk.input_focus.shortcut_context.return_value['state']='unknown'
+        read=self.desk.input_focus.verify_mark_focus
+        read.return_value=None
+        with self.assertRaises(RuntimeError):self.check(ticket)
+        read.return_value={'state':'non-input','root':120,'focus':128,'epoch':34}
+        with self.assertRaises(RuntimeError):self.check(ticket)
+        read.return_value={'state':'non-input','root':120,'focus':128,'epoch':33}
+        self.assertEqual(self.check(ticket),ticket)
+        read.assert_called_with(120,128,33)
+        self.desk.require_layer_frame.assert_called_once_with(accepted=read.return_value)
+        self.desk.gui.PostMessage.assert_not_called()
+
+    def test_foreground_change_during_independent_read_cannot_arm(self):
+        self.fg=120
+        self.desk.input_focus.shortcut_context.return_value['state']='unknown'
+        def switched(*args):
+            self.fg=701
+            return {'state':'non-input','root':120,'focus':128,'epoch':33}
+        self.desk.input_focus.verify_mark_focus.side_effect=switched
+        with self.assertRaises(RuntimeError):self.check((120,311,9,128,33))
+        self.desk.require_layer_frame.assert_not_called()
 
     def test_owner_foreground_precedes_keyboard_focus_handoff(self):
         self.desk.input_focus.native_sample.side_effect=[{'foreign_focus':311},{'foreign_focus':311},{'root':120,'focus':128,'workspace':True}]

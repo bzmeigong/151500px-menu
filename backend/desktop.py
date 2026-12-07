@@ -720,7 +720,9 @@ class Desktop:
                 raise RuntimeError('剪切移动的菜单或输入目标已改变')
             input_epoch=self.input_focus.native_epoch
             origin=self.input_focus.shortcut_context()
-            origin_focus=origin.get('focus') if origin.get('state')=='non-input' and origin.get('root')==owner else None
+            origin_focus=expected[3] if expected else origin.get('focus') if origin.get('root')==owner else None
+            if origin.get('state')=='input' or not origin_focus or (expected and expected[4]!=input_epoch):
+                raise RuntimeError('未确认标记开始时的焦点')
             if self.visible:self.hide(restore=False)
             foreground=self.gui.GetForegroundWindow()
             if not expected and foreground==popup and self.restore_pending:
@@ -743,21 +745,25 @@ class Desktop:
                     observed=self.input_focus.shortcut_context()
                     if observed.get('state')=='input':
                         raise RuntimeError('正在编辑输入框，未标记图层')
-                    if observed.get('state')=='non-input' and observed.get('root')==owner:
-                        if observed['epoch']!=input_epoch or (origin_focus and observed['focus']!=origin_focus):
+                    if observed.get('root')==owner and observed.get('focus') and observed['focus']!=origin_focus:
+                        raise RuntimeError('标记期间输入焦点已改变')
+                    if observed.get('epoch')==input_epoch:
+                        if observed.get('root') not in (None,0,owner):
                             raise RuntimeError('标记期间输入焦点已改变')
                         # The foreground can already be Photoshop while its attached input
                         # queue still reports our own hidden menu as the keyboard focus.
                         sample=self.input_focus.native_sample()
                         if sample.get('state')=='input' or sample.get('blocked'):
                             raise RuntimeError('正在编辑或焦点被占用，未标记图层')
-                        if sample.get('focus') and sample['focus']!=observed['focus']:
+                        if sample.get('focus') and sample['focus']!=origin_focus:
                             raise RuntimeError('标记期间输入焦点已改变')
                         foreign_focus=sample.get('foreign_focus')
                         if foreign_focus:
                             if expected or foreign_focus!=popup or self.gui.GetWindow(popup,4)!=owner:
                                 raise RuntimeError('焦点已离开图层移动菜单')
-                        else:
+                        elif sample.get('workspace') and sample.get('root')==owner and sample.get('focus')==origin_focus:
+                            if observed.get('state')!='non-input' or observed.get('focus')!=origin_focus:
+                                break
                             self.require_layer_frame(accepted=observed)
                             ticket=(*scope,observed['focus'],observed['epoch'])
                             if expected and expected!=ticket:raise RuntimeError('标记期间输入焦点已改变')
@@ -765,6 +771,17 @@ class Desktop:
             if expected or time.monotonic()>=deadline:
                 raise RuntimeError('未确认 Photoshop 非输入焦点，未标记图层')
             time.sleep(.012)
+        # An inspect can clear the shared classification while Photoshop returns to the
+        # exact same HWND. Obtain independent host + UIA evidence outside the window lock.
+        verified=self.input_focus.verify_mark_focus(owner,origin_focus,input_epoch)
+        with self.window_lock:
+            if (verified!={'state':'non-input','root':owner,'focus':origin_focus,'epoch':input_epoch} or
+                    self.visible or (self.target,self.hwnd,self.menu_epoch)!=scope or
+                    self._workspace_root(self.gui.GetForegroundWindow())!=owner or
+                    self.input_focus.native_epoch!=input_epoch or self.input_focus.shortcut_context().get('state')=='input'):
+                raise RuntimeError('未独立确认 Photoshop 非输入焦点，未标记图层')
+            self.require_layer_frame(accepted=verified)
+            return (*scope,origin_focus,input_epoch)
 
     @window_transition
     @per_monitor_dpi
