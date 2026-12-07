@@ -140,6 +140,8 @@ class GradientEditor:
         self.owner = None
         self.target = None
         self.preview = None
+        self.compared_preview = None
+        self.compare_release_pending = False
         self.view = None
         self.view_read = None
         self.view_generation = 0
@@ -401,7 +403,7 @@ class GradientEditor:
             if (not desktop.visible or desktop.menu_epoch != epoch or desktop.target != self.owner or
                     process.returncode is not None or not desktop.gui.IsWindow(hwnd)):
                 raise RuntimeError('渐变加载已取消')
-            await self.send({'type':'gradient.open','phase':self.phase,'message':self.message,'draft':self.draft,
+            await self.send({'type':'gradient.open','phase':self.phase,'message':self.message,'draft':self.draft,'base':self.base,
                              'title':self.title,'live':self.live,'theme':self.theme,'font':self.font,'channel':self.channel,
                              'legacy_preview':self.legacy_preview,'clipboard':self.clipboard_for_document(),
                              'vector':self.vector,'layer_tint':self.tint if len(self.target['layer_ids'])==1 else ''})
@@ -433,6 +435,32 @@ class GradientEditor:
             visible = trusted
             await asyncio.sleep(.3)
 
+    async def compare_original(self, active):
+        if type(active) is not bool:
+            raise ValueError('无效渐变对比状态')
+        async with self.lock:
+            preview = self.preview
+            if self.compared_preview is not preview:
+                self.compared_preview = None
+                self.compare_release_pending = False
+            if not self.live or not preview or self.phase != 'preview':
+                return
+            if active == (self.compared_preview is preview):
+                if active:
+                    self.compare_release_pending = False
+                return
+            self.compare_release_pending = not active
+            if not self.in_scope():
+                return
+            try:
+                await asyncio.to_thread(self.require_focus)
+            except (RuntimeError, OSError):
+                return
+            value = self.base if active else self.draft
+            if preview.update({**value, 'revision': self.revision or value['revision']}, immediate=True):
+                self.compared_preview = preview if active else None
+                self.compare_release_pending = False
+
     async def read_window(self, process):
         tint_task = asyncio.create_task(self.watch_tint_target(process)) if self.tint and len(self.target['layer_ids'])==1 else None
         view_task = None
@@ -443,6 +471,9 @@ class GradientEditor:
             while line := await process.stdout.readline():
                 event = json.loads(line)
                 action = event.get('type')
+                if action == 'gradient.compare':
+                    await self.compare_original(event.get('active'))
+                    continue
                 if action == 'gradient.flush':
                     await self.flush_draft()
                     continue
@@ -584,6 +615,8 @@ class GradientEditor:
             message = '无法核对当前画布位置，请重新打开渐变编辑'
         if generation != self.view_generation:
             return
+        if focus_return and view and self.compare_release_pending:
+            await self.compare_original(False)
         response = {'type':'gradient.view','serial':serial,'view':view,'message':message}
         if retry:
             response['retry'] = True
@@ -710,6 +743,8 @@ class GradientEditor:
                 self.path = draft_path(app.runtime, target, shape)
                 self.draft = await asyncio.to_thread(load_draft, self.path, self.base)
                 self.target, self.owner, self.panel_hint, self.channel = target, owner, panel_hint, channel
+                self.compared_preview = None
+                self.compare_release_pending = False
                 self.live = base['live_preview']
                 self.legacy_preview = base.get('preview_engine') == 'legacy-com'
                 self.vector = base.get('vector') is True

@@ -152,6 +152,31 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(editor.path.read_text()),{'value':10})
             self.assertIsNone(editor.draft_timer)
 
+    async def test_compare_uses_one_preview_without_changing_the_draft(self):
+        editor = GradientEditor(SimpleNamespace())
+        editor.phase, editor.live = 'preview', True
+        preview = editor.preview = Mock()
+        editor.base, editor.draft = deepcopy(BASE), deepcopy(BASE)
+        editor.draft['fill']['options']['angle'] = 49
+        saved = deepcopy(editor.draft)
+        editor.revision = 'verified:2'
+        editor.in_scope = Mock(return_value=True)
+        editor.require_focus = Mock()
+        await editor.compare_original(True)
+        await editor.compare_original(True)
+        preview.update.assert_called_once_with({**BASE, 'revision':'verified:2'}, immediate=True)
+        editor.in_scope.return_value = False
+        await editor.compare_original(False)
+        self.assertTrue(editor.compare_release_pending)
+        editor.in_scope.return_value = True
+        await editor.compare_original(False)
+        preview.update.assert_called_with({**saved, 'revision':'verified:2'}, immediate=True)
+        self.assertEqual(preview.update.call_count, 2)
+        self.assertIsNone(editor.compared_preview)
+        self.assertFalse(editor.compare_release_pending)
+        self.assertEqual(editor.draft, saved)
+        self.assertEqual(editor.base, BASE)
+
     async def test_frame_suspends_the_preview_current_after_an_inflight_update(self):
         editor = GradientEditor(SimpleNamespace(operation_lock=asyncio.Lock(), bridge=SimpleNamespace(busy=False)))
         editor.owns_overlay = Mock(return_value=True)

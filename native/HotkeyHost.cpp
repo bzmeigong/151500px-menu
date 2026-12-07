@@ -600,6 +600,16 @@ static bool gradientWorkspace(HWND hwnd,const Config& settings) {
     GetWindowThreadProcessId(settings.gradientOwner,&ownerPid);
     return pid && pid==ownerPid;
 }
+static bool gradientCanvasKeys(HWND foreground,const Config& settings){
+    if(settings.textInput || settings.editorInput || !gradientWorkspace(foreground,settings) ||
+        GetPropW(settings.gradient,GradientNavigation::editorIdleProperty)!=settings.gradientOwner)return false;
+    const HWND canvas=GradientNavigation::keyboardCanvas(settings.gradient,settings.gradientOwner);
+    if(!canvas || GetAncestor(canvas,GA_ROOT)!=foreground)return false;
+    GUITHREADINFO focus{};focus.cbSize=sizeof(focus);
+    return GetGUIThreadInfo(GetWindowThreadProcessId(foreground,nullptr),&focus) &&
+        (focus.hwndFocus==canvas || focus.hwndFocus==GetPropW(settings.gradient,GradientNavigation::imageProperty)) &&
+        !focus.hwndCaret && !focus.hwndMenuOwner && !focus.hwndCapture && !focus.hwndMoveSize;
+}
 static bool gradientPointerScope(HWND foreground,HWND pointed,const Config& settings,bool beganInCanvas) {
     return (foreground==settings.gradient || gradientWorkspace(foreground,settings)) &&
            (beganInCanvas || gradientWorkspace(pointed,settings));
@@ -837,6 +847,12 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         static std::array<bool,256> pressed{};
         const auto key=input.vkCode&255;
         const bool repeated=std::exchange(pressed[key],down);
+        static HWND compareEditor=nullptr,compareOwner=nullptr;
+        if(gradientBlocked[key] && !down && logical==VK_OEM_5 && compareEditor){
+            PostMessageW(compareEditor,GradientNavigation::editKeyFirst+GradientNavigation::CompareUp,
+                reinterpret_cast<WPARAM>(compareOwner),reinterpret_cast<LPARAM>(foreground));
+            compareEditor=compareOwner=nullptr;
+        }
         if(gradientBlocked[key]){
             if(!down)gradientBlocked[key]=false;
             return 1;
@@ -852,6 +868,16 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
                     processScope=photoshopKeyScope(foreground);
                 }
             }
+        }
+        const int localEdit=GradientNavigation::editKey(logical,(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0,
+            (GetAsyncKeyState(VK_SHIFT)&0x8000)!=0,(input.flags&LLKHF_ALTDOWN)!=0,
+            ((GetAsyncKeyState(VK_LWIN)|GetAsyncKeyState(VK_RWIN))&0x8000)!=0);
+        if(down && !repeated && localEdit>=0 && !config.editorInput && config.gradient && !keys.consumed[logical] &&
+           gradientNavigationLocked(config) && gradientCanvasKeys(foreground,config) && !GradientNavigation::sampling(config.gradient)){
+            PostMessageW(config.gradient,GradientNavigation::editKeyFirst+localEdit,reinterpret_cast<WPARAM>(config.gradientOwner),
+                         reinterpret_cast<LPARAM>(foreground));
+            if(localEdit==GradientNavigation::CompareDown){compareEditor=config.gradient;compareOwner=config.gradientOwner;}
+            gradientBlocked[key]=true;return 1;
         }
         if(down && !keys.consumed[logical] && (GradientNavigation::applyKey(logical,keys.modified()) || (logical==VK_DELETE && !keys.modified())) &&
            config.gradient && gradientNavigationLocked(config) &&
@@ -1427,6 +1453,13 @@ static void sampleCapsState(bool force=false) {
     } else droppedEvents.fetch_add(1,std::memory_order_relaxed);
 }
 static int selfTest() {
+    using namespace GradientNavigation;
+    check(editKey('Z',true,false,false,false)==Undo && editKey('Z',true,true,false,false)==Redo &&
+          editKey('Y',true,false,false,false)==Redo && editKey('A',true,false,false,false)==SelectAll);
+    check(editKey(VK_LEFT,false,true,false,false)==CoarseLeft && editKey(VK_RIGHT,false,false,false,false)==Right &&
+          editKey(VK_OEM_5,false,false,false,false)==CompareDown && editKey('A',true,false,true,false)<0 &&
+          editKey('Z',true,false,false,true)<0 && editKey(VK_LEFT,true,false,false,false)<0);
+
     {
         ULONGLONG peak=0;
         CallbackTiming pass{peak};

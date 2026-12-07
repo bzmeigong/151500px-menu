@@ -358,6 +358,9 @@ static bool shapeToolHit(int index,POINT point) {
 }
 #include "PerceptualPicker.h"
 #include "PaintHistoryPanel.h"
+static std::string shapeHex(const Json& rgb);
+static bool parseShapeHex(const std::string& text,Json& rgb);
+static void copyShapeHex(const Json& rgb);
 #include "GradientPanel.h"
 #include "GradientCanvasPanel.h"
 #include "GradientLayerTint.h"
@@ -394,7 +397,7 @@ static bool updateGradientDockRegion(bool hide){
     RECT client{};
     if(!GetClientRect(window,&client))return false;
     const UINT dpi=std::lround(96*(gradientLoadingEpoch?ImGui_ImplWin32_GetDpiScaleForHwnd(window):gradientCanvas.view.dpi));
-    const RECT bottom=hide?RECT{}:GradientPanel::dockTimeline(client,dpi);
+    const RECT bottom=hide?RECT{}:GradientPanel::dockTimeline(client,dpi,visible==1);
     HRGN region=CreateRectRgnIndirect(&bottom);
     if(!region)return false;
     if(visible==2){
@@ -598,7 +601,7 @@ static struct GradientOwner {
             if(!hidden){
                 hidden=true;
                 if(!workspaceVisible)invalidateGradientView();
-                stopGradientSample();
+                stopGradientSample();gradientPanel.compare(false);
                 gradientCanvas.hide();
                 if(IsWindowVisible(editor))ShowWindow(editor,SW_HIDE);
             }
@@ -1515,10 +1518,19 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
             }
             return 0;
         }
+        if(msg==WM_SETCURSOR && gradientPanel.overlay && LOWORD(lp)==HTCLIENT){
+            POINT at{};if(GetCursorPos(&at) && ScreenToClient(hwnd,&at) && PtInRect(&gradientPanel.moveGrip,at)){
+                SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));return TRUE;
+            }
+        }
         if(gradientAwaitingPointer && msg==WM_SETCURSOR && LOWORD(lp)==HTCLIENT){
             SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;
         }
-        if(msg==GradientNavigation::applyOverlay || msg==GradientNavigation::deleteStops){
+        const bool localKey=msg>=GradientNavigation::editKeyFirst && msg<GradientNavigation::editKeyFirst+GradientNavigation::EditKeyCount;
+        if(msg==GradientNavigation::editKeyFirst+GradientNavigation::CompareUp && gradientOwner.hwnd==reinterpret_cast<HWND>(wp)){
+            gradientPanel.compare(false);return 0;
+        }
+        if(localKey || msg==GradientNavigation::applyOverlay || msg==GradientNavigation::deleteStops){
             const HWND front=GetForegroundWindow();
             if(front==reinterpret_cast<HWND>(lp) && gradientOwner.hwnd==reinterpret_cast<HWND>(wp) &&
                (front==hwnd || gradientOwner.foreground(front)) && IsWindowVisible(hwnd) &&
@@ -1527,7 +1539,18 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                !GetCapture() && !GradientNavigation::sampling(hwnd) && !GradientNavigation::held() &&
                ImGui::GetCurrentContext() && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
                !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId)){
-                if(msg==GradientNavigation::applyOverlay)gradientPanel.finish(true);
+                if(localKey && gradientPanel.editable()){
+                    switch(msg-GradientNavigation::editKeyFirst){
+                    case GradientNavigation::Undo:gradientPanel.undoDraft(-1);break;
+                    case GradientNavigation::Redo:gradientPanel.undoDraft(1);break;
+                    case GradientNavigation::SelectAll:gradientPanel.selectAll();break;
+                    case GradientNavigation::Left:gradientPanel.nudge(-4);break;
+                    case GradientNavigation::Right:gradientPanel.nudge(4);break;
+                    case GradientNavigation::CoarseLeft:gradientPanel.nudge(-41);break;
+                    case GradientNavigation::CoarseRight:gradientPanel.nudge(41);break;
+                    case GradientNavigation::CompareDown:gradientPanel.compare(true);break;
+                    }
+                }else if(msg==GradientNavigation::applyOverlay)gradientPanel.finish(true);
                 else if(gradientPanel.editable()){gradientPanel.remove();gradientPanel.flush(true);}
             }
             return 0;
@@ -4028,7 +4051,7 @@ int main() {
                             throw std::runtime_error("Allocation-free gradient preview changed the sampled colors");
                     }
                     if(GradientPanel::rulerStep(4096,560,48)!=10 || GradientPanel::rulerStep(4096,220,48)!=25 ||
-                       GradientPanel::rulerStep(1024,560,48)!=5 || GradientPanel::angleAt({0,0},{5,-3},true)!=45)
+                       GradientPanel::rulerStep(1024,560,48)!=5 || GradientPanel::angleAt({0,0},{5,-3},true)!=30)
                         throw std::runtime_error("Gradient ruler spacing or direction snapping was invalid");
                     enum {tracks,picker,opacityPicker,angle,viewport,type} part=tracks;
                     ImVec2 from{},to{},opacityAt{};float radialX=0;
@@ -4317,6 +4340,14 @@ int main() {
                                !PaintHistory::compatible(loaded["gradient-saved"][0],paint) || !PaintHistory::save(solid,true,true) ||
                                !PaintHistory::load(loaded) || !loaded["solid-saved"].empty())
                                 throw std::runtime_error("Paint history reopen, deduplication or removal failed");
+                            Json compact=PaintHistory::portable(paint);compact.erase("options");compact.erase("opacity_stops");
+                            for(auto& stop:compact["stops"])stop.erase("midpoint");
+                            const auto full=PaintHistory::adapt(compact,paint),reduced=PaintHistory::adapt(paint,compact);
+                            if(!PaintHistory::compatible(compact,paint) || !PaintHistory::compatible(paint,compact) ||
+                                full.at("stops")[0].at("midpoint")!=50 || full.at("opacity_stops").size()!=2 ||
+                                full.at("opacity_stops")[0].at("opacity")!=100 || reduced.contains("options") ||
+                                reduced.contains("opacity_stops") || reduced.at("stops")!=paint.at("stops"))
+                                throw std::runtime_error("Compact and overlay paint histories did not round-trip");
                             PaintHistory::path=previous;PaintHistory::items=nullptr;
                             std::filesystem::remove(file);std::filesystem::remove(file.wstring()+L".lock");
                         }
@@ -4449,6 +4480,30 @@ int main() {
                     GradientPanel closable;
                     closable.open({{"phase","editing"},{"title","渐变关闭测试"},{"draft",{{"fill",gradient},{"stroke",gradient}}}});
                     closable.overlay=true;
+                    GradientPanel historyModel=closable;
+                    const auto startDraft=historyModel.draft;
+                    historyModel.select(1,0,false,false);historyModel.applyRgb(Json::array({40,80,160}));historyModel.checkpoint();
+                    historyModel.applyRgb(Json::array({20,60,140}));historyModel.applyRgb(Json::array({20,60,130}));historyModel.checkpoint();
+                    if(historyModel.history.size()!=3)throw std::runtime_error("Gradient drag history did not coalesce");
+                    historyModel.undoDraft(-1);
+                    if(historyModel.track(1)[0]["rgb"]!=Json::array({40,80,160}))throw std::runtime_error("Gradient local undo lost the previous color");
+                    historyModel.undoDraft(1);historyModel.resetDraft();
+                    if(historyModel.draft!=startDraft || historyModel.history.size()!=4)throw std::runtime_error("Gradient reset was not reversible");
+                    historyModel.select(1,0,false,false);historyModel.beginStopDrag(1,0,true);historyModel.dragStops(3072,false);
+                    if(historyModel.track(1).size()!=gradient.at("stops").size()+1 || historyModel.track(1).front()!=gradient.at("stops").front())
+                        throw std::runtime_error("Alt drag did not preserve source stop");
+                    historyModel.beginStopDrag(1,historyModel.primaryColor,false);historyModel.dragStops(-4096,false);
+                    if(historyModel.primaryColor!=1 || historyModel.track(1)[1].at("location")!=0 ||
+                       historyModel.snapStop(historyModel.paint(),1,1040)!=1024)
+                        throw std::runtime_error("Gradient stop crossing or quarter snapping lost the selected stop");
+                    const auto& colors=historyModel.track(1);
+                    const int sampleAt=2048;
+                    for(const char* method:{"classic","linear","perceptual"}){
+                        const auto color=GradientPanel::sample(colors,1,sampleAt,method).at("rgb");
+                        const auto stripe=GradientPanel::rampColor(colors,Json::array(),sampleAt,method);
+                        if((stripe&0xffffff)!=((color[0].get<int>())|(color[1].get<int>()<<8)|(color[2].get<int>()<<16)))
+                            throw std::runtime_error("Gradient new stop and displayed strip colors differ");
+                    }
                     GradientPanel dragRelease=closable;
                     dragRelease.pending=dragRelease.dirty=true;
                     dragRelease.flush(true);

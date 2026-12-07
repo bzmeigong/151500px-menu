@@ -9,6 +9,21 @@ inline constexpr wchar_t editorIdleProperty[]=L"PhotoshopMenu.GradientNavigation
 inline constexpr UINT cancelSample=WM_APP+34;
 inline constexpr UINT applyOverlay=WM_APP+48;
 inline constexpr UINT deleteStops=WM_APP+49;
+enum EditKey {Undo,Redo,SelectAll,Left,Right,CoarseLeft,CoarseRight,CompareDown,CompareUp,EditKeyCount};
+inline constexpr UINT editKeyFirst=WM_APP+81;
+inline int editKey(int vk,bool ctrl,bool shift,bool alt,bool win){
+    if(alt || win)return -1;
+    if(ctrl){
+        if(vk=='Z')return shift?Redo:Undo;
+        if(!shift && vk=='Y')return Redo;
+        if(!shift && vk=='A')return SelectAll;
+    }else{
+        if(vk==VK_LEFT)return shift?CoarseLeft:Left;
+        if(vk==VK_RIGHT)return shift?CoarseRight:Right;
+        if(!shift && vk==VK_OEM_5)return CompareDown;
+    }
+    return -1;
+}
 inline bool applyKey(int key,bool modified){return !modified && (key==VK_RETURN || key==VK_CAPITAL);}
 inline constexpr WPARAM focusCanvasOperation=11;
 
