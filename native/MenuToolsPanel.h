@@ -3116,14 +3116,19 @@ struct MenuToolsPanel {
                 const char* modes[]={"沿用原行距","固定行距","自动行距"};
                 const char* compactModes[]={"沿用","固定","自动"};
                 size_t selected=leadingMode;
-                ImGui::SetNextItemWidth(flat?std::floor((ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x)*.48f):-1);
+                const float available=ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x;
+                const float padding=2*ImGui::GetStyle().FramePadding.x;
+                const float modeWidth=ImGui::CalcTextSize(compactModes[selected]).x+padding+ImGui::GetFrameHeight();
+                const float numberWidth=std::max(ImGui::CalcTextSize("自动").x,ImGui::CalcTextSize("00.0").x)+padding;
+                const bool inlineValue=flat && available>=modeWidth+numberWidth;
+                ImGui::SetNextItemWidth(inlineValue?std::clamp(std::floor(available*.48f),modeWidth,available-numberWidth):-1.f);
                 if(flat?MenuControls::choice("##leading-mode",compactModes,selected):MenuControls::choice("##leading-mode",modes,selected)){
                     leadingMode=int(selected);styleValues[index][0]='\0';
                     stageStyle(styleKeys[index],leadingMode==2?Json("auto"):Json(nullptr));
                 }
                 if(flat && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip(modes[selected],scale);
-                if(flat)ImGui::SameLine();
-                else if(leadingMode==1)icon("固定行距 (pt)",60);
+                if(inlineValue)ImGui::SameLine();
+                else if(!flat && leadingMode==1)icon("固定行距 (pt)",60);
             }
             if(!leading || flat || leadingMode==1){
                 const bool fixed=(!leading || leadingMode==1);
