@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from backend.gradient_acceptance import MAKE_GRADIENT
+from backend.gradient_css import export_gradient, import_gradient
 from backend.gradient_editor import GradientEditor, VIEW_SCRIPT, checked_draft, checked_view, draft_path, load_draft
 from backend.settings import DEFAULTS, DEFAULT_GRADIENT_TINT, validate
 from backend.uxp_recovery import PendingUxp
@@ -106,6 +107,48 @@ class GradientEditorTests(unittest.TestCase):
             change(value)
             with self.assertRaises(ValueError):checked_draft(BASE,value)
         self.assertEqual(checked_draft(BASE,BASE),BASE)
+
+    def test_css_gradient_round_trips_radial_units_direction_alpha_and_hard_stops(self):
+        for css in (
+            'linear-gradient(to right, red 0 25%, rgb(0 0 255 / 25%) 25% 100%)',
+            'linear-gradient(140deg in oklab, #f00 0%, rgb(0 0 255 / 25%) 100%)',
+            'radial-gradient(circle 40px at 25% 75% in srgb, green 0%, transparent 100%)',
+            'linear-gradient(90deg, rebeccapurple -50%, white 150%)',
+        ):
+            with self.subTest(css=css):
+                original=import_gradient(css,320,160)
+                self.assertEqual(import_gradient(export_gradient(original,320,160),320,160),original)
+
+    def test_css_gradient_rejects_unrepresentable_or_malformed_values(self):
+        for css in (
+            'linear-gradient(red, url(example.png))',
+            'linear-gradient(45deg in display-p3, red, blue)',
+            'radial-gradient(ellipse farthest-side, red, blue)',
+            'linear-gradient(red 2px, blue 70%)',
+        ):
+            with self.subTest(css=css), self.assertRaises(ValueError):
+                import_gradient(css,0,0)
+
+    def test_css_clipboard_uses_existing_draft_validation_and_layer_bounds(self):
+        base=deepcopy(BASE)
+        base['fill']['options'].update(offset_x=0,offset_y=0)
+        editor=GradientEditor(SimpleNamespace())
+        editor.require_focus=Mock()
+        editor.phase,editor.base,editor.vector='editing',base,True
+        editor.view={'document':[600,400],'layer':[100,100,420,260]}
+        event={'channel':'fill','draft':deepcopy(base),
+               'text':'radial-gradient(circle 40px at 25% 75%, red, blue)'}
+        response=editor.css_clipboard(event,'gradient.css.paste')
+        self.assertEqual(response['paint']['options']['scale'],25)
+        self.assertEqual(response['paint']['options']['offset_x'],-25)
+        self.assertEqual(response['paint']['options']['offset_y'],25)
+        self.assertEqual(response['paint']['options']['smoothness'],3072)
+        self.assertEqual(editor.base,base)
+        copy={'channel':'fill','draft':{**base,'fill':response['paint']}}
+        self.assertIn('circle 40px at 25% 75%',editor.css_clipboard(copy,'gradient.css.copy')['text'])
+        event['draft']['stroke']['width']=2
+        with self.assertRaises(ValueError):
+            editor.css_clipboard(event,'gradient.css.paste')
 
     def test_fixed_fixture_and_legacy_preview_parse(self):
         legacy=(Path(__file__).resolve().parents[1]/'jsx/legacy_shape_preview.jsx').read_text('utf-8')

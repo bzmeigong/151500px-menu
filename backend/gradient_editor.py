@@ -8,6 +8,7 @@ import ntpath
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from .gradient_css import export_gradient, import_gradient
 from .layer_search import require_available
 from .layer_context import fresh
 from .mask_preview import MaskPreview, dispatch_preview, run_preview
@@ -215,6 +216,37 @@ class GradientEditor:
         paint['stops'] = [{key:value for key,value in stop.items() if key!='origin'} for stop in paint['stops']]
         self.clipboard = {'channel':channel, 'paint':paint, 'color':json.loads(self.baseline)['color']}
         self.app.status_wake.set()
+
+    def css_clipboard(self, event, action):
+        self.require_focus()
+        channel = event.get('channel')
+        if self.phase not in ('editing', 'preview') or channel not in ('fill', 'stroke'):
+            raise ValueError('渐变已结束，无法操作 CSS')
+        draft = checked_draft(self.base, event.get('draft'))
+        selected = draft[channel]
+        if selected['kind'] != 'gradient' or any('rgb' not in stop for stop in selected['stops']):
+            raise ValueError('CSS 渐变仅支持 RGB 通道')
+        options = selected.get('options', {})
+        view = self.view
+        width, height = view['document'] if view else (0., 0.)
+        if view and self.vector and options.get('align'):
+            bounds = view['layer']
+            if bounds and bounds[2] > bounds[0] and bounds[3] > bounds[1]:
+                width, height = bounds[2] - bounds[0], bounds[3] - bounds[1]
+            else:
+                width, height = 0., 0.
+        if action == 'gradient.css.copy':
+            return {'text':export_gradient(selected, width, height), 'message':'已复制 CSS 渐变'}
+        imported = import_gradient(event.get('text'), width, height)
+        imported_options = imported['options']
+        for key in ('offset_x', 'offset_y'):
+            if imported_options[key] and key not in options:
+                raise ValueError('当前渐变通道无法保留 CSS 渐变偏移')
+        draft[channel] = {**selected, 'stops':imported['stops'], 'opacity_stops':imported['opacity_stops'],
+                          'method':imported['method'], 'options':{
+                              key:imported_options.get(key, value) if key != 'align' else value
+                              for key,value in options.items()}}
+        return {'paint':checked_draft(self.base,draft)[channel], 'message':'CSS 渐变已载入草稿'}
 
     async def read_view(self, restore_tool=None, *, focus_return=False):
         bridge = self.app.bridge
@@ -505,6 +537,14 @@ class GradientEditor:
                     except (RuntimeError, ValueError, OSError) as error:
                         message = str(error)
                     await self.send({'type':'gradient.clipboard','paint':self.clipboard_for_document(),'message':message})
+                    continue
+                if action in ('gradient.css.copy', 'gradient.css.paste'):
+                    try:
+                        response = self.css_clipboard(event, action)
+                    except (RuntimeError, ValueError, OSError) as error:
+                        response = {'message':str(error)}
+                    await self.send({'type':'gradient.css.clipboard', 'channel':event.get('channel'),
+                                     'generation':event.get('generation'), **response})
                     continue
                 if action == 'gradient.unavailable':
                     self.message = str(event.get('message', '画布叠加不可用'))[:1000]

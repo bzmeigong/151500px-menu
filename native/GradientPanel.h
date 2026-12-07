@@ -143,6 +143,32 @@ struct GradientPanel {
         selection={};anchorLane=anchorIndex=primaryColor=-1;gesture=none;
         released=true;paintChanged();
     }
+    void cssClipboard(bool copy) {
+        Json event{{"type",copy?"gradient.css.copy":"gradient.css.paste"},
+                   {"channel",channel?"stroke":"fill"},{"generation",paintRevision},{"draft",draft}};
+        if(!copy){
+            const char* clipboardText=ImGui::GetClipboardText();
+            if(!clipboardText || !*clipboardText){message="剪贴板没有 CSS 渐变";return;}
+            const std::string_view text(clipboardText);
+            if(text.size()>8192){message="CSS 渐变文本过长";return;}
+            event["text"]=text;
+        }
+        clipboardPending=true;
+        std::cout<<event.dump(-1,' ',false,Json::error_handler_t::replace)<<std::endl;
+    }
+    void receiveCssClipboard(const Json& event,bool owned) {
+        clipboardPending=false;
+        if(!owned || !editable() || event.value("generation",uint64_t{})!=paintRevision ||
+           event.value("channel",std::string())!=(channel?"stroke":"fill"))return;
+        message=event.value("message","");
+        if(event.contains("text")){
+            ImGui::SetClipboardText(event.at("text").get_ref<const std::string&>().c_str());
+        }else if(event.contains("paint") && event.at("paint")!=paint()){
+            paint()=event.at("paint");
+            selection={};primaryColor=anchorLane=anchorIndex=-1;gesture=none;picker.key.clear();
+            released=true;paintChanged();
+        }
+    }
     float clipboardButtons(float scale,float applyLeft,float y,const ImRect& timelineBounds){
         constexpr const char* copyLabel="复制";
         constexpr const char* pasteLabel="粘贴";
@@ -156,6 +182,18 @@ struct GradientPanel {
             std::cout<<Json{{"type","gradient.copy"},{"channel",channel?"stroke":"fill"},{"draft",draft}}.dump()<<std::endl;
         }
         ImGui::EndDisabled();
+        const bool cssEditable=editable() && !clipboardPending && !pending && paint().contains("options") &&
+            !paint().at("stops").empty() && paint().at("stops").front().contains("rgb");
+        if(cssEditable && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+            MenuControls::tip("右键复制或粘贴 CSS",scale);
+        if(cssEditable && ImGui::BeginPopupContextItem("##gradient-css")){
+            {
+                MenuControls::PanelStyle popup(scale);
+                if(MenuControls::button("复制 CSS",scale,true)){cssClipboard(true);ImGui::CloseCurrentPopup();}
+                if(MenuControls::button("粘贴 CSS",scale,true)){cssClipboard(false);ImGui::CloseCurrentPopup();}
+            }
+            ImGui::EndPopup();
+        }
         ImGui::SetCursorScreenPos({pasteLeft,y});
         const auto model=[](const Json& gradient){
             return gradient.at("stops").front().value("native",Json::object()).value("model",std::string());
