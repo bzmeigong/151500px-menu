@@ -26,8 +26,12 @@ const ps={core:{executeAsModal:async fn=>fn({isCancelled:false})},action:{batchP
   }
   throw Error('Unexpected command '+c._obj);
 })}};
+const start=source.lastIndexOf('function createLayerSearch(');
+const end=source.indexOf('\nfunction createTextTools(',start);
+assert(start>=0 && end>start,'Read-only layer search implementation could not be isolated');
+const searchImplementation=source.slice(start,end);
 const context={ps,capture,session:'s',nativeDocumentCount:async()=>docs.length};
-vm.createContext(context);vm.runInContext(source.slice(source.lastIndexOf('function createLayerSearch('))+'\nthis.search=createLayerSearch(ps,session,capture);',context);
+vm.createContext(context);vm.runInContext(searchImplementation+'\nthis.search=createLayerSearch(ps,session,capture);',context);
 const search=context.search,query={name:'重名',document:'',type:'all'};
 (async()=>{
   let checks=0;
@@ -79,8 +83,8 @@ const search=context.search,query={name:'重名',document:'',type:'all'};
   ps.imaging=undefined;
   const unavailable=await search.preview(result.items[0]);assert.equal(unavailable.available,false);
   assert.equal(typeof search.thumbnail,'undefined');assert.equal(writes,writesBefore);assert.equal(JSON.stringify(await capture()),beforeUnsupported);
-  assert(!source.slice(source.lastIndexOf('function createLayerSearch(')).includes('ps.app.createDocument'));
-  assert(!source.slice(source.lastIndexOf('function createLayerSearch(')).includes('exportSelectionAsFileTypePressed'));
+  assert(!searchImplementation.includes('ps.app.createDocument'));
+  assert(!searchImplementation.includes('exportSelectionAsFileTypePressed'));
   console.log('Unavailable silent preview: no document, export, selection or fallback; direct imaging retained');
   console.log('Layer search: name/file/type, native chunks, limits, yield, stale, cross-document, rollback and unknown passed');
   const worker=fs.readFileSync('uxp/offline-probe/main.js','utf8'),files=new Map(),id='a'.repeat(32);
