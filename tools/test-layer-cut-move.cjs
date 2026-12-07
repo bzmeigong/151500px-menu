@@ -81,6 +81,7 @@ function fixture(large=false) {
       if(d._obj==='multiGet'){
         state.nativeReads++;
         const rows=readNativeRows(),[properties,range]=d.extendedReference;
+        if(state.staleClipAtRead===state.nativeReads)rows.find(row=>row.layerID===2).group=true;
         assert.deepEqual(range,{_obj:'layer',index:0,count:rows.length});
         state.afterNativeRead?.();
         return {list:rows.map(row=>Object.fromEntries(properties.filter(key=>Object.hasOwn(row,key)).map(key=>[key,row[key]])))};
@@ -248,14 +249,23 @@ async function main(){
   assert.equal(f.state.histories,0);
   assert.equal(f.state.moves,0);
 
+  f=fixture(true);f.state.staleClipAtRead=2;
+  assert.equal((await f.run([2],[8],'after')).verified,true);
+  assert.deepEqual(f.order(6),[7,8,2]);
+  assert.deepEqual(f.order(2),[3,4,5]);
+  assert.equal(f.state.moves,1);
+  assert.equal(f.state.commits,1);
+  assert.equal(f.state.rollbacks,0);
+  assert.ok(f.state.domWalks>0,'A stale native group clipping flag requires an independent DOM read');
+
   f=fixture(true);f.state.changeClipOnMove=1148;f.state.noLateIndexes=true;
   await assert.rejects(f.run([1001],[7]),error=>!error.resultUnknown && /读回/.test(error.message));
   assert.deepEqual(f.order(19),baseline);
   assert.equal(f.byId.get(1148).isClippingMask,false);
   assert.equal(f.state.rollbacks,1);
   assert.equal(f.state.commits,0);
-  assert.equal(f.state.nativeReads,3,'An unrelated clipping change is detected and rollback reads the full native tree');
-  assert.equal(f.state.domWalks,0);
+  assert.equal(f.state.nativeReads,3,'Confirmed clipping changes roll back and verify the whole native tree');
+  assert.ok(f.state.domWalks>0,'An unexpected clipping difference is verified independently');
   f.state.failRollback=true;
   await assert.rejects(f.run([1001],[7]),error=>error.resultUnknown===true);
   console.log('PASS layer moves: fixed target, parent/child normalization, 150 nested layers, clipping, locks, expiry, rollback and unknown');

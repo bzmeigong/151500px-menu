@@ -2048,10 +2048,11 @@ function createLayerMove(ps,session,capture,readNativeTree) {
         check();
         if(ps.app.activeDocument.id!==doc.id)throw Error('移动后文档已改变');
         let afterTree=await snapshot(doc,{clipping:true,preferNative:before.native===true});
-        // On older hosts the first AM table after moving a group can be
-        // incomplete. Re-read independently in the same modal transaction;
-        // that verification does not repeat any Photoshop write.
-        if(afterTree.native && !equalTree(afterTree,expected))afterTree=domSnapshot(doc,true);
+        // Confirm any unexpected native readback independently before rolling
+        // back. The DOM snapshot verifies both order and clipping in the same
+        // modal scope without repeating the move.
+        if(afterTree.native && (!equalTree(afterTree,expected) || !preservesClipping(afterTree,expected)))
+          afterTree=domSnapshot(doc,true);
         if(!equalTree(afterTree,expected)){
           for(const [parent,order] of expected){
             const actual=afterTree.children.get(parent)??[];
