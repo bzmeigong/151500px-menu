@@ -148,6 +148,24 @@ def page(model):
     return document,width,height
 
 
+async def _debug_endpoint(profile,job_status,exit_code,timeout=15):
+    # Desktop Edge may exit its launcher successfully and delegate the browser
+    # to children in our private job before publishing both endpoint lines.
+    deadline=time.monotonic()+timeout
+    while True:
+        try:
+            lines=(profile/'DevToolsActivePort').read_text('utf-8').splitlines()
+        except (FileNotFoundError,PermissionError):
+            lines=[]
+        if len(lines)==2 and re.fullmatch(r'[0-9]{1,5}',lines[0]) and 0<int(lines[0])<=65535 and re.fullmatch(
+                r'/devtools/browser/[0-9a-fA-F-]{36}',lines[1]):
+            return 'ws://127.0.0.1:'+lines[0]+lines[1]
+        active=job_status()
+        if not active or time.monotonic()>=deadline:
+            raise ValueError(f'本机文字排版组件未提供调试端口（启动进程 {exit_code()}，作业中 {active} 个进程）')
+        await asyncio.sleep(.04)
+
+
 def render(model,folder,identity):
     document,width,height=page(model);folder=Path(folder)
     page_path=folder/('text-object-page-'+identity+'.html');pdf_path=folder/('text-object-'+identity+'.pdf')
@@ -170,12 +188,10 @@ def render(model,folder,identity):
             win32job.AssignProcessToJobObject(job,process);assigned=True;win32process.ResumeThread(thread)
         finally:
             if thread is not None:thread.Close()
-        deadline=time.monotonic()+15
-        port=profile/'DevToolsActivePort'
-        while not port.exists():
-            if win32event.WaitForSingleObject(process,0)==0 or time.monotonic()>deadline:raise ValueError('本机文字排版组件启动失败：'+str(win32process.GetExitCodeProcess(process)))
-            await asyncio.sleep(.04)
-        lines=port.read_text('utf-8').splitlines();ws=await websocket_connect(HTTPRequest('ws://127.0.0.1:'+lines[0]+lines[1],connect_timeout=3),max_message_size=33554432)
+        def active_processes():
+            return win32job.QueryInformationJobObject(job,win32job.JobObjectBasicAccountingInformation)['ActiveProcesses']
+        endpoint=await _debug_endpoint(profile,active_processes,lambda:win32process.GetExitCodeProcess(process))
+        ws=await websocket_connect(HTTPRequest(endpoint,connect_timeout=3),max_message_size=33554432)
         serial=0
         async def call(method,params=None,session=None):
             nonlocal serial
