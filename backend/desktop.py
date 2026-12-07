@@ -774,7 +774,8 @@ class Desktop:
 
         # The writer's operation lock suppresses UIA and tool observation.
         # Only request the independent read before reserving that lock.
-        timeout=.25
+        # Leave time for both the fresh Photoshop tool read and UIA on a busy host.
+        timeout=.8
         deadline=time.monotonic()+timeout
         verified=focus.verify_mark_focus(owner,identity['focus'],identity['epoch'],timeout=timeout)
         with self.window_lock:

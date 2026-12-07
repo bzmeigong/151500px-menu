@@ -129,7 +129,7 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         choice={'hwnd':567,'pressed':1000,'released':1062}
         await self.manager.execute(dict(epoch=self.manager.epoch,target_ids=[4],placement='before',choice=choice),9)
         self.assertEqual(checks,[(False,None,choice),(True,ticket,None),(True,ticket,None)])
-        source.verify_mark_focus.assert_called_once_with(123,128,33,timeout=.25)
+        source.verify_mark_focus.assert_called_once_with(123,128,33,timeout=.8)
         self.app.bridge.execute_layer_move.assert_awaited_once()
 
     async def test_expired_menu_epoch_during_focus_refresh_never_dispatches(self):
@@ -449,8 +449,25 @@ class CutMoveClickFocusTests(unittest.TestCase):
         self.focus.shortcut_context.return_value={'state':'unknown','root':0,'focus':0,'epoch':33}
         ticket=self.check()
         self.assertEqual(self.check(ticket),ticket)
-        self.focus.verify_mark_focus.assert_called_once_with(120,128,33,timeout=.25)
+        self.focus.verify_mark_focus.assert_called_once_with(120,128,33,timeout=.8)
         self.desk.require_layer_frame.assert_called_with(self.identity,reserved=True)
+
+    def test_fresh_click_proof_can_finish_after_a_quarter_second(self):
+        self.desk.window_lock=threading.Lock()
+        accepted={'state':'non-input',**self.identity}
+
+        def refresh(*args,**kwargs):
+            self.assertFalse(self.desk.window_lock.locked())
+            return accepted
+
+        self.focus.verify_mark_focus.side_effect=refresh
+        for elapsed in (.328,.516):
+            with self.subTest(elapsed=elapsed),patch('backend.desktop.time.monotonic',side_effect=[10,10+elapsed]):
+                ticket=self.check()
+                self.assertEqual(ticket[0],self.identity)
+        self.assertEqual(self.focus.verify_mark_focus.call_count,2)
+        self.assertEqual(self.desk.require_layer_frame.call_count,2)
+        self.desk.require_layer_frame.assert_called_with(self.identity,accepted=accepted)
 
     def test_masked_verdict_consumed_only_for_verified_owned_choice(self):
         choice={'hwnd':567,'pressed':1000,'released':1062}
@@ -483,7 +500,7 @@ class CutMoveClickFocusTests(unittest.TestCase):
         self.focus.layer_move_native_focus.return_value=None
         self.focus.layer_move_mouse_focus.return_value=None
         self.check(choice={'hwnd':567,'pressed':1000,'released':1062,'native':{'observed':1063}})
-        self.focus.verify_mark_focus.assert_called_once_with(120,128,33,timeout=.25)
+        self.focus.verify_mark_focus.assert_called_once_with(120,128,33,timeout=.8)
 
     def test_invalid_choice_and_missing_masked_verdict_keep_read_only_fallback(self):
         choice={'hwnd':567,'pressed':1000,'released':1062}
@@ -545,14 +562,14 @@ class CutMoveClickFocusTests(unittest.TestCase):
                     if changed=='menu':self.desk.menu_epoch=10
                     return {'state':'non-input',**self.identity}
                 self.focus.verify_mark_focus.side_effect=reclassify
-                with self.assertRaises(RuntimeError):self.check()
+                with patch('backend.desktop.time.monotonic',side_effect=[10,10.516]),self.assertRaises(RuntimeError):self.check()
                 self.desk.require_layer_frame.assert_not_called()
 
     def test_missing_or_late_focus_proof_never_confirms_click(self):
         self.focus.verify_mark_focus.return_value=None
         with self.assertRaisesRegex(RuntimeError,'未确认'):self.check()
         self.focus.verify_mark_focus.return_value={'state':'non-input',**self.identity}
-        with patch('backend.desktop.time.monotonic',side_effect=[10,10.251]),self.assertRaisesRegex(RuntimeError,'已过期'):
+        with patch('backend.desktop.time.monotonic',side_effect=[10,10.8]),self.assertRaisesRegex(RuntimeError,'已过期'):
             self.check()
         self.desk.require_layer_frame.assert_not_called()
 
