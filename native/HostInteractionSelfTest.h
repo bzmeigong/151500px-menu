@@ -1109,6 +1109,8 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                TableClipboard::parse(encodedQuote,12,8).rows!=TableClipboard::Grid{{"a\"b","c"}} ||
                !limited.clipped || limited.rows!=TableClipboard::Grid{{"a","b"}})
                 throw std::runtime_error("TSV roundtrip or bounded paste failed");
+            if(auto* painter=canvasGlyphTarget.prepare(device);!painter || !TableNativeDrawing::clippingSelfTest(*painter))
+                throw std::runtime_error("Native table geometry lost its clip or glyph hole");
             editor.restoreDraft(false);
             if(editor.cells!=priorTable)throw std::runtime_error("Bulk paste did not undo in one step");
             editor.changeTableStructure(true,0,0,1,false);editor.changeTableStructure(false,0,0,1,false);

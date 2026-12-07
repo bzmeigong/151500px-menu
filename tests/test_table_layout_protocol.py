@@ -101,6 +101,15 @@ class TableLayoutProtocolTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError,'几何变换'):
             replace(compiled,commands=(*compiled.commands,'1 1 0 1 0 0 cm')).preview(renderer='direct2d')
 
+    async def test_native_preview_never_guesses_color_for_an_unverified_profile(self):
+        self.tools.snapshot['table_color_profile']='Adobe RGB (1998)'
+        with self.assertRaisesRegex(ValueError,'sRGB'):
+            await self.tools.table_layout({**self.args,'preview_renderer':'direct2d'})
+        self.worker.assert_not_called()
+        self.tools._apply.assert_not_called()
+        # The existing caller and PDF output are still allowed to retain that profile.
+        self.assertIn('commands',(await self.tools.table_layout(self.args))['layout'])
+
     async def test_stale_input_and_stale_text_target_never_enter_the_write_path(self):
         response=await self.tools.table_layout(self.args)
         for changed in ({'cells':[['另一段'],['尾']]},{'position':[.3,.4]},

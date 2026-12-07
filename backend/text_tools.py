@@ -485,6 +485,10 @@ class TextTools:
                 snapshot['proof_available']=False
             self.snapshot=snapshot
             public={key:value for key,value in snapshot.items() if key not in ('style_source','list_xmp','list_paragraphs','object_xmp','object_source','object_render','object_frame')}
+            if table_only or 'table' in snapshot:
+                model=snapshot.get('object_source')
+                profile=model['canvas']['profile'] if model else snapshot.get('table_color_profile')
+                if profile=='sRGB IEC61966-2.1':public['table_native_drawing']=True
             if 'table' in snapshot:
                 document=snapshot.get('object_canvas_size')
                 bounds=axis_aligned_object_bounds(snapshot.get('object_frame'),document)
@@ -615,6 +619,8 @@ class TextTools:
         if not snapshot or params['revision']!=snapshot['revision']:
             raise ValueError('表格读取已过期，请重新读取')
         model=self._table_layout_model(snapshot,params)
+        if renderer=='direct2d' and model['canvas']['profile']!='sRGB IEC61966-2.1':
+            raise ValueError('原生表格换行预览需要 sRGB 文档')
         compiled=await asyncio.to_thread(prepare_wrap,model)
         if self.snapshot is not snapshot or self.table_layout_request is not ticket:
             raise ValueError('表格读取已改变，请重新预览')

@@ -4,6 +4,7 @@
 #include "../MenuTextGroups.h"
 #include "../TableClipboard.h"
 #include "../TableCellText.h"
+#include "TableNativeDrawing.h"
 #include "../FontSampleRaster.h"
 #include "../FontSampleWork.h"
 #include "../CanvasTransparency.h"
@@ -102,6 +103,12 @@ struct MenuToolsPanel {
     char tableWidth[7]{},tableHeight[7]{};
     int tableAlign=0,tableCell=-1;
     bool tableLayoutDirty=true;
+    TableNativeDrawing tableNativeDrawing;
+    Json tableNativeArgs;
+    std::string tableNativeLayoutId;
+    std::vector<float> tableNativeRows,tableNativeColumns;
+    bool tableNativePresented=false,tableNativeColor=false;
+    uint64_t tableNativeSerial=0;
     bool tableInspector=false,tablePlaced=false,tableFocus=false,tableEditing=false;
     bool tableFillEnabled=false,tableAlternateEnabled=false;
     float tableFill[3]={.9f,.9f,.9f},tableAlternate[3]={.94f,.94f,.97f};
@@ -218,6 +225,12 @@ struct MenuToolsPanel {
         return editorColors.draw(id,rgb,target,mixed);
     }
     void tableChanged();
+    bool tableNativeTrial()const;
+    bool tableNativeCurrent()const;
+    Json tableArguments()const;
+    void acceptTableDrawing(const Json& result);
+    void drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 document,float fit,bool available);
+    void drawWrappedTableControls(float scale);
     void finishTableColumnDrag();
     void tableCellChanged(size_t row,size_t column);
     struct DraftState {
@@ -781,6 +794,9 @@ struct MenuToolsPanel {
             return;
         }
         const auto action=event.value("action",std::string());const auto& result=event.at("result");
+        if(action=="text.table.layout"){
+            acceptTableDrawing(result);return;
+        }
         if(action=="layers.search") {
             results=result;
             for(const auto& row:results.at("items")){requireText(row.at("name"));requireText(row.at("document_name"));}
@@ -828,12 +844,14 @@ struct MenuToolsPanel {
             boxShiftSupported=result.value("box_shift_supported",false);
             objectTextFrame=result.value("object_text_frame",Json(nullptr));resizeHandle=0;
             tableObject=result.contains("table");
+            tableNativeColor=result.value("table_native_drawing",false);
             tableCanvas=result.value(tableObject?"table_canvas":"table_document",std::array<float,3>{});
             tableFrame=result.value("table_frame",std::array<float,4>{});
             tableAlign=0;
             const auto align=result.value("table_align",std::string());
             for(int index=1;index<IM_ARRAYSIZE(tableAlignKeys);++index)if(align==tableAlignKeys[index])tableAlign=index;
             tableWidth[0]=tableHeight[0]=0;
+            tableNativeLayoutId.clear();tableNativeArgs=Json();tableNativePresented=false;
             tablePosition={.5f,.5f};tablePlaced=tableObject;tableGrip=0;tablePasteStatus.clear();tableFocus=tableEditing=false;tableCell=-1;tableLayoutDirty=true;
             if(tableObject){
                 cells=result.at("table").get<decltype(cells)>();
@@ -1089,7 +1107,8 @@ struct MenuToolsPanel {
             !table && !draft[0]?"正文不能为空":table && !tablePlaced?"请先将表格放入画布":
             table && tableMode && std::none_of(cells.begin(),cells.end(),[](const auto& row){
                 return std::any_of(row.begin(),row.end(),tableCellHasInk);})?"请先输入至少一个标签":
-            table && tableWrap?"当前画布无法核对自动换行表格的预览":
+            table && tableWrap && !tableNativeTrial()?"当前画布无法核对自动换行表格的预览":
+            table && tableWrap && (!tableNativeCurrent() || !tableNativePresented)?"请先生成并查看当前自动换行预览":
             table && !canWriteTable(available)?"请检查表格尺寸并输入有效内容":
             split && vectorObject && !objectSplitSupported?"此文字对象需要核对可拆分的文字源":splitBlock?splitBlock:planId.empty()?"等待预览结果计算完成":
             "请检查当前草稿和预览结果";
@@ -1114,12 +1133,11 @@ struct MenuToolsPanel {
             (ImGui::IsKeyPressed(ImGuiKey_Enter,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,false));
         if(MenuControls::primaryButton(label,0,eligible,reason) || keyboard){
             if(table){
-                Json layout={{"align",tableAlignKeys[tableAlign]}};
-                if(const int width=tableDimension(tableWidth);width>0)layout["width"]=width;
-                if(const int height=tableDimension(tableHeight);height>0)layout["height"]=height;
-                Json args={{"revision",revision},{"cells",cells},{"layout",layout},{"style",tableStyle()}};
-                if(combined)args["plan_id"]=planId;
-                if(!tableObject)args["position"]={tablePosition.x,tablePosition.y};
+                auto args=tableArguments();
+                if(tableWrap){
+                    args["layout_id"]=tableNativeLayoutId;
+                    tableNativeLayoutId.clear();tableNativePresented=false;
+                }else if(combined)args["plan_id"]=planId;
                 submit("text.table",std::move(args));
             }
             else{
