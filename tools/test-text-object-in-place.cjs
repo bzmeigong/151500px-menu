@@ -157,7 +157,7 @@ const anchor = {id: 31, kind: 'smart', contentId: 'embedded-A'};
 const layer = {id: 32, kind: 'smart', contentId: 'embedded-B'};
 const group = layers => ({typename: 'LayerSet', layers});
 function preservesLayer({layers = [anchor, group([layer])], schema = 1, proof = false, linked = false,
-    version = '24.0.1'} = {}) {
+    version = '24.0.1', splitSources = null} = {}) {
     const records = [];
     const flatten = items => {
         for (const value of items) {
@@ -170,7 +170,7 @@ function preservesLayer({layers = [anchor, group([layer])], schema = 1, proof = 
     };
     flatten(layers);
     const ctx = {
-        anchor, proof, doc: {id: 7, get backgroundLayer() {throw Error('No background');}},
+        anchor, proof, splitSources, doc: {id: 7, get backgroundLayer() {throw Error('No background');}},
         app: {version}, source: {schema}, prepared: {kind: 'smart-object'},
         s: value => value, name: value => value, object: value => value,
         ActionReference: class {
@@ -198,7 +198,7 @@ assert.equal(preservesLayer({layers: [anchor, group([group([{...layer, contentId
 assert.equal(preservesLayer({layers: [anchor, {...layer, contentId: ''}]}), false);
 assert.equal(preservesLayer({layers: [layer]}), false);
 assert.equal(preservesLayer({version: '25.0.0'}), true);
-for (const options of [{linked: true}, {schema: 2}, {proof: true}]) {
+for (const options of [{linked: true}, {schema: 2}, {proof: true}, {splitSources: [{text:'first'}, {text:'second'}]}]) {
     assert.equal(preservesLayer(options), false);
 }
 
@@ -229,7 +229,7 @@ function failedPlacement({title = 'Vector text object', history = [41, 42, 43], 
     if (otherDocument) ctx.app.activeDocument = {id: 8};
     Object.assign(ctx, {
         placementTitle: 'Vector text object', placementBaseline: {histories: [41,42], saved: true, channels: 3, selection: null},
-        canvasSelection: () => null, updatedOriginal: false,
+        canvasSelection: () => null, updatedOriginal: false, splitSources: null,
         encode: JSON.stringify, prepared: {before_xmp: 'baseline'}, metadata: () => 'baseline', undos: 0
     });
     ctx.request.target = {active_layer_id: 9};
@@ -245,6 +245,13 @@ function failedPlacement({title = 'Vector text object', history = [41, 42, 43], 
 const placed = failedPlacement();
 vm.runInContext(restorePlacement + 'restorePlacement()', placed);
 assert.equal(placed.undos, 1);
+const changedGroup = failedPlacement();
+Object.assign(changedGroup, {
+    splitSources: [{text:'first'}, {text:'second'}], splitInventory: [9,12],
+    layerInventory: () => [9,13], near: (left,right) => JSON.stringify(left) === JSON.stringify(right)
+});
+assert.throws(() => vm.runInContext(restorePlacement + 'restorePlacement()', changedGroup), /图层结构未恢复/);
+assert.equal(changedGroup.undos,1);
 const capped = failedPlacement({history: [42,43]});
 capped.placementBaseline.fullHistory = true;
 vm.runInContext(restorePlacement + 'restorePlacement()', capped);
