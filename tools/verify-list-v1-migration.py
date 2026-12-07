@@ -230,7 +230,7 @@ async def live(args,fixtures):
         comparison=collect_visual(directory,detail,dpi) if sample=='appearance' else None
         require_completed(detail)
         info=detail.get('legacy_sample',{})
-        if (info.get('purpose')!=sample or info.get('dpi')!=dpi or info.get('input_sha256')!=(mixed_gate.DIGESTS[dpi][0] if args.mixed_edit else FIXTURES[dpi][1])
+        if (info.get('purpose')!=sample or info.get('dpi')!=dpi or info.get('input_sha256')!=(mixed_gate.HOST_FIXTURES[dpi][0] if args.mixed_edit else FIXTURES[dpi][1])
                 or info.get('session')!=hello['session'] or not info.get('task_id')):
             raise RuntimeError('Maintenance sample belongs to a different request or fixture')
         if args.mixed_edit and (info.get('expected_pdf')!=mixed_gate.DIGESTS[dpi][3] or
@@ -271,7 +271,7 @@ def main():
             edit=mixed_gate.edit_parameters(model,'offline')
             if edit['value']!=expected['layer']['text']['textKey']:raise ValueError('Fixed mixed edit mismatch')
             print(json.dumps({'dpi':dpi,'scope':'offline synthetic mixed source and published PDF',
-                'fixture_sha256':mixed_gate.DIGESTS[dpi][0],'published_reference':mixed_gate.DIGESTS[dpi][3]}),
+                'fixture_sha256':mixed_gate.HOST_FIXTURES[dpi][0],'published_reference':mixed_gate.DIGESTS[dpi][3]}),
                 file=sys.stderr if args.live else sys.stdout)
             continue
         if not path:p.error('Supply the pinned historical PSD for each selected resolution')

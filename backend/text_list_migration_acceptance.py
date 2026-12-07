@@ -145,7 +145,7 @@ async def run(test):
         from . import legacy_mixed_acceptance as mixed_gate
         assets=mixed_gate.locked_assets(test.app.runtime/'acceptance-fixtures'/'list-v1-mixed',dpi)
         previous=json.loads(assets['source.json']);expected=json.loads(assets['expected.json'])
-        digest=mixed_gate.DIGESTS[dpi][2];input_digest=mixed_gate.DIGESTS[dpi][0]
+        digest=mixed_gate.HOST_FIXTURES[dpi][1];input_digest=mixed_gate.HOST_FIXTURES[dpi][0]
     else:
         fixed=test.app.runtime/'acceptance-fixtures'/'list-v1'/FIXTURES[dpi][0]
         if fixed.stat().st_size>2000000:raise ValueError('Unexpected fixture size')
@@ -159,7 +159,7 @@ async def run(test):
                        text_fixture={'creation_unconfirmed':True,'name':name})
     await test.save()
     if mixed:
-        fixture=await mixed_gate.create_fixture(test,name,work,assets,previous,dpi)
+        fixture=await mixed_gate.create_fixture(test,name,work,assets,dpi)
     else:
         fixture=await test.step('legacy-fixture',lambda:native(test,"""
             var s=stringIDToTypeID,r=new ActionReference();r.putProperty(s('property'),s('modalToolLevel'));

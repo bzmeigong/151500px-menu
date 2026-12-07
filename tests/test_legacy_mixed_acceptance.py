@@ -20,6 +20,8 @@ class MixedGateTests(unittest.TestCase):
         for dpi in (72,300):
             with self.subTest(dpi=dpi):
                 assets=gate.locked_assets(ASSETS,dpi)
+                self.assertEqual(assets['fixture.psd'].count(assets['embedded.pdf']),1)
+                self.assertNotEqual(assets['embedded.pdf'],assets['source.pdf'])
                 before,after=(json.loads(assets[key]) for key in ('source.json','expected.json'))
                 actual=gate.edit_parameters(before,'test')
                 self.assertEqual(actual['value'],after['layer']['text']['textKey'])
@@ -32,20 +34,20 @@ class MixedGateTests(unittest.TestCase):
                 self.assertEqual(len(actual['origins']),len(raw)+1)
                 self.assertNotEqual(paragraph[0],paragraph[raw.index('第二段')])
                 params=prepare_list_update({'object_source':before,'list_xmp':before['layer']['xmp']},
-                    {**actual,'revision':'test','object_source':before,'object_render':gate.DIGESTS[dpi][2]},
+                    {**actual,'revision':'test','object_source':before,'object_render':gate.HOST_FIXTURES[dpi][1]},
                     migrate_legacy=True)
                 self.assertEqual(params['typography_runs'],actual['typography_runs'])
                 self.assertEqual(len(params['list_layout']['paragraphs']),3)
-                xmp=gate.layer_xmp(before,gate.DIGESTS[dpi][2])
+                xmp=gate.layer_xmp(before,gate.HOST_FIXTURES[dpi][1])
                 self.assertEqual(text_object.read(xmp),before)
-                self.assertEqual(text_object.render_hash(xmp),gate.DIGESTS[dpi][2])
+                self.assertEqual(text_object.render_hash(xmp),gate.HOST_FIXTURES[dpi][1])
                 for part in ('','appearance-'):
                     self.assertIn(f'text-object-list-v1-mixed-{part}{dpi}',TEXT_OBJECT_PROFILES)
 
     def test_dispatch_requires_exact_owned_model_render_and_edit(self):
         assets=gate.locked_assets(ASSETS,72);model=json.loads(assets['source.json'])
         params={**gate.edit_parameters(model,'revision'),'revision':'revision'}
-        digest=gate.DIGESTS[72][2]
+        digest=gate.HOST_FIXTURES[72][1]
         gate.verify_dispatch(model,digest,params)
         with self.assertRaisesRegex(ValueError,'隔离样本'):gate.verify_dispatch(model,'f'*64,params)
         changed={**model,'layer':{**model['layer'],'name':'unrelated'}}

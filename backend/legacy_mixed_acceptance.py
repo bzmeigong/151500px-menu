@@ -20,12 +20,22 @@ DIGESTS = {
 }
 
 
+# Photoshop PDFL rewrites browser PDFs on placement. These are the saved PSD and its actual embedded bytes.
+HOST_FIXTURES = {
+    72: ('13da067a6d599a7684e587c84711b960ba7c8693d6cadfde59b52f0d7043eb31',
+          'af6782f84697093defe6f9a3cca3d43154ee14c6d88e993a1d7b41b2c8ab26cc'),
+    300: ('54a12b77052957b56fbb9fb483f47826c5ff8db202abb24a92da2cd5d47694f3',
+          'c1b797f85097f6f6ad315ccda201cf08bc643c65263277298c66a28e7d2a415b'),
+}
+
+
 def locked_assets(directory,dpi):
     assets={}
-    for name,digest in zip(FILES,DIGESTS[dpi]):
+    for name,digest in zip((*FILES,'fixture.psd','embedded.pdf'),(*DIGESTS[dpi],*HOST_FIXTURES[dpi])):
+        limit=32*1024*1024 if name=='fixture.psd' else 262144
         with (Path(directory)/str(dpi)/name).open('rb') as handle:
-            value=handle.read(262145)
-        if len(value)>262144 or hashlib.sha256(value).hexdigest()!=digest:
+            value=handle.read(limit+1)
+        if len(value)>limit or hashlib.sha256(value).hexdigest()!=digest:
             raise ValueError('混排验收样本签名不符 '+name)
         assets[name]=value
     return assets
@@ -43,7 +53,7 @@ def edit_parameters(original,revision):
 
 def verify_dispatch(model,prior,params):
     dpi=model['canvas']['resolution']
-    if (dpi not in DIGESTS or prior!=DIGESTS[dpi][2] or
+    if (dpi not in DIGESTS or prior!=HOST_FIXTURES[dpi][1] or
             hashlib.sha256(text_object.source(model)).hexdigest()!=DIGESTS[dpi][0]):
         raise ValueError('混排试验仅允许已核对的隔离样本')
     required=edit_parameters(model,params['revision'])
@@ -142,31 +152,32 @@ def creation_script(name,work,model):
     }"""
 
 
-async def create_fixture(test,name,work,assets,model,dpi):
-    from .text_object_acceptance import native,owned_document
-    prepare_files(work,assets)
-    current=await test.step('mixed-create-owned-fixture',lambda:native(test,creation_script(name,work,model)))
-    test.report['text_fixture']=dict(current)
-    await test.save()
-    # The editable source is authenticated against what Photoshop actually embedded.
-    with (work/'source-readback.pdf').open('rb') as handle:embedded=handle.read(262145)
-    if embedded!=assets['source.pdf']:raise ValueError('置入的原始混排 PDF 与固定旧渲染器样本不符')
-    xml=layer_xmp(model,DIGESTS[dpi][2])
-    owned=owned_document(current['document_id'],[name])
-    reopened=await test.step('mixed-save-reopen',lambda:native(test,owned+"""
-        var file=new File("""+json.dumps(str(work/(name+'.psd')))+""");
-        if(file.exists||d.activeLayer.id!=="""+str(current['layer_id'])+""")throw Error('Wrong source layer');
-        d.activeLayer.xmpMetadata.rawData="""+json.dumps(xml)+""";
-        var options=new PhotoshopSaveOptions();options.layers=true;options.embedColorProfile=true;
-        d.saveAs(file,options,false,Extension.LOWERCASE);
-        if(d.fullName.fsName!==file.fsName||!d.saved)throw Error('Fixture save failed');
-        d.close(SaveOptions.DONOTSAVECHANGES);
-        d=app.open(file);
-        if(d.fullName.fsName!==file.fsName||!d.saved||d.activeLayer.id!=="""+str(current['layer_id'])+""")
-            throw Error('Saved fixture identity mismatch');
-        return {document_id:d.id,reopened:true,saved_at_start:d.saved};
-    """))
-    return {**current,**reopened}
+async def create_fixture(test,name,work,assets,dpi):
+    from .text_object_acceptance import native
+    path=work/(name+'.psd')
+    with path.open('xb') as stream:stream.write(assets['fixture.psd'])
+    # Open only a byte-verified copy. Both placed layers and the selected source were
+    # saved together, so this sample has no Place, selection change or export before Undo.
+    script="""
+        var sid=stringIDToTypeID,r=new ActionReference();
+        r.putProperty(sid('property'),sid('modalToolLevel'));r.putEnumerated(sid('application'),sid('ordinal'),sid('targetEnum'));
+        if(executeActionGet(r).getInteger(sid('modalToolLevel'))!==0)throw Error('Active modal edit');
+        var prior=[],original=app.documents.length?app.activeDocument.id:null,tool=app.currentTool;
+        for(var i=0;i<app.documents.length;i++)prior.push(app.documents[i].id);
+        var f=new File("""+json.dumps(str(path))+"""),d=app.open(f);
+        for(var i=0;i<prior.length;i++)if(d.id===prior[i])throw Error('Preexisting document');
+        if(app.activeDocument.id!==d.id||d.fullName.fsName!==f.fsName)throw Error('Unexpected fixture owner');
+        try{
+            var source=d.activeLayer,expected=d.layers.getByName('expected');
+            if(!d.saved||source.name!=='source'||!source.visible||expected.visible||source.id===expected.id||
+                    source.kind!==LayerKind.SMARTOBJECT||expected.kind!==LayerKind.SMARTOBJECT||
+                    source.xmpMetadata.rawData.indexOf("""+json.dumps(HOST_FIXTURES[dpi][1])+""")<0)
+                throw Error('Stored mixed fixture identity differs');
+            return {document_id:d.id,layer_id:source.id,reference_id:expected.id,original:original,
+                documents:prior,tool:tool,reopened:true,saved_at_start:d.saved};
+        }catch(e){d.close(SaveOptions.DONOTSAVECHANGES);throw e;}
+    """
+    return await test.step('mixed-open-verified-fixture',lambda:native(test,script))
 
 
 def select_layer(owned,layer_id):
