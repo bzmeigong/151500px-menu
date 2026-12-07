@@ -4745,7 +4745,13 @@ int main() {
                             throw std::runtime_error("Region zoom did not preserve the draft on reverse drag");
                         activateIcon(toolbar,"##canvas-zoom",2,"适合窗口");
                         editor.tableCanvas={480,320,72};editor.cells={{"first","second"},{"third","fourth"}};
-                        // Split groups must own real canvas inputs, including after edits and undo.
+                        // The split inputs must use the same shaped glyphs for paint, caret and edits.
+                        const auto priorGroupStyles=editor.styleDraft;
+                        const bool priorScopedStyles=editor.scopedStyles;
+                        editor.scopedStyles=true;editor.styleDraft.set("size",{5,10},8);
+                        editor.styleDraft.set("size",{10,19},4);
+                        editor.styleDraft.set("color",{5,10},Json::array({220,30,20}));
+                        editor.styleDraft.set("color",{10,19},Json::array({15,55,210}));
                         editor.textTab=3;editor.groupFields={{0,4},{5,19}};editor.groupDraft=editor.draft;editor.groupRule=editor.splitRule();
                         boxFrame();boxFrame();std::vector<ImGuiWindow*> groups;
                         for(auto* w:GImGui->Windows)if(w->Active && strstr(w->Name,"##resize-text-test/") && strstr(w->Name,"##group-text")){
@@ -4754,11 +4760,44 @@ int main() {
                         }
                         std::sort(groups.begin(),groups.end(),[](auto* a,auto* b){return a->Pos.y<b->Pos.y;});
                         if(groups.size()!=2 || groups[0]->Rect().Max.y>groups[1]->Pos.y)throw std::runtime_error("Split canvas needs two independent nonoverlapping inputs");
-                        const ImVec2 splitPoint={groups[1]->Pos.x+6*scale,groups[1]->Pos.y+4*scale};
+                        const auto& split=editor.groupLayouts.at(1);
+                        if(!split.ready || split.rows.empty())throw std::runtime_error("Missing styled split layout");
+                        auto& run=*split.rows.front().text.Get();
+                        float large=0,small=0;
+                        Microsoft::WRL::ComPtr<IUnknown> largeInk,smallInk;
+                        Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> red,blue;
+                        if(FAILED(run.GetFontSize(1,&large)) || FAILED(run.GetFontSize(6,&small)) ||
+                           std::abs(large-2*small)>.01f || FAILED(run.GetDrawingEffect(1,largeInk.GetAddressOf())) ||
+                           FAILED(run.GetDrawingEffect(6,smallInk.GetAddressOf())) || !largeInk || !smallInk ||
+                           FAILED(largeInk.As(&red)) || FAILED(smallInk.As(&blue)) ||
+                           red->GetColor().r<.8f || blue->GetColor().b<.8f)
+                            throw std::runtime_error("Split layout lost scoped sizes or colors");
+                        MenuToolsPanel::GroupLayout narrow,wide;
+                        if(!editor.shapeGroup(narrow,{5,19},large*1.25f,split.em) ||
+                           !editor.shapeGroup(wide,{5,19},large*20.f,split.em) ||
+                           narrow.rows.front().bottom<=wide.rows.front().bottom)
+                            throw std::runtime_error("A narrow split group did not wrap at its own width: "+
+                                std::to_string(large)+"/"+std::to_string(narrow.rows.front().bottom)+"/"+std::to_string(wide.rows.front().bottom));
+                        const auto splitPointAt=[&](int index){
+                            float x=0,y=0;DWRITE_HIT_TEST_METRICS hit{};
+                            if(FAILED(run.HitTestTextPosition(index,FALSE,&x,&y,&hit)))throw std::runtime_error("Split caret position unavailable");
+                            return ImVec2{groups[1]->Pos.x+split.rows.front().x+x+.1f,groups[1]->Pos.y+split.rows.front().y+y+2.f};
+                        };
+                        const auto dragStart=splitPointAt(1),dragEnd=splitPointAt(3),splitPoint=splitPointAt(2);
+                        io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);
+                        io.AddMousePosEvent(dragStart.x,dragStart.y);boxFrame();
+                        io.AddMouseButtonEvent(0,true);boxFrame();io.AddMousePosEvent(dragEnd.x,dragEnd.y);boxFrame();
+                        io.AddMouseButtonEvent(0,false);boxFrame();
+                        if(editor.selectionStart!=6 || editor.selectionEnd!=8)throw std::runtime_error("Split selection missed the shaped range "+Json{
+                            {"start",editor.selectionStart},{"end",editor.selectionEnd},{"picked",editor.pickingGroup},{"anchor",editor.groupAnchor},
+                            {"large",large},{"width",split.width},{"left",groups[1]->Pos.x},{"top",groups[1]->Pos.y},
+                            {"fromX",dragStart.x},{"fromY",dragStart.y},{"toX",dragEnd.x},{"toY",dragEnd.y},
+                            {"active",editor.groupFieldActive}}.dump());
+                        io.MouseClickedTime[0]=-DBL_MAX;
                         io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);io.AddMousePosEvent(splitPoint.x,splitPoint.y);boxFrame();
                         io.AddMouseButtonEvent(0,true);boxFrame();io.AddMouseButtonEvent(0,false);boxFrame();
                         io.AddInputCharactersUTF8("X");boxFrame();boxFrame();
-                        if(!editor.groupFieldActive || std::string(editor.draft).rfind("Text ",0)!=0 || std::string(editor.draft).find('X',5)==std::string::npos)
+                        if(!editor.groupFieldActive || std::string(editor.draft).rfind("Text ",0)!=0 || std::string(editor.draft)!="Text frXame contents")
                             throw std::runtime_error("Typing in the second canvas group changed the wrong range");
                         const auto groupedText=std::string(editor.draft);
                         const int secondEnd=editor.groupFields[1][1];
@@ -4771,6 +4810,7 @@ int main() {
                             throw std::runtime_error("The deferred split did not apply cleanly after leaving the input");
                         editor.restoreDraft(false);ImGui::ClearActiveID();
                         if(!editor.hasSplitFields() || editor.groupFields[1][1]!=19)throw std::runtime_error("Undo lost the split canvas");
+                        editor.styleDraft=priorGroupStyles;editor.scopedStyles=priorScopedStyles;
                         editor.textTab=0;editor.restoreDraftFocus=false;editor.groupFields.clear();
                         if(std::string(editor.draft)!="Text frame contents")throw std::runtime_error("Undo did not restore grouped text");
                         editor.pending=false;editor.textDirty=false;boxFrame();
