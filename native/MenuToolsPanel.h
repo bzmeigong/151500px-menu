@@ -2413,6 +2413,10 @@ struct MenuToolsPanel {
         editorStyleRange={-1,-1,-1,-1};
         localDraftGeneration=-1;
     }
+    static std::array<int,2> clipboardSelection(int anchor,int end,int caret){
+        if(anchor==end)return {caret,caret};
+        return {std::min(anchor,end),std::max(anchor,end)};
+    }
     template<class Draw>
     bool editDraftWidget(float scale,const Draw& drawInput,int group=-1){
         const auto id=ImGui::GetID(group>=0?"##group-text":"##draft");
@@ -2422,8 +2426,9 @@ struct MenuToolsPanel {
         const auto& io=ImGui::GetIO();
         const bool active=scopedStyles && state && ImGui::GetActiveID()==id && !composingText() &&
             !(GImGui->CurrentItemFlags&ImGuiItemFlags_Disabled);
-        const int first=active?start+std::min(state->GetSelectionStart(),state->GetSelectionEnd()):std::min(selectionStart,selectionEnd);
-        const int last=active?start+std::max(state->GetSelectionStart(),state->GetSelectionEnd()):std::max(selectionStart,selectionEnd);
+        const auto range=active?clipboardSelection(start+state->GetSelectionStart(),start+state->GetSelectionEnd(),start+state->GetCursorPos()):
+            clipboardSelection(selectionStart,selectionEnd,cursorPos);
+        const int first=range[0],last=range[1];
         const bool ctrl=active && io.KeyCtrl && !io.KeyShift && !io.KeyAlt && !io.KeySuper;
         const bool shift=active && io.KeyShift && !io.KeyCtrl && !io.KeyAlt && !io.KeySuper;
         const auto pressed=[&](ImGuiKey k){return ImGui::IsKeyPressed(k,ImGuiInputFlags_None,id);};
@@ -2470,7 +2475,8 @@ struct MenuToolsPanel {
                 const size_t bytes=strnlen(clipboard,sizeof(draft));
                 if(bytes<sizeof(draft))text.assign(clipboard,bytes);
             }
-            const int lo=std::min(selectionStart,selectionEnd),hi=std::max(selectionStart,selectionEnd);
+            const auto destination=clipboardSelection(selectionStart,selectionEnd,cursorPos);
+            const int lo=destination[0],hi=destination[1];
             const bool rich=clip.sequence && clip.sequence==GetClipboardSequenceNumber() && text==clip.text && !clip.characters.empty();
             std::string normalized;
             for(size_t i=0;i<text.size();++i){

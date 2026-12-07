@@ -5121,6 +5121,9 @@ int main() {
                             sample.replaceSplitFields({{0,7},{8,10},{11,12}});
                             sample.styleDraft.set("size",{0,3},12);
                             sample.styleDraft.set("size",{3,7},48);
+                            if(sample.clipboardSelection(8,8,9)!=std::array<int,2>{9,9} ||
+                               sample.clipboardSelection(10,8,8)!=std::array<int,2>{8,10})
+                                throw std::runtime_error("Paste destination does not follow the insertion caret or reversed selection");
                             const auto mixed=sample.clipboardStyles(0,7);
                             sample.checkpointDraft();
                             sample.replaceGroupText(1,"A甲😀B");sample.changedText();
