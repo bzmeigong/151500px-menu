@@ -89,6 +89,9 @@ struct MenuToolsPanel {
     double proofZoomChanged=0;
     double canvasInteraction=0;
     bool tableObject=false,standaloneTable=false,newText=false;
+    bool plainTextCreate=false;
+    std::string sourceTextKind,draftTextKind;
+    std::array<float,2> measuredTextBox{},textShapeDocument{},measuredTextOrigin{};
     bool pickTextOrigin=false,placingText=false;
     ImVec2 placeStart={};
     ImVec2 textOrigin={.1f,.1f};
@@ -232,6 +235,7 @@ struct MenuToolsPanel {
         std::vector<std::array<int,2>> groups;
         std::string groupRule;
         ImVec2 origin={.1f,.1f};
+        std::string textKind;
         std::vector<int> sourceOrigins;
         std::optional<std::array<int,3>> textSelection;
     };
@@ -273,6 +277,7 @@ struct MenuToolsPanel {
     DraftState draftState(const char* text)const {
         DraftState state{tableSnapshot,text,styleDraft,kerningEdits,draftBoxSize,draftBoxOffset,nextCharacterStyles,nextCharacterAt,draftList,draftListChanged};
         state.origin=textOrigin;
+        state.textKind=draftTextKind;
         if(hasSplitFields() && groupDraft==text){state.groups=groupFields;state.groupRule=groupRule;}
         if(findOriginAnchor==text)state.sourceOrigins=findSourceOrigins;
         return state;
@@ -309,6 +314,10 @@ struct MenuToolsPanel {
         styleAnchor=kerningAnchor=draft;
         styleDraft=std::move(state.styles);kerningEdits=std::move(state.kerning);draftBoxSize=state.box;draftBoxOffset=state.boxOffset;
         if(newText){textOrigin=state.origin;paragraphIndentsSupported=draftBoxSize[0]>0;}
+        if(!sourceTextKind.empty()){
+            draftTextKind=std::move(state.textKind);
+            canvasWrap=paragraphIndentsSupported=draftTextKind=="box";
+        }
         nextCharacterStyles=std::move(state.typingStyles);nextCharacterAt=state.typingAt;
         draftList=std::move(state.list);draftListChanged=state.listChanged;
         findSourceOrigins=std::move(state.sourceOrigins);findOriginAnchor=draft;
@@ -784,6 +793,18 @@ struct MenuToolsPanel {
             fontRaster.setPhotoshopOwner(GetWindow(window,GW_OWNER));
             if(newText){pickTextOrigin=true;placingText=false;textOrigin={.1f,.1f};}
             vectorObject=result.value("vector_object",false);
+            plainTextCreate=newText && result.value("plain_text_create",false);
+            sourceTextKind.clear();draftTextKind.clear();measuredTextBox={};textShapeDocument={};measuredTextOrigin={};
+            const auto nativeShape=result.value("native_text_shape",Json(nullptr));
+            if(!vectorObject && !newText && nativeShape.is_object()){
+                const auto kind=nativeShape.value("kind",std::string());
+                if(kind=="paint" || kind=="box"){
+                    sourceTextKind=draftTextKind=kind;
+                    measuredTextBox=nativeShape.value("box_size",std::array<float,2>{});
+                    textShapeDocument=nativeShape.value("document_size",std::array<float,2>{});
+                    measuredTextOrigin=nativeShape.value("origin",std::array<float,2>{});
+                }
+            }
             splitTypographySupported=result.value("split_typography_supported",false);
             objectSplitSupported=vectorObject && result.value("object_split_supported",false);
             clearProof();proofAvailable=result.value("proof_available",false);
@@ -1032,11 +1053,17 @@ struct MenuToolsPanel {
         return mode=="typeset" && !newText && !vectorObject && !tablePlaced && textTab!=3 && textTab!=6 &&
             !draftListChanged && (localListRange[0]>=0 || scopedListSaved || !listParagraphsManaged());
     }
+    bool offersPlainTextCreate()const{
+        return mode=="typeset" && newText && plainTextCreate && !tablePlaced && textTab!=3 && textTab!=6 && !draftListChanged;
+    }
+    bool textKindChanged()const{return !sourceTextKind.empty() && draftTextKind!=sourceTextKind;}
+    void drawTextKind(float scale,bool available);
     const char* splitDraftBlockReason()const{
         if(!fontCandidate.empty() || !fontPreview.empty())return "请先确认或移开字体试用";
         if(!kerningEdits.empty())return "请先应用手动字偶间距，再拆分";
         if(scopedListSaved)return "局部列表需要保留在同一文字层";
         if(draftListChanged)return "请先应用列表改动，再拆分";
+        if(textKindChanged())return "请先应用文字形态，再拆分";
         if(sourceBoxSize!=draftBoxSize || draftBoxOffset!=0)return "请先应用文字框尺寸或位置，再拆分";
         if(!splitTypographySupported && hasStyles())return "当前执行插件不支持带样式拆分，请更新插件";
         return nullptr;
@@ -1056,7 +1083,7 @@ struct MenuToolsPanel {
         const bool eligible=available && !pending && directTextTool<0 && toolPreviewReady && !splitWithTable && (table?(canWriteTable(available) && (!combined || (!vectorObject && !planId.empty() && resultKind=="replace"))):
             split?(!vectorObject || objectSplitSupported) && !splitBlock && !planId.empty() && resultKind=="split":
             fontCandidate.empty() && fontPreview.empty() && canWriteText() && !planId.empty() && resultKind=="replace" &&
-                (kerningEdits.empty() || textTab==0));
+                (kerningEdits.empty() || textTab==0) && (!textKindChanged() || textTab==0));
         const char* reason=!available?"当前 Photoshop 目标不可用":pending?"正在处理上一项请求":
             splitWithTable?"请返回编辑文字模式，或撤下待创建的表格":!fontCandidate.empty() || !fontPreview.empty()?"请先确认或移开字体试用":
             !table && !draft[0]?"正文不能为空":table && !tablePlaced?"请先将表格放入画布":
@@ -1069,6 +1096,12 @@ struct MenuToolsPanel {
         if(original&&!scoped&&!scopedListSaved){
             ImGui::BeginDisabled(!eligible);
             if(MenuControls::button("生成矢量智能对象",scale))submit("text.vector",Json{{"revision",revision},{"plan_id",planId}});
+            ImGui::EndDisabled();
+        }
+        if(offersPlainTextCreate()){
+            ImGui::BeginDisabled(!eligible || composingText());
+            if(MenuControls::button("新建普通文字层",scale))submit("text.apply",Json{{"revision",revision},
+                {"plan_id",planId},{"position",{textOrigin.x,textOrigin.y}}});
             ImGui::EndDisabled();
         }
         if(alignRight){
@@ -1397,7 +1430,7 @@ struct MenuToolsPanel {
             ImGui::BeginChild("##text-body",{0,bodyHeight},ImGuiChildFlags_None);
             const float stacked=showTable && !tableBeside?std::floor((bodyHeight-h-gap)*.45f):0.f;
             if(stacked>0)drawTableInspector({0,stacked},scale);
-            const float actionsHeight=(offersOriginalTextWrite()?2.f:1.f)*(h+gap);
+            const float actionsHeight=(offersPlainTextCreate() || (offersOriginalTextWrite() && !scopedListSaved && localListRange[0]<0)?2.f:1.f)*(h+gap);
             if(typeset)ImGui::BeginChild("##text-options",{0,std::max(h,bodyHeight-actionsHeight-(stacked>0?stacked+gap:0))},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
             drawText(scale,canEdit,typeset);
             if(typeset){ImGui::EndChild();drawTypesetAction(scale,canEdit,true);}

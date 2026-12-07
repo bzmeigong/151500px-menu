@@ -48,7 +48,10 @@ inline Json MenuToolsPanel::textParams()const {
             if(!fontPreview.empty())args["font_preview"]=true;
         }
     }
-    if(textTab!=3 && (sourceBoxSize!=draftBoxSize || draftBoxOffset!=0)){
+    if(textTab==0 && textKindChanged()){
+        args["text_kind"]=draftTextKind;
+        if(draftTextKind=="box")args["box_size"]=draftBoxSize;
+    }else if(!textKindChanged() && textTab!=3 && (sourceBoxSize!=draftBoxSize || draftBoxOffset!=0)){
         args["box_size"]=draftBoxSize;
         if(draftBoxOffset!=0)args["box_shift_x"]=draftBoxOffset;
     }
@@ -309,6 +312,23 @@ inline void MenuToolsPanel::drawListStyle(float scale,bool unified){
     }
 }
 
+inline void MenuToolsPanel::drawTextKind(float scale,bool available){
+    if(sourceTextKind.empty() || textTab!=0 || listParagraphsManaged() || draftListChanged ||
+       textShapeDocument[0]<=0 || textShapeDocument[1]<=0)return;
+    const char* kinds[]={"点文字","段落框"};
+    int kind=draftTextKind=="box"?1:0;
+    ImGui::BeginDisabled(!available || pending || composingText());
+    if(MenuControls::segments("##native-text-kind",kinds,kind,scale)){
+        checkpointDraft();
+        draftTextKind=kind?"box":"paint";
+        draftBoxSize=kind?(sourceTextKind=="box"?sourceBoxSize:measuredTextBox):std::array<float,2>{};
+        draftBoxOffset=0;canvasWrap=paragraphIndentsSupported=kind!=0;
+        resizeHandle=0;showCanvasSource=true;
+        editorStyleRange={-1,-1,-1,-1};changedText();
+    }
+    ImGui::EndDisabled();
+}
+
 inline void MenuToolsPanel::drawText(float scale,bool available,bool pinnedAction) {
     if(!revision.empty()){
         MenuControls::detailLine(layerName.c_str(),scale,ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.x);
@@ -348,6 +368,7 @@ inline void MenuToolsPanel::drawText(float scale,bool available,bool pinnedActio
         return;
     }
     sideTextActive=false;
+    if(unified)drawTextKind(scale,available);
     if(!hasSplitFields() && !editingOnCanvas() && !draftInCanvas()){
         {MenuTextStyle text(MenuTextRole::Body);ImGui::TextUnformatted("编辑文字");}
         sideTextActive=drawDraft(110*scale,scale);

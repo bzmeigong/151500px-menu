@@ -1141,11 +1141,18 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
             if(scale!=wantedProofScale){wantedProofScale=scale;proofZoomChanged=ImGui::GetTime();}
         }
         const ImVec2 max={min.x+imageSize.x,min.y+imageSize.y};
-        const ImVec2 inputStart={min.x+textBox[0]*imageSize.x,min.y+textBox[1]*imageSize.y};
-        const ImVec2 inputEnd={min.x+textBox[2]*imageSize.x,min.y+textBox[3]*imageSize.y};
+        auto draftFrame=textBox;
+        if(canvasTextFrame && textKindChanged() && textShapeDocument[0]>0 && textShapeDocument[1]>0){
+            canvasWrap=draftTextKind=="box";
+            if(canvasWrap){draftFrame[0]=measuredTextOrigin[0];draftFrame[1]=measuredTextOrigin[1];}
+            draftFrame[2]=canvasWrap?draftFrame[0]+draftBoxSize[0]/textShapeDocument[0]:1.f;
+            draftFrame[3]=canvasWrap?draftFrame[1]+draftBoxSize[1]/textShapeDocument[1]:1.f;
+        }
+        const ImVec2 inputStart={min.x+draftFrame[0]*imageSize.x,min.y+draftFrame[1]*imageSize.y};
+        const ImVec2 inputEnd={min.x+draftFrame[2]*imageSize.x,min.y+draftFrame[3]*imageSize.y};
         ImVec2 textAt=inputStart,textEnd=inputEnd;
         std::array<ImVec2,5> handles{};
-        const bool paragraphBox=editingOnCanvas() && canvasWrap && sourceBoxSize[0]>0 && sourceBoxSize[1]>0 &&
+        const bool paragraphBox=!textKindChanged() && editingOnCanvas() && canvasWrap && sourceBoxSize[0]>0 && sourceBoxSize[1]>0 &&
             inputEnd.x>inputStart.x && inputEnd.y>inputStart.y;
         const bool resizable=!splitCanvas && paragraphBox && (!pending || pendingAction=="text.preview" || pendingAction=="text.proof");
         if(!resizable || !ImGui::IsMouseDown(ImGuiMouseButton_Left))resizeHandle=0;
@@ -1245,8 +1252,8 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
             ImGui::PushClipRect(p,end,true);
             const float layoutHeight=canvasSourceHeight>0?canvasSourceHeight:thumbnailSize.y;
             const float draftEm=canvasEm>0?canvasEm*layoutHeight:menuFont(MenuTextRole::Body)->LegacySize;
-            const float boxWidth=(textBox[2]-textBox[0])*visibleSize.x;
-            const float boxHeight=(textBox[3]-textBox[1])*layoutHeight;
+            const float boxWidth=(draftFrame[2]-draftFrame[0])*visibleSize.x;
+            const float boxHeight=(draftFrame[3]-draftFrame[1])*layoutHeight;
             const bool styled=paragraphBox && hasParagraphMetrics()
                 ?layoutLocalDraft(draftBoxSize[0],draftBoxSize[1],boxFontPixels,processedCanvas)
                 :layoutLocalDraft(paragraphBox?boxWidth*draftBoxSize[0]/sourceBoxSize[0]:boxWidth,
