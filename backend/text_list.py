@@ -135,6 +135,23 @@ def read(raw):
     return options(value['options'])
 
 
+def legacy_vector(model):
+    if not model or model.get('schema')!=1:return False
+    xml=model['layer']['xmp']
+    if 'vectorLayout' not in xml:return False
+    _,_,found=packet(xml,field='vectorLayout')
+    if not found:return False
+    desc,node=found[0]
+    if (desc.getAttributeNS(RDF,'about') or node.nodeType!=Node.ELEMENT_NODE or len(node.childNodes)!=1 or
+            node.firstChild.nodeType!=Node.TEXT_NODE or node.firstChild.data!='"list-v1"'):
+        raise ValueError('未知的列表矢量排版版本')
+    return True
+
+
+def mark_vector(xml):
+    return _write(xml,'vectorLayout','list-v1')
+
+
 def write(raw,value):
     value=options(value)
     if read(raw)==value:return raw
