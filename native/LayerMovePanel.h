@@ -10,6 +10,7 @@ class LayerMovePanel {
     inline static std::wstring caption, reasons[2];
     inline static HFONT font=nullptr;
     inline static int epoch=0,hover=-1,pressed=-1,pixels=0,height=0;
+    inline static ULONGLONG pressedAt=0;
     inline static bool allowed[2]={},target=false,submitted=false;
     static constexpr wchar_t name[]=L"PhotoshopMenuLayerMove";
     static std::wstring wide(const std::string& s){
@@ -36,6 +37,7 @@ class LayerMovePanel {
     }
     static void resetInteraction(){
         pressed=hover=-1;
+        pressedAt=0;
         const HWND capture=GetCapture();
         if(capture && (capture==choices || capture==capsule))ReleaseCapture();
     }
@@ -118,18 +120,29 @@ class LayerMovePanel {
             return 0;
         case WM_MOUSELEAVE:if(hwnd==choices)hoverAt(-1);return 0;
         case WM_LBUTTONDOWN:
-            if(foreground() && !submitted){pressed=hit(hwnd,p);if(pressed>=0)SetCapture(hwnd);}
+            if(foreground() && !submitted){
+                pressedAt=0;
+                pressed=hit(hwnd,p);
+                if(pressed>=0){SetCapture(hwnd);if(hwnd==choices && GetCapture()==hwnd)pressedAt=GetTickCount64();}
+            }
             return 0;
-        case WM_CAPTURECHANGED:pressed=-1;return 0;
+        case WM_CAPTURECHANGED:pressed=-1;pressedAt=0;return 0;
         case WM_LBUTTONUP:{
             const int part=hit(hwnd,p);
             const bool fire=part>=0 && part==pressed && !submitted && foreground() && (part==2 || allowed[part]);
+            const auto pressedTick=pressedAt;
+            const auto releasedTick=hwnd==choices && GetCapture()==hwnd?GetTickCount64():0;
             pressed=-1;
+            pressedAt=0;
             if(GetCapture()==hwnd)ReleaseCapture();
             if(fire){
                 submitted=true;layout();
                 Json params={{"epoch",epoch}};
-                if(part!=2){params["placement"]=part?"after":"before";params["target_ids"]=targets;}
+                if(part!=2){
+                    params["placement"]=part?"after":"before";params["target_ids"]=targets;
+                    if(pressedTick && releasedTick)params["choice"]={{"hwnd",reinterpret_cast<uintptr_t>(hwnd)},
+                        {"pressed",pressedTick},{"released",releasedTick}};
+                }
                 std::cout<<Json{{"type","action"},{"action",part==2?"layer.move.cancel":"layer.move.execute"},{"params",params}}.dump()<<std::endl;
             }else if(hwnd==choices)layout();
             return 0;

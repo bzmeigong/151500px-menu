@@ -83,6 +83,59 @@ class InputFocusTests(unittest.TestCase):
         guard.protect();guard.publish('non-input',{'root':10,'focus':11},0)
         self.assertEqual(guard.shortcut_context()['state'],'unknown')
 
+    def test_held_mouse_masks_shortcuts_but_records_live_uia_for_layer_move(self):
+        self.start()
+        self.desktop.layer_move_active=True
+        self.wait(lambda:self.guard.shortcut_context()['state']=='non-input')
+        self.dll.return_value.GetAsyncKeyState.return_value=0x8000
+        self.guard.wake.set()
+        self.wait(lambda:self.guard.mouse_focus is not None)
+        self.assertEqual(self.guard.shortcut_context()['state'],'unknown')
+        self.kind=50004
+        self.guard.wake.set()
+        self.wait(lambda:self.guard.mouse_focus is None)
+        self.assertEqual(self.guard.shortcut_context()['state'],'unknown')
+
+    def test_reused_tool_older_than_its_authenticated_limit_does_not_back_a_click(self):
+        self.start()
+        self.desktop.layer_move_active=True
+        tool={'classID':'moveTool','isModal':False,'created_at_ms':time.time()*1000}
+        self.desktop.input_language_tool.return_value=tool
+        self.wait(lambda:self.guard.shortcut_context()['state']=='non-input')
+        self.guard.refresh()
+        self.wait(lambda:self.desktop.input_language_tool.call_count>=2)
+        tool['created_at_ms']-=5000
+        self.dll.return_value.GetAsyncKeyState.return_value=0x8000
+        self.guard.wake.set()
+        self.wait(lambda:self.guard.shortcut_context()['state']=='unknown')
+        self.assertIsNone(self.guard.mouse_focus)
+
+    def test_mouse_focus_requires_the_exact_scoped_fresh_capture_and_is_single_use(self):
+        guard=InputFocus(SimpleNamespace())
+        guard.user=Mock();guard.user.GetAsyncKeyState.return_value=0
+        guard.tick=lambda:1062
+        native={'root':10,'identity':[10,20,'started',30],'focus':11,'layout':1}
+        verify=guard.layer_move_mouse_focus
+        self.assertIsNone(verify(native,(0,0),1000,1060))
+        guard.publish('unknown',native,0,mouse_tick=1042)
+        for other in ({**native,'focus':12},{**native,'layout':2},{**native,'identity':[10,20,'recycled',30]}):
+            self.assertIsNone(verify(other,(0,0),1000,1060))
+        for epoch,serial in ((1,0),(0,1)):
+            self.assertIsNone(verify(native,(epoch,serial),1000,1060))
+        for pressed,released in ((1043,1060),(1000,1041),(1000,1063),(1042,1042)):
+            self.assertIsNone(verify(native,(0,0),pressed,released))
+        guard.user.GetAsyncKeyState.return_value=0x8000
+        self.assertIsNone(verify(native,(0,0),1000,1060))
+        guard.user.GetAsyncKeyState.return_value=0
+        self.assertEqual(verify(native,(0,0),1000,1060),{'state':'non-input','root':10,'focus':11,'epoch':0})
+        self.assertIsNone(verify(native,(0,0),1000,1060))
+        guard.publish('unknown',native,0,mouse_tick=1042)
+        guard.tick=lambda:1243
+        self.assertIsNone(verify(native,(0,0),1000,1060))
+        guard.tick=lambda:1062
+        guard.click(100,10,1)
+        self.assertIsNone(verify(native,(1,1),1000,1060))
+
     def request(self,need_ime=False,**changes):
         return {'verify_id':1,'root':10,'hwnd':11,'input_epoch':self.guard.native_epoch,
                 'expires_tick_ms':int(time.monotonic()*1000)+1000,'need_ime':need_ime,**changes}

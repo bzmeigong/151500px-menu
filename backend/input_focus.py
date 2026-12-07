@@ -14,6 +14,7 @@ class InputFocus(InputLanguage):
         self.thread.name='photoshop-input-focus'
         self.refresh_serial=0
         self.menu_origin=None
+        self.mouse_focus=None
         self.mark_probe=None
         self.verification=None
         self.report={'state':'unknown','tool_reads':0}
@@ -30,6 +31,22 @@ class InputFocus(InputLanguage):
 
     def shortcut_context(self):
         with self.lock:return dict(self.current)
+
+    def layer_move_mouse_focus(self, native, generation, pressed, released):
+        # The caller has already verified the native choice HWND and owner.
+        # Only reuse a real UIA verdict sampled inside this exact capture interval.
+        with self.lock:
+            proof=self.mouse_focus
+            if (not proof or generation!=(self.native_epoch,self.serial) or
+                    proof[:3]!=(tuple(native.get('identity',[])),native.get('focus'),native.get('layout')) or
+                    proof[3]!=generation or self.current['state']!='unknown'):
+                return None
+            now=self.tick()
+            if (self.user.GetAsyncKeyState(1)&0x8000 or not 0<pressed<=proof[4]<=released<=now or
+                    pressed==released or now-proof[4]>200):return None
+            self.mouse_focus=None
+            self.report['last_layer_move_focus']={'epoch':self.native_epoch,'age_ms':now-proof[4]}
+            return {'state':'non-input','root':native['root'],'focus':native['focus'],'epoch':self.native_epoch}
 
     def verify_mark_focus(self,root,focus,epoch,*,timeout=2.5):
         # Use the existing UIA worker. Its COM client belongs to that thread.
@@ -93,6 +110,7 @@ class InputFocus(InputLanguage):
         with self.lock:
             self.refresh_serial+=1
             self.verification=(dict(request),reply,self.refresh_serial)
+            self.mouse_focus=None
             self.current={'state':'unknown','root':0,'focus':0,'epoch':self.native_epoch}
             self.report.update(self.current)
         self.wake.set()
@@ -126,6 +144,7 @@ class InputFocus(InputLanguage):
             self.serial+=1
             self.intent=None
             self.menu_origin=None
+            self.mouse_focus=None
             self.current={'state':'unknown','root':0,'focus':0,'epoch':self.native_epoch}
             self.report.update(self.current)
         self.wake.set()
@@ -142,6 +161,7 @@ class InputFocus(InputLanguage):
         with self.lock:
             if type(epoch) is int:self.native_epoch=epoch
             self.menu_origin=None
+            self.mouse_focus=None
             self.current={'state':'unknown','root':0,'focus':0,'epoch':self.native_epoch}
         self.native_sync()
 
@@ -179,9 +199,11 @@ class InputFocus(InputLanguage):
             except Exception:pass  # A failed native sample leaves the normal worker to recheck.
             self.refresh()
 
-    def publish(self,state,sample,serial):
+    def publish(self,state,sample,serial,mouse_tick=None):
         with self.lock:
             if serial!=self.serial:return
+            self.mouse_focus=None if mouse_tick is None else (
+                tuple(sample['identity']),sample['focus'],sample['layout'],(self.native_epoch,serial),mouse_tick)
             value={'state':state,'root':sample.get('root',0),'focus':sample.get('focus',0),'epoch':self.native_epoch}
             changed=self.current!=value
             self.current=value
@@ -196,7 +218,7 @@ class InputFocus(InputLanguage):
         self.user.GetKeyboardLayout.argtypes=[W.DWORD];self.user.GetKeyboardLayout.restype=W.HANDLE
         self.tick=ctypes.WinDLL('kernel32',use_last_error=True).GetTickCount64
         self.tick.restype=ctypes.c_ulonglong
-        context=None;tool=None;examined=None;refreshed=-1;tool_event=None
+        context=None;tool=None;examined=None;refreshed=-1;tool_event=None;tool_observed_at=0
         try:
             try:self.accessibility=FocusAccessibility()
             except Exception as error:
@@ -215,7 +237,9 @@ class InputFocus(InputLanguage):
                         self.publish('unknown',{},self.snapshot()[0]);context=None;tool=None;examined=None
                         continue
                     # The menu has its own input context; retain the PS guard for return.
-                    if self.desktop._is_menu_window(win32gui.GetForegroundWindow()):continue
+                    if self.desktop._is_menu_window(win32gui.GetForegroundWindow()):
+                        with self.lock:self.mouse_focus=None
+                        continue
                     with self.lock:serial=self.serial;refresh=self.refresh_serial
                     if 'uia_error_type' in self.report and (refresh!=client_refresh or time.monotonic()>=next_uia_check):
                         client_refresh=refresh
@@ -229,7 +253,9 @@ class InputFocus(InputLanguage):
                                                 'accessibility':dict(sample.get('accessibility',{})),
                                                 'observed_at_ms':round(time.time()*1000)}
                     self.report['uia_available']=self.accessibility is not None
-                    if sample.get('foreign_focus') and self.desktop._is_menu_window(sample['foreign_focus']):continue
+                    if sample.get('foreign_focus') and self.desktop._is_menu_window(sample['foreign_focus']):
+                        with self.lock:self.mouse_focus=None
+                        continue
                     event_reader=getattr(self.desktop,'input_tool_event',None)
                     event=event_reader() if sample.get('root') and event_reader else None
                     if event and event!=tool_event:
@@ -251,6 +277,7 @@ class InputFocus(InputLanguage):
                         self.report['tool_reads']+=1
                         try:
                             tool=self.read_tool(sample['identity'])
+                            tool_observed_at=time.monotonic()
                             self.report.pop('tool_error_type',None)
                         except (RuntimeError,OSError,ValueError) as error:
                             tool=None;self.report['tool_error_type']=type(error).__name__
@@ -258,15 +285,29 @@ class InputFocus(InputLanguage):
                         if (tuple(sample.get('identity',[])),sample.get('focus'),sample.get('layout'),self.snapshot()[0])!=key:continue
                     if not need_tool:tool=None;examined=None
                     state=self.focus_state(sample,tool) if sample.get('root') else 'unknown'
-                    if sample.get('blocked') or self.user.GetAsyncKeyState(1)&0x8000:state='unknown'
+                    held=bool(self.user.GetAsyncKeyState(1)&0x8000)
+                    mouse_tick=None
+                    if (held and state=='non-input' and sample.get('workspace') and not sample.get('blocked') and
+                            getattr(self.desktop,'layer_move_active',False)):
+                        row=sample.get('accessibility',{})
+                        tool_current=isinstance(tool,dict) and tool.get('isModal') is False and time.monotonic()-tool_observed_at<=2.5
+                        if tool_current and 'created_at_ms' in tool:
+                            tool_current=0<=time.time()*1000-tool['created_at_ms']<=2500
+                        if ((row.get(30003) not in CONTAINERS or tool_current) and
+                                control_state(row,sample.get('pid'),True,tool)=='non-input'):
+                            mouse_tick=self.tick()
+                    if sample.get('blocked') or held:state='unknown'
                     fresh=self.native_sample()
-                    if (tuple(fresh.get('identity',[])),fresh.get('focus'),fresh.get('layout'))!=key[:3]:continue
+                    if (tuple(fresh.get('identity',[])),fresh.get('focus'),fresh.get('layout'))!=key[:3]:
+                        with self.lock:self.mouse_focus=None
+                        continue
+                    if fresh.get('blocked') or fresh.get('state')=='input':mouse_tick=None
                     if state=='input':
                         with self.lock:self.menu_origin=None
                     elif state=='unknown' and self.menu_return(fresh,serial):state='non-input'
                     with self.lock:
                         if self.verification and refresh<self.verification[2]:continue
-                    self.publish(state,sample,serial)
+                    self.publish(state,sample,serial,mouse_tick if state=='unknown' else None)
                     self.complete_verification(state,sample,serial,refresh)
                     if sample.get('state')=='outside' and fresh.get('state')=='outside':
                         delay=2  # The native foreground event wakes the worker immediately on return.

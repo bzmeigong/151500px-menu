@@ -261,7 +261,7 @@ class LayerMoveManager:
             if visible:
                 if owner!=await asyncio.to_thread(self.workspace):return
             else:
-                ticket=await asyncio.to_thread(desk.layer_move_click_workspace,owner,menu_epoch)
+                ticket=await asyncio.to_thread(desk.layer_move_click_workspace,owner,menu_epoch,choice=click.get('choice'))
         if not current():return
         self.ensure_idle()
         async with self.app.operation_lock:

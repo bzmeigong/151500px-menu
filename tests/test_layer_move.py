@@ -114,11 +114,11 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
             return {'state':'non-input','root':root,'focus':hwnd,'epoch':epoch}
         source.verify_mark_focus.side_effect=observe
         ticket=None;checks=[]
-        def focus(owner,epoch,previous=None):
+        def focus(owner,epoch,previous=None,*,choice=None):
             nonlocal ticket
             self.assertEqual((owner,epoch),(123,9))
-            checks.append((self.app.operation_lock.locked(),previous))
-            ticket=Desktop.layer_move_click_workspace(self.desktop,owner,epoch,previous)
+            checks.append((self.app.operation_lock.locked(),previous,choice))
+            ticket=Desktop.layer_move_click_workspace(self.desktop,owner,epoch,previous,choice=choice)
             return ticket
         self.desktop.layer_move_click_workspace.side_effect=focus
         async def write(frozen,params,reserved):
@@ -126,8 +126,9 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
             await reserved(frozen)
             return {'result':'{"verified":true,"count":1}'}
         self.app.bridge.execute_layer_move.side_effect=write
-        await self.manager.execute(dict(epoch=self.manager.epoch,target_ids=[4],placement='before'),9)
-        self.assertEqual(checks,[(False,None),(True,ticket),(True,ticket)])
+        choice={'hwnd':567,'pressed':1000,'released':1062}
+        await self.manager.execute(dict(epoch=self.manager.epoch,target_ids=[4],placement='before',choice=choice),9)
+        self.assertEqual(checks,[(False,None,choice),(True,ticket,None),(True,ticket,None)])
         source.verify_mark_focus.assert_called_once_with(123,128,33,timeout=.25)
         self.app.bridge.execute_layer_move.assert_awaited_once()
 
@@ -136,7 +137,7 @@ class LayerMoveTests(unittest.IsolatedAsyncioTestCase):
         self.manager.publish_target(self.targetView)
         self.desktop.layer_context={**self.targetView['target'],'plugin_time_ms':time.time()*1000}
         self.desktop.menu_epoch=9
-        def renew(*args):
+        def renew(*args,**kwargs):
             self.desktop.menu_epoch=10
             return object()
         self.desktop.layer_move_click_workspace.side_effect=renew
@@ -416,7 +417,7 @@ class BrowseMoveTests(unittest.IsolatedAsyncioTestCase):
         self.m.publish_target(view(selection(7,4),[1]))
         self.desktop.layer_context=self.context(4,1)
         self.desktop.visible=False;self.m.workspace=Mock(return_value=123);self.m.ensure_idle=Mock()
-        self.desktop.layer_move_click_workspace.side_effect=lambda *args:setattr(self.desktop,'layer_context',self.context(5,2))
+        self.desktop.layer_move_click_workspace.side_effect=lambda *args,**kwargs:setattr(self.desktop,'layer_context',self.context(5,2))
         await self.m.execute({'epoch':self.m.epoch,'target_ids':[4],'placement':'before'})
         self.app.bridge.execute_layer_move.assert_not_called()
         self.assertIsNone(self.m.target);self.assertEqual(self.m.sources,[1])
@@ -436,7 +437,7 @@ class CutMoveClickFocusTests(unittest.TestCase):
         self.identity={'root':120,'focus':128,'epoch':33}
         self.focus.shortcut_context.return_value={'state':'unknown',**self.identity}
         self.focus.verify_mark_focus.return_value={'state':'non-input',**self.identity}
-        self.check=lambda ticket=None:Desktop.layer_move_click_workspace(self.desk,120,9,ticket)
+        self.check=lambda ticket=None,**kwargs:Desktop.layer_move_click_workspace(self.desk,120,9,ticket,**kwargs)
 
     def test_cached_confirmation_still_requires_live_native_focus(self):
         self.focus.shortcut_context.return_value={'state':'non-input',**self.identity}
@@ -450,6 +451,52 @@ class CutMoveClickFocusTests(unittest.TestCase):
         self.assertEqual(self.check(ticket),ticket)
         self.focus.verify_mark_focus.assert_called_once_with(120,128,33,timeout=.25)
         self.desk.require_layer_frame.assert_called_with(self.identity,reserved=True)
+
+    def test_masked_verdict_consumed_only_for_verified_owned_choice(self):
+        choice={'hwnd':567,'pressed':1000,'released':1062}
+        self.desk.layer_move_choice_window.return_value=True
+        self.focus.layer_move_mouse_focus.return_value={'state':'non-input',**self.identity}
+        ticket=self.check(choice=choice)
+        self.assertEqual(self.check(ticket),ticket)
+        self.desk.layer_move_choice_window.assert_called_once_with(567,120)
+        self.focus.layer_move_mouse_focus.assert_called_once_with(self.native,(33,11),1000,1062)
+        self.focus.verify_mark_focus.assert_not_called()
+
+    def test_invalid_choice_and_missing_masked_verdict_keep_read_only_fallback(self):
+        choice={'hwnd':567,'pressed':1000,'released':1062}
+        self.desk.layer_move_choice_window.return_value=False
+        self.check(choice=choice)
+        self.check(choice={**choice,'pressed':True})
+        self.focus.layer_move_mouse_focus.assert_not_called()
+        self.desk.layer_move_choice_window.return_value=True
+        self.focus.layer_move_mouse_focus.return_value=None
+        self.check(choice=choice)
+        self.assertEqual(self.focus.verify_mark_focus.call_count,3)
+
+    def test_native_choice_window_checks_process_thread_owner_class_and_no_activate(self):
+        from backend.desktop import Desktop
+        import win32con
+        self.desk.layer_move_active=True
+        self.desk.process.pid=101
+        self.desk.gui.GetWindow.return_value=120
+        self.desk.gui.GetClassName.return_value='PhotoshopMenuLayerMove'
+        self.desk.gui.GetWindowLong.return_value=win32con.WS_EX_NOACTIVATE
+        with patch('win32process.GetWindowThreadProcessId',return_value=(99,101)) as process:
+            check=lambda:Desktop.layer_move_choice_window(self.desk,567,120)
+            self.assertTrue(check())
+            self.desk.gui.GetWindowLong.return_value|=win32con.WS_EX_TRANSPARENT
+            self.assertFalse(check())
+            self.desk.gui.GetWindowLong.return_value=win32con.WS_EX_NOACTIVATE
+            self.desk.gui.GetWindow.return_value=123
+            self.assertFalse(check())
+            self.desk.gui.GetWindow.return_value=120
+            self.desk.gui.GetClassName.return_value='AnotherMenu'
+            self.assertFalse(check())
+            self.desk.gui.GetClassName.return_value='PhotoshopMenuLayerMove'
+            process.side_effect=lambda hwnd:(99,101) if hwnd==311 else (100,101)
+            self.assertFalse(check())
+            process.side_effect=lambda hwnd:(99,101) if hwnd==311 else (99,102)
+            self.assertFalse(check())
 
     def test_explicit_input_foreign_focus_and_mouse_capture_are_never_retried(self):
         for invalid in ({**self.native,'state':'input'},{**self.native,'blocked':True},

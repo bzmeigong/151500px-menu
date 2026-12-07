@@ -713,7 +713,20 @@ class Desktop:
         # remains foreground during the handoff back to Photoshop.
         return self.target
 
-    def layer_move_click_workspace(self, owner, menu_epoch, ticket=None):
+    def layer_move_choice_window(self, hwnd, owner):
+        import win32con,win32process
+        try:
+            popup=win32process.GetWindowThreadProcessId(hwnd)
+            style=self.gui.GetWindowLong(hwnd,win32con.GWL_EXSTYLE)
+            return (self.layer_move_active and self.process is not None and popup[1]==self.process.pid and
+                    popup==win32process.GetWindowThreadProcessId(self.hwnd) and
+                    self.gui.GetWindow(hwnd,win32con.GW_OWNER)==owner and
+                    self.gui.GetClassName(hwnd)=='PhotoshopMenuLayerMove' and
+                    bool(style&win32con.WS_EX_NOACTIVATE) and not style&win32con.WS_EX_TRANSPARENT)
+        except Exception:
+            return False
+
+    def layer_move_click_workspace(self, owner, menu_epoch, ticket=None, *, choice=None):
         focus=self.input_focus
         def sample():
             self.require_action_focus()
@@ -730,10 +743,10 @@ class Desktop:
                     observed.get('focus') not in (0,hwnd) or generation!=(focus.native_epoch,focus.snapshot()[0])):
                 raise RuntimeError('输入焦点已改变或被占用，未移动图层')
             identity={'root':owner,'focus':hwnd,'epoch':generation[0]}
-            return identity,(self.hwnd,generation,native.get('identity'),native.get('layout')),observed
+            return identity,(self.hwnd,generation,native.get('identity'),native.get('layout')),observed,native
 
         with self.window_lock:
-            identity,scope,observed=sample()
+            identity,scope,observed,native=sample()
             current=(identity,scope)
             if ticket is not None:
                 if current!=ticket:raise RuntimeError('图层移动确认后的输入焦点已改变')
@@ -742,6 +755,12 @@ class Desktop:
             if observed['state']=='non-input':
                 self.require_layer_frame(identity,accepted=observed)
                 return current
+            if (isinstance(choice,dict) and all(type(choice.get(k)) is int and choice[k]>0 for k in
+                    ('hwnd','pressed','released')) and self.layer_move_choice_window(choice['hwnd'],owner)):
+                masked=focus.layer_move_mouse_focus(native,scope[1],choice['pressed'],choice['released'])
+                if masked=={'state':'non-input',**identity} and sample()[:2]==current:
+                    self.require_layer_frame(identity,accepted=masked)
+                    return current
 
         # The writer's operation lock suppresses UIA and tool observation.
         # Only request the independent read before reserving that lock.
@@ -749,7 +768,7 @@ class Desktop:
         deadline=time.monotonic()+timeout
         verified=focus.verify_mark_focus(owner,identity['focus'],identity['epoch'],timeout=timeout)
         with self.window_lock:
-            latest,latest_scope,_=sample()
+            latest,latest_scope,_,_=sample()
             if time.monotonic()>=deadline:raise RuntimeError('输入状态核对已过期，未移动图层')
             if (latest,latest_scope)!=current or verified!={'state':'non-input',**identity}:
                 raise RuntimeError('输入状态未确认，未移动图层')
