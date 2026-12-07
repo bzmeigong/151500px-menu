@@ -1093,7 +1093,7 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
                 GradientNavigation::postCanvasButton(target,WM_LBUTTONUP,mouse.pt);
             return 1;
         }
-        const bool captured=index>=0 && index<2 && config.enabled && !config.textInput && config.colorEditor &&
+        const bool captured=index>=0 && index<2 && config.enabled && ((!config.textInput && config.colorEditor) || config.typesetOpen) &&
             screenSampleCaptured(config.overlay,foreground);
         const int sampleRoute=sampleClicks.route(index,up,captured);
         if(sampleRoute==2)return 1;

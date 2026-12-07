@@ -1,3 +1,4 @@
+#include "EditorColorPicker.h"
 #include "MenuTextGroups.h"
 #include "TableClipboard.h"
 #include "FontSampleRaster.h"
@@ -188,6 +189,10 @@ struct MenuToolsPanel {
         lastTableEdit=-1;
         tableSnapshot=std::make_shared<TableDraft>(TableDraft{cells,tableWidth,tableHeight,tablePosition,tableAlign,
             tablePlaced,cells.empty()?Json::object():tableStyle()});
+    }
+    bool editorColor(const char* id,float* rgb,bool character=false,const char* mixed=nullptr){
+        const EditorColorPicker::Target target{0,menuEpoch,revision,character?activeStyleRange(false):std::array<int,2>{}};
+        return editorColors.draw(id,rgb,target,mixed);
     }
     void tableChanged(){
         checkpointDraft(nullptr,true);
@@ -1417,7 +1422,7 @@ struct MenuToolsPanel {
         }
     }
 
-    void reset(){closeFontSamples();clearPreview();clearProof();*this=MenuToolsPanel{};}
+    void reset(){editorColors.discard();closeFontSamples();clearPreview();clearProof();*this=MenuToolsPanel{};}
     void open(const char* value){reset();opening=true;mode=value;sendMenuTool("menu.tools.open",Json{{"mode",value}});}
     void traceTypeset(const char* stage)const{
         if(mode=="typeset" && openedAt && !selfTest && !stabilityInspection)
@@ -1833,7 +1838,7 @@ struct MenuToolsPanel {
         if(tableTextColorEnabled){
             ImGui::SameLine();
             float textColor[3]={tableTextColor[0],tableTextColor[1],tableTextColor[2]};
-            if(MenuControls::colorSwatch("##table-text-color",textColor,false)){
+            if(editorColor("##table-text-color",textColor)){
                 std::copy_n(textColor,3,tableTextColor.begin());tableChanged();
             }
         }
@@ -2099,7 +2104,7 @@ struct MenuToolsPanel {
             if(MenuControls::check(label,enabled))tableChanged();
             if(enabled){
                 ImGui::SameLine();
-                if(MenuControls::colorSwatch(id,rgb,false))tableChanged();
+                if(editorColor(id,rgb))tableChanged();
             }
         };
         fillControl("填充色","##table-fill",tableFillEnabled,tableFill);
@@ -3186,14 +3191,12 @@ struct MenuToolsPanel {
             },[&]{field(3);});
             if(advancedTypography && textRgb){
                 icon("文字颜色",71);
-                if(MenuControls::colorSwatch("##文字颜色",textRgbDraft)){
+                const auto shown=currentStyle("color");
+                const char* hint=(!textColorChanged && !shown.empty() && shown[0]!='#')?shown.c_str():nullptr;
+                if(editorColor("##文字颜色",textRgbDraft,true,hint)){
                     textColorChanged=true;
                     stageStyle("color",Json::array({int(std::lround(textRgbDraft[0]*255)),int(std::lround(textRgbDraft[1]*255)),int(std::lround(textRgbDraft[2]*255))}));
                 }
-                Json shown=Json::array({int(std::lround(textRgbDraft[0]*255)),int(std::lround(textRgbDraft[1]*255)),int(std::lround(textRgbDraft[2]*255))});
-                const auto current=textColorChanged?displayStyle("color",shown):original("color");
-                ImGui::SameLine();
-                MenuControls::detailLine(current.c_str(),scale,textColorChanged?ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.x:0);
                 if(textColorChanged){
                     ImGui::SameLine();
                     if(MenuControls::iconButton("沿用原文字颜色",88,scale)){
@@ -3906,8 +3909,8 @@ struct MenuToolsPanel {
                     const int backgroundGlyphs[]={78,79,13};
                     if(MenuControls::iconSegments("##canvas-background",backgrounds,backgroundGlyphs,backgroundMode,scale,true))changedView();
                     if(backgroundMode==2){
-                        joinToolbar(ImGui::GetFrameHeight(),false);
-                        if(MenuControls::colorSwatch("##canvas-bg-color",backgroundRgb,false))changedView();
+                        joinToolbar(ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.x+editorColors.hexWidth(),false);
+                        if(editorColor("##canvas-bg-color",backgroundRgb))changedView();
                         if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("背景颜色",scale);
                     }
                 }

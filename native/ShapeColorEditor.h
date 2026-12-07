@@ -486,8 +486,10 @@ static void stopShapeEyedrop() {
     shapeEyedropActive=shapeEyedropDown=shapeCanvasSample=shapeSampleAfterRedraw=false;
     shapeLastCanvas=nullptr;shapeLastCanvasAt=0;
     if(owned){shapeHoverReady=false;shapeExpansion.left=false;}
-    RemovePropW(window,screenSampleProperty);
-    if(owned && GetCapture()==window)ReleaseCapture();
+    if(owned){
+        RemovePropW(window,screenSampleProperty);
+        if(GetCapture()==window)ReleaseCapture();
+    }
 }
 static bool shapeEyedropAllowed() {
     if(!shapeEditor.ready() || !shapePanelOpen || holdFinished || !IsWindowVisible(window))return false;
@@ -542,10 +544,7 @@ static bool shapeCanvasRedrawing(POINT at){
     return owner && GetForegroundWindow()==window && (hit==owner || hit==shapeLastCanvas);
 }
 static void pickShapeScreenPixel(POINT at){
-    HDC screen=GetDC(nullptr);
-    const COLORREF pixel=screen?GetPixel(screen,at.x,at.y):CLR_INVALID;
-    if(screen)ReleaseDC(nullptr,screen);
-    if(!applyShapeSample(pixel))notice="屏幕取色失败，请重试";
+    if(!applyShapeSample(readScreenSample(at)))notice="屏幕取色失败，请重试";
 }
 static void updateShapeCanvasSample(){
     POINT at{};

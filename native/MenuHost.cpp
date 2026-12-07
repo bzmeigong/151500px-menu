@@ -1594,6 +1594,14 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     static bool rightCancelOwned=false;
     if(stabilityInspection && ((msg>=WM_MOUSEFIRST && msg<=WM_MOUSELAST) || (msg>=WM_KEYFIRST && msg<=WM_KEYLAST)))return 0;
     if(msg==WM_RBUTTONUP && rightCancelOwned){rightCancelOwned=false;return 0;}
+    if(!gradientWindow && editorColors.sampleWindow &&
+       editorColors.message(hwnd,msg,wp,lp,menuTools.active && !holdFinished && !taskBusy && !busyFeedback &&
+           !menuTools.composingText() && editorColors.sampleTarget.epoch==menuEpoch &&
+           editorColors.sampleTarget.revision==menuTools.revision)){
+        frameDirty=true;
+        if(msg==WM_RBUTTONDOWN)rightCancelOwned=true;
+        return 0;
+    }
     if(ImGui::GetCurrentContext() && shapeEyedropMessage(msg,wp,lp)){
         if(msg==WM_RBUTTONDOWN)rightCancelOwned=true;
         return 0;
@@ -2586,7 +2594,7 @@ static void drawPie() {
              (GetAncestor(foreground,GA_ROOTOWNER)==owner && (GradientNavigation::windowClass(foreground,L"OWL.Dock") ||
                 GradientNavigation::windowClass(foreground,L"OWL.DocumentWindow")))));
         menuTools.draw(scale,pieCenter,localEditing && !busyFeedback && !inputFocused && !maskPreviewStarted,hostForeground,photoshopPasteboardColor());
-        if(!selfTest)menuTools.applyCanvasCursor(window);
+        if(!selfTest && !editorColors.sampleWindow)menuTools.applyCanvasCursor(window);
         if(menuTools.mode!="typeset")drawFooter({document,menuTools.status(),menuTools.error},pos.y+size.y-60*scale);
         return;
     }
@@ -3029,10 +3037,49 @@ static void readEvents() {
     } catch (...) {}
     PostMessageW(window,gradientWindow?WM_APP+32:WM_CLOSE,0,0);
 }
+// This test exits before creating a window, taking capture or connecting to Photoshop.
+static bool editorColorSelfTest() {
+    using Picker=EditorColorPicker;
+    using RGB=Picker::RGB;
+    const RGB known{0xa0,0x05,0xff};
+    char canonical[8]{};
+    Picker::format(canonical,known);
+    if(std::string(canonical)!="#A005FF" || Picker::parse(canonical)!=known || Picker::parse("a005ff")!=known)return false;
+    for(const auto* invalid:{"", "#000", " #123456", "#12345G", "1234567", "-12345"})
+        if(Picker::parse(invalid))return false;
+
+    Picker picker;
+    for(int i=0;i<9;++i)picker.remember(RGB{i,0,0});
+    if(picker.recentCount!=8 || picker.recent.front()[0]!=8 || picker.recent.back()[0]!=1)return false;
+    picker.remember(RGB{3,0,0});
+    const std::array<int,8> expected{3,8,7,6,5,4,2,1};
+    for(int i=0;i<8;++i)if(picker.recent[i][0]!=expected[i])return false;
+    const Picker::Target source{1,2,"rev1",{4,8}};
+    auto staged=[&](){picker.sampleTarget=source;picker.sampled=known;picker.sampleFrame=5;};
+    staged();
+    auto other=source;other.id=2;
+    if(picker.takeSample(other,true,6) || picker.takeSample(source,true,6)!=known || picker.takeSample(source,true,6))return false;
+    for(int change=0;change<3;++change){
+        auto updated=source;
+        if(change==0)++updated.epoch;
+        if(change==1)updated.revision="rev2";
+        if(change==2)++updated.range[1];
+        staged();
+        if(picker.takeSample(updated,true,6) || picker.takeSample(source,true,6))return false;
+    }
+    staged();if(picker.takeSample(source,false,6) || picker.takeSample(source,true,6))return false;
+    staged();if(picker.takeSample(source,true,7))return false;
+    staged();picker.discard();
+    return !picker.takeSample(source,true,6) && picker.recentCount==8;
+}
 int main() {
     // Report CRT assertions to overlay.log rather than a blocking OS dialog.
     _set_error_mode(_OUT_TO_STDERR);
     int argc;LPWSTR* argv=CommandLineToArgvW(GetCommandLineW(),&argc);
+    if(argv && argc==2 && std::wstring(argv[1])==L"--self-test-editor-color"){
+        LocalFree(argv);
+        return editorColorSelfTest()?0:1;
+    }
     std::wstring iconPath;DWORD parent=0;POINT testOrigin{100,100};
     for (int i=1;i<argc;++i) {
         std::wstring arg=argv[i];

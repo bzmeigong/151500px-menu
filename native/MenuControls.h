@@ -240,6 +240,10 @@ inline int listChoice(const char* id,const char* current,const std::vector<std::
     ImGui::EndCombo();
     return chosen;
 }
+inline bool colorButton(const char* id,ImU32 rgb,ImVec2 size={}) {
+    return ImGui::ColorButton(id,ImGui::ColorConvertU32ToFloat4(rgb),
+        ImGuiColorEditFlags_NoTooltip|ImGuiColorEditFlags_NoDragDrop,size);
+}
 inline bool colorSwatch(const char* label,float (&rgb)[3],bool nativeTooltip=true) {
     return ImGui::ColorEdit3(label,rgb,ImGuiColorEditFlags_NoInputs|(nativeTooltip?0:ImGuiColorEditFlags_NoTooltip));
 }

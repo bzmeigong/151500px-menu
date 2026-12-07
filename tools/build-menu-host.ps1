@@ -19,6 +19,7 @@ $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/PaintHistoryPanel.
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/GlobalSettingsPanel.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/GradientCanvasPanel.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/PerceptualPicker.h" -Raw -Encoding utf8
+$menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/EditorColorPicker.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/MenuToolsPanel.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/MenuTextGroups.h" -Raw -Encoding utf8
 $menuGlyphValues = @($menuGlyphChars.ToCharArray() | ForEach-Object { [int]$_ } | Where-Object { $_ -gt 127 } | Sort-Object -Unique)
