@@ -848,6 +848,10 @@ async function probe(reason) {
       else if (request.operation === 'inspect') {
         response.target = labels.documentTarget();
         response.document_count = response.target.document_ids.length;
+        if(request.layer_selection===true){
+          const selected=await labels.selectionContextFresh();
+          response.layer_context=layerContextSnapshot(selected,Date.now());
+        }
         if(request.stability_run)response.stability=await (/^24\.2(?:\.\d+)*$/.test(String(uxp.host?.version || ''))?require('photoshop').core.executeAsModal(()=>labels.stability.read(request.stability_run),{commandName:'Read isolated target',timeOut:0}):labels.stability.read(request.stability_run));
         if(request.stability_run && request.native_selection_test)response.native_selection=await labels.selectionContextNative();
         if(request.stability_run && request.native_selection_compare===true)response.native_comparison=await labels.nativeReadComparison(request.stability_run,request.native_read_order===undefined?0:request.native_read_order,request.native_read_cooperative===true?idleCheckpoint:null);

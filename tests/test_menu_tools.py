@@ -320,12 +320,31 @@ class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.app.desktop.open_menu_tools.call_args.kwargs['selected_text']['text_source'])
         self.assertEqual(self.app.desktop.event.call_args.args[0]['mode'],'typeset')
 
+    async def test_search_edit_rechecks_target_when_focus_receipt_precedes_context(self):
+        self.app.runtime=Path('test')
+        target={'session':'s','document_id':2,'layer_ids':[3]}
+        context={**target,'schema':1,'kind':'text','mask':15,'locked':False,'plugin_time_ms':time.time()*1000}
+        self.app.desktop.layer_context={**context,'layer_ids':[9]}
+        self.app.desktop.open_menu_tools.return_value=8
+        self.app.bridge=Mock()
+        self.app.bridge.transport.call.return_value={'layer_context':context}
+        self.tools.search.destination=Mock(return_value=({'session':'s'},{'document_id':2,'layer_id':3,'type':'text'}))
+        self.tools.search.focus=AsyncMock()
+        with patch('backend.menu_tools.typeset_settings.load',return_value={}),patch('backend.menu_tools.typeset_settings.load_styles',return_value={}):
+            opened=await self.tools.request(self.request('layers.edit-text'))
+        self.assertEqual(opened['epoch'],8)
+        self.assertEqual(self.app.desktop.layer_context['layer_ids'],[3])
+        self.app.bridge.transport.call.assert_called_once_with('inspect',expected_session='s',layer_selection=True)
+
     async def test_double_click_does_not_open_stale_or_unverified_search_target(self):
         expected={'document_id':2,'layer_id':3,'type':'smart-object','text_source':True}
         self.app.desktop.layer_context={'session':'s','document_id':2,'layer_ids':[9],
             'kind':'smart','locked':False,'plugin_time_ms':time.time()*1000}
         self.tools.search.destination=Mock(return_value=({'session':'s'},expected))
         self.tools.search.focus=AsyncMock()
+        self.app.bridge=Mock()
+        self.app.bridge.transport.call.return_value={
+            'layer_context':{**self.app.desktop.layer_context,'schema':1,'mask':15}}
         result=await self.tools.request(self.request('layers.edit-text'))
         self.assertIn('error',result)
         self.app.desktop.open_menu_tools.assert_not_called()
