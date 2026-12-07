@@ -441,6 +441,7 @@ module.exports = function createLabels(ps, session, options={}) {
     }
     if(part || request.command==='gradient.pasteLayers')return paintClipboard.execute(request,deferFillFeedback);
     if(caps.commands.includes(request.command))return caps.execute(request);
+    if(request.command==='gradient.effect')return shapePaint.applyEffect(request);
     if(request.command==='shape.paint' || request.command==='shape.preview')return shapePaint.apply(request,previewIO);
     return executeLayerCommand(request);
   }
@@ -670,7 +671,7 @@ module.exports = function createLabels(ps, session, options={}) {
     // Idle selection polling uses batchPlay and never occupies modal execution.
     return ps.core.executeAsModal(context=>{if(context.isCancelled)throw Error("Read cancelled");return shapePaint.observe(...args);},{commandName:"Read menu color",timeOut:0});
   },
-    paintClipboardAvailable:paintClipboard.available,
+    paintClipboardAvailable:paintClipboard.available,observeEffectGradient:shapePaint.observeEffect,
     prepareLegacyShape:shapePaint.prepareLegacy,finishLegacyShape:shapePaint.finishLegacy,
     prepareLegacyText:textTools.prepareObject,finishLegacyText:textTools.finishObject};
 };

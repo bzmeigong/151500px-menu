@@ -50,6 +50,19 @@ class CanvasGeometryTests(unittest.TestCase):
 
 
 class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wrapped_table_layout_uses_read_only_menu_route(self):
+        reply={'layout_id':'stamp','revision':'r','layout':{'schema':1}}
+        self.tools.table_only=True
+        self.tools.text.table_layout=AsyncMock(return_value=reply)
+        self.tools.text.table=AsyncMock(side_effect=AssertionError('unexpected write'))
+        request={'revision':'r','cells':[['A']]}
+        result=await self.tools.request(self.request('text.table.layout',args=request))
+        self.assertEqual(result,reply)
+        self.tools.text.table_layout.assert_awaited_once_with(request)
+        self.tools.text.table.assert_not_called()
+        self.assertEqual(self.app.desktop.require_menu_tools.call_count,2)
+        self.assertEqual(self.app.desktop.event.call_args.args[0]['result'],reply)
+
     async def test_saved_table_reads_background_without_its_selected_layer(self):
         self.app.runtime='test';self.app.desktop.target=1
         self.app.bridge=Mock()
@@ -198,6 +211,25 @@ class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
                 stored=typeset_settings.load(path)
                 self.assertEqual(stored.get('new_text_style'),style if request==4 else None)
                 self.assertEqual(stored['zoom'],3)
+
+    async def test_verified_plain_creation_remembers_font_and_follows_the_new_layer(self):
+        from backend import typeset_settings
+
+        desktop=self.app.desktop
+        desktop.visible=True;desktop.menu_epoch=7
+        desktop.layer_context={**desktop.menu_layer_context,'layer_ids':[3],'plugin_time_ms':int(time.time()*1000)}
+        self.tools.table_target=dict(desktop.menu_layer_context)
+        self.tools.new_text=True
+        style={'font':'Example-Regular','family':'Example','size':17}
+        self.tools.text.apply=AsyncMock(return_value={'message':'OK','result':json.dumps({
+            'engine':'native-text-layer','verified':True,'layer_id':3,'new_text_style':style})})
+        with TemporaryDirectory() as folder:
+            self.app.runtime=Path(folder)
+            result=await self.tools.request(self.request('text.apply'))
+            self.assertTrue(result['continue_editing'])
+            self.assertFalse(self.tools.new_text)
+            self.assertEqual(desktop.menu_layer_context['layer_ids'],[3])
+            self.assertEqual(typeset_settings.load(self.app.runtime/'typeset-view.json')['new_text_style'],style)
 
     async def test_split_continues_on_verified_first_group_only(self):
         desktop=self.app.desktop

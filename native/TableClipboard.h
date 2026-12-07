@@ -1,6 +1,6 @@
 #pragma once
 
-// Clipboard interchange for the current one-line table cells. Parse only cells
+// Clipboard interchange preserves line breaks inside quoted cells. Parse only cells
 // that fit the schema, but recognize delimiters and escaped quotes throughout.
 namespace TableClipboard {
 using Grid=std::vector<std::vector<std::string>>;
@@ -33,13 +33,13 @@ inline Block parse(std::string_view text,size_t maxRows,size_t maxColumns){
         else if(c=='\r' || c=='\n'){
             if(c=='\r' && i<text.size() && text[i]=='\n')++i;
             if(!quoted){finishCell();++row;column=0;if(i==text.size())return block;continue;}
-            c=' ';
+            c='\n';
         }
         atStart=false;
         const bool starts=(static_cast<unsigned char>(c)&0xc0)!=0x80;
         if(starts)++characters;
         if(characters>128)block.clipped=true;
-        else if(row<maxRows && column<maxColumns)cell+=static_cast<unsigned char>(c)<32?' ':c;
+        else if(row<maxRows && column<maxColumns)cell+=(c!='\n' && static_cast<unsigned char>(c)<32)?' ':c;
     }
     finishCell();
     return block;

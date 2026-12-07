@@ -83,6 +83,7 @@ class MenuTools:
                 event['view_settings']=typeset_settings.load(self.app.runtime/'typeset-view.json')
                 self.new_text_defaults=event['view_settings'].get('new_text_style',{})
                 event['style_library']=typeset_settings.load_styles(self.app.runtime/'typeset-styles.json')
+                event['table_presets']=typeset_settings.load_table_presets(self.app.runtime/'table-presets.json')
                 logging.info('Typeset epoch=%s stage=open elapsed_ms=%d',epoch,(time.monotonic()-started)*1000)
             self.app.desktop.event(event)
         return {'message':'Caps工具已打开','epoch':epoch}
@@ -108,8 +109,9 @@ class MenuTools:
 
     async def preferences(self,args):
         epoch=args.get('menu_epoch');value=args.get('params')
+        style_actions=({'style_name','style'},{'style_name','style_op'},{'style_name','style_op','new_name'})
         if (type(epoch) is not int or epoch!=self.epoch or
-                not isinstance(value,dict) or set(value) not in ({'view_settings'},{'style_name','style'})):
+                not isinstance(value,dict) or set(value) not in ({'view_settings'},{'table_preset'},*style_actions)):
             raise ValueError('排版设置会话已改变')
         desktop=self.app.desktop
         if not desktop.visible or not desktop.typeset_open or desktop.menu_epoch!=epoch:
@@ -117,19 +119,43 @@ class MenuTools:
         if 'view_settings' in value:
             saved=typeset_settings.save(self.app.runtime/'typeset-view.json',value['view_settings'])
             return {'view_settings':saved}
+        if 'table_preset' in value:
+            event={'type':'menu.tools.styles','epoch':epoch,'domain':'table'}
+            try:
+                presets,selected=typeset_settings.edit_table_presets(self.app.runtime/'table-presets.json',value['table_preset'])
+            except ValueError as error:
+                desktop.event({**event,'ok':False,'message':str(error)})
+                raise
+            except OSError as error:
+                message='无法保存表格预设'
+                desktop.event({**event,'ok':False,'message':message})
+                raise ValueError(message) from error
+            desktop.event({**event,'ok':True,'table_presets':presets,'selected':selected})
+            return {'table_presets':presets,'selected':selected}
+        styles_file=self.app.runtime/'typeset-styles.json'
         try:
-            styles=typeset_settings.save_style(self.app.runtime/'typeset-styles.json',value['style_name'],value['style'])
+            if 'style' in value:
+                styles=typeset_settings.save_style(styles_file,value['style_name'],value['style'])
+                selected=typeset_settings.style_name(value['style_name'])
+            elif value['style_op']=='rename' and 'new_name' in value:
+                selected=typeset_settings.style_name(value['new_name'])
+                styles=typeset_settings.edit_style(styles_file,value['style_name'],rename_to=selected)
+            elif value['style_op']=='delete' and 'new_name' not in value:
+                styles=typeset_settings.edit_style(styles_file,value['style_name'])
+                selected=''
+            else:
+                raise ValueError('无效的样式预设操作')
         except ValueError as error:
             desktop.event({'type':'menu.tools.styles','epoch':epoch,'ok':False,'message':str(error)})
             raise
-        desktop.event({'type':'menu.tools.styles','epoch':epoch,'ok':True,'styles':styles})
+        desktop.event({'type':'menu.tools.styles','epoch':epoch,'ok':True,'styles':styles,'selected_style':selected})
         return {'styles':styles}
 
     async def request(self,args):
         epoch=args.get('menu_epoch');value=args.get('params',{})
         if (type(epoch) is not int or epoch<=0 or not isinstance(value,dict) or set(value)!={'request','action','args'} or
                 type(value['request']) is not int or not 1<=value['request']<=2147483647 or
-                value['action'] not in ('layers.search','layers.focus','layers.edit-text','text.read','text.fonts','text.canvas','text.split','text.find','text.preview','text.proof','text.apply','text.write','text.vector','text.table') or not isinstance(value['args'],dict)):
+                value['action'] not in ('layers.search','layers.focus','layers.edit-text','text.read','text.fonts','text.canvas','text.split','text.find','text.preview','text.proof','text.apply','text.write','text.vector','text.table','text.table.layout') or not isinstance(value['args'],dict)):
             raise ValueError('无效的Caps工具请求')
         async def guard(_target=None):
             if epoch != self.epoch:raise RuntimeError('工具会话已改变，本次未执行')
@@ -157,7 +183,7 @@ class MenuTools:
                 self.text.progress=progress
                 progress('正在核对文档和图层')
             stage='read'
-            if getattr(self,'table_only',False) and action not in ('text.read','text.canvas','text.table'):raise ValueError('独立表格不支持此操作')
+            if getattr(self,'table_only',False) and action not in ('text.read','text.canvas','text.table','text.table.layout'):raise ValueError('独立表格不支持此操作')
             if action=='layers.search':
                 result=await self.search.search(params)
                 await guard()
@@ -265,6 +291,9 @@ class MenuTools:
                 asyncio.get_running_loop().call_later(20,memory.close)
             elif action=='text.apply':result=await self.text.apply(params,menu_guard=guard)
             elif action=='text.write':result=await self.text.write(params,menu_guard=guard)
+            elif action=='text.table.layout':
+                result=await self.text.table_layout(params)
+                await guard()
             elif action=='text.table':result=await self.text.table(params,menu_guard=guard)
             elif action=='text.vector':result=await self.text.vector(params,menu_guard=guard)
             else:result=await self.text.split(params,menu_guard=guard)
@@ -273,8 +302,9 @@ class MenuTools:
                 original=self.table_target if getattr(self,'new_text',False) else desktop.menu_layer_context or {}
                 current=desktop.layer_context
                 written=json.loads(result['result'])
-                if (getattr(self,'new_text',False) and action=='text.vector' and written.get('verified') is True and
-                        written.get('engine')=='native-pdf-vector' and 'new_text_style' in written):
+                new_text_engine=(action,written.get('engine')) in (('text.vector','native-pdf-vector'),('text.apply','native-text-layer'))
+                if (getattr(self,'new_text',False) and new_text_engine and written.get('verified') is True and
+                        'new_text_style' in written):
                     try:
                         path=self.app.runtime/'typeset-view.json'
                         style=typeset_settings.new_text_style(written['new_text_style'])
@@ -290,7 +320,7 @@ class MenuTools:
                             and written.get('layer_id',created[0])==created[0] and written.get('verified') is True):
                         next_layer=created[0]
                         current=await self.split_selection(desktop,epoch,original,next_layer)
-                elif action=='text.table' or written.get('engine')=='native-pdf-vector':
+                elif action=='text.table' or new_text_engine or written.get('engine')=='native-pdf-vector':
                     next_layer=written.get('layer_id')
                 elif action in ('text.apply','text.write') and original.get('kind')=='text' and len(original.get('layer_ids',[]))==1:
                     next_layer=original['layer_ids'][0]

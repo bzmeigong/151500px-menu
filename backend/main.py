@@ -759,6 +759,7 @@ class Application(web.Application):
             if name=='stability.internal':raise ValueError('测试命令仅能通过隔离测试入口执行')
             if name=='layer.focus':raise ValueError('请从图层搜索结果点击定位')
             if name in ('text.replace','text.split'):raise ValueError('请从文本工具预览后确认')
+            if name=='gradient.effect':raise ValueError('请在叠加渐变编辑窗口确认')
             if name=='document.recent':raise ValueError('请从首页最近预设列表选择尺寸')
             validate_command(name, args.get("params"))
             if name=='layer.moveToTarget':raise ValueError('请在剪切移动浮窗中选择目标位置')
@@ -1097,11 +1098,13 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 await asyncio.to_thread(app.desktop.clipboard_feedback,owner,
                     result['message'] if result.get('cancelled') else labels[action])
                 return
-            if action in ('gradient.offer','gradient.open'):
+            if action in ('gradient.offer','gradient.open','gradient.effect.open'):
                 from .gradient_editor import GradientEditor
                 if not getattr(app,'gradient_editor',None):app.gradient_editor=GradientEditor(app)
                 if action=='gradient.offer':
                     await app.gradient_editor.offer(event_args['menu_epoch'],event_args.get('params',{}).get('channel','fill'))
+                elif action=='gradient.effect.open':
+                    await app.gradient_editor.open(event_args,effect=True)
                 else:
                     await app.gradient_editor.open(event_args)
                 return
@@ -1121,7 +1124,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             logging.exception("Desktop action failed")
             if action=='menu.settings.save' and app.desktop:
                 app.desktop._send_menu_event({'type':'menu.settings.result','epoch':event_args.get('menu_epoch'),'ok':False,'message':str(exc)})
-            if action in ('gradient.offer','gradient.open') and app.desktop:
+            if action in ('gradient.offer','gradient.open','gradient.effect.open') and app.desktop:
                 app.desktop._send_menu_event({'type':'gradient.open.failed','epoch':event_args.get('menu_epoch'),'message':str(exc)})
             if action in ('mask.preview.update','mask.preview.commit') and not getattr(app,'_mask_preview',None) and app.desktop:
                 app.desktop.event({'type':'mask.preview','active':False})

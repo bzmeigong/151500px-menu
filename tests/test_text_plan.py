@@ -5,6 +5,53 @@ from backend.text_tools import mapped_parameters
 
 
 class TextPlanTests(unittest.TestCase):
+    def find_change(self, source, query, replacement, scope=None, current=False, draft=None, **options):
+        params={'revision':'r','operation':'find-change','draft':source if draft is None else draft,
+                'find':query,'replacement':replacement,'regex':False,'ignore_case':False,
+                'replace_in':scope,'only_current':current,**options}
+        return compute(source,params)
+
+    def test_single_replacement_keeps_exact_utf16_origins_of_repeated_mixed_text(self):
+        source='猫😀猫猫\r尾'
+        value=self.find_change(source,'猫','',scope=[7,10],current=True)
+        self.assertEqual(value,{'count':1,'value':'猫😀猫\n尾','source_origins':[0,1,2,4,5,6,7],
+                                'draft_origins':[0,1,2,4,5,6,7],'resume_byte':7})
+        reopened=self.plan(source,draft=value['value'],source_origins=value['source_origins'])
+        self.assertEqual(reopened['value'],'猫😀猫\r尾')
+        self.assertEqual(reopened['origins'],value['source_origins'])
+        next_value=self.find_change(source,'猫','羊',scope=[7,10],current=True,draft=value['value'],
+                                    source_origins=value['source_origins'])
+        self.assertEqual(next_value['value'],'猫😀羊\n尾')
+        self.assertEqual(next_value['source_origins'][3],4)
+
+    def test_scoped_regex_replacement_preserves_case_context_and_crlf_byte_boundaries(self):
+        source='😀 A1\r\nA2 A3'
+        result=self.find_change(source,r'(a)(\d)',r'\2-\1',scope=[9,11],regex=True,ignore_case=True)
+        self.assertEqual(result['value'],'😀 A1\n2-A A3')
+        self.assertEqual(result['count'],1)
+        self.assertEqual(result['source_origins'][-1],units(source))
+        self.assertEqual(result['resume_byte'],11)
+        with self.assertRaisesRegex(ValueError,'文字边界'):
+            self.find_change(source,'A','任意',scope=[1,10])
+
+    def test_single_requires_exact_match_and_zero_width_uses_its_anchor(self):
+        source='A😀 A😀'
+        self.assertEqual(self.find_change(source,'A','X',scope=[0,5],current=True)['count'],0)
+        result=self.find_change(source,'(?=😀)','猫',scope=[1,1],current=True,regex=True)
+        self.assertEqual(result['value'],'A猫😀 A😀')
+        self.assertEqual(result['resume_byte'],4)
+        self.assertEqual(result['source_origins'][:5],[0,1,1,2,3])
+        scoped=self.find_change(source,'(?=😀)','猫',scope=[0,1],regex=True)
+        self.assertEqual(scoped['count'],0)
+
+    def test_find_changes_can_delete_all_and_guard_invalid_origins(self):
+        result=self.find_change('😀','😀','',scope=[0,4],current=True)
+        self.assertEqual((result['value'],result['source_origins']),('',[2]))
+        with self.assertRaisesRegex(ValueError,'样式位置'):
+            self.plan('abc',draft='a',source_origins=[1,20000])
+        with self.assertRaisesRegex(ValueError,'超过20000字符'):
+            self.find_change('x'*20000,'x','yy')
+
     def list(self,source,kind='numbered',**options):
         return self.plan(source,'list',**{'kind':kind,'marker':'auto','custom_marker':'','numbering':'decimal','start':1,**options})
 

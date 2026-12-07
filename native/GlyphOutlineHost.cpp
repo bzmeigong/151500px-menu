@@ -267,11 +267,13 @@ class Outlines {
         return faceReference(physical.Get());
     }
 
-    ComPtr<IDWriteTextLayout> layout(const std::wstring& text, IDWriteTextFormat& base, bool strict) {
+    ComPtr<IDWriteTextLayout> layout(const std::wstring& text, IDWriteTextFormat& base, bool strict,
+                                      float width=10000000.f, bool wrap=false) {
         ComPtr<IDWriteTextLayout> value;
-        check(write->CreateTextLayout(text.data(), UINT32(text.size()), &base, 10000000.f, 10000000.f,
+        check(write->CreateTextLayout(text.data(), UINT32(text.size()), &base, width, 10000000.f,
             value.GetAddressOf()), "Text layout unavailable");
-        check(value->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP), "Unable to preserve text line breaks");
+        check(value->SetWordWrapping(wrap?DWRITE_WORD_WRAPPING_WRAP:DWRITE_WORD_WRAPPING_NO_WRAP),
+            "Unable to set text wrapping");
         if (strict) {
             ComPtr<IDWriteTextLayout2> exact;
             check(value.As(&exact), "Exact font layout unavailable");
@@ -294,8 +296,11 @@ class Outlines {
         return renderer.result(lines.front().baseline, metrics.widthIncludingTrailingWhitespace);
     }
 
-    json table(const json& cells, const json& familyValue, bool bold) {
+    json table(const json& cells, const json& familyValue, bool bold, const json& wraps) {
         if (!cells.is_array() || cells.size() > 96) throw std::invalid_argument("Invalid table cells");
+        const bool wrap = !wraps.is_null();
+        if (wrap && (!wraps.is_array() || wraps.size() != cells.size()))
+            throw std::invalid_argument("Invalid table wrapping options");
         const bool explicitFamily = !familyValue.is_null();
         const auto family = explicitFamily ? wide(familyValue.get<std::string>()) : L"Microsoft YaHei";
         if (family.empty() || family.size() > 256) throw std::invalid_argument("Invalid table font family");
@@ -304,15 +309,42 @@ class Outlines {
         const auto base = format(family, 100, L"zh-CN", weight);
         json results = json::array();
         size_t bytes = 0;
-        for (const auto& cell : cells) {
-            const auto text = wide(cell.get<std::string>());
+        for (size_t index=0; index<cells.size(); ++index) {
+            const auto text = wide(cells.at(index).get<std::string>());
             if (text.empty() || text.size() > (explicitFamily ? 2048u : 256u))
                 throw std::invalid_argument("Invalid table cell length");
-            auto shaped = layout(text, *base.Get(), explicitFamily);
+            float width = 10000000.f;
+            auto alignment = DWRITE_TEXT_ALIGNMENT_LEADING;
+            if (wrap) {
+                const auto& options = wraps.at(index);
+                if (!options.is_object() || options.size()!=2 || !options.at("width").is_number())
+                    throw std::invalid_argument("Invalid wrapped cell geometry");
+                width=options.at("width").get<float>();
+                if (!std::isfinite(width) || width<.01f || width>10000000.f)
+                    throw std::invalid_argument("Invalid wrapped cell width");
+                const auto align=options.at("align").get<std::string>();
+                if (align=="center") alignment=DWRITE_TEXT_ALIGNMENT_CENTER;
+                else if (align=="right") alignment=DWRITE_TEXT_ALIGNMENT_TRAILING;
+                else if (align!="left") throw std::invalid_argument("Invalid wrapped cell alignment");
+            }
+            auto shaped = layout(text, *base.Get(), explicitFamily, width, wrap);
+            if (wrap) {
+                check(shaped->SetTextAlignment(alignment), "Wrapped cell alignment unavailable");
+                check(shaped->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,120.f,85.f),
+                    "Wrapped cell line spacing unavailable");
+            }
             ComPtr<IDWriteTextLayout1> spacing;
             check(shaped.As(&spacing), "Table spacing unavailable");
             check(spacing->SetPairKerning(TRUE, {0, UINT32(text.size())}), "Table font kerning unavailable");
             auto result = capture(*shaped.Get(), expected);
+            if (wrap) {
+                DWRITE_TEXT_METRICS metrics{};
+                check(shaped->GetMetrics(&metrics), "Wrapped cell metrics unavailable");
+                if (metrics.width>width+.01f)
+                    throw Unsupported("The selected column is too narrow for a text cluster");
+                result["height"]=metrics.height;
+                result["line_count"]=metrics.lineCount;
+            }
             bytes += result["path"].get_ref<const std::string&>().size();
             if (bytes > maxResponse) throw Unsupported("Table glyph outlines exceed the size limit");
             results.push_back(std::move(result));
@@ -431,8 +463,14 @@ public:
     }
 
     json read(const json& request) {
-        if (request.contains("cells")) return table(request.at("cells"), request.at("family"), request.value("bold", false));
-        if (request.contains("bold")) throw std::invalid_argument("Table weight applies to cell requests");
+        if (request.contains("cells")) {
+            if (request.contains("wraps") && !request.at("wraps").is_array())
+                throw std::invalid_argument("Invalid table wrapping options");
+            return table(request.at("cells"), request.at("family"), request.value("bold", false),
+                         request.value("wraps", json()));
+        }
+        if (request.contains("bold") || request.contains("wraps"))
+            throw std::invalid_argument("Table options apply to cell requests");
         const auto& lines = request.at("lines");
         if (!lines.is_array() || lines.empty() || lines.size() > 96) throw std::invalid_argument("Invalid point text request");
         const auto directory = std::filesystem::u8path(request.at("directory").get<std::string>());
@@ -454,6 +492,7 @@ std::string reply(Outlines& shaper, const std::string& line) {
         auto outlines = shaper.read(request);
         json response{{"status", 0}, {"outlines", std::move(outlines)}};
         if (request.value("bold", false)) response["bold"] = true;
+        if (request.contains("wraps")) response["wraps"] = true;
         auto value = response.dump();
         if (value.size() >= maxResponse) throw Unsupported("Glyph response exceeds the size limit");
         return value;

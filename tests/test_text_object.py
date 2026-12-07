@@ -210,7 +210,9 @@ class TextObjectTests(unittest.TestCase):
                        {'alternate_fill':[2,4,True]},{'padding':-1},{'radius':-1},{'mode':'freeform'}):
             with self.subTest(update=update),self.assertRaises(ValueError):
                 text_object.source({**model,'style':{**style,**update}})
-        for cells in ([],[[]],[['a'],[]],[['x']*9],[['']]*13,[['a\nb']],[['a'*129]],[[False]]):
+        multiline={**model,'table':[['甲\n\n乙','\n尾\n']]}
+        self.assertEqual(text_object.read(text_object.write('',multiline)),multiline)
+        for cells in ([],[[]],[['a'],[]],[['x']*9],[['']]*13,[['a\rb']],[['a\tb']],[['a'*129]],[[False]]):
             with self.subTest(cells=cells), self.assertRaises(ValueError):
                 text_object.source({**model,'table':cells})
         for position in ([0,1],[.34,.82]):

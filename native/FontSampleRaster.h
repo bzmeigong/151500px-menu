@@ -194,6 +194,7 @@ public:
     struct DraftLayout : DraftFragment {
         DraftFragment marker;
         float firstLineBottom=0,bottom=0;
+        bool clipToLayout=false;
     };
     bool layoutDraft(const std::vector<DraftParagraph>& paragraphs,float width,float height,float em,bool wrap,
                      ID2D1RenderTarget& target,std::vector<DraftLayout>& positions){

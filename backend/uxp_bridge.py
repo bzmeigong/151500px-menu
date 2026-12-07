@@ -235,6 +235,8 @@ class UxpTransport:
                     raise RuntimeError('列表保存需要正常重启PS加载UXP0.3.81；未提交修改')
                 if 'list_layout' in payload.get('text',{}) and version(heartbeat.get('probe_version'))<(0,3,92):
                     raise RuntimeError('列表排版需要正常重启PS加载UXP0.3.92；未提交修改')
+                if payload.get('text',{}).get('list_layout',{}).get('scoped') and heartbeat.get('scoped_text_lists') is not True:
+                    raise RuntimeError('局部列表需要重新加载支持选区列表的 UXP 插件；未提交修改')
                 if payload.get('command')=='text.split' and version(heartbeat.get('probe_version'))<(0,3,78):
                     raise RuntimeError('文字拆分修复需要正常重启PS加载UXP0.3.78；未提交修改')
                 if payload.get('command')=='text.split' and version(heartbeat.get('probe_version'))<(0,3,80):
@@ -339,6 +341,7 @@ class UxpTransport:
                 encoded=json.dumps(request,ensure_ascii=False)
                 limit=16384 if (operation=='set_label' and payload.get('command')=='gradient.pasteLayers' and
                                 version(heartbeat.get('probe_version'))>=(0,3,145)) else 4096
+                if payload.get('command')=='gradient.effect':limit=16384
                 if 'layer_move' in payload or payload.get('command')=='layer.moveToTarget':limit=32768
                 if len(encoded.encode('utf-8'))>limit:raise ValueError('UXP 请求超出本地协议长度，未提交操作')
                 temporary=folder/(identity+'.tmp')
@@ -983,7 +986,13 @@ class UxpBridge(PhotoshopBridge):
     async def execute_text(self,target,params,action,before_dispatch=None,proof_history=None,proof_scale=1,proof_isolated=False):
         from .text_tools import replace_parameters,split_parameters
         if action not in ('text.replace','text.split','text.proof'):raise ValueError('无效的文字操作')
-        params=split_parameters(params) if action=='text.split' else replace_parameters(params,allow_xmp=True)
+        if action=='text.replace' and isinstance(params,dict) and params.get('new_text') is True:
+            from .text_object import table_position
+            if proof_history is not None:raise ValueError('新建普通文字不使用旧图层草稿')
+            params=dict(params);params.pop('new_text');position=table_position(params.pop('position',None))
+            params={**replace_parameters(params),'new_text':True,'position':position}
+        else:
+            params=split_parameters(params) if action=='text.split' else replace_parameters(params,allow_xmp=True)
         if self.execution_guard:self.execution_guard()
         proof_frame=None
         def write(action):
@@ -1012,7 +1021,7 @@ class UxpBridge(PhotoshopBridge):
             if proof_frame:proof_frame[0].close()
             raise
 
-    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,_published_list_control=None,_require_native_list=False,progress=None):
+    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,_published_list_control=None,_require_native_list=False,progress=None,table_layout=None):
         from .text_tools import replace_parameters,split_parameters
         from . import text_list,text_object
         params=dict(params);existing=params.pop('object_source',None);render=params.pop('object_render',None)
@@ -1026,7 +1035,12 @@ class UxpBridge(PhotoshopBridge):
             if 'position' in params:text_object.table_position(params['position'])
             if 'layout' in params:text_object.table_layout(params['layout'])
             appearance=params.pop('style',existing.get('style') if isinstance(existing,dict) else None)
-            if appearance is not None:text_object.table_style(appearance,len(params['cells'][0]))
+            if appearance is not None:text_object.table_style(appearance,len(params['cells'][0]),rows=len(params['cells']))
+            if table_layout is not None:
+                from .table_pdf import TableLayout
+                if (type(table_layout) is not TableLayout or not appearance or appearance.get('wrap') is not True or
+                        'text_edit' in params or proof_scale is not None):
+                    raise ValueError('自动换行预览与表格写回请求不匹配')
         elif params.get('new_text') is True and existing is None and proof_scale is None:
             params.pop('new_text')
             position=text_object.table_position(params.pop('position',[.1,.1]))
@@ -1036,6 +1050,8 @@ class UxpBridge(PhotoshopBridge):
                 raise ValueError('当前目标无法拆成独立文字对象')
             params=split_parameters(params)
         else:params=replace_parameters(params,allow_xmp=True)
+        if table_layout is not None and 'cells' not in params:
+            raise ValueError('表格预览只能用于表格写回')
         if existing is not None:
             import re
             text_object.source(existing)
@@ -1099,6 +1115,9 @@ class UxpBridge(PhotoshopBridge):
                     return invoke(application,folder,{**request,'split_sources':groups},ready,existing,prepared['before_xmp'],progress=progress)
                 try:
                     prepared=ready['prepared'];model=prepared['source'];native_list=None;public_started=None
+                    if table_layout is not None and (model.get('schema')!=3 or
+                            prepared.get('kind')!=('smart-object' if existing else 'new-table')):
+                        raise ValueError('执行插件未确认与预览一致的表格写回类型')
                     if 'text_edit' in params and (prepared.get('kind')!='new-table' or
                             prepared.get('text_update',{}).get('text',{}).get('textKey')!=params['text_edit'].get('value')):
                         raise ValueError('执行插件未确认文字和表格的合并写入，请更新插件')
@@ -1169,7 +1188,7 @@ class UxpBridge(PhotoshopBridge):
                         pdf=folder/('text-object-'+request['id']+'.pdf')
                         if model['schema']==3:
                             from .table_pdf import render as render_table
-                            render_table(model,pdf,progress)
+                            render_table(model,pdf,progress,**({'table_layout':table_layout} if table_layout is not None else {}))
                             prepared['external_table']=True
                         elif _published_list_control is not None:
                             prepared['vector_pdf_sha256']=_published_list_control.write(pdf,model,prepared['before_render'])
@@ -1270,6 +1289,26 @@ class UxpBridge(PhotoshopBridge):
             capture=(lambda:self._bind_batch_mask_target(frozen_target)) if params.get('mask_batch') else (lambda:self._bind_menu_target(frozen_target,**({'focus_guard':focus_guard} if focus_guard else {})))
         if _stability_run:capture=lambda:self._capture_stability(_stability_run)
         return await self._execute_task('shape.paint',before_dispatch,capture=capture,execute=write,interactive=preview is not None)
+
+    async def execute_gradient_effect(self, revision, gradient, *, frozen_target, focus_guard, before_dispatch):
+        from .shape_paint import paint
+        gradient=paint(gradient)
+        if (not isinstance(revision,str) or not revision.startswith('effect-') or len(revision)>128 or
+                gradient['kind']!='gradient' or gradient['enabled'] is not True):
+            raise ValueError('无效的叠加渐变草稿')
+        if self.execution_guard:self.execution_guard()
+        def write(action):
+            focus_guard()
+            self.transport.task_id=self._active_task_id;self._uxp_worker_active=True
+            try:
+                response=self.transport.call('set_label',command=action,target=self._captured_target,
+                                             effect_gradient={'revision':revision,'gradient':gradient})
+                value=validate(response.get('layer_context'),self._captured_app)
+                self.layer_context=value if fresh(value) else unavailable()
+                return json.dumps(response['result'])
+            finally:self._uxp_worker_active=False
+        return await self._execute_task('gradient.effect',before_dispatch,
+                                        capture=lambda:self._bind_menu_target(frozen_target,focus_guard=focus_guard),execute=write)
 
     async def execute_gradient_paste(self, clipboard, before_dispatch):
         if self.execution_guard:self.execution_guard()

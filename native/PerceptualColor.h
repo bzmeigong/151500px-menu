@@ -42,6 +42,50 @@ inline Color mix(Color a,Color b,double t,const std::string& method){
     if(method=="linear"){for(int i=0;i<3;++i)a[i]=encoded(linear(a[i]/255)*(1-t)+linear(b[i]/255)*t)*255;return a;}
     for(int i=0;i<3;++i)a[i]+=(b[i]-a[i])*t;return a;
 }
+// Restrict the shift as a group so relative lightness and chroma stay intact.
+inline double sharedToneShift(const std::vector<Color>& tones,int axis,double requested){
+    const auto fits=[&](double shift) {
+        return std::all_of(tones.begin(),tones.end(),[&](Color tone){
+            tone[axis]+=shift;
+            return tone[0]>=0 && tone[0]<=1 && tone[1]>=0 &&
+                gamut(rgbLinear(cartesian(tone[0],tone[1],hue(tone[2]))));
+        });
+    };
+    if(fits(requested))return requested;
+    double valid=0,rejected=1;
+    for(int step=0;step<20;++step){
+        const double midpoint=(valid+rejected)*.5;
+        if(fits(midpoint*requested))valid=midpoint;
+        else rejected=midpoint;
+    }
+    return requested*valid;
+}
+inline std::vector<size_t> fitRamp(const std::vector<Color>& samples,const std::string& method){
+    if(samples.size()<2)return {};
+    std::vector<Color> measured;
+    measured.reserve(samples.size());
+    for(const auto& sample:samples)measured.push_back(lab(sample));
+    std::vector<size_t> stops{0,samples.size()-1};
+    while(stops.size()<8){
+        double maximum=.008*.008;
+        size_t chosen=0,segment=0;
+        for(size_t target=1;target<stops.size();++target){
+            const auto first=stops[target-1],last=stops[target];
+            for(size_t at=first+1;at<last;++at){
+                const auto expected=lab(mix(samples[first],samples[last],double(at-first)/(last-first),method));
+                double error=0;
+                for(size_t channel=0;channel<3;++channel){
+                    const double difference=measured[at][channel]-expected[channel];
+                    error+=difference*difference;
+                }
+                if(error>maximum){maximum=error;chosen=at;segment=target;}
+            }
+        }
+        if(!chosen)break;
+        stops.insert(stops.begin()+segment,chosen);
+    }
+    return stops;
+}
 // Only visible relationships are selectable; no hidden harmony modes.
 inline constexpr int wheelCount=4;
 inline constexpr std::array<double,wheelCount> wheelOffsets={0,-30,30,180};

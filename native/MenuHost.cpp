@@ -164,6 +164,7 @@ static void updateCapsMenuKeys() {
 static void stopGradientSample(){
     if(!GradientNavigation::sampling(window))return;
     RemovePropW(window,GradientNavigation::sampleProperty);
+    gradientPanel.fitArmed=false;
     if(gradientPanel.message=="点击画布取色，Esc 取消")gradientPanel.message.clear();
 }
 static void sendMenuTool(const char* action,const Json& params) {

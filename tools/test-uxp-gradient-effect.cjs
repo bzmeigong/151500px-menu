@@ -1,0 +1,132 @@
+const assert=require('node:assert/strict');
+const createLabels=require('../uxp/offline-probe/labels.js');
+
+const unit=(name,value)=>({_unit:name,_value:value});
+const enumeration=(name,value)=>({_enum:name,_value:value});
+const color=red=>({_obj:'RGBColor',red,grain:100,blue:175});
+const stop=(location,red)=>({_obj:'colorStop',color:color(red),location,midpoint:50,
+  type:enumeration('colorStopType','userStop')});
+const transparency=(location,value)=>({_obj:'transferSpec',location,midpoint:50,opacity:unit('percentUnit',value)});
+const clone=structuredClone;
+
+function fixture() {
+  const anchor={id:9,name:'Paint',isBackgroundLayer:false},sibling={id:10};
+  const parent={id:8,layers:[anchor,sibling]};anchor.parent=parent;
+  const doc={id:7,activeLayers:[anchor],name:'Fixture.psd',layers:[parent],mode:'RGBColor',bitsPerChannel:8,activeHistoryState:{id:90}};
+  const app={documents:[doc],activeDocument:doc};
+  let native={layerID:9,layerKind:4,layerFXVisible:true,hasVectorMask:true,layerLocking:{protectAll:false},
+    adjustment:[{_obj:'solidColorLayer',color:color(10)}],AGMStrokeStyleInfo:{strokeEnabled:true},
+    layerEffects:{_obj:'layerEffects',masterFXSwitch:true,scale:unit('percentUnit',100),dropShadow:{angle:12},
+      gradientFill:{_obj:'gradientFill',enabled:true,present:true,opacity:unit('percentUnit',87),
+        mode:enumeration('blendMode','multiply'),type:enumeration('gradientType','linear'),
+        angle:unit('angleUnit',15),scale:unit('percentUnit',100),offset:{_obj:'paint',horizontal:unit('percentUnit',7)},
+        gradient:{_obj:'gradientClassEvent',name:'Original',gradientForm:enumeration('gradientForm','customStops'),
+          interfaceIconFrameDimmed:4096,colors:[stop(0,30),stop(4096,240)],
+          transparency:[transparency(0,100),transparency(4096,41)]}}}};
+  let suspended=null;
+  const events=[],flags={};
+  const ps={app,action:{async batchPlay([d]) {
+    if(d._obj==='multiGet'){
+      assert.deepEqual(d._target._ref,[{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
+      assert.ok(['adjustment','layerFXVisible','layerLocking','layerKind'].every(key=>d.extendedReference[0].includes(key)));
+      if(flags.compat)return [{_obj:'error'}];
+      if(flags.historyReadRace)doc.activeHistoryState.id++;
+      return [clone(native)];
+    }
+    if(d._obj==='get')return [{...clone(native),transient:Math.random()}];
+    assert.equal(d._obj,'set');
+    assert.deepEqual(d._target,[{_ref:'property',_property:'layerEffects'},{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
+    assert.deepEqual(d._options,{dialogOptions:'dontDisplay'});
+    assert.ok(suspended);
+    events.push('set');native.layerEffects=clone(d.to);doc.activeHistoryState.id++;
+    if(flags.styleChanged)native.layerEffects.gradientFill.mode._value='normal';
+    if(flags.fillChanged)native.adjustment[0].color.red+=1;
+    if(flags.reject)return [{_obj:'error',message:'native error'}];
+    return [{}];
+  }},core:{async executeAsModal(fn) {
+    const hostControl={async suspendHistory({documentID}) {
+      assert.equal(documentID,7);
+      assert.equal(suspended,null);suspended={layer:clone(native),history:doc.activeHistoryState.id};
+      events.push('suspend');return 42;
+    },async resumeHistory(id,commit) {
+      assert.equal(id,42);assert.ok(suspended);
+      events.push(commit?'commit':'rollback');
+      if(commit && flags.commitLost || !commit && flags.rollbackLost)throw Error('history acknowledgement lost');
+      if(!commit && !flags.rollbackIncomplete)native=suspended.layer;
+      if(!commit && !flags.rollbackHistoryLost)doc.activeHistoryState.id=suspended.history;
+      suspended=null;
+    }};
+    try {return await fn({hostControl,isCancelled:false});}catch(error) {throw Error(error.message);}
+  }}};
+  const labels=createLabels(ps,'test'),target={session:'test',document_id:7,active_layer_id:9,layer_ids:[9]};
+  return {flags,app,doc,anchor,sibling,parent,events,target,labels,native:()=>native,
+    read:()=>labels.observeEffectGradient(target),
+    write:(observed,gradient=observed.gradient,options={})=>labels.setLabel({command:'gradient.effect',
+      target,expires_at_ms:Date.now()+5000,effect_gradient:{revision:observed.revision,gradient},...options})};
+}
+
+async function main() {
+  const edit=observed=>({...observed.gradient,
+    stops:observed.gradient.stops.map((s,i)=>i?{...s,rgb:[23,44,66]}:s),
+    opacity_stops:observed.gradient.opacity_stops.map((s,i)=>i?{...s,opacity:36}:s),
+    options:{...observed.gradient.options,angle:-30,offset_y:11}});
+  const ready=fixture(),before=clone(ready.native()),observed=await ready.read();
+  assert.equal(observed.available,true);
+  assert.deepEqual(ready.events,[]);
+  assert.deepEqual(await ready.write(observed),{verified:true,count:0,placement_moves:0,target:ready.target});
+  assert.deepEqual(ready.events,[]);
+  assert.deepEqual(await ready.write(observed,edit(observed)),{verified:true,count:1,placement_moves:0,target:ready.target});
+  assert.deepEqual(ready.events,['suspend','set','commit']);
+  const after=clone(ready.native()),oldEffect=before.layerEffects.gradientFill,newEffect=after.layerEffects.gradientFill;
+  assert.deepEqual(newEffect.mode,oldEffect.mode);assert.deepEqual(newEffect.opacity,oldEffect.opacity);
+  assert.deepEqual(after.adjustment,before.adjustment);assert.deepEqual(after.AGMStrokeStyleInfo,before.AGMStrokeStyleInfo);
+  assert.deepEqual(after.layerEffects.dropShadow,before.layerEffects.dropShadow);
+  assert.equal(newEffect.gradient.colors[1].color.red,23);assert.equal(newEffect.gradient.transparency[1].opacity._value,36);
+  assert.deepEqual(newEffect.offset.horizontal,oldEffect.offset.horizontal);assert.equal(newEffect.offset.vertical._value,11);
+  assert.equal(newEffect.angle._value,-30);
+  await assert.rejects(ready.write(observed,edit(observed)),/已改变/);
+
+  const movedHistory=fixture(),beforeHistoryMove=await movedHistory.read();
+  movedHistory.doc.activeHistoryState.id++;
+  await assert.rejects(movedHistory.write(beforeHistoryMove,edit(beforeHistoryMove)),/已改变/);
+  assert.deepEqual(movedHistory.events,[]);
+  const historyReadRace=fixture();
+  historyReadRace.flags.historyReadRace=true;
+  await assert.rejects(historyReadRace.read(),/历史已改变/);
+  assert.deepEqual(historyReadRace.events,[]);
+  const historyLost=fixture(),known=await historyLost.read();
+  historyLost.flags.reject=true;historyLost.flags.rollbackHistoryLost=true;
+  await assert.rejects(historyLost.write(known,edit(known)),error=>error.resultUnknown===true);
+  assert.deepEqual(historyLost.events,['suspend','set','rollback']);
+
+  for(const mutate of [f=>{f.native().layerEffects.gradientFillMulti=[{}];},
+    f=>{f.native().layerEffects.gradientFill.enabled=false;},f=>{f.native().layerFXVisible=false;},
+    f=>{delete f.native().layerEffects.gradientFill;},
+    f=>{f.native().layerEffects.gradientFill.scale._unit='pixelsUnit';},
+    f=>{f.native().layerEffects.gradientFill.gradient.gradientForm._value='colorNoise';}]){
+    const f=fixture();mutate(f);assert.deepEqual(await f.read(),{available:false});assert.deepEqual(f.events,[]);
+  }
+  for(const mutate of [f=>{f.native().layerEffects.gradientFill.opacity._value=56;},
+    f=>{f.native().AGMStrokeStyleInfo.strokeEnabled=false;},f=>{f.parent.locked=true;},
+    f=>{f.parent.layers.reverse();},f=>{f.doc.activeLayers.push(f.sibling);},
+    f=>{f.app.activeDocument={...f.doc,id:88};}]){
+    const f=fixture(),v=await f.read();mutate(f);await assert.rejects(f.write(v,edit(v)));assert.deepEqual(f.events,[]);
+  }
+  const expired=fixture(),old=await expired.read();
+  await assert.rejects(expired.write(old,edit(old),{expires_at_ms:Date.now()-1}),/过期/);
+  assert.deepEqual(expired.events,[]);
+  for(const flag of ['styleChanged','fillChanged','reject']) {
+    const f=fixture(),v=await f.read(),initial=clone(f.native());f.flags[flag]=true;
+    await assert.rejects(f.write(v,edit(v)),error=>!error.resultUnknown && /读回不符|native error/.test(error.message));
+    assert.deepEqual(f.events,['suspend','set','rollback']);assert.deepEqual(f.native(),initial);
+  }
+  for(const flag of ['commitLost','rollbackLost','rollbackIncomplete']) {
+    const f=fixture(),v=await f.read();f.flags[flag]=true;f.flags.reject=flag!=='commitLost';
+    await assert.rejects(f.write(v,edit(v)),error=>error.resultUnknown===true);
+    assert.equal(f.events.filter(x=>x==='set').length,1);
+  }
+  const legacy=fixture();legacy.flags.compat=true;const v=await legacy.read();
+  assert.equal((await legacy.write(v,edit(v))).verified,true);
+  console.log('UXP gradient overlay fixed target, protected style, single history and rollback passed');
+}
+main().catch(error=>{console.error(error);process.exitCode=1;});

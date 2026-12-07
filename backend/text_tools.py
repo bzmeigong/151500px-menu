@@ -198,7 +198,8 @@ def validate_style_scope(style,saved,args):
     composition=set(HYPHENATION)|set(JUSTIFICATION)|set(PARAGRAPH_SWITCHES)|set(EAST_ASIAN_PARAGRAPH_CHOICES)
     if style.keys() & ({'align','startIndent','firstLineIndent'}|composition) and (
             args.get('operation')=='list' or args.get('list_options') is not None or
-            text_list.read(saved.get('list_xmp','')) is not None):
+            text_list.read(saved.get('list_xmp','')) is not None or
+            'scopes' in saved.get('list_xmp','') and text_list.scopes(saved['list_xmp'],saved.get('text'))):
         raise ValueError('列表使用自身的段落对齐、缩进与断字设置')
     if 'align' in style and not saved.get('paragraph_alignment_supported'):
         raise ValueError('段落对齐需要普通水平文字')
@@ -238,6 +239,11 @@ def font_in_run(style,fallback):
 
 def mapped_parameters(value,split=False):
     keys={'revision','value','origins','count'}|({'breaks','layout'} if split else set())
+    if not split and isinstance(value,dict) and 'text_kind' in value:
+        kind=value['text_kind']
+        if kind not in ('paint','box') or (kind=='box')!=('box_size' in value) or 'box_shift_x' in value:
+            raise ValueError('文字形态草稿无效')
+        keys.add('text_kind')
     if not split and isinstance(value,dict) and 'box_size' in value:
         keys.add('box_size');box_dimensions(value['box_size'])
         if 'box_shift_x' in value:
@@ -346,6 +352,7 @@ def replace_parameters(value,*,allow_xmp=False):
         return {**replace_parameters({key:item for key,item in value.items() if key!='list_layout'},allow_xmp=True),'list_layout':text_list.format_parameters(value['list_layout'])}
     if allow_xmp and isinstance(value,dict) and 'list_xmp' in value:
         text_list.read(value['list_xmp'])
+        text_list.scopes(value['list_xmp'])
         base=replace_parameters({key:item for key,item in value.items() if key!='list_xmp'})
         if 'list_options' in base:raise ValueError('无效的列表写入参数')
         return {**base,'list_xmp':value['list_xmp']}
@@ -369,6 +376,14 @@ def split_parameters(value):
 
 
 def prepare_list_update(snapshot,params,proof=False,*,migrate_legacy=False):
+    if '_scoped_list' in params:
+        current=snapshot.get('list_paragraphs')
+        if current is None or not snapshot.get('scoped_list_supported'):
+            raise ValueError('当前 Photoshop 图层无法核对局部列表缩进')
+        params=dict(params)
+        xml,changed,enabled=params.pop('_scoped_list')
+        layout,xml=text_list.formatting(params['value'],params['origins'],current,xml,enabled,changed=changed)
+        return {**params,'list_layout':layout,'list_xmp':xml}
     model=snapshot.get('object_source')
     legacy=migrate_legacy and model and (model['schema']==2 or text_list.legacy_vector(model))
     if legacy and 'cells' not in params and 'list_options' not in params and not proof:
@@ -415,6 +430,7 @@ class TextTools:
         self.plan=None
         self.transient_plan=None
         self.proved=None
+        self.table_layout_plan=self.table_layout_request=None
         self.progress=None
 
     def available(self):
@@ -424,6 +440,7 @@ class TextTools:
         self.available()
         if self.reading:raise RuntimeError('文字读取进行中，请等待结果')
         self.reading=True;self.snapshot=None;self.plan=None;self.proved=None
+        self.table_layout_plan=self.table_layout_request=None
         try:
             defaults=typeset_settings.new_text_style(new_text_style) if new_text and new_text_style is not None else {}
             result=await asyncio.to_thread(self.app.bridge.transport.call,'inspect',text_inspect=True,
@@ -468,6 +485,10 @@ class TextTools:
                 snapshot['proof_available']=False
             self.snapshot=snapshot
             public={key:value for key,value in snapshot.items() if key not in ('style_source','list_xmp','list_paragraphs','object_xmp','object_source','object_render','object_frame')}
+            if table_only or 'table' in snapshot:
+                model=snapshot.get('object_source')
+                profile=model['canvas']['profile'] if model else snapshot.get('table_color_profile')
+                if profile=='sRGB IEC61966-2.1':public['table_native_drawing']=True
             if 'table' in snapshot:
                 document=snapshot.get('object_canvas_size')
                 bounds=axis_aligned_object_bounds(snapshot.get('object_frame'),document)
@@ -521,8 +542,17 @@ class TextTools:
                         public['kerning_pairs']=[[row['to'],row['kerning']] for row in raw.get('kerningRange',[])
                                                  if isinstance(row,dict) and type(row.get('to')) is int and type(row.get('kerning')) is int]
             if 'list_xmp' in snapshot:
-                try:public['list_options']=text_list.read(snapshot['list_xmp'])
-                except ValueError as error:public['list_warning']=str(error)
+                try:
+                    xml=snapshot['list_xmp']
+                    public['list_options']=text_list.read(xml)
+                    records=text_list.scopes(xml,snapshot['text']) if 'scopes' in xml else None
+                    if records:
+                        public['scoped_list_saved']=True
+                        public['scoped_list_options']=next(iter(records.values()))['options']
+                    public['scoped_list_supported']=snapshot.get('scoped_list_supported') is True and public['list_options'] is None
+                except ValueError as error:
+                    public['scoped_list_supported']=False
+                    public['list_warning']=str(error)
             return {**public,'message':'文字已读取；预览不会修改PS'}
         finally:self.reading=False
 
@@ -537,14 +567,80 @@ class TextTools:
         result=await self.preview({**args,'operation':'edit'})
         return await self.apply({'revision':args['revision'],'plan_id':result['plan_id']},menu_guard)
 
-    async def table(self,args,menu_guard=None):
-        if not isinstance(args,dict) or not {'revision','cells'}<=set(args)<={'revision','cells','position','layout','style','plan_id'}:raise ValueError('表格参数无效')
+    def _table_parameters(self,args, *, extra=()):
+        allowed={'revision','cells','position','layout','style',*extra}
+        if not isinstance(args,dict) or not {'revision','cells'}<=set(args)<=allowed:
+            raise ValueError('表格参数无效')
         params={'revision':args['revision'],'cells':text_object.table_cells(args['cells'])}
         if 'position' in args:
             if self.snapshot and 'table' in self.snapshot:raise ValueError('已有表格的位置由 Photoshop 图层控制')
             params['position']=text_object.table_position(args['position'])
         if 'layout' in args:params['layout']=text_object.table_layout(args['layout'])
-        if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]))
+        if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]),rows=len(params['cells']))
+        return params
+
+    @staticmethod
+    def _table_layout_model(snapshot,params):
+        layout=params.get('layout',{})
+        if not {'width','height'}<=layout.keys() or params.get('style',{}).get('wrap') is not True:
+            raise ValueError('自动换行预览需要明确的表格宽高')
+        existing=snapshot.get('object_source')
+        if existing and existing.get('schema')==3:
+            canvas=existing['canvas'].copy()
+            align=layout.get('align',existing.get('align','left'))
+        else:
+            document=snapshot.get('table_document')
+            profile=snapshot.get('table_color_profile')
+            if (snapshot.get('new_text') or snapshot.get('vector_object') or not isinstance(document,list) or
+                    len(document)!=3 or any(type(value) not in (int,float) or not 0<value<=30000 for value in document) or
+                    not isinstance(profile,str)):
+                raise ValueError('当前画布缺少已核对的表格信息')
+            width,height,resolution=document
+            if layout['width']>width or layout['height']>height:
+                raise ValueError('表格宽高超过 Photoshop 画布')
+            canvas={'resolution':resolution,'mode':'RGB','depth':8,'profile':profile}
+            align=layout.get('align','left')
+        canvas.update(width=layout['width'],height=layout['height'])
+        model={'schema':3,'canvas':canvas,'table':params['cells'],'style':params['style']}
+        if align!='left':model['align']=align
+        return model
+
+    async def table_layout(self,args):
+        from .table_pdf import prepare_wrap
+        self.available()
+        ticket=object()
+        self.table_layout_request=ticket
+        self.table_layout_plan=None
+        params=self._table_parameters(args,extra=('preview_renderer',))
+        renderer=args.get('preview_renderer')
+        if renderer is not None and renderer!='direct2d':
+            raise ValueError('表格预览绘制方式不受支持')
+        snapshot=self.snapshot
+        if not snapshot or params['revision']!=snapshot['revision']:
+            raise ValueError('表格读取已过期，请重新读取')
+        model=self._table_layout_model(snapshot,params)
+        if renderer=='direct2d' and model['canvas']['profile']!='sRGB IEC61966-2.1':
+            raise ValueError('原生表格换行预览需要 sRGB 文档')
+        compiled=await asyncio.to_thread(prepare_wrap,model)
+        if self.snapshot is not snapshot or self.table_layout_request is not ticket:
+            raise ValueError('表格读取已改变，请重新预览')
+        value=compiled.preview(renderer=renderer)
+        identity=secrets.token_hex(16)
+        self.table_layout_plan=(identity,snapshot,self.table_proof_key(params),compiled)
+        return {'layout_id':identity,'revision':params['revision'],'layout':value}
+
+    async def table(self,args,menu_guard=None):
+        params=self._table_parameters(args,extra=('plan_id','layout_id'))
+        style=params.get('style',(self.snapshot or {}).get('table_style',{}))
+        compiled=None
+        if 'layout_id' in args or style.get('wrap') is True:
+            preview=self.table_layout_plan
+            if ('plan_id' in args or style.get('wrap') is not True or not preview or
+                    args.get('layout_id')!=preview[0] or self.snapshot is not preview[1] or
+                    self.table_proof_key(params)!=preview[2]):
+                raise ValueError('表格自动换行草稿已改变，请先确认最新预览')
+            compiled=preview[3]
+            self.table_layout_plan=None
         if 'plan_id' in args:
             if (not self.plan or self.plan[2]!='text.replace' or self.plan[0]==self.transient_plan or
                     (self.plan[0],self.plan[1]['revision'])!=(args['plan_id'],args['revision'])):
@@ -552,7 +648,9 @@ class TextTools:
             if not self.snapshot or self.snapshot.get('vector_object'):raise ValueError('文字和表格一起应用需要普通可编辑文字层')
             params.update(self.plan[1]);self.plan=None
         key=self.table_proof_key(params)
-        return await self._apply(params,'text.object',menu_guard,proof_history=self.proved[1] if self.proved and self.proved[0]==key else None)
+        return await self._apply(params,'text.object',menu_guard,
+                                 proof_history=self.proved[1] if self.proved and self.proved[0]==key else None,
+                                 **({'table_layout':compiled} if compiled is not None else {}))
 
     @staticmethod
     def table_proof_key(params):
@@ -579,15 +677,36 @@ class TextTools:
     async def find(self,args):
         self.available()
         snapshot=self.snapshot
-        args=parameters({**args,'operation':'find'})
+        args=parameters({**args,'operation':'find-change' if 'replacement' in args else 'find'})
         if not snapshot or args['revision']!=snapshot['revision']:raise ValueError('文字读取已过期，请重新读取')
+        xml=snapshot.get('list_xmp','')
+        if args['operation']=='find-change' and 'scopes' in xml and text_list.scopes(xml,snapshot['text']):
+            raise ValueError('请使用选区列表操作并保留正文段落')
         result=await asyncio.to_thread(evaluate,snapshot['text'],args)
         if self.snapshot is not snapshot:raise ValueError('文字读取已改变，请重新查找')
         return result
 
     async def preview(self,args):
         self.available();saved=self.snapshot;self.plan=None
+        scoped=isinstance(args,dict) and 'list_range' in args
+        selection=None
+        if scoped:
+            args=dict(args)
+            selection=args.pop('list_range')
         style_target=saved
+        shape=None
+        if isinstance(args,dict) and 'text_kind' in args:
+            shape=args['text_kind'];captured=(saved or {}).get('native_text_shape')
+            if (not isinstance(captured,dict) or captured.get('kind') not in ('paint','box') or
+                    shape not in ('paint','box') or shape==captured['kind'] or args.get('operation')!='edit' or
+                    saved.get('vector_object') or 'list_options' in args or 'box_shift_x' in args or
+                    text_list.read(saved.get('list_xmp','')) is not None or
+                    'scopes' in saved.get('list_xmp','') and text_list.scopes(saved['list_xmp'],saved.get('text')) or
+                    (shape=='box')!=('box_size' in args)):
+                raise ValueError('请从普通水平文字读取当前形态后转换')
+            style_target={**saved,'box_size':box_dimensions(args['box_size']) if shape=='box' else None,
+                          'paragraph_indents_supported':shape=='box'}
+            args={key:value for key,value in args.items() if key!='text_kind'}
         if saved and saved.get('new_text') and isinstance(args,dict) and 'box_size' in args:
             # The new frame lives in the draft. Keep the saved point-text snapshot immutable.
             style_target={**saved,'box_size':box_dimensions(args['box_size']),'paragraph_indents_supported':True}
@@ -633,10 +752,22 @@ class TextTools:
         carried=isinstance(args,dict) and 'list_options' in args
         if carried and args.get('operation') in ('list','split'):raise ValueError('列表草稿参数无效')
         params=parameters({key:value for key,value in args.items() if key!='list_options'} if carried else args)
-        if params['operation']=='find':raise ValueError('请通过查找入口读取匹配位置')
+        if params['operation'] in ('find','find-change'):raise ValueError('请通过查找入口读取匹配位置')
         if not saved or params['revision']!=saved['revision']:raise ValueError('文字读取已过期，请重新读取')
+        xml=saved.get('list_xmp','')
+        existing_scopes=text_list.scopes(xml,saved['text']) if 'scopes' in xml else None
+        scope_update=None
+        if scoped:
+            if (params['operation']!='list' or not saved.get('scoped_list_supported') or
+                    saved.get('vector_object') or saved.get('new_text') or
+                    styles or kern or box or carried):
+                raise ValueError('请先确认其他草稿，局部列表仅支持普通水平文字层')
+            result,updated,changed,enabled=text_list.scoped_plan(saved['text'],params,selection,xml)
+            scope_update=(updated,changed,enabled)
+        elif existing_scopes and (params['operation']!='edit' or normalize(params['draft'])!=normalize(saved['text']) or carried):
+            raise ValueError('当前图层包含局部列表，请使用选区列表操作并保留正文段落')
         # Style-only drafts have identity origins and never need the diff worker.
-        if (params['operation']=='edit' or params['operation']=='split' and params['mode'] in ('lines','literal')) and normalize(params['draft'])==normalize(saved['text']):
+        elif (params['operation']=='edit' or params['operation']=='split' and params['mode'] in ('lines','literal')) and normalize(params['draft'])==normalize(saved['text']):
             result=compute(saved['text'],params)
         else:result=await asyncio.to_thread(evaluate,saved['text'],params)
         if self.snapshot is not saved:raise ValueError('文字读取已改变，请重新预览')
@@ -648,11 +779,14 @@ class TextTools:
         if kern:payload['kerning']=kern
         if box:payload['box_size']=box
         if shift is not None:payload['box_shift_x']=shift
+        if shape:payload['text_kind']=shape
         payload['revision']=saved['revision'];payload=mapped_parameters(payload,split)
         changed_list=None
         if not split and not carried and params['operation']!='list' and result['value']!=saved['text'] and 'list_xmp' in saved:
             changed_list=text_list.read(saved['list_xmp'])
-        if params['operation']=='list' or carried:
+        if scope_update is not None:
+            payload['_scoped_list']=scope_update
+        elif params['operation']=='list' or carried:
             value=args['list_options'] if carried else (None if params['kind']=='remove' else {key:params[key] for key in text_list.KEYS})
             value=text_list.options(value)
             if 'list_xmp' not in saved:raise ValueError('列表保存需要正常重启PS加载UXP0.3.81')
@@ -683,7 +817,7 @@ class TextTools:
                 raise ValueError('当前文档尚不支持表格草稿预览')
             params={'revision':saved['revision'],'cells':text_object.table_cells(args['cells'])}
             if 'layout' in args:params['layout']=text_object.table_layout(args['layout'])
-            if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]))
+            if 'style' in args:params['style']=text_object.table_style(args['style'],len(params['cells'][0]),rows=len(params['cells']))
             key=self.table_proof_key(params)
         else:
             if (set(args)-{'revision','plan_id','scale','isolated','vector'} or not self.plan or args.get('plan_id')!=self.plan[0]
@@ -708,22 +842,41 @@ class TextTools:
         return memory,{**frame,**({'table':True} if table else {'plan_id':key})}
 
     async def apply(self,args,menu_guard=None):
+        position=None
+        if isinstance(args,dict) and 'position' in args:
+            snapshot=self.snapshot or {}
+            if (not snapshot.get('new_text') or snapshot.get('plain_text_create') is not True or
+                    not self.plan or self.plan[2]!='text.replace'):
+                raise ValueError('当前文字位置由图层控制')
+            args=dict(args);position=text_object.table_position(args.pop('position'))
         if not isinstance(args,dict) or set(args)!={'revision','plan_id'} or not self.plan or args['plan_id']==self.transient_plan or (args['plan_id'],args['revision'])!=(self.plan[0],self.plan[1]['revision']):
             raise ValueError('预览已改变，请重新计算后确认')
         identity,params,command=self.plan;self.plan=None
+        if position is not None:params={**params,'position':position}
         proof=self.proved;self.proved=None
         return await self._apply(params,command,menu_guard,proof[1] if proof and proof[0]==identity else None)
 
-    async def _apply(self,params,command,menu_guard=None,proof_history=None,proof_scale=1,proof_isolated=False,vector_proof=False):
+    async def _apply(self,params,command,menu_guard=None,proof_history=None,proof_scale=1,proof_isolated=False,vector_proof=False,table_layout=None):
         self.available()
         snapshot=self.snapshot
         if not snapshot or params['revision']!=snapshot['revision']:raise ValueError('文本预览已过期，请重新读取')
         if snapshot.get('table_only') and (command!='text.object' or 'cells' not in params or 'origins' in params):raise ValueError('独立表格只支持创建智能对象')
         if 'table' in snapshot and 'cells' not in params:raise ValueError('请在表格页修改单元格')
         proof=command=='text.proof'
+        if not proof:self.table_layout_plan=self.table_layout_request=None
         object_operation=command=='text.object' or vector_proof or snapshot.get('vector_object') or 'cells' in params
+        local=params.get('_scoped_list')
+        xml=snapshot.get('list_xmp','')
+        if local and (object_operation or command not in ('text.replace','text.proof')):
+            raise ValueError('局部列表只支持普通水平文字层')
+        if not local and 'scopes' in xml and text_list.scopes(xml,snapshot['text']) and (
+                object_operation or command=='text.split' or 'find' in params or 'text_kind' in params or
+                params.get('value',snapshot['text'])!=snapshot['text'] or 'list_options' in params):
+            raise ValueError('当前图层包含局部列表，请保留正文段落并使用选区列表操作')
         if snapshot.get('new_text'):
-            if command!='text.object' or 'cells' in params or 'list_options' in params:raise ValueError('请先置入新文字，再调整列表或插入表格')
+            plain=command=='text.replace' and snapshot.get('plain_text_create') is True and 'position' in params
+            if (command!='text.object' and not plain) or 'cells' in params or 'list_options' in params:
+                raise ValueError('请先置入新文字，再调整列表或插入表格')
             params={**params,'new_text':True}
         if snapshot.get('vector_object'):
             if command=='text.split' and not snapshot.get('object_split_supported'):raise ValueError('当前对象的文字排版尚不能核对拆分位置')
@@ -744,6 +897,7 @@ class TextTools:
                 else:await asyncio.to_thread(app.desktop.focus_search_result)
                 if object_operation:result=await app.bridge.execute_text_object(snapshot['target'],params,
                     **({'progress':self.progress} if self.progress and not proof else {}),
+                    **({'table_layout':table_layout} if table_layout is not None else {}),
                     **({'before_dispatch':menu_guard} if menu_guard else {}),
                     **({'proof_scale':proof_scale} if proof else {}),
                     **({'proof_isolated':True} if proof_isolated else {}),
@@ -753,7 +907,8 @@ class TextTools:
                     **({'proof_history':proof_history} if proof_history is not None else {}),
                     **({'proof_isolated':True} if proof_isolated else {}),
                     **({'proof_scale':proof_scale} if proof_scale>1 else {}))
-                if command!='text.proof':self.snapshot=None;self.plan=None
+                if command!='text.proof':
+                    self.snapshot=None;self.plan=None;self.table_layout_plan=self.table_layout_request=None
                 app.desktop.layer_context=dict(app.bridge.layer_context)
                 return result
             finally:await app.broadcast({'type':'operation','busy':app.bridge.busy})

@@ -215,12 +215,13 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       throw Error('多范围排版草稿无效');
     return params.typography_runs;
   }
-  function plan(raw,params,resolution,sourceWidth) {
+  function plan(raw,params,resolution,sourceWidth,frame) {
     if(params&&Object.prototype.hasOwnProperty.call(params,'value')) {
       const value=params.value,origins=params.origins;
       if(typeof value!=='string'||!value.length||value.length>20000||/[\n\0]/.test(value)||!Number.isInteger(params.count)||params.count<0||params.count>40001||
           !Array.isArray(origins)||origins.length!==value.length+1||origins.some((origin,index)=>!Number.isInteger(origin)||origin<0||origin>raw.textKey.length||index>0&&origin<origins[index-1]))throw Error('文字预览计划无效');
       for(const char of value)if(char.length===1&&char.charCodeAt(0)>=0xd800&&char.charCodeAt(0)<=0xdfff)throw Error('文字包含不完整的Unicode字符');
+      if(params.text_kind!==undefined)raw=convertedText(raw,params,frame);
       const styles=plannedStyles(params);
       const includes=key=>styles.some(run=>Object.prototype.hasOwnProperty.call(run,key));
       if(Object.keys(eastAsianParagraph).some(includes)&&(!supportsEastAsianParagraph(raw)||!canIndent(raw)))
@@ -250,6 +251,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         mapped.textClickPoint=clone(raw.textClickPoint);
         mapped.textClickPoint.horizontal._value=Math.fround(anchor._value+100*shift/documentWidth);
       }
+      if(params.text_kind==='paint')mapped.textShape=clone(raw.textShape);
+      if(params.text_kind==='box')mapped.textClickPoint=clone(raw.textClickPoint);
       if(params.kerning!==undefined){
         if(!canKern(raw)||params.list_layout||!Array.isArray(params.kerning)||!params.kerning.length||params.kerning.length>256)
           throw Error('手动字偶微调需要支持的水平文字');
@@ -266,7 +269,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         mapped.kerningRange=Array.from(pairs.values()).sort((a,b)=>a.from-b.from);
       }
       if(mapped.kerningRange)applyKerningModes(mapped,params.typography?.autoKern);
-      return {value:mapped,count:styles.length||params.kerning?Math.max(1,params.count):params.count,origins};
+      return {value:mapped,count:styles.length||params.kerning||params.text_kind?Math.max(1,params.count):params.count,origins};
     }
     if(!params||typeof params.find!=='string'||!params.find||params.find.length>200||typeof params.replacement!=='string'||params.replacement.length>500)throw Error('查找内容不能为空，查找／替换内容超出上限');
     const find=params.find.replace(/\r\n|\n/g,'\r'),replacement=params.replacement.replace(/\r\n|\n/g,'\r');
@@ -435,7 +438,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           kernless:stable(kernless),kerning:autoKern?._value,
           available:row[field].fontAvailable===true||row[field].baseParentStyle?.fontAvailable===true,offset};
       });
-      const signaturesA=signatures(a),signaturesB=signatures(b);
+      const signaturesA=signatures(a),signaturesB=signatures(b),scopedRows=listFormatting?.scoped?listFormatting.paragraphs:null;
+      let scopedRow=0;
       for(let offset=0;offset<=wanted.textKey.length;offset++) {
         while(ai<a.length-1&&offset>=a[ai].to)ai++;
         while(bi<b.length-1&&offset>=b[bi].to)bi++;
@@ -449,7 +453,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         const pos=wanted.textKey;
         const noPair=field==='textStyle' && (offset>=pos.length-1 || pos[offset]==='\r' || pos[offset+1]==='\r');
         const terminalKern=noPair&&left.kerning==='metricsKern'&&right.kerning==='opticalKern'&&left.kernless===right.kernless;
-        const paragraphDefaults=field==='paragraphStyle'&&listFormatting&&Object.entries(JSON.parse(right.style)).every(([key,value])=>{
+        if(scopedRows)while(scopedRow<scopedRows.length-1&&offset>=scopedRows[scopedRow].to)scopedRow++;
+        const paragraphDefaults=field==='paragraphStyle'&&listFormatting&&(!scopedRows||scopedRows[scopedRow].apply)&&Object.entries(JSON.parse(right.style)).every(([key,value])=>{
           const actual=JSON.parse(left.style)[key];return indents.includes(key)&&Number.isFinite(actual)&&Number.isFinite(value)?Math.abs(actual-value)<.001:same(actual,value);
         });
         if(left.style!==right.style&&!fallback&&!terminalKern&&!paragraphDefaults || Number.isFinite(left.offset)&&Number.isFinite(right.offset)&&Math.abs(left.offset-right.offset)>.0001)return false;
@@ -457,7 +462,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     }
     return true;
   }
-  function textWriteCommand(raw) {
+  function textWriteCommand(raw,keepParagraphs=false) {
     const ranges=styleRuns(raw,'paragraphStyleRange');
     const uniform=ranges.every(range=>same(range.paragraphStyle,ranges[0].paragraphStyle));
     const base=uniform?styleSignature(ranges[0].paragraphStyle):null;
@@ -466,7 +471,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       // The host applies adjacent pair ranges from right to left.
       if(to.kerningRange)to.kerningRange=[...to.kerningRange].reverse();
       // Rewriting identical inherited paragraphs materializes PS defaults.
-      if(uniform&&value.paragraphStyleRange?.every(range=>same(styleSignature(range.paragraphStyle),base)))delete to.paragraphStyleRange;
+      if(!keepParagraphs&&uniform&&value.paragraphStyleRange?.every(range=>same(styleSignature(range.paragraphStyle),base)))delete to.paragraphStyleRange;
       return {_obj:'set',_target:[{_ref:'textLayer',_enum:'ordinal',_value:'targetEnum'}],to,_options:{dialogOptions:'silent'}};
     };
   }
@@ -475,22 +480,29 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       textShape:raw.textShape?.map(shape=>({shapeType:shape.shapeType,orientation:shape.orientation,transform:shape.transform,
         ...(shape.char?._value==='box'?{bounds:shape.bounds}:{}),char:shape.char}))};
   }
+  function supportsListShape(raw) {
+    return raw.orientation?._value==='horizontal'&&raw.textShape?.length===1&&
+      ['paint','box'].includes(raw.textShape[0].char?._value)&&raw.warp?.warpStyle?._value==='warpNone';
+  }
   function paragraphLayout(raw) {
     const resolution=ps.app.activeDocument.resolution;
     const points=value=>value===undefined||value===0?0:pixels(value,resolution)*72/resolution;
     return styleRuns(raw,'paragraphStyleRange').map(range=>{const style=styleSignature(range.paragraphStyle);return {from:range.from,to:range.to,start:points(style.startIndent),first:points(style.firstLineIndent)};});
   }
   async function formatList(raw,wanted,params,target,context) {
-    const rows=params?.paragraphs,resolution=ps.app.activeDocument.resolution;
+    const rows=params?.paragraphs,resolution=ps.app.activeDocument.resolution,scoped=params?.scoped===true;
     if(typeof params?.enabled!=='boolean'||!Array.isArray(rows)||!rows.length||rows.length>1024||rows.length!==wanted.paragraphStyleRange.length||
         rows.some((row,i)=>!Number.isInteger(row.from)||!Number.isInteger(row.to)||row.from!==wanted.paragraphStyleRange[i].from||row.to!==wanted.paragraphStyleRange[i].to||!Number.isInteger(row.prefix)||row.prefix<row.from||row.prefix>=row.to||['start','first'].some(k=>!Number.isFinite(row[k])||Math.abs(row[k])>1296)))throw Error('列表排版范围无效');
-    if(raw.orientation?._value!=='horizontal'||raw.textShape?.length!==1||!['paint','box'].includes(raw.textShape[0].char?._value)||raw.warp?.warpStyle?._value!=='warpNone')throw Error('列表排版目前需要水平普通文字');
-    if(wanted.paragraphStyleRange.some(range=>{const align=styleSignature(range.paragraphStyle).align;return align!==undefined&&align._value!=='left';}))throw Error('列表排版目前需要左对齐段落，请先在PS中调整');
+    if((params.scoped!==undefined&&!scoped)||scoped&&(!rows.some(row=>row.apply===true)||
+        rows.some(row=>typeof row.apply!=='boolean'||!row.apply&&row.prefix!==row.from)))throw Error('列表选区范围无效');
+    if(!supportsListShape(raw))throw Error('列表排版目前需要水平普通文字');
+    if(wanted.paragraphStyleRange.some((range,index)=>{const align=styleSignature(range.paragraphStyle).align;return (!scoped||rows[index].apply)&&align!==undefined&&align._value!=='left';}))throw Error('列表排版目前需要左对齐段落，请先在PS中调整');
     if(params.marker_font!==undefined) {
       if(!params.enabled||params.marker_font!=='SegoeUISymbol')throw Error('列表符号字体参数无效');
       let font;try{font=ps.app.fonts.getByName(params.marker_font);}catch(_){throw Error('PS未识别Segoe UI Symbol，请确认系统符号字体可用');}
       if(font?.postScriptName!==params.marker_font)throw Error('列表符号字体身份不一致');
       for(const row of rows) {
+        if(scoped&&!row.apply)continue;
         const prefix=wanted.textKey.slice(row.from,row.prefix),symbol=prefix.trim();
         if(Array.from(symbol).length!==1||symbol.codePointAt(0)<=127)continue;
         const from=row.from+prefix.search(/\S/),to=from+symbol.length;
@@ -507,7 +519,9 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       const cache=new Map(),advances=[],columns=new Map();
       for(let index=0;index<rows.length;index++) {
         if(context.isCancelled)throw Error('列表排版已取消');
-        const row=rows[index],paragraph=wanted.paragraphStyleRange[index];let advance=0;
+        const row=rows[index];
+        if(scoped&&!row.apply){advances.push(null);continue;}
+        let advance=0;
         if(params.enabled&&row.prefix>row.from) {
           const prefix=wanted.textKey.slice(row.from,row.prefix);
           if(!prefix.endsWith('\t'))throw Error('列表正文起点缺少制表符');
@@ -537,6 +551,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         advances.push({advance,level});columns.set(level,Math.max(columns.get(level)||0,advance));
       }
       for(let index=0;index<rows.length;index++) {
+        if(!advances[index])continue;
         const row=rows[index],paragraph=wanted.paragraphStyleRange[index],{advance,level}=advances[index];
         // Shorter numbers move right so every body in this level shares a column.
         const start=advance?row.start+row.first+columns.get(level):row.start,first=advance?-advance:row.first;
@@ -571,6 +586,53 @@ function createTextTools(ps,session,capture,readTree,options={}) {
   function canKern(raw){
     return raw.orientation?._value==='horizontal'&&raw.textShape?.length===1&&
       ['paint','box'].includes(raw.textShape[0].char?._value)&&raw.warp?.warpStyle?._value==='warpNone';
+  }
+  function convertibleTextKind(raw){
+    const aligned=m=>m==null||typeof m==='object'&&!Array.isArray(m)&&
+      [['xx',1],['yy',1],['xy',0],['yx',0]].every(([key,value])=>Math.abs((m[key]??value)-value)<.00001);
+    if(!canKern(raw))return null;
+    const shape=raw.textShape[0],kind=shape.char._value;
+    if((shape.rowCount??1)!==1||(shape.columnCount??1)!==1||!aligned(raw.transform)||!aligned(shape.transform)||
+       (kind==='box'&&!boxSize(raw)))return null;
+    return kind;
+  }
+  function convertedText(raw,params,frame){
+    const from=convertibleTextKind(raw),to=params.text_kind,box=params.box_size;
+    if(!from||frame?.kind!==from||to===from||!['paint','box'].includes(to)||params.list_layout||params.list_xmp!==undefined||
+       params.box_shift_x!==undefined||(to==='box'&&(!Array.isArray(box)||box.length!==2||
+       box.some(side=>!Number.isFinite(side)||side<1||side>100000)))||(to==='paint'&&box!==undefined))
+      throw Error('当前文字无法转换形态');
+    const textShape=clone(raw.textShape),shape=textShape[0];
+    shape.char={_enum:'char',_value:to};
+    if(to==='box'){
+      delete shape.base;
+      shape.bounds={_obj:'rectangle',left:0,top:0,right:Math.fround(box[0]),bottom:Math.fround(box[1])};
+      const origin=frame.origin;
+      if(!Array.isArray(origin)||origin.length!==2||!origin.every(Number.isFinite))throw Error('无法核对点文字边界');
+      const coordinate=value=>({_unit:'percentUnit',_value:Math.fround(100*value)});
+      return {...raw,textShape,textClickPoint:{_obj:'paint',horizontal:coordinate(origin[0]),vertical:coordinate(origin[1])}};
+    }else{
+      delete shape.bounds;
+      shape.base={_obj:'paint',horizontal:0,vertical:0};
+    }
+    return {...raw,textShape};
+  }
+  function nativeTextShape(row,doc){
+    const kind=convertibleTextKind(row.textKey);
+    if(!kind||!Number.isFinite(doc.width)||doc.width<=0||!Number.isFinite(doc.height)||doc.height<=0)return null;
+    const result={kind,document_size:[doc.width,doc.height]};
+    if(kind==='paint'){
+      const active=doc.activeLayers?.[0];
+      if(active?.id!==row.layerID)return null;
+      let bounds;
+      try{bounds=active.boundsNoEffects;}catch(_){return null;}
+      const amount=key=>bounds?.[key]?._value??bounds?.[key];
+      const left=amount('left'),top=amount('top'),width=amount('right')-left,height=amount('bottom')-top;
+      if(![width,height].every(side=>Number.isFinite(side)&&side>0&&side<=100000))return null;
+      result.box_size=[Math.max(1,width),Math.max(1,height)];
+      result.origin=[left/doc.width,top/doc.height];
+    }
+    return result;
   }
   function proofVisibility(layers,parent=0){
     return Array.from(layers,layer=>[[layer.id,parent,layer.visible],
@@ -656,7 +718,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           color:{_obj:'RGBColor',red:rgb.red,grain:rgb.green,blue:rgb.blue}};
         snapshot.newStyle=style;
         const initial=newPointText(snapshot,[.1,.1],doc);
-        return {target,revision,name:'新建文字',text:'',new_text:true,resolution:doc.resolution,
+        return {target,revision,name:'新建文字',text:'',new_text:true,plain_text_create:true,resolution:doc.resolution,
           typography_supported:true,style_scope_supported:true,typography_runs_supported:true,fonts_available:true,
           advanced_typography:true,extended_typography:true,opentype_supported:true,
           paragraph_alignment_supported:true,paragraph_indents_supported:canIndent(initial),kerning_supported:canKern(initial),
@@ -666,6 +728,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           canvas_reference_available:typeof ps.imaging?.getPixels==='function'||canProof(doc)};
       }
       return {target,revision,name:doc.title||doc.name||'表格',text:'',table_only:true,table_document:row.document,
+        table_color_profile:doc.colorProfileName,
         canvas_history:row.history,canvas_reference_available:typeof ps.imaging?.getPixels==='function'||canProof(doc)};
     }
     const stamp=fast?{}:null;
@@ -680,15 +743,19 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     const capabilities={split_typography_supported:true,canvas_reference_available:typeof ps.imaging?.getPixels==='function'||supportsProof,advanced_typography:true,typography_runs_supported:true,opentype_supported:true,kerning_supported:row.layerKind===5||canKern(row.textKey),
       east_asian_paragraph_supported:supportsEastAsianParagraph(row.textKey),
       ...(doc.mode===ps.constants.DocumentMode.RGB && doc.bitsPerChannel===ps.constants.BitsPerChannelType.EIGHT
-        ?{table_document:[doc.width,doc.height,doc.resolution]}:{}),
+        ?{table_document:[doc.width,doc.height,doc.resolution],table_color_profile:doc.colorProfileName}:{}),
       box_shift_supported:row.layerKind===5||row.textKey.textClickPoint?.horizontal?._unit==='percentUnit',text_rgb:doc.mode===ps.constants.DocumentMode.RGB &&
       doc.bitsPerChannel===ps.constants.BitsPerChannelType.EIGHT && doc.colorProfileName==='sRGB IEC61966-2.1',
       ...(fast?{canvas_history:stamp.history,fonts_available:true,...(fontCatalog?{fonts:fontCatalog}:{})}:
         {fonts:(await availableFonts()).map(([family,style,id])=>[[family,style].filter(Boolean).join(' '),id])})};
     const objectProof=supportsProof?{object_proof:true,isolated_proof:true,proof_size:[doc.width,doc.height],proof_resolution:doc.resolution}: {};
     if(row.layerKind===5)return {target,revision,name:row.name,object_xmp:row.XMPMetadataAsUTF8,object_split_supported:true,typography_supported:true,style_scope_supported:true,extended_typography:true,...capabilities,...objectProof,box_resize_available:true,object_frame:row.smartObjectMore?.transform,object_canvas_size:[doc.width,doc.height]};
+    const shape=nativeTextShape(row,doc);
+    snapshot.nativeTextShape=shape;
     return {target,revision,proof_available:supportsProof,proof_encoding:'png',...capabilities,...objectProof,
+      ...(shape?{native_text_shape:shape}:{}),
       text:row.textKey.textKey,name:row.name,list_xmp:row.XMPMetadataAsUTF8,list_paragraphs:paragraphLayout(row.textKey),
+      scoped_list_supported:supportsListShape(row.textKey),
       typography_supported:true,style_scope_supported:true,extended_typography:true,paragraph_alignment_supported:row.textKey.orientation?._value==='horizontal',paragraph_indents_supported:canIndent(row.textKey),box_size:boxSize(row.textKey),resolution:ps.app.activeDocument.resolution,style_source:{textStyleRange:row.textKey.textStyleRange,paragraphStyleRange:row.textKey.paragraphStyleRange,kerningRange:row.textKey.kerningRange||[]}};
   }
   async function finishEditing(request,saved) {
@@ -884,8 +951,10 @@ function createTextTools(ps,session,capture,readTree,options={}) {
          model.renderer!=='list-v1'||reference[model.canvas?.resolution]!==params.object_render)
         throw Error('此历史文字对象暂不支持排版修改');
     }
+    if(params.text_kind!==undefined&&(existing||!same(nativeTextShape(row,doc),snapshot?.nativeTextShape)))
+      throw Error('文字框或点文字边界已改变');
     const wanted=plan(raw,params,existing?params.object_source.canvas.resolution:undefined,
-      existing?params.object_source.canvas.width:undefined).value;
+      existing?params.object_source.canvas.width:undefined,snapshot?.nativeTextShape).value;
     const canvas=existing?params.object_source.canvas:{width:doc.width,height:doc.height,resolution:doc.resolution,mode:doc.mode===ps.constants.DocumentMode.RGB?'RGB':'unsupported',depth:doc.bitsPerChannel===ps.constants.BitsPerChannelType.EIGHT?8:0,profile:doc.colorProfileName};
     if(canvas.mode!=='RGB'||canvas.depth!==8)throw Error('矢量文字对象目前仅支持RGB8源');
     const legacy=existing&&params.object_source.schema===2;
@@ -950,22 +1019,73 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     if(row.layerKind!==5||row.XMPMetadataAsUTF8!==expected.xmp){const e=Error('文字对象源读回不一致');e.resultUnknown=true;throw e;}
     if(prepared.text_update)await verifyTextUpdate(request,prepared,native,target);
     snapshot=null;
-    if(prepared.kind==='new-text' && native.result?.verified===true){
-      // Remember the first written character, even when the draft has mixed runs.
-      const model=prepared.source,resolution=model.canvas.resolution;
-      const style=styleSignature(model.layer.text.textStyleRange[0].textStyle);
-      const size=Number((pixels(style.size,resolution)*72/resolution).toFixed(6)),font=style.fontPostScriptName;
-      if(typeof font==='string' && Number.isFinite(size) && size>=.01 && size<=1296){
-        const family=installedFace(font)?.fontName || fontCatalog?.find(row=>row[2]===font)?.[0];
-        return {...native.result,new_text_style:{font,size,...(family?{family}:{})}};
-      }
-    }
+    if(prepared.kind==='new-text' && native.result?.verified===true)
+      return rememberNewText(native.result,prepared.source.layer.text,prepared.source.canvas.resolution);
     return native.result;
+  }
+  function rememberNewText(result,raw,resolution){
+    // Remember the first written character, even when the draft has mixed runs.
+    const style=styleSignature(raw.textStyleRange[0].textStyle);
+    const size=Number((pixels(style.size,resolution)*72/resolution).toFixed(6)),font=style.fontPostScriptName;
+    if(typeof font!=='string'||!Number.isFinite(size)||size<.01||size>1296)return result;
+    const family=installedFace(font)?.fontName || fontCatalog?.find(row=>row[2]===font)?.[0];
+    return {...result,new_text_style:{font,size,...(family?{family}:{})}};
+  }
+  async function replaceNewText(request,saved,params){
+    const origin=params.position;
+    if(params.new_text!==true||request.command!=='text.replace'||request.proof_history!==undefined||
+       params.text_kind!==undefined||params.list_xmp!==undefined||params.list_layout||!Array.isArray(origin)||
+       origin.length!==2||origin.some(value=>!Number.isFinite(value)||value<0||value>1))
+      throw Error('新建普通文字的放置参数无效');
+    let uncertain=false;
+    try{return await ps.core.executeAsModal(async context=>{
+      const doc=ps.app.activeDocument,target=request.target;
+      if(context.isCancelled||Date.now()>request.expires_at_ms||doc.id!==target.document_id||
+         (await ps.core.getActiveTool())?.isModal!==false||!same(await tableAnchor(target),saved.row))
+        throw Error('新建普通文字的画布或插入目标已改变');
+      const stamp=await proofStamp(doc,true);
+      if(stamp.history!==saved.row.history||!sameTarget(await capture(),target))throw Error('新建普通文字的画布已改变');
+      const raw=newPointText(saved,origin,doc,params.box_size),wanted={...raw,...plan(raw,params,doc.resolution,doc.width).value};
+      const history=await context.hostControl.suspendHistory({documentID:target.document_id,name:'新建普通文字'});
+      let committing=false;
+      try{
+        if(context.isCancelled||Date.now()>request.expires_at_ms||!sameTarget(await capture(),target))
+          throw Error('新建普通文字操作已取消');
+        const [made]=await batch([{_obj:'make',_target:[{_ref:'textLayer'}],using:clone(wanted),_options:{dialogOptions:'silent'}}]);
+        const selected=await capture(),id=selected.active_layer_id;
+        const inventory=proofVisibility(doc.layers);
+        if(!Number.isSafeInteger(id)||id<=0||id!==made.layerID||selected.document_id!==target.document_id||
+           selected.layer_ids.length!==1||stamp.visibility.some(layer=>layer[0]===id)||
+           inventory.filter(layer=>layer[0]===id).length!==1||
+           !same(inventory.filter(layer=>layer[0]!==id),stamp.visibility))throw Error('新建文字图层身份或选区不一致');
+        // A bare make can materialize the host defaults on the final paragraph.
+        const afterMake=await descriptor(selected);
+        await batch([textWriteCommand(afterMake.textKey,true)(wanted)]);
+        const after=await descriptor(selected);
+        if(after.textKey.textKey!==wanted.textKey||!stylesMatch(after.textKey,wanted,doc.resolution,undefined,undefined,false,true)||
+           !reconstructedEqual(layout(after.textKey),layout(wanted))||
+           !same(proofVisibility(doc.layers),inventory)||context.isCancelled)throw Error('新建文字或样式读回不一致');
+        const result=rememberNewText({verified:true,count:1,layer_id:id,engine:'native-text-layer'},after.textKey,doc.resolution);
+        committing=true;
+        await context.hostControl.resumeHistory(history,true);
+        snapshot=null;
+        return result;
+      }catch(error){
+        try{
+          if(committing)throw error;
+          await context.hostControl.resumeHistory(history,false);
+          if(!same(await tableAnchor(target),saved.row)||!same(await proofStamp(doc,true),stamp))throw Error('新建文字恢复不一致');
+        }catch(_){uncertain=true;}
+        throw error;
+      }
+    },{commandName:'新建普通文字',timeOut:0});}
+    catch(error){if(uncertain){const unknown=Error('新建普通文字结果待核对');unknown.resultUnknown=true;throw unknown;}throw error;}
   }
   async function replace(request) {
     const saved=snapshot,params=request.text;
     if(!saved||params?.revision!==saved.revision||!sameTarget(saved.target,request.target)||Date.now()-saved.time>(Object.prototype.hasOwnProperty.call(params || {},'value')?1800000:60000))throw Error('文本预览已过期，请重新读取');
-    const wanted=plan(saved.row.textKey,params);
+    if(saved.newText)return replaceNewText(request,saved,params);
+    const wanted=plan(saved.row.textKey,params,undefined,undefined,saved.nativeTextShape);
     const tagging=Object.prototype.hasOwnProperty.call(params,'list_xmp');
     if(tagging&&(typeof params.list_xmp!=='string'||params.list_xmp.length>131072||params.list_xmp.includes('\0')))throw Error('列表标记数据无效');
     const proof=request.command==='text.proof',scale=request.proof_scale??1,isolated=proof&&request.proof_isolated===true;
@@ -973,7 +1093,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     if(!Number.isInteger(scale)||scale<1||scale>8||scale!==1&&(!proof||!Number.isSafeInteger(request.proof_history)))
       throw Error('高清草稿预览缺少有效原尺寸草稿');
     const styles=plannedStyles(params);
-    if(!proof && request.proof_history===undefined && wanted.value.textKey===saved.row.textKey.textKey&&!styles.length&&!params.kerning&&!params.box_size&&!params.list_layout&&(!tagging||params.list_xmp===(saved.row.XMPMetadataAsUTF8||''))){
+    if(!proof && request.proof_history===undefined && wanted.value.textKey===saved.row.textKey.textKey&&!styles.length&&!params.kerning&&!params.box_size&&!params.text_kind&&!params.list_layout&&(!tagging||params.list_xmp===(saved.row.XMPMetadataAsUTF8||''))){
       if(!same(await descriptor(request.target),saved.row))throw Error('文字内容或样式已改变，请重新读取');
       return {verified:true,count:0};
     }
@@ -988,6 +1108,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       if(request.proof_history!==undefined && request.proof_history!==stamp.history)throw Error('画布自预览后已改变，请重新预览');
       const before=await descriptor(request.target);
       if(!same(before,saved.row))throw Error('文字内容或样式已改变，请重新读取');
+      if(params.text_kind!==undefined&&!same(nativeTextShape(before,doc),saved.nativeTextShape))throw Error('文字框或点文字边界已改变');
       const history=await context.hostControl.suspendHistory({documentID:request.target.document_id,name:'处理文字'});
       let ending=false;
       try {
@@ -996,7 +1117,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         // fresh capture above binds the active text reference to this exact ID.
         if(params.list_layout){if(!tagging)throw Error('列表排版缺少持久标记');await formatList(before.textKey,wanted.value,params.list_layout,request.target,context);}
         if(context.isCancelled||Date.now()>request.expires_at_ms||params.list_layout&&!sameTarget(await capture(),request.target))throw Error('文本操作已取消或目标已改变');
-        const writes=[textWriteCommand(before.textKey)(wanted.value)];
+        const writes=[textWriteCommand(before.textKey,!!params.text_kind)(wanted.value)];
         if(tagging&&params.list_xmp!==(before.XMPMetadataAsUTF8||''))writes.push({_obj:'set',_target:[{_ref:'property',_property:'XMPMetadataAsUTF8'},...ref(request.target)],to:{_obj:'layer',XMPMetadataAsUTF8:params.list_xmp},_options:{dialogOptions:'silent'}});
         if(!proof)context.reportProgress?.({commandName:'写入文字和样式'});
         const rows=await batch([...writes,...descriptorCommands(request.target)]);

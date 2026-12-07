@@ -241,7 +241,8 @@ async function readCommand(folder) {
     if(!command || command.known_style_paste!==undefined)return null;
     const move=command.operation==='set_label' && command.command==='layer.moveToTarget' ||
       command.operation==='inspect' && command.layer_move!==undefined;
-    const limit=move?32768:command.operation==='set_label' && command.command==='gradient.pasteLayers'?16384:4096;
+    const largeGradient=command.operation==='set_label' && ['gradient.pasteLayers','gradient.effect'].includes(command.command);
+    const limit=move?32768:largeGradient?16384:4096;
     if(raw.length>limit)return null;
     if(command.token!==token || command.session && command.session!==session ||
        !['inspect','capture','set_label','new_document'].includes(command.operation) ||
@@ -672,6 +673,7 @@ async function probe(reason) {
       heartbeatValue={
         ...await metadata(),
         probe_version: probeVersion, session, transport: 'plugin-data-files',
+        scoped_text_lists: true,
         photoshop_version: hostVersion,
         extended_label_colors:labels.extendedLabelColors,
         uxp_version: optional(() => uxp.versions.uxp),
@@ -832,6 +834,8 @@ async function probe(reason) {
         response.clipboard_options=await labels.clipboardOptions(request.clipboard_options);
       else if(request.operation==='inspect'&&request.gradient_view_target!==undefined)
         response.gradient_view=await labels.inspectGradientView(request.gradient_view_target);
+      else if(request.operation==='inspect'&&request.effect_gradient_target!==undefined)
+        response.effect_gradient=await labels.observeEffectGradient(request.effect_gradient_target);
       else if(request.operation==='inspect'&&request.text_canvas){
         response.result=await labels.readTextCanvas(request,async pixels=>{
           const entry=await folder.createFile('text-canvas-'+request.id+'.rgba',{overwrite:false});

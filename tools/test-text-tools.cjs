@@ -74,9 +74,21 @@ const original={layerID:11,name:'mixed',layerKind:3,layerLocking:{protectAll:fal
  antiAlias:{_value:'antiAliasCrisp'},textClickPoint:{x:1,y:2},orientation:'horizontal',textShape:[{char:{_value:'paint'},transform:{xx:1,yy:1}}],warp:{style:'none'},kerningRange:[]}};
 let row=clone(original),target={session:'s',document_id:1,active_layer_id:11,layer_ids:[11]},before,history=0,commits=0,writes=0,failWrite=false,wrongStyle=false,rollbackFail=false,materializeParagraphs=false,wrongXmp=false,fallbackGlyph=false;
 let sceneHistory=72, savedProof=null, proofSaveError=false, normalizeFontTags=false, changeSmartHistory=false, commitAckLost=false;
+let scopedMeasurement=false, probeText=null;
 const ps={app:{activeDocument:{resolution:72}},core:{getActiveTool:async()=>({classID:"moveTool",isModal:false}),executeAsModal:async fn=>fn({isCancelled:false,hostControl:{suspendHistory:async()=>{history++;before=clone(row);return 'h';},resumeHistory:async(_,commit)=>{if(commit){commits++;if(commitAckLost)throw Error('commit acknowledgement lost');}else{if(rollbackFail)throw Error('rollback');row=before;}}}})},action:{batchPlay:async commands=>commands.map(c=>{
  assert.equal(c._options.dialogOptions,'silent');
  if(c._obj==='get'&&c._target[0]._ref==='historyState')return {ID:sceneHistory};
+ if(scopedMeasurement){
+  if(c._obj==='make'&&c._target[0]._ref==='textLayer'){
+   target.active_layer_id=77;target.layer_ids=[77];return {layerID:77};
+  }
+  if(c._obj==='delete'&&c._target[0]._id===77){probeText=null;return {};}
+  if(c._obj==='select'&&c._target[0]._id===11){target.active_layer_id=11;target.layer_ids=[11];return {};}
+  if(c._obj==='set'&&c._target[0]._id===77&&c.to._obj==='layer')return {};
+  if(c._obj==='set'&&target.active_layer_id===77){probeText=c.to.textKey;return {};}
+  if(c._obj==='get'&&c._target[1]?._id===77)
+   return {textKey:{boundingBox:{right:{_unit:'pixelsUnit',_value:probeText.length*5}}}};
+ }
  if(c._obj==='hide'||c._obj==='show'){
   const id=c._target[0]._id,roots=ps.app.activeDocument.layers;
   const layer=[...roots,...roots[0].layers].find(l=>l.id===id);
@@ -452,6 +464,47 @@ async function request(find,replacement){const read=await tools.read();return {t
  row.textKey.textShape[0].char._value='box';
  row.textKey.orientation={_value:'horizontal'};
  row.textKey.warp={warpStyle:{_value:'warpNone'}};
+ {
+  const priorStyles=clone(row);
+  for(const range of row.textKey.paragraphStyleRange)
+   range.paragraphStyle.align={_enum:'alignmentType',_value:range.paragraphStyle.align};
+  const pristine=clone(row);
+  const scopedRead=await tools.read();
+  assert.equal(scopedRead.scoped_list_supported,true);
+  const body=pristine.textKey.textKey;
+  const origins=Array.from({length:body.length+1},(_,i)=>i);
+  const prefix='1.\t';
+  const apply={target:scopedRead.target,id:'scoped-list-proof',command:'text.proof',expires_at_ms:Date.now()+5000,text:{
+   revision:scopedRead.revision,value:prefix+body,origins:[0,0,0,...origins],count:1,list_xmp:'scoped-list-xmp',
+   list_layout:{scoped:true,enabled:true,paragraphs:[
+    {from:0,to:8,prefix:3,start:0,first:0,apply:true},
+    {from:8,to:12,prefix:8,start:7,first:2,apply:false}]}}};
+  const priorCommit=commits;
+  scopedMeasurement=true;
+  const checked=await tools.replace(apply);
+  assert.equal(checked.restored,true);
+  assert.deepEqual(row,pristine);
+  assert.deepEqual(savedProof.row.textKey.paragraphStyleRange[1].paragraphStyle,pristine.textKey.paragraphStyleRange[1].paragraphStyle);
+  assert.equal(savedProof.row.textKey.paragraphStyleRange[0].paragraphStyle.firstLineIndent._value,-15);
+  await tools.replace({...apply,command:'text.replace',proof_history:checked.history});
+  assert.equal(commits,priorCommit+1);
+  assert.deepEqual(row,savedProof.row);
+  const reopened=await tools.read();
+  assert.equal(reopened.list_xmp,'scoped-list-xmp');
+  const remove={target:reopened.target,expires_at_ms:Date.now()+5000,text:{
+   revision:reopened.revision,value:body,origins:origins.map(i=>i+3),count:1,list_xmp:'cleared-list-xmp',
+   list_layout:{scoped:true,enabled:false,paragraphs:[
+    {from:0,to:5,prefix:0,start:0,first:0,apply:true},
+    {from:5,to:9,prefix:5,start:7,first:2,apply:false}]}}};
+  await tools.replace(remove);
+  assert.equal(commits,priorCommit+2);
+  assert.equal(row.textKey.textKey,body);
+  assert.deepEqual(row.textKey.paragraphStyleRange[1],pristine.textKey.paragraphStyleRange[1]);
+  assert.equal(row.textKey.paragraphStyleRange[0].paragraphStyle.startIndent._value,0);
+  assert.equal(row.XMPMetadataAsUTF8,'cleared-list-xmp');
+  scopedMeasurement=false;
+  row=priorStyles;
+ }
  const indentOriginal=clone(row);
  ps.app.activeDocument.resolution=300;
  read=await tools.read();

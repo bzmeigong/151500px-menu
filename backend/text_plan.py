@@ -22,14 +22,29 @@ def parameters(value):
     extras={'edit':set(),'trim':set(),'remove-empty':set(),'space':set(),'upper':set(),'lower':set(),
             'bullet':set(),'numbered':set(),'unlist':set(),'list':{'kind','marker','custom_marker','numbering','start'},
             'join':{'separator'},'find':{'find','regex','ignore_case'},'replace':{'find','replacement','regex','ignore_case'},
+            'find-change':{'find','replacement','regex','ignore_case','replace_in','only_current'},
             'split':{'mode','groups','separator','layout'}}
-    if not isinstance(value,dict) or not isinstance(value.get('operation'),str) or value['operation'] not in extras or set(value)!=common|extras[value['operation']]:raise ValueError('无效的文字处理参数')
+    if not isinstance(value,dict) or not isinstance(value.get('operation'),str) or value['operation'] not in extras:raise ValueError('无效的文字处理参数')
+    expected=common|extras[value['operation']]
+    if 'source_origins' in value and value['operation']!='find':expected=expected|{'source_origins'}
+    if set(value)!=expected:raise ValueError('无效的文字处理参数')
     if not isinstance(value['revision'],str) or not 1<=len(value['revision'])<=128:raise ValueError('文字读取已过期')
     if not isinstance(value['draft'],str) or units(value['draft'])>20000 or '\0' in value['draft']:raise ValueError('文字上限为20000字符，不能包含空字符')
     for key,limit in (('find',200),('replacement',500),('separator',200),('groups',1000)):
         if key in value and (not isinstance(value[key],str) or units(value[key])>limit or '\0' in value[key]):raise ValueError('查找、替换或分组内容超出上限')
-    if value['operation'] in ('find','replace'):
+    if value['operation'] in ('find','replace','find-change'):
         if not value['find'] or type(value['regex']) is not bool or type(value['ignore_case']) is not bool:raise ValueError('查找内容不能为空')
+    if value['operation']=='find-change':
+        scope=value['replace_in']
+        if (type(value['only_current']) is not bool or scope is None and value['only_current'] or scope is not None and
+                (not isinstance(scope,list) or len(scope)!=2 or any(type(point) is not int for point in scope) or
+                 not 0<=scope[0]<=scope[1]<=len(value['draft'].encode('utf-8')))):
+            raise ValueError('替换范围无效')
+    if 'source_origins' in value:
+        origins=value['source_origins']
+        if (not isinstance(origins,list) or len(origins)!=units(normalize(value['draft']))+1 or
+                any(type(origin) is not int or not 0<=origin<=20000 or i and origin<origins[i-1] for i,origin in enumerate(origins))):
+            raise ValueError('原始文字样式位置无效')
     if value['operation']=='split' and (value['mode'] not in ('lines','literal','regex') or value['layout'] not in ('original','lines')):raise ValueError('无效的拆分方式')
     if value['operation']=='list':
         if value['kind'] not in ('bullet','numbered','remove') or value['marker'] not in ('auto','disc','circle','square','dash','check','custom') or value['numbering'] not in ('decimal','right-paren','parens','lower-alpha','upper-alpha','lower-roman','upper-roman','hierarchical','mixed'):raise ValueError('无效的列表样式')
@@ -48,6 +63,17 @@ def normalize(text):return text.replace('\r\n','\n').replace('\r','\n')
 def matching_pattern(params):
     find=normalize(params['find'])
     return re.compile(find if params['regex'] else re.escape(find),re.IGNORECASE if params['ignore_case'] else 0)
+
+
+def find_byte_offsets(draft):
+    """Map Python match boundaries back to the original UTF-8 draft bytes."""
+    offsets=[0];previous_cr=False
+    for char in draft:
+        if char=='\n' and previous_cr:
+            offsets[-1]+=1;previous_cr=False;continue
+        offsets.append(offsets[-1]+len(char.encode('utf-8')))
+        previous_cr=char=='\r'
+    return offsets
 
 
 def mapping(source,text):
@@ -105,7 +131,7 @@ def list_marker_end(text,start,end,*,imported=False):
     return start
 
 
-def list_edits(text,params):
+def list_edits(text,params, *, selected=None, owned=None, updates=None):
     counters=[0]*6;edits=[];count=0
     def number(n,style):
         if style in ('lower-alpha','upper-alpha'):
@@ -119,13 +145,19 @@ def list_edits(text,params):
                 times,n=divmod(n,value);result+=symbol*times
             return (result.lower() if style=='lower-roman' else result)+')'
         return '('+str(n)+')' if style=='parens' else str(n)+(')' if style=='right-paren' else '.')
-    for line in re.finditer(r'(?m)^[^\S\n]*\S[^\n]*',text):
+    lines=re.finditer(r'(?m)^[^\S\n]*\S[^\n]*' if selected is None else r'(?m)^[^\n]*',text)
+    for index,line in enumerate(lines):
+        if selected is not None and (index not in selected or not line[0].strip()):
+            continue
         leading=re.match(r'[^\S\n]*',line[0])[0];start=line.start()+len(leading)
-        end=list_marker_end(text,start,line.end(),imported=True)
+        end=(list_marker_end(text,start,line.end(),imported=True) if selected is None
+             else start+len(owned.get(index,'')))
         if not text[end:line.end()].strip():continue
         count+=1
         if params['kind']=='remove':
-            if end>start:edits.append((start,end,''))
+            if end>start:
+                edits.append((start,end,''))
+                if updates is not None:updates[index]=None
             continue
         level=(len(leading.expandtabs(4))+3)//4
         if level>=6:raise ValueError('列表最多6级，请减少缩进')
@@ -140,28 +172,26 @@ def list_edits(text,params):
             style=params['numbering']
             prefix='.'.join(map(str,counters[:level+1]))+'.' if style=='hierarchical' else number(counters[level],('decimal','lower-alpha','lower-roman')[level%3] if style=='mixed' else style)
         indent='    '*level;prefix+='\t'
+        if updates is not None:updates[index]=prefix
         if leading!=indent:edits.append((line.start(),start,indent))
         if text[start:end]!=prefix:edits.append((start,end,prefix))
     return edits,count
 
 
-def compute(source,params):
+def compute(source,params, *, selected_list=None, owned_list=None, list_updates=None):
     params=parameters(params)
     if not isinstance(source,str) or units(source)>20000 or '\0' in source:raise ValueError('原文无效或超过处理上限')
     if params['operation']=='find':
         draft=params['draft'];text=normalize(draft)
-        offsets=[0];previous_cr=False
-        for char in draft:
-            if char=='\n' and previous_cr:
-                offsets[-1]+=1;previous_cr=False;continue
-            offsets.append(offsets[-1]+len(char.encode('utf-8')))
-            previous_cr=char=='\r'
+        offsets=find_byte_offsets(draft)
         count=0;matches=[]
         for match in matching_pattern(params).finditer(text):
             count+=1
             matches.append([offsets[match.start()],offsets[match.end()]])
         return {'count':count,'matches':matches}
-    text=normalize(params['draft']);origins=mapping(source,text);operation=params['operation'];count=0;breaks=None;preview=None;matches=[]
+    text=normalize(params['draft']);origins=params.get('source_origins');operation=params['operation'];count=0;breaks=None;preview=None;matches=[]
+    if origins is None:origins=mapping(source,text)
+    elif origins[-1]>units(source):raise ValueError('原始文字样式位置超出当前文字层')
     draft_origins=None
     def edit(edits):
         nonlocal text,origins,draft_origins
@@ -186,7 +216,30 @@ def compute(source,params):
         nonlocal count
         edits=[(match.start(),match.end(),replacement(match)) for match in pattern.finditer(text)]
         count=len(edits);edit(edits)
-    if operation=='replace':
+    if operation=='find-change':
+        offsets=find_byte_offsets(params['draft']);scope=params['replace_in'];current=params['only_current']
+        if scope is not None and any(point not in offsets for point in scope):raise ValueError('替换范围未对齐文字边界')
+        replacement=normalize(params['replacement']);span_edits=[];inserted=0
+        resume=0
+        for match in matching_pattern(params).finditer(text):
+            start,end=match.span();bounds=[offsets[start],offsets[end]]
+            if current and bounds!=scope:continue
+            if not current and scope is not None and (bounds[0]<scope[0] or bounds[1]>scope[1] or bounds[0]==bounds[1]==scope[1]):continue
+            if current:resume=len(text[:end].encode('utf-8'))
+            new=match.expand(replacement) if params['regex'] else replacement
+            if new==match[0]:continue
+            if '\0' in new:raise ValueError('替换不能包含空字符')
+            inserted+=units(new)
+            if inserted>20000:raise ValueError('结果超过20000字符')
+            span_edits.append((start,end,new))
+        if not span_edits:return {'count':0,'resume_byte':resume}
+        end=span_edits[-1][1]
+        resume=len(text[:end].encode('utf-8'))+sum(len(v.encode('utf-8'))-len(text[a:b].encode('utf-8')) for a,b,v in span_edits)
+        original_end=origins[-1]
+        edit(span_edits)
+        origins[-1]=original_end
+        return {'count':len(span_edits),'value':text,'source_origins':origins,'draft_origins':draft_origins,'resume_byte':resume}
+    elif operation=='replace':
         replacement=normalize(params['replacement'])
         pattern=matching_pattern(params)
         offsets=[0]
@@ -211,7 +264,7 @@ def compute(source,params):
         text=transformed
     elif operation=='join':substitute(re.compile('\n'),lambda _:normalize(params['separator']))
     elif operation=='list':
-        edits,count=list_edits(text,params);edit(edits)
+        edits,count=list_edits(text,params,selected=selected_list,owned=owned_list,updates=list_updates);edit(edits)
     elif operation in ('bullet','numbered','unlist'):
         edits=[];number=0
         for line in re.finditer(r'(?m)^[^\S\n]*\S[^\n]*',text):
@@ -361,7 +414,7 @@ def cli():
     incoming=win32event.OpenEvent(win32con.SYNCHRONIZE,False,'Local\\PhotoshopMenuText-'+session+'-request')
     outgoing=win32event.OpenEvent(win32con.EVENT_MODIFY_STATE,False,'Local\\PhotoshopMenuText-'+session+'-response')
     while win32event.WaitForSingleObject(incoming,win32event.INFINITE)==win32con.WAIT_OBJECT_0:
-        if request.stat().st_size>200000:raise ValueError('Invalid preview envelope')
+        if request.stat().st_size>384*1024:raise ValueError('Invalid preview envelope')
         value=json.loads(request.read_text('utf-8'));result={'id':value['id']}
         try:result['result']=compute(value['source'],value['params'])
         except (ValueError,re.error,OverflowError,IndexError) as error:result['error']=str(error)[:300]

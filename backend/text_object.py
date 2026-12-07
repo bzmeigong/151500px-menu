@@ -9,6 +9,7 @@ NAMESPACE='https://15100px.menu/ns/text-object/1.0/'
 MAX_SOURCE=524288
 MAX_XMP=2097152
 TABLE_FONT_FAMILIES=('Microsoft YaHei','SimSun','SimHei','Arial','Calibri','Times New Roman')
+TABLE_BORDER_STYLES=('grid','horizontal','three-line','outer','none')
 
 
 def table_cells(rows):
@@ -17,8 +18,8 @@ def table_cells(rows):
     for row in rows:
         if not isinstance(row,list) or len(row)!=len(rows[0]):raise ValueError('表格各行列数必须相同')
         for cell in row:
-            if not isinstance(cell,str) or len(cell)>128 or any(ord(c)<32 or 0xd800<=ord(c)<=0xdfff for c in cell):
-                raise ValueError('单元格支持最多 128 个单行字符')
+            if not isinstance(cell,str) or len(cell)>128 or any((ord(c)<32 and c!='\n') or 0xd800<=ord(c)<=0xdfff for c in cell):
+                raise ValueError('单元格支持最多 128 个字符及换行')
     return rows
 
 
@@ -36,9 +37,11 @@ def table_layout(value):
     return value
 
 
-def table_style(value, columns):
+def table_style(value, columns, *, rows=None):
     if not isinstance(value,dict) or set(value)-{'weights','alignments','fill','alternate_fill','padding','radius','mode',
-            'padding_sides','margin','margin_sides','font_family','font_size','text_color','vertical_align'}:
+            'padding_sides','margin','margin_sides','font_family','font_size','text_color','vertical_align',
+            'header','header_fill','header_text_color','header_bold','header_rule','border_style','border_color','border_width',
+            'tag_border','wrap','row_weights'}:
         raise ValueError('表格样式无效')
     for name,valid in (
             ('weights',lambda x:type(x) is int and 1<=x<=100000),
@@ -51,6 +54,25 @@ def table_style(value, columns):
         if fill is not None and (not isinstance(fill,list) or len(fill)!=3 or
                                  any(type(x) is not int or not 0<=x<=255 for x in fill)):
             raise ValueError('表格颜色无效')
+    for key in ('header_fill','header_text_color','border_color'):
+        if key in value:
+            color=value[key]
+            if not isinstance(color,list) or len(color)!=3 or any(type(x) is not int or not 0<=x<=255 for x in color):
+                raise ValueError('表头颜色或边框颜色无效')
+    if any(type(value[key]) is not bool for key in ('header','header_bold','header_rule') if key in value):
+        raise ValueError('表头设置无效')
+    if 'tag_border' in value and type(value['tag_border']) is not bool:
+        raise ValueError('标签描边设置无效')
+    if 'wrap' in value and type(value['wrap']) is not bool:
+        raise ValueError('表格自动换行设置无效')
+    if 'row_weights' in value:
+        weights=value['row_weights']
+        if (value.get('wrap') is not True or not isinstance(weights,list) or not rows or len(weights)!=rows or
+                any(type(weight) is not int or not 1<=weight<=100000 for weight in weights)):
+            raise ValueError('自定义行高需要自动换行，且必须与表格行数一致')
+    if (value.get('border_style','grid') not in TABLE_BORDER_STYLES or
+            'border_width' in value and (type(value['border_width']) not in (int,float) or not .5<=value['border_width']<=12)):
+        raise ValueError('表格边框样式或粗细无效')
     if (value.get('mode','grid') not in ('grid','tags') or
             value.get('vertical_align','center') not in ('top','center','bottom') or
             any(type(value[key]) is not int or not 0<=value[key]<=15000 for key in ('padding','margin','radius') if key in value)):
@@ -84,7 +106,7 @@ def source(value):
         table_cells(value['table'])
         if 'align' in value:table_layout({'align':value['align']})
         if 'style' in value:
-            style=table_style(value['style'],len(value['table'][0]))
+            style=table_style(value['style'],len(value['table'][0]),rows=len(value['table']))
             if style.get('mode')=='tags' and not any(cell.strip() for row in value['table'] for cell in row):
                 raise ValueError('请先输入标签文字')
         return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False).encode('utf-8')

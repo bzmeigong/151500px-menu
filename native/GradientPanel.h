@@ -13,7 +13,7 @@ struct GradientPanel {
     Json offeredPaint,openedDraft,baseDraft;
     std::vector<Json> history;
     size_t historyIndex=0;
-    bool historyDirty=false,comparing=false;
+    bool historyDirty=false,comparing=false,fitArmed=false;
     int hexIndex=-1,hexChannel=-1;
     char hexBuffer[9]{};
     void checkpoint(){
@@ -127,7 +127,7 @@ struct GradientPanel {
         offeredPaint=nullptr;refreshBar=true;++paintRevision;
         clipboard=state.value("clipboard",Json());
         channel=state.value("channel",std::string())=="stroke" || draft.at("fill").at("kind")!="gradient"?1:0;
-        openedDraft=draft;baseDraft=state.value("base",draft);history={draft};historyIndex=0;historyDirty=comparing=false;
+        openedDraft=draft;baseDraft=state.value("base",draft);history={draft};historyIndex=0;historyDirty=comparing=fitArmed=false;
         receive(state);
     }
     void pasteGradient(){
@@ -143,7 +143,44 @@ struct GradientPanel {
         selection={};anchorLane=anchorIndex=primaryColor=-1;gesture=none;
         released=true;paintChanged();
     }
-    float clipboardButtons(float scale,float applyLeft,float y,const ImRect& timelineBounds){
+    void cssClipboard(bool copy) {
+        Json event{{"type",copy?"gradient.css.copy":"gradient.css.paste"},
+                   {"channel",channel?"stroke":"fill"},{"generation",paintRevision},{"draft",draft}};
+        if(!copy){
+            const char* clipboardText=ImGui::GetClipboardText();
+            if(!clipboardText || !*clipboardText){message="剪贴板没有 CSS 渐变";return;}
+            const std::string_view text(clipboardText);
+            if(text.size()>8192){message="CSS 渐变文本过长";return;}
+            event["text"]=text;
+        }
+        clipboardPending=true;
+        std::cout<<event.dump(-1,' ',false,Json::error_handler_t::replace)<<std::endl;
+    }
+    void receiveCssClipboard(const Json& event,bool owned) {
+        clipboardPending=false;
+        if(!owned || !editable() || event.value("generation",uint64_t{})!=paintRevision ||
+           event.value("channel",std::string())!=(channel?"stroke":"fill"))return;
+        message=event.value("message","");
+        if(event.contains("text")){
+            ImGui::SetClipboardText(event.at("text").get_ref<const std::string&>().c_str());
+        }else if(event.contains("paint") && event.at("paint")!=paint()){
+            paint()=event.at("paint");
+            selection={};primaryColor=anchorLane=anchorIndex=-1;gesture=none;picker.key.clear();
+            released=true;paintChanged();
+        }
+    }
+    void applyFittedColors(const std::vector<perceptual::Color>& samples){
+        const auto fitted=perceptual::fitRamp(samples,paint().value("method",std::string("classic")));
+        if(fitted.size()<2)return;
+        Json stops=Json::array();
+        for(const auto index:fitted)stops.push_back({{"location",std::lround(double(index)*end/(samples.size()-1))},
+            {"midpoint",50},{"rgb",samples[index]},{"source","userStop"}});
+        if(stops==track(1))return;
+        track(1)=std::move(stops);
+        selection={};primaryColor=anchorLane=anchorIndex=-1;gesture=none;picker.key.clear();
+        released=true;paintChanged();checkpoint();flush(true);
+    }
+    float clipboardButtons(float scale,float applyLeft,float y,const ImRect& timelineBounds,HWND window){
         constexpr const char* copyLabel="复制";
         constexpr const char* pasteLabel="粘贴";
         const float padding=2*ImGui::GetStyle().FramePadding.x;
@@ -156,6 +193,22 @@ struct GradientPanel {
             std::cout<<Json{{"type","gradient.copy"},{"channel",channel?"stroke":"fill"},{"draft",draft}}.dump()<<std::endl;
         }
         ImGui::EndDisabled();
+        const bool cssEditable=editable() && !clipboardPending && !pending && paint().contains("options") &&
+            !paint().at("stops").empty() && paint().at("stops").front().contains("rgb");
+        if(cssEditable && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+            MenuControls::tip("右键打开渐变剪贴板与画布取样",scale);
+        if(cssEditable && ImGui::BeginPopupContextItem("##gradient-css")){
+            {
+                MenuControls::PanelStyle popup(scale);
+                if(MenuControls::button("复制 CSS",scale,true)){cssClipboard(true);ImGui::CloseCurrentPopup();}
+                if(MenuControls::button("粘贴 CSS",scale,true)){cssClipboard(false);ImGui::CloseCurrentPopup();}
+                if(overlay && canSampleColor() && MenuControls::button("画布取样拟合",scale,true)){
+                    fitArmed=SetPropW(window,GradientNavigation::sampleProperty,window)!=FALSE;
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::EndPopup();
+        }
         ImGui::SetCursorScreenPos({pasteLeft,y});
         const auto model=[](const Json& gradient){
             return gradient.at("stops").front().value("native",Json::object()).value("model",std::string());
@@ -683,6 +736,55 @@ struct GradientPanel {
             paintChanged();
         }
     }
+    struct ToneDrag {
+        Json baseline;
+        uint32_t selected=0;
+        int channel=-1,row=-1;
+        float value=0;
+    } toneDrag;
+    bool batchTone() const{return (selection[1] & (selection[1]-1))!=0;}
+    void adjustTones(const Json& baseline,int axis,double requested){
+        auto& stops=track(1);
+        std::vector<perceptual::Color> tones;
+        const double referenceHue=perceptual::lch(baseline.at(colorTarget()).at("rgb").get<perceptual::Color>())[2];
+        for(int i=0;i<int(baseline.size());++i)
+            if(selected(1,i))tones.push_back(perceptual::lch(baseline[i].at("rgb").get<perceptual::Color>(),referenceHue));
+        const double applied=perceptual::sharedToneShift(tones,axis,requested);
+        size_t index=0;bool changed=false;
+        for(int i=0;i<int(baseline.size());++i)if(selected(1,i)){
+            auto tone=tones[index++];
+            tone[axis]+=applied;
+            auto color=baseline[i];
+            if(std::abs(applied)>1e-10){
+                color["rgb"]=perceptual::fromLch(tone[0],tone[1],perceptual::hue(tone[2]));
+                color["source"]="userStop";
+            }
+            if(color!=stops[i]){stops[i]=std::move(color);changed=true;}
+        }
+        if(changed)paintChanged();
+    }
+    void drawBatchTone(float width){
+        if(toneDrag.channel!=channel || toneDrag.selected!=selection[1])toneDrag={};
+        constexpr float peaks[]={180.f,40.f,100.f};
+        const char* labels[]={"色相","色度","明度"};
+        const char* ids[]={"##gradient-tone-h","##gradient-tone-c","##gradient-tone-l"};
+        const float labelWidth=ImGui::CalcTextSize("色相 +180.0°").x+menuDenseGap*scale;
+        for(int row=0;row<3;++row){
+            float value=toneDrag.row==row?toneDrag.value:0.f;
+            char label[64];std::snprintf(label,sizeof(label),row==0?"%s %+.1f°":"%s %+.1f%%",labels[row],value);
+            const auto field=ImGui::GetID(ids[row]);
+            ImGui::SetNextItemWidth(width);
+            ImRect rail;
+            const bool changed=MenuControls::labeledSliderRail(label,ids[row],value,peaks[row],"%.1f",
+                ImGuiSliderFlags_AlwaysClamp,menuGradientBarHeight*scale,labelWidth,rail,-peaks[row]);
+            if(changed){
+                if(toneDrag.row!=row)toneDrag={track(1),selection[1],channel,row,0.f};
+                toneDrag.value=value;
+                adjustTones(toneDrag.baseline,2-row,row==0?value:value/100.);
+            }
+            if(toneDrag.row==row && ImGui::GetActiveID()!=field)toneDrag={};
+        }
+    }
     void colorPicker(float width){
         auto& stops=track(1);
         const int index=colorTarget();
@@ -846,7 +948,7 @@ struct GradientPanel {
                 (ImGui::IsKeyPressed(ImGuiKey_Enter,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,false));
             if(MenuControls::primaryButton("应用") || enter)finish(true);
             const float applyLeft=ImGui::GetItemRectMin().x;
-            const float copyLeft=clipboardButtons(scale,applyLeft,header.y,{at,{at.x+size.x,at.y+size.y}});
+            const float copyLeft=clipboardButtons(scale,applyLeft,header.y,{at,{at.x+size.x,at.y+size.y}},window);
             ImGui::EndDisabled();
             ImGui::SetCursorScreenPos(actions);
             ImGui::BeginDisabled(!canEdit);
@@ -917,7 +1019,8 @@ struct GradientPanel {
             if(ImGui::IsItemActivated())compare(true);
             if(ImGui::IsItemDeactivated())compare(false);
             ImGui::EndDisabled();ImGui::SameLine();
-            const auto hint=phase=="error"?message.c_str():GradientNavigation::sampling(window)?"点击画布取色 · Esc 取消":
+            const auto hint=phase=="error"?message.c_str():fitArmed?"拖线拟合渐变 · Esc 取消":
+                GradientNavigation::sampling(window)?"点击画布取色 · Esc 取消":
                 viewBlocked?"等待 Photoshop 更新画布位置":GetTickCount64()<noticeUntil?noticeText.c_str():
                 !handleHint.empty()?handleHint.c_str():"空格平移 · Z 缩放 · R 旋转 · Enter 应用 · Esc 取消";
             MenuControls::detailLine(hint,scale,0,phase=="error");
@@ -938,6 +1041,7 @@ struct GradientPanel {
             {
                 ImGui::BeginDisabled(!canEdit);
                 if(editingOpacity())opacityPicker(pickerBodyWidth*scale);
+                else if(hasRgbPicker() && batchTone())drawBatchTone(pickerBodyWidth*scale);
                 else if(hasRgbPicker())colorPicker(pickerBodyWidth*scale);
                 if(!editingOpacity()){colorValues();if(hasRgbPicker())hexField(pickerBodyWidth*scale);}
                 ImGui::EndDisabled();
