@@ -186,7 +186,7 @@ struct GradientCanvasPanel {
         return eyedropper?eyedropper:LoadCursorW(nullptr,IDC_CROSS);
     }
     int active=-1,channel=-1,appliedDelta=0,hoveredHandle=-1;
-    bool deleteWarning=false;
+    bool deleteWarning=false,axisPan=false;
     Handle pressedHandle{};
     double dragAngle=0,previousAngle=0;
     enum Click { noClick, addStop, addOpacity, sampleColor } click=noClick;
@@ -223,7 +223,7 @@ struct GradientCanvasPanel {
     void suspendPointer(){
         if(hit && IsWindowVisible(hit))ShowWindow(hit,SW_HIDE);
         if(hit && GetCapture()==hit)ReleaseCapture();
-        active=-1;click=noClick;
+        active=-1;click=noClick;axisPan=false;
     }
     void hide(){
         suspendPointer();
@@ -288,7 +288,7 @@ struct GradientCanvasPanel {
             }
             if(msg==WM_MOUSELEAVE){self->panel->handleHint.clear();self->hoveredHandle=-1;self->lastPaintRevision=0;return 0;}
             if(msg==WM_CAPTURECHANGED || msg==WM_CANCELMODE){
-                self->active=-1;self->click=noClick;self->deleteWarning=false;self->lastPaintRevision=0;
+                self->active=-1;self->click=noClick;self->axisPan=false;self->deleteWarning=false;self->lastPaintRevision=0;
                 if(msg==WM_CANCELMODE && GetCapture()==hwnd)ReleaseCapture();
                 return 0;
             }
@@ -315,11 +315,12 @@ struct GradientCanvasPanel {
                         self->drag(at);const bool warning=self->dropRemovesStop(at);
                         if(warning!=self->deleteWarning){self->deleteWarning=warning;self->lastPaintRevision=0;}
                     }
+                    if(self->click==addStop && self->startAxis.linear)self->panTrack(at);
                     if(msg==WM_LBUTTONUP){
                         if(self->dropRemovesStop(at))self->panel->remove();
-                        self->finishClick(at);
-                        if(self->active>=0)self->panel->flush(true);
-                        self->click=noClick;
+                        if(!self->axisPan)self->finishClick(at);
+                        if(self->active>=0 || self->axisPan)self->panel->flush(true);
+                        self->click=noClick;self->axisPan=false;
                         self->active=-1;if(GetCapture()==hwnd)ReleaseCapture();
                         if(GetForegroundWindow()==hwnd && IsWindowVisible(self->returnFocus))
                             SetForegroundWindow(self->returnFocus);
@@ -452,6 +453,9 @@ struct GradientCanvasPanel {
             click=clickAt(p);
             if(click==noClick)return;
             pressedScreen=p;
+            if(click==addStop && axis.linear){
+                pressed=view.fromScreen(p);startPaint=panel->paint();startAxis=axis;
+            }else startAxis={};
             return;
         }
         const auto handle=handles[index];
@@ -518,6 +522,27 @@ struct GradientCanvasPanel {
         const Point nearest=pressedScreen+axisVector*(t-(startAxis.reverse?1-raw:raw));
         return (point-nearest).length()>threshold;
     }
+    void translateCenter(Point delta){
+        auto& options=panel->paint()["options"];
+        const auto& baseline=startPaint["options"];
+        const double x=std::clamp(baseline["offset_x"].get<double>()+delta.x*100/startAxis.size.x,-1000.,1000.);
+        const double y=std::clamp(baseline["offset_y"].get<double>()+delta.y*100/startAxis.size.y,-1000.,1000.);
+        if(options["offset_x"]!=x || options["offset_y"]!=y){
+            options["offset_x"]=x;options["offset_y"]=y;panel->paintChanged(false);
+        }
+    }
+    void panTrack(Point p){
+        if(!foreground() || !view.current() || !panel->editable() || panel->channel!=channel || navigationKeyHeld()){
+            suspendPointer();return;
+        }
+        if(!axisPan){
+            if((p-pressedScreen).length()<=4*view.dpi)return;
+            SetCapture(hit);
+            if(GetCapture()!=hit){click=noClick;return;}
+            axisPan=true;
+        }
+        translateCenter(view.fromScreen(p)-pressed);
+    }
     void drag(Point p){
         if(!foreground() || !view.current() || !panel->editable() || channel!=panel->channel){hide();return;}
         if(active<0)return;
@@ -531,8 +556,8 @@ struct GradientCanvasPanel {
         const auto& a=startAxis;
         const double sign=a.reverse?-1:1;
         if(h.kind==center){
-            for(const auto& entry:std::array<std::pair<const char*,double>,2>{{{"offset_x",delta.x*100/a.size.x},{"offset_y",delta.y*100/a.size.y}}})
-                set(o[entry.first],std::clamp(startPaint["options"][entry.first].get<double>()+entry.second,-1000.,1000.));
+            translateCenter(delta);
+            return;
         }else if(h.kind==range){
             if(a.radial){
                 const Point at=a.unit*a.length+delta;
