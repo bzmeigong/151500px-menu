@@ -29,7 +29,8 @@ a = Analysis(
                       (str(root / 'uxp/offline-probe/main.js'), 'uxp/offline-probe'),
                       (str(root / 'uxp/offline-probe/labels.js'), 'uxp/offline-probe'),
                       (str(root / 'jsx'), 'jsx')],
-    hiddenimports=['win32timezone', 'backend.overlay', 'comtypes.gen.UIAutomationClient'],
+    # Retain the historical renderer until both old PSDs pass Photoshop migration acceptance.
+    hiddenimports=['win32timezone', 'backend.overlay', 'backend.text_object_render', 'comtypes.gen.UIAutomationClient'],
     hookspath=[], runtime_hooks=[], excludes=['tkinter', 'matplotlib', 'dearpygui'], noarchive=False,
 )
 pyz = PYZ(a.pure)
