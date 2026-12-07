@@ -426,6 +426,18 @@ def write_page(page,positions,faces,mapping):
 
 
 def reflow(data,previous,changed,directory,exe=None):
+    glyph_host=exe or ROOT/'native/MenuHost.exe'
+    try:
+        return _reflow(data,previous,changed,directory,glyph_host)
+    except ValueError as layout_error:
+        from .legacy_shaped_pdf import substitute
+        try:return substitute(data,previous,changed,directory,glyph_host)
+        except (ValueError,KeyError,TypeError,IndexError,StopIteration,AttributeError,OverflowError,
+                OSError,subprocess.TimeoutExpired,struct.error):
+            raise layout_error
+
+
+def _reflow(data,previous,changed,directory,exe):
     try:
         require(previous['canvas']==changed['canvas'])
         source_rows,new_rows=rows(previous),rows(changed)
@@ -433,7 +445,7 @@ def reflow(data,previous,changed,directory,exe=None):
         for paragraphs in (source_rows,new_rows):
             for level,mark,spans,_,_ in paragraphs:
                 for span in [mark,*spans]:parts[span.style.font].append(span.text or ' ')
-        faces=directwrite(parts,directory,exe or ROOT/'native/MenuHost.exe')
+        faces=directwrite(parts,directory,exe)
         page,observed=read_page(data)
         canvas=previous['canvas']
         require(abs(float(page.mediabox.width)-canvas['width']*72/canvas['resolution'])<1
