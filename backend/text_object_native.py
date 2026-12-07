@@ -239,7 +239,10 @@ def invoke(application,folder,request,prepared,model,xmp,progress=None):
                 def read_font(font,letters,pairs):
                     directory=Path(application.Path)/'Required/PDFL/Resource/Fonts'
                     return local_outlines(font,letters,pairs,directory)
-                generated=render_verified(original.read_bytes(),original_model,model,original_digest,read_font)
+                def mixed_page(data,previous,changed):
+                    from .legacy_mixed_pdf import reflow
+                    return reflow(data,previous,changed,Path(application.Path)/'Required/PDFL/Resource/Fonts')
+                generated=render_verified(original.read_bytes(),original_model,model,original_digest,read_font,mixed_page)
                 replacement=pdf.with_suffix('.legacy.tmp')
                 with replacement.open('xb') as stream:stream.write(generated)
                 replacement.replace(pdf)
