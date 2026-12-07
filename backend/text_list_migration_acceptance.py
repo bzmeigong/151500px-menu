@@ -373,7 +373,7 @@ async def run(test):
             raise ValueError('预渲染对照图层的实际读回与 XMP 不符')
         test.report['legacy_source_comparison'].update(embedded_readback_sha256=render_after,embedded_size=size)
     if (migrated['schema']!=(2 if control else 1) or migrated['canvas']!=previous['canvas'] or
-            migrated['layer']['text']['textKey']!=edit['value'] or not render_after or
+            migrated['layer']['text']['textKey']!=(draft if editor_body else edit['value']) or not render_after or
             text_list.read(migrated['layer']['xmp'])!=text_list.read(previous['layer']['xmp']) or
             (control and migrated.get('renderer')!='list-v1') or
             (not control and (not text_list.legacy_vector(migrated) or text_list.layout(migrated['layer']['xmp']) is None))):
