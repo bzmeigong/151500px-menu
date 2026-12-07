@@ -233,7 +233,7 @@ struct MenuToolsPanel {
     };
     // The deferred renderer retains the address of each group's rows for one frame.
     std::map<size_t,GroupLayout> groupLayouts;
-    int pickingGroup=-1,groupAnchor=0;
+    int pickingGroup=-1,groupAnchor=0,focusGroupAfterPaste=-1;
     struct GroupCursor {
         int start,end,cursor;
         int anchor,hit;
@@ -279,6 +279,15 @@ struct MenuToolsPanel {
         if(pendingGroupGeneration!=draftGeneration || textTab!=3){
             pendingGroupFields.clear();pendingGroupGeneration=-1;
         }else if(!groupFieldActive)replaceSplitFields(std::move(pendingGroupFields));
+    }
+    void replaceGroupText(size_t index,std::string_view text){
+        auto& range=groupFields[index];
+        const int previous=range[1]-range[0];
+        const int delta=int(text.size())-previous;
+        groupDraft.replace(range[0],previous,text);
+        std::memcpy(draft,groupDraft.c_str(),groupDraft.size()+1);
+        range[1]+=delta;
+        for(size_t j=index+1;j<groupFields.size();++j){groupFields[j][0]+=delta;groupFields[j][1]+=delta;}
     }
     void drawGroupFields(ImVec2 at,float width,float em,ImU32 ink,float scale,bool reference=false){
         groupFieldActive=false;
@@ -344,19 +353,25 @@ struct MenuToolsPanel {
                 }
             }
             ImGui::SetCursorScreenPos(origin);
-            const bool changed=MenuControls::canvasText("##group-text",groupBuffer.data(),room,{inner,height-inset},em,ink,
-                true,!styled,groupCallback,&cursor,true);
-            if(changed){
-                checkpointDraft();
-                const int length=int(std::strlen(groupBuffer.data())),delta=length-bytes;
-                groupDraft.replace(range[0],bytes,groupBuffer.data(),length);
-                std::memcpy(draft,groupDraft.c_str(),groupDraft.size()+1);range[1]+=delta;
-                for(size_t j=i+1;j<groupFields.size();++j){groupFields[j][0]+=delta;groupFields[j][1]+=delta;}
-                changedText();
+            if(focusGroupAfterPaste==int(i)){
+                ImGui::SetKeyboardFocusHere();cursor.hit=cursor.anchor=cursor.cursor;focusGroupAfterPaste=-1;
             }
-            const bool active=ImGui::IsItemActive();
+            if(styled && ImGui::IsMouseClicked(ImGuiMouseButton_Right) &&
+               ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::IsMouseHoveringRect(origin,end)){
+                const int hit=range[0]+layoutByteAt(layout.rows,{io.MousePos.x-origin.x,io.MousePos.y-origin.y},cursor.text,cursor.cursor);
+                if(hit<std::min(selectionStart,selectionEnd) || hit>std::max(selectionStart,selectionEnd) ||
+                   std::min(selectionStart,selectionEnd)<range[0] || std::max(selectionStart,selectionEnd)>range[1]){
+                    selectionStart=selectionEnd=cursorPos=hit;cursor.hit=cursor.anchor=hit-range[0];
+                }
+            }
+            const int previousGeneration=draftGeneration;
+            const bool active=editDraftWidget(scale,[&]{
+                return MenuControls::canvasText("##group-text",groupBuffer.data(),room,{inner,height-inset},em,ink,
+                    true,!styled,groupCallback,&cursor,true);
+            },int(i));
+            const bool changed=draftGeneration!=previousGeneration;
             groupFieldActive|=active;
-            if(active){
+            if(active && focusGroupAfterPaste!=int(i)){
                 selectionStart=range[0]+cursor.start;selectionEnd=range[0]+cursor.end;cursorPos=range[0]+cursor.cursor;
                 if(cursor.start!=cursor.end){
                     lastSelectionStart=std::min(selectionStart,selectionEnd);lastSelectionEnd=std::max(selectionStart,selectionEnd);
@@ -2399,14 +2414,16 @@ struct MenuToolsPanel {
         localDraftGeneration=-1;
     }
     template<class Draw>
-    bool editDraftWidget(float scale,const Draw& drawInput){
-        const auto id=ImGui::GetID("##draft");
+    bool editDraftWidget(float scale,const Draw& drawInput,int group=-1){
+        const auto id=ImGui::GetID(group>=0?"##group-text":"##draft");
+        const int start=group>=0?groupFields[group][0]:0;
+        const int end=group>=0?groupFields[group][1]:int(std::strlen(draft));
         auto* state=ImGui::GetInputTextState(id);
         const auto& io=ImGui::GetIO();
         const bool active=scopedStyles && state && ImGui::GetActiveID()==id && !composingText() &&
             !(GImGui->CurrentItemFlags&ImGuiItemFlags_Disabled);
-        const int first=active?std::min(state->GetSelectionStart(),state->GetSelectionEnd()):std::min(selectionStart,selectionEnd);
-        const int last=active?std::max(state->GetSelectionStart(),state->GetSelectionEnd()):std::max(selectionStart,selectionEnd);
+        const int first=active?start+std::min(state->GetSelectionStart(),state->GetSelectionEnd()):std::min(selectionStart,selectionEnd);
+        const int last=active?start+std::max(state->GetSelectionStart(),state->GetSelectionEnd()):std::max(selectionStart,selectionEnd);
         const bool ctrl=active && io.KeyCtrl && !io.KeyShift && !io.KeyAlt && !io.KeySuper;
         const bool shift=active && io.KeyShift && !io.KeyCtrl && !io.KeyAlt && !io.KeySuper;
         const auto pressed=[&](ImGuiKey k){return ImGui::IsKeyPressed(k,ImGuiInputFlags_None,id);};
@@ -2415,7 +2432,7 @@ struct MenuToolsPanel {
         const bool paste=(ctrl && pressed(ImGuiKey_V)) || (shift && pressed(ImGuiKey_Insert));
         auto& clip=textClipboard();
         const std::string_view before(draft);
-        const bool valid=first>=0 && last>=first && size_t(last)<=before.size();
+        const bool valid=first>=start && last>=first && last<=end && size_t(last)<=before.size();
         StyledTextClip copied{};
         if(copy && valid && last>first){
             copied.text=before.substr(first,last-first);copied.characters=clipboardStyles(first,last);
@@ -2435,9 +2452,14 @@ struct MenuToolsPanel {
                 copied.sequence=after;clip=std::move(copied);
             }
         }
+        if(group>=0 && edited){
+            checkpointDraft();
+            replaceGroupText(group,groupBuffer.data());
+        }
         const bool applyStyles=richPaste && expected==draft && sequence==GetClipboardSequenceNumber();
         if(edited || applyStyles){
-            checkpointDraft(styleAnchor.c_str());changedText();
+            if(group<0 || !edited)checkpointDraft(styleAnchor.c_str());
+            changedText();
             if(applyStyles)applyClipboardStyles(clip.characters,first,int(clip.text.size()),false);
         }
         if(scopedStyles && !composingText() && !(GImGui->CurrentItemFlags&ImGuiItemFlags_Disabled) &&
@@ -2458,7 +2480,7 @@ struct MenuToolsPanel {
                 }else normalized.push_back(text[i]);
             }
             std::string next=draft;
-            bool fits=lo>=0 && hi>=lo && size_t(hi)<=next.size() && !normalized.empty();
+            bool fits=lo>=start && hi>=lo && hi<=end && size_t(hi)<=next.size() && !normalized.empty();
             if(fits){
                 next.replace(lo,hi-lo,normalized);
                 const int units=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,next.data(),int(next.size()),nullptr,0);
@@ -2470,13 +2492,17 @@ struct MenuToolsPanel {
             const bool plain=MenuControls::button("不带样式粘贴",scale);
             ImGui::EndDisabled();
             if(keep || plain){
-                const int styleAt=lo==int(std::strlen(draft)) && lo>0?int(ImTextFindPreviousUtf8Codepoint(draft,draft+lo)-draft):lo;
+                const int styleAt=lo==end && lo>start?int(ImTextFindPreviousUtf8Codepoint(draft,draft+lo)-draft):lo;
                 const auto target=plain?clipboardStyles(styleAt,styleAt+1):TextStyleDraft::Runs{};
-                checkpointDraft();std::memcpy(draft,next.c_str(),next.size()+1);
+                checkpointDraft();
+                if(group>=0){
+                    replaceGroupText(group,std::string_view(next).substr(start,end-start-(hi-lo)+normalized.size()));
+                    focusGroupAfterPaste=group;
+                }else std::memcpy(draft,next.c_str(),next.size()+1);
                 changedText();
                 applyClipboardStyles(keep?clip.characters:target,lo,int(normalized.size()),plain);
                 cursorPos=selectionStart=selectionEnd=lo+int(normalized.size());
-                ++draftBufferId;restoreDraftFocus=true;ImGui::CloseCurrentPopup();
+                ++draftBufferId;restoreDraftFocus=group<0;ImGui::CloseCurrentPopup();
             }
             ImGui::EndPopup();
         }
