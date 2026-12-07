@@ -129,6 +129,11 @@ class PendingUxp:
                 value.get('capture_current') is not True):
             raise ValueError('Invalid clipboard receipt identity')
         if 'task_record' in value:self._validate_task_record(value)
+        if 'effect_gradient_target' in value:
+            target=value['effect_gradient_target']
+            if (value['operation']!='set_label' or len(validate_target(target)['layer_ids'])!=1 or
+                    target.get('session')!=value['session']):
+                raise ValueError('Invalid gradient overlay target')
 
     def _validate_task_record(self, value):
         record=value['task_record']
@@ -201,6 +206,7 @@ class PendingUxp:
         if request.get('command')=='clipboard.smartPaste':value['smart_paste']=True
         if request.get('command')=='layer.thumbnail':value['thumbnail']=True
         if request.get('command')=='layer.moveToTarget':value['layer_move_count']=len(request['move']['source_ids'])
+        if request.get('command')=='gradient.effect':value['effect_gradient_target']=request['target']
         if request.get('command') in ('shape.preview','shape.legacy.preview','layer.frame','text.proof'):value['preview_command']=request['command']
         value.update(schema=1, folder=str(Path(folder).resolve()), task_id=task_id,
                      submitted_at_ms=int(time.time()*1000))
@@ -268,6 +274,14 @@ class PendingUxp:
                     'not_executed' in result and result['not_executed'] is not True):
                 uncertain=True
                 result={**result,'error':'粘贴失败缺少可核对的执行状态；结果待核对'}
+            if value.get('effect_gradient_target') and result.get('phase')=='completed':
+                proof=result.get('result')
+                if (not isinstance(proof,dict) or proof.get('verified') is not True or
+                        type(proof.get('count')) is not int or proof['count'] not in (0,1) or
+                        type(proof.get('placement_moves')) is not int or proof['placement_moves']!=0 or
+                        proof.get('target')!=value['effect_gradient_target']):
+                    uncertain=True
+                    result={**result,'error':'叠加渐变缺少固定目标读回收据，保留原请求'}
             if uncertain:
                 if not allow_unknown: return None
                 result = {**result, 'result_unknown':True}

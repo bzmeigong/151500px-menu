@@ -104,6 +104,10 @@ static void accept(const Json& event) {
             if(!gradientLoadingEpoch && !updateGradientDockRegion(true)){failGradientOverlay("渐变叠加窗口无法显示");return;}
             ShowWindow(window,SW_SHOWNOACTIVATE);
             startGradientOverlay();
+        }else if(type=="gradient.css.clipboard"){
+            const HWND front=GetForegroundWindow();
+            gradientPanel.receiveCssClipboard(event,front==window || gradientOwner.foreground(front) ||
+                (front && GetAncestor(front,GA_ROOTOWNER)==window));
         }else if(type=="gradient.clipboard"){
             gradientPanel.clipboard=event.at("paint");
             gradientPanel.clipboardPending=false;

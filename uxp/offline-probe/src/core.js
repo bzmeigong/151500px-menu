@@ -15,10 +15,11 @@ function sameDescriptor(left,right) {
 const documentLayerCount=doc=>({_obj:'get',_target:[{_ref:'property',_property:'numberOfLayers'},
   {_ref:'document',_id:doc}],_options:{dialogOptions:'dontDisplay'}});
 
-async function readLayerEffects(ps,doc,ids,includeVectorMask=false,includePosition=false,includePaint=false) {
+async function readLayerEffects(ps,doc,ids,includeVectorMask=false,includePosition=false,includePaint=false,extraFields=[]) {
   const fields=includeVectorMask?['layerID','layerEffects','hasVectorMask','AGMStrokeStyleInfo']:['layerID','layerEffects'];
   if(includePosition)fields.push('itemIndex','parentLayerID');
   if(includePaint)fields.push('adjustment','parentLayerID','layerLocking','background');
+  fields.push(...extraFields);
   let values;
   try {values=await ps.action.batchPlay(ids.map(id=>({_obj:'multiGet',
     _target:{_ref:[{_ref:'layer',_id:id},{_ref:'document',_id:doc.id}]},

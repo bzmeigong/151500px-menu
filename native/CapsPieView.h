@@ -82,6 +82,8 @@ static void contextItems() {
         for (int i=2;i<4;++i) if (ImGui::MenuItem(rowLabel(i),nullptr,false,rowEnabled(i))) send(rowAction(i));
         ImGui::EndMenu();
     }
+    if (panelKind==2 && capsReady && layerAware && layerCount==1 && !layerBackground &&
+        ImGui::MenuItem("编辑叠加渐变…",nullptr,false,capsEnabled(2))) send("gradient.effect.open");
     ImGui::Separator();
     if (ImGui::MenuItem("后台管理…")) send("control");
     if (ImGui::MenuItem("关闭菜单")) send("hide");
