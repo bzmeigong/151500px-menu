@@ -711,7 +711,6 @@ class Desktop:
 
     def layer_move_mark_workspace(self, expected=None):
         import win32api
-        deadline=time.monotonic()+.5
         with self.window_lock:
             owner=self.clipboard_workspace()
             popup,epoch=self.hwnd,self.menu_epoch
@@ -719,6 +718,9 @@ class Desktop:
             if (not popup or not self.input_focus or self.menu_tools_active or self.color_editor_active or
                     (expected and (scope!=expected[:3] or self.visible))):
                 raise RuntimeError('剪切移动的菜单或输入目标已改变')
+            input_epoch=self.input_focus.native_epoch
+            origin=self.input_focus.shortcut_context()
+            origin_focus=origin.get('focus') if origin.get('state')=='non-input' and origin.get('root')==owner else None
             if self.visible:self.hide(restore=False)
             foreground=self.gui.GetForegroundWindow()
             if not expected and foreground==popup and self.restore_pending:
@@ -727,9 +729,12 @@ class Desktop:
                 packet=(epoch<<32)|((win32api.GetTickCount()+500)&0xffffffff)
                 self.gui.PostMessage(popup,0x8029,owner,packet)
             if not expected:self.input_focus.refresh()
+        deadline=time.monotonic()+.75
         while True:
             with self.window_lock:
                 foreground=self.gui.GetForegroundWindow()
+                if time.monotonic()>=deadline or self.input_focus.native_epoch!=input_epoch:
+                    raise RuntimeError('图层移动的焦点等待已过期')
                 if (self.visible or (self.target,self.hwnd,self.menu_epoch)!=scope or
                         (self._workspace_root(foreground)!=owner and
                          (expected or foreground!=popup or not self.restore_pending))):
@@ -739,10 +744,24 @@ class Desktop:
                     if observed.get('state')=='input':
                         raise RuntimeError('正在编辑输入框，未标记图层')
                     if observed.get('state')=='non-input' and observed.get('root')==owner:
-                        self.require_layer_frame(accepted=observed)
-                        ticket=(*scope,observed['focus'],observed['epoch'])
-                        if expected and expected!=ticket:raise RuntimeError('标记期间输入焦点已改变')
-                        return ticket
+                        if observed['epoch']!=input_epoch or (origin_focus and observed['focus']!=origin_focus):
+                            raise RuntimeError('标记期间输入焦点已改变')
+                        # The foreground can already be Photoshop while its attached input
+                        # queue still reports our own hidden menu as the keyboard focus.
+                        sample=self.input_focus.native_sample()
+                        if sample.get('state')=='input' or sample.get('blocked'):
+                            raise RuntimeError('正在编辑或焦点被占用，未标记图层')
+                        if sample.get('focus') and sample['focus']!=observed['focus']:
+                            raise RuntimeError('标记期间输入焦点已改变')
+                        foreign_focus=sample.get('foreign_focus')
+                        if foreign_focus:
+                            if expected or foreign_focus!=popup or self.gui.GetWindow(popup,4)!=owner:
+                                raise RuntimeError('焦点已离开图层移动菜单')
+                        else:
+                            self.require_layer_frame(accepted=observed)
+                            ticket=(*scope,observed['focus'],observed['epoch'])
+                            if expected and expected!=ticket:raise RuntimeError('标记期间输入焦点已改变')
+                            return ticket
             if expected or time.monotonic()>=deadline:
                 raise RuntimeError('未确认 Photoshop 非输入焦点，未标记图层')
             time.sleep(.012)
