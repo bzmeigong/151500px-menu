@@ -2311,10 +2311,151 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
     }}
     walk(doc.layers,null);return order;
   }
-  async function styles(request,source) {
-    const {command,target}=request,copying=command==='copyStyle';
-    // Some UXP hosts rethrow modal errors without custom fields.
+  async function pasteStyles(request) {
+    const target=request.target,ids=target?.layer_ids;
+    if(target?.session!==session || !Number.isSafeInteger(target.document_id) || target.document_id<=0 ||
+        !Array.isArray(ids) || !ids.includes(target.active_layer_id) ||
+        ids.some((id,index)=>!Number.isSafeInteger(id) || id<1 || index>0 && ids[index-1]>=id))throw Error('Caps target changed');
+    const sameTarget=value=>value.session===session && value.document_id===target.document_id &&
+      value.active_layer_id===target.active_layer_id && value.layer_ids.join(',')===ids.join(',');
+    const layerFields=['layerID','layerEffects','itemIndex','parentLayerID','layerLocking','background','visible'];
+    const docID=target.document_id;
+    const documentProperty=name=>({_obj:'get',_target:[{_ref:'property',_property:name},{_ref:'document',_id:docID}],
+      _options:{dialogOptions:'dontDisplay'}});
+    const activeProperty={_obj:'get',_target:[{_ref:'property',_property:'layerID'},
+      {_ref:'layer',_enum:'ordinal',_value:'targetEnum'}],_options:{dialogOptions:'dontDisplay'}};
+    const descriptors=[documentLayerCount(docID),
+      ...ids.map(id=>({_obj:'multiGet',_target:{_ref:[{_ref:'layer',_id:id},{_ref:'document',_id:docID}]},
+        extendedReference:[layerFields],options:{failOnMissingProperty:false,failOnMissingElement:true},
+        _options:{dialogOptions:'dontDisplay'}})),documentProperty('targetLayersIDs'),activeProperty];
+    const checkDocument=()=>{if(ps.app.activeDocument.id!==docID)throw Error('Caps target changed');};
+    const checkUnlocked=locked=>{if(locked)throw Error('请先解锁目标图层或父组');};
+    function selectedLayers(doc) {
+      const selected=new Map(Array.from(doc.activeLayers,layer=>[layer.id,layer]));
+      if(selected.size!==ids.length || ids.some(id=>!selected.has(id)))throw Error('Caps target changed');
+      return selected;
+    }
+    function ancestorState(parentIDs,selected) {
+      if(parentIDs.every(id=>id<=0))return [];
+      return ids.map((id,index)=>{
+        if(parentIDs[index]<=0)return [];
+        let parent=selected.get(id).parent;
+        if(parent?.id!==parentIDs[index])throw Error('Caps target parent changed');
+        const chain=[],seen=new Set();
+        while(parent && parent.kind===ps.constants.LayerKind.GROUP){
+          if(!Number.isSafeInteger(parent.id) || seen.has(parent.id) || seen.size>=64)throw Error('Invalid layer ancestry');
+          checkUnlocked(parent.allLocked);
+          seen.add(parent.id);chain.push([parent.id,parent.visible]);parent=parent.parent;
+        }
+        if(!chain.length || parent && parent.id!==docID)throw Error('Caps target parent changed');
+        return chain;
+      });
+    }
+    async function nativeSnapshot(doc) {
+      let values;
+      try{values=await ps.action.batchPlay(descriptors,{});}catch(_){return null;}
+      checkDocument();
+      if(!Array.isArray(values) || values.length!==descriptors.length)return null;
+      const [chosen,active]=values.slice(-2),refs=chosen?.targetLayersIDs;
+      if(!Array.isArray(refs) || refs.some(ref=>ref?._ref!=='layer' || !Number.isSafeInteger(ref._id) || ref._id<=0) ||
+          !Number.isSafeInteger(active?.layerID))return null;
+      const actual=refs.map(ref=>ref._id).sort((a,b)=>a-b);
+      if(actual.join(',')!==ids.join(',') || active.layerID!==target.active_layer_id)throw Error('Caps target changed');
+      const total=values[0]?.numberOfLayers,rows=values.slice(1,-2);
+      if(!Number.isSafeInteger(total) || total<ids.length || rows.some(row=>
+          !Number.isSafeInteger(row?.layerID) || row._obj==='error' || !Number.isSafeInteger(row.itemIndex) || row.itemIndex<1 ||
+          row.itemIndex>total+1 || !Number.isSafeInteger(row.parentLayerID) ||
+          row.layerEffects!==undefined && (!row.layerEffects || typeof row.layerEffects!=='object' || Array.isArray(row.layerEffects))))return null;
+      if(rows.some((row,index)=>row.layerID!==ids[index]))throw Error('Caps target changed');
+      const parents=rows.map(row=>row.parentLayerID);
+      const missingDOM=row=>typeof row.background!=='boolean' || typeof row.visible!=='boolean' ||
+        typeof row.layerLocking?.protectAll!=='boolean' || typeof row.layerLocking?.protectPosition!=='boolean';
+      const selected=parents.some(id=>id>0) || rows.some(missingDOM)?selectedLayers(doc):null;
+      const position=rows.map(row=>{
+        const layer=selected?.get(row.layerID);
+        const known=(native,dom)=>typeof native==='boolean'?native:dom;
+        const locks=[known(row.background,layer?.isBackgroundLayer),known(row.layerLocking?.protectAll,layer?.allLocked),
+          known(row.layerLocking?.protectPosition,layer?.positionLocked)];
+        const visible=known(row.visible,layer?.visible);
+        if(locks.some(value=>typeof value!=='boolean') || typeof visible!=='boolean')throw Error('图层锁定或可见性读回不完整');
+        checkUnlocked(locks.some(Boolean));
+        return [row.layerID,row.itemIndex,row.parentLayerID,visible];
+      });
+      const ancestors=ancestorState(parents,selected);
+      checkDocument();
+      return {scope:'native',effects:rows.map(row=>row.layerEffects??null),
+        structure:[total,position,ancestors]};
+    }
+    async function legacySnapshot(doc) {
+      if(!sameTarget(await capture()))throw Error('Caps target changed');
+      const selected=selectedLayers(doc);
+      const parents=ids.map(id=>{
+        const layer=selected.get(id);
+        checkUnlocked(layer.isBackgroundLayer || layer.allLocked || layer.positionLocked);
+        const parent=layer.parent;
+        return parent?.kind===ps.constants.LayerKind.GROUP?parent.id:null;
+      });
+      const ancestors=ancestorState(parents,selected);
+      const rows=await readLayerEffects(ps,doc,ids);
+      const tree=[];
+      function walk(layers,parent){
+        for(const layer of layers){
+          tree.push([layer.id,parent,layer.visible]);
+          if(layer.kind===ps.constants.LayerKind.GROUP)walk(layer.layers,layer.id);
+        }
+      }
+      walk(doc.layers,null);
+      if(ids.some(id=>!tree.some(row=>row[0]===id)) || !sameTarget(await capture()))throw Error('Caps target changed');
+      return {scope:'legacy',effects:rows.map(row=>row.layerEffects??null),structure:[tree,ancestors]};
+    }
+    async function snapshot(doc,scope){
+      checkDocument();
+      if(scope!=='legacy'){
+        const native=await nativeSnapshot(doc);
+        if(native)return native;
+        if(scope==='native')throw Error('粘贴样式图层状态读回不完整');
+      }
+      return legacySnapshot(doc);
+    }
     let uncertain=false,committed=false;
+    try{return await ps.core.executeAsModal(async context=>{
+      const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
+      check();checkDocument();const doc=ps.app.activeDocument;
+      const history=await context.hostControl.suspendHistory({documentID:docID,name:'Menu pasteStyle'});
+      let before,attempted=false;
+      try {
+        // Snapshot after reserving history. The active selection in this
+        // batch is the final check before Photoshop's selection-based paste.
+        before=await snapshot(doc);check();attempted=true;
+        const [result]=await ps.action.batchPlay([{_obj:'pasteEffects',_options:{dialogOptions:'dontDisplay'}}],{});
+        if(!result || result._obj==='error'){
+          const error=Error(result?.message || 'Photoshop rejected command');error.cancelled=result?.result===-128;throw error;
+        }
+        const after=await snapshot(doc,before.scope);
+        if(after.effects.some(value=>!value) || !sameDescriptor(after.structure,before.structure))
+          throw Error('粘贴样式未通过读回核验');
+        const feedback=readFeedback();
+        check();uncertain=true;await context.hostControl.resumeHistory(history,true);committed=true;uncertain=false;
+        return {verified:true,count:ids.length,command:request.command,selection_context:feedback,style_snapshot_scope:before.scope};
+      }catch(error){
+        if(!uncertain)try {
+          await context.hostControl.resumeHistory(history,false);
+          if(attempted && !sameDescriptor(await snapshot(doc,before.scope),before))throw Error('样式回滚读回不符');
+        }catch(_){uncertain=true;}
+        uncertain=uncertain || !!error.resultUnknown;
+        if(error.cancelled && !uncertain)return {verified:true,cancelled:true,count:0,command:request.command,selection_context:readFeedback()};
+        throw error;
+      }
+    },{commandName:'Menu pasteStyle',timeOut:0});}
+    catch(error){
+      if(!uncertain && !committed)throw error;
+      const wrapped=Error(error?.message??String(error));wrapped.resultUnknown=true;throw wrapped;
+    }
+  }
+  async function styles(request,source) {
+    const {command,target}=request;
+    if(command==='pasteStyle')return pasteStyles(request);
+    let uncertain=false;
     try{return await ps.core.executeAsModal(async context=>{
       const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
       const sameTarget=value=>value.session===session && value.document_id===target.document_id &&
@@ -2323,57 +2464,29 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       const doc=ps.app.activeDocument,selected=Array.from(doc.activeLayers),ids=target.layer_ids;
       if(doc.id!==target.document_id || selected.length!==ids.length || !ids.includes(target.active_layer_id) ||
           selected.some(l=>!ids.includes(l.id)))throw Error('Caps target missing');
-      if(copying && ids.length!==1)throw Error('此操作需要单选图层');
-      if(!copying && selected.some(l=>l.isBackgroundLayer || l.allLocked || l.positionLocked))throw Error('请先解锁目标图层');
-      async function snapshot(useTree=false) {
-        const rows=await readLayerEffects(ps,doc,ids,false,!copying && !useTree);
-        const effects=rows.map(row=>row.layerEffects??null);
-        if(copying)return {effects};
-        let total;
-        if(!useTree)try {total=(await ps.action.batchPlay([documentLayerCount(doc.id)],{}))[0]?.numberOfLayers;}catch(_){}
-        if(Number.isInteger(total) && total>=ids.length && rows.every(row=>Number.isInteger(row.itemIndex) &&
-            row.itemIndex>0 && row.itemIndex<=total+1 && Number.isInteger(row.parentLayerID)))
-          return {effects,position:[total,rows.map(row=>[row.layerID,row.itemIndex,row.parentLayerID])]};
-        const tree=await readOrder(doc);
-        if(ids.some(id=>!tree.includes(id)))throw Error('Caps target missing');
-        return {effects,tree};
-      }
-      const before=copying && source?{effects:[source.effects]}:await snapshot();
-      if(copying && !before.effects[0])throw Error('当前图层没有可复制的样式');
+      if(ids.length!==1)throw Error('此操作需要单选图层');
+      const effects=source?source.effects:(await readLayerEffects(ps,doc,ids))[0].layerEffects;
+      if(!effects)throw Error('当前图层没有可复制的样式');
       if(!sameTarget(await capture()))throw Error('Caps target changed');
-      check();
-      let history=null;
-      if(!copying)history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu '+command});
-      let feedback;
       try {
-        check();if(copying && source)source.check();
-        const [result]=await ps.action.batchPlay([{_obj:copying?'copyEffects':'pasteEffects',_options:{dialogOptions:'dontDisplay'}}],{});
+        check();if(source)source.check();
+        const [result]=await ps.action.batchPlay([{_obj:'copyEffects',_options:{dialogOptions:'dontDisplay'}}],{});
         if(!result || result._obj==='error'){
           const error=Error(result?.message || 'Photoshop rejected command');error.cancelled=result?.result===-128;throw error;
         }
-        if(!copying){
-          const after=await snapshot(!!before.tree);
-          if(after.effects.some(value=>!value) || !sameDescriptor(after.position,before.position) || !sameDescriptor(after.tree,before.tree))
-            throw Error('粘贴样式未通过读回核验');
-        }
         if(!sameTarget(await capture()))throw Error('Caps selection changed');
-        if(copying && source){source.check();feedback=null;}
-        else feedback=readFeedback();
-        if(!copying){check();uncertain=true;await context.hostControl.resumeHistory(history,true);committed=true;uncertain=false;}
-        else styleClipboard=true;
+        if(source)source.check();
+        const feedback=source?null:readFeedback();
+        styleClipboard=true;
+        return {verified:true,count:ids.length,command,selection_context:feedback};
       }catch(error){
-        if(!uncertain && history!==null)try {
-          await context.hostControl.resumeHistory(history,false);
-          if(!sameDescriptor(await snapshot(!!before.tree),before) || !sameTarget(await capture()))throw Error('样式回滚读回不符');
-        }catch(_){uncertain=true;}
-        uncertain=uncertain || !!error.resultUnknown;
+        uncertain=!!error.resultUnknown;
         if(error.cancelled && !uncertain)return {verified:true,cancelled:true,count:0,command,selection_context:readFeedback()};
         throw error;
       }
-      return {verified:true,count:ids.length,command,selection_context:feedback};
     },{commandName:'Menu '+command,timeOut:0});}
     catch(error){
-      if(!uncertain && !committed)throw error;
+      if(!uncertain)throw error;
       const wrapped=Error(error?.message??String(error));wrapped.resultUnknown=true;throw wrapped;
     }
   }

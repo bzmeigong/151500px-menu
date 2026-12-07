@@ -1,0 +1,143 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const source = fs.readFileSync('uxp/offline-probe/labels.js', 'utf8');
+const segment = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
+const scope = vm.runInNewContext([
+  segment('function sameDescriptor(', 'function createPaintClipboard('),
+  segment('async function readLayerEffects(', 'function createLayerMove('),
+  segment('function createCapsActions(', 'function createBatchMasks('),
+  'createCapsActions'
+].join('\n'));
+
+function fixture(fault = '') {
+  const layer = id => ({id, itemIndex: id, kind: 'PIXEL', visible: true, allLocked: false, positionLocked: false,
+    isBackgroundLayer: false, parent: null, effects: id === 3 ? {scale: 33} : null});
+  const layers = [1, 2, 3, 4, 5].map(layer);
+  let roots = layers;
+  if (fault === 'locked ancestor' || fault === 'group') {
+    const group = {...layer(9), kind: 'GROUP', allLocked: fault === 'locked ancestor', layers: layers.slice(1)};
+    for (const child of group.layers) child.parent = group;
+    roots = [layers[0], group];
+  }
+  const stats = {calls: [], modal: 0, writes: 0, captures: 0, history: []};
+  const doc = {id: 51, layers: roots, activeLayers: layers.slice()};
+  let active = 4;
+  const bound = {session: 's', document_id: 51, active_layer_id: active, layer_ids: [1, 2, 3, 4, 5]};
+  const target = () => ({session: 's', document_id: doc.id, active_layer_id: active,
+    layer_ids: doc.activeLayers.map(layer => layer.id).sort((a, b) => a-b)});
+  const snapshot = () => layers.map(layer => [layer.visible, layer.itemIndex, structuredClone(layer.effects)]);
+  let previous;
+  const ctx = {isCancelled: false, hostControl: {
+    async suspendHistory({documentID}) {
+      assert.equal(documentID, 51);
+      stats.history.push('suspend');
+      previous = snapshot();
+      if (fault === 'active after suspend') active = 3;
+      if (fault === 'selection after suspend') doc.activeLayers = layers.slice(1);
+      return 29;
+    },
+    async resumeHistory(id, commit) {
+      assert.equal(id, 29);
+      stats.history.push(commit ? 'commit' : 'rollback');
+      if (commit && fault === 'commit unknown') throw Error('commit acknowledgement lost');
+      if (!commit) {
+        for (const [i, layer] of layers.entries()) [layer.visible, layer.itemIndex, layer.effects] = previous[i];
+        if (fault === 'bad rollback') layers[1].effects = {unrestored: true};
+      }
+    }
+  }};
+  const ps = {app: {activeDocument: doc}, constants: {LayerKind: {GROUP: 'GROUP'}},
+    core: {async executeAsModal(fn) {
+      stats.modal++;
+      try {return await fn(ctx);} catch (error) {throw Error(error.message);}
+    }},
+    action: {async batchPlay(commands) {
+      const fields = Array.from(commands, command => command._obj === 'multiGet' ? 'multiGet' : command._target?.[0]._property || command._obj);
+      stats.calls.push(fields);
+      if (fields.includes('targetLayersIDs') && fault === 'legacy' && stats.calls.length === 1) {
+        return commands.map(() => ({_obj: 'error'}));
+      }
+      return commands.map(command => {
+        if (command._obj === 'pasteEffects') {
+          stats.writes++;
+          if (fault === 'cancel') return {_obj: 'error', result: -128, message: 'cancelled'};
+          for (const layer of doc.activeLayers) layer.effects = {dropShadow: {enabled: true}};
+          if (fault === 'visibility' || fault === 'bad rollback') layers[1].visible = false;
+          if (fault === 'order') [layers[1].itemIndex, layers[2].itemIndex] = [layers[2].itemIndex, layers[1].itemIndex];
+          return {};
+        }
+        const property = command._target?.[0]?._property;
+        if (property === 'numberOfLayers') return {numberOfLayers: roots.length === 2 ? 7 : 5};
+        if (property === 'targetLayersIDs') return {targetLayersIDs: doc.activeLayers.map(l => ({_ref: 'layer', _id: l.id}))};
+        if (property === 'layerID') return {layerID: active};
+        assert.equal(command._obj, 'multiGet');
+        assert.equal(command._target._ref[1]._id, 51);
+        const l = layers.find(layer => layer.id === command._target._ref[0]._id);
+        const row = {layerID: l.id, itemIndex: l.itemIndex, parentLayerID: l.parent?.id ?? -1,
+          visible: l.visible, background: l.isBackgroundLayer,
+          layerLocking: {protectAll: l.allLocked, protectPosition: l.positionLocked},
+          ...(l.effects ? {layerEffects: structuredClone(l.effects)} : {})};
+        return Object.fromEntries(command.extendedReference[0].filter(name => name in row).map(name => [name, row[name]]));
+      });
+    }}
+  };
+  const capture = async () => {stats.captures++; return target();};
+  const caps = scope(ps, 's', capture, target, () => {throw Error('unneeded document-wide scan');}, capture);
+  const paste = (target = bound) => caps.execute({command: 'pasteStyle', target, expires_at_ms: Date.now()+2000});
+  return {paste, stats, snapshot, target, bound};
+}
+
+(async () => {
+  const native = fixture();
+  const result = await native.paste();
+  assert.equal(result.count, 5);
+  assert.equal(result.verified, true);
+  assert.equal(result.style_snapshot_scope, 'native');
+  assert.deepEqual(native.stats.history, ['suspend', 'commit']);
+  assert.equal(native.stats.writes, 1);
+  assert.equal(native.stats.modal, 1);
+  assert.equal(native.stats.captures, 0);
+  const snapshot = ['numberOfLayers', ...Array(5).fill('multiGet'), 'targetLayersIDs', 'layerID'];
+  assert.deepEqual(native.stats.calls, [snapshot, ['pasteEffects'], snapshot]);
+  assert.deepEqual(native.target(), native.bound);
+
+  for (const mode of ['legacy', 'group']) {
+    const f = fixture(mode);
+    const pasted = await f.paste();
+    assert.equal(pasted.verified, true);
+    assert.equal(pasted.style_snapshot_scope, mode === 'legacy' ? 'legacy' : 'native');
+    assert.equal(f.stats.calls.filter(call => call.includes('targetLayersIDs')).length, mode === 'legacy' ? 1 : 2);
+    assert.equal(f.stats.writes, 1);
+    assert.deepEqual(f.stats.history, ['suspend', 'commit']);
+  }
+  for (const mode of ['active after suspend', 'selection after suspend', 'locked ancestor']) {
+    const f = fixture(mode);
+    await assert.rejects(f.paste(), /target changed|请先解锁/);
+    assert.equal(f.stats.writes, 0);
+    assert.deepEqual(f.stats.history, ['suspend', 'rollback']);
+  }
+  const refused = fixture();
+  await assert.rejects(refused.paste({...refused.bound, session: 'another'}), /session/);
+  assert.equal(refused.stats.modal, 0);
+
+  for (const mode of ['visibility', 'order']) {
+    const restore = fixture(mode), original = restore.snapshot();
+    await assert.rejects(restore.paste(), error => /读回核验/.test(error.message) && !error.resultUnknown);
+    assert.deepEqual(restore.snapshot(), original);
+    assert.deepEqual(restore.stats.history, ['suspend', 'rollback']);
+    assert.deepEqual(restore.stats.calls, [snapshot, ['pasteEffects'], snapshot, snapshot]);
+  }
+
+  for (const mode of ['bad rollback', 'commit unknown']) {
+    const f = fixture(mode);
+    await assert.rejects(f.paste(), error => error.resultUnknown === true);
+    assert.equal(f.stats.writes, 1);
+    assert.equal(f.stats.modal, 1);
+  }
+  const cancelled = fixture('cancel');
+  assert.equal((await cancelled.paste()).cancelled, true);
+  assert.deepEqual(cancelled.stats.history, ['suspend', 'rollback']);
+  console.log('PASS style paste: 3 host batches, exact selection, visibility, legacy, one history and rollback');
+})().catch(error => {console.error(error); process.exitCode = 1;});
