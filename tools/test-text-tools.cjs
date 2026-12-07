@@ -325,7 +325,7 @@ async function request(find,replacement){const read=await tools.read();return {t
   const directory='tools/fixtures/list-v1-mixed/'+dpi+'/';
   const model=JSON.parse(fs.readFileSync(directory+'source.json','utf8'));
   const expected=JSON.parse(fs.readFileSync(directory+'expected.json','utf8')).layer.text;
-  const digest=require('node:crypto').createHash('sha256').update(fs.readFileSync(directory+'source.pdf')).digest('hex');
+  const digest=require('node:crypto').createHash('sha256').update(fs.readFileSync(directory+'embedded.pdf')).digest('hex');
   const origins=Array.from({length:expected.textKey.length+1},(_,i)=>i<3?i:i<14?3:i-7);
   const start=expected.textKey.indexOf('A');
   const params={revision:objectRead.revision,object_source:model,object_render:digest,value:expected.textKey,origins,count:1,

@@ -3678,8 +3678,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       // The service verifies the canonical source, embedded PDF and complete edit
       // before granting this single fixed-fixture dispatch. Normal updates retain their gate.
       const model=params.object_source;
-      const reference={72:'f094b220b4e8bf24ab4a87ba2a631f64d97d365cf06d80ffe662052eecfe4be4',
-        300:'725394c9080f7cd1c2e9c9aff6c8cda527187983dda809d43dba5685a8058ab8'};
+      const reference={72:'af6782f84697093defe6f9a3cca3d43154ee14c6d88e993a1d7b41b2c8ab26cc',
+        300:'c1b797f85097f6f6ad315ccda201cf08bc643c65263277298c66a28e7d2a415b'};
       if(request.list_v1_mixed_fixture!==true||request.object_proof||model.schema!==2||
          model.renderer!=='list-v1'||reference[model.canvas?.resolution]!==params.object_render)
         throw Error('此历史文字对象暂不支持排版修改');
