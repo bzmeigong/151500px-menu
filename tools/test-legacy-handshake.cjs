@@ -5,7 +5,8 @@ async function exercise(failure=false,host='24.0.1'){
  const files=new Map(),queries=[];let tick,prepares=0,finishes=0;
  const folder={createFile:async name=>({write:async text=>files.set(name,text)}),getEntry:async name=>{if(!files.has(name))throw Error('missing');return {read:async()=>files.get(name)};}};
  const app={documents:[{title:'Owned'}],activeDocument:{title:'Owned'}};
- const labels={interfacePreferences:async()=>{queries.push('preferences');return {};},selectionContext:()=>{queries.push('selection');return {kind:'pixel',layer_ids:[2]};},
+ const labels={isShapeTool:()=>false,isolationID:()=>undefined,selectionMatches:()=>false,
+  interfacePreferences:async()=>{queries.push('preferences');return {};},selectionContextFresh:async()=>{queries.push('selection');return {kind:'pixel',layer_ids:[2]};},
   prepareLegacyShape:async()=>{prepares++;return {before:{revision:'r'}};},finishLegacyShape:async(request,prepared,result)=>{finishes++;assert.equal(result.id,request.id);if(failure){const e=Error('rollback unconfirmed');e.resultUnknown=true;throw e;}return {verified:true,selection_context:{kind:'pixel',layer_ids:[2]}};}};
  const context={module:{exports:{}},console,Date,setTimeout,clearTimeout,setInterval:(fn,ms)=>{if(ms===16)tick=fn;},
   require:name=>name==='photoshop'?{app,core:{executeAsModal:()=>{throw Error('No modal in legacy handshake');}},action:{addNotificationListener:()=>{}}}:name==='uxp'?{host:{version:host},versions:{uxp:'6'},storage:{localFileSystem:{getDataFolder:async()=>folder,getPluginFolder:async()=>({getEntry:async()=>({read:async()=>JSON.stringify({name:'Owned',entrypoints:[{label:{default:'Probe'}}]})})})}}}:name==='./labels.js'?()=>labels:'token',fetch:()=>{throw Error('No network');}};

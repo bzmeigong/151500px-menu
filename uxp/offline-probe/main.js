@@ -356,38 +356,149 @@ async function refreshLayerSearch(folder,now,priorityCheckpoint) {
   await record(folder,'layer-search-result.json',result);
   return true;
 }
+let finalResultWritten=null,pendingCompletion=null,completionContext=null;
+let completionScheduled=false,completionRunning=false;
+const retainCompletedReceipts=64,receiptCleanupBatch=4;
+
+function layerContextSnapshot(value,now) {
+  return {...value,isolation_id:labels.isolationID(value.document_id),shape_editor:{available:false},
+    schema:1,plugin_time_ms:now};
+}
+function rememberCompletion(response,request) {
+  const refresh=response.phase==='completed' && !labels.isShapeTool(request.command) &&
+    (request.command!=='clipboard.smartPaste' || response.result?.executed && !response.result.cancelled);
+  const prepared=refresh && !nativeSelection?response.result?.selection_context:null;
+  pendingCompletion={response,refresh,prepared,generation:contextGeneration,retainUntil:request.expires_at_ms};
+  // Preserve a cheap inline snapshot for callers already given a verified
+  // single-layer result. Never wait for a new Photoshop read or file here.
+  if(prepared?.session===session && prepared.layer_ids?.length===1)try {
+    if(labels.selectionMatches(prepared))response.layer_context=layerContextSnapshot(prepared,Date.now());
+  }catch(_){}
+}
 async function finishResponse(folder,response) {
   // Store the final outcome before the compatibility response slot. If storage
   // is temporarily unavailable, retain the outcome in memory and only retry
   // writing that outcome, never run the Photoshop command again.
-  await record(folder,'result-'+response.id+'.json',response);
+  if(finalResultWritten!==response){
+    await record(folder,'result-'+response.id+'.json',response);
+    finalResultWritten=response;
+  }
   await record(folder,'probe-response.json',response);
+  finalResultWritten=null;
   pendingResponse=null;
   if(activeExecution?.id===response.id)activeExecution=null;
-  if(!response.result_unknown)completedReceipts.push('result-'+response.id+'.json');
-  if(completedReceipts.length>64) {
-    const name=completedReceipts.shift();
-    const id=name.slice('result-'.length,-'.json'.length);
-    let splitFiles=[];
-    try{
-      const raw=await(await folder.getEntry('legacy-prepared-'+id+'.json')).read();
-      if(raw.length<=2097152){
-        const receipt=JSON.parse(raw),groups=receipt.prepared?.split_groups;
-        if(receipt.id===id&&receipt.session===session&&Array.isArray(groups)&&groups.length>=2&&groups.length<=64){
-          const stages=['before-split',...groups.flatMap((_,i)=>['group-'+i,'reference-'+i,'render-'+i])];
-          splitFiles=stages.flatMap(stage=>[`text-object-${stage}-${id}.pdf`,
-              `text-object-${stage}-hash-request-${id}.json`,`text-object-${stage}-hash-response-${id}.txt`]);
-        }
+  const hint=pendingCompletion?.response===response?pendingCompletion:null;
+  pendingCompletion=null;
+  completionContext=hint?.refresh?hint:null;
+  if(!response.result_unknown && ['completed','failed'].includes(response.phase))
+    completedReceipts.push({id:response.id,retainUntil:hint?.retainUntil??Date.now()});
+  scheduleCompletionWork(folder);
+}
+
+function completionBusy(){return running || activeExecution || pendingResponse;}
+function receiptDue(){return completedReceipts.length>retainCompletedReceipts && completedReceipts[0].retainUntil<Date.now();}
+function scheduleCompletionWork(folder) {
+  if(completionScheduled || completionRunning || activeExecution || pendingResponse || !completionContext && !receiptDue())return;
+  completionScheduled=true;
+  setTimeout(()=>{
+    completionScheduled=false;
+    return runCompletionWork(folder).catch(error=>console.log('Completion work unavailable',String(error)));
+  },0);
+}
+async function completionPriority(folder) {
+  const command=await readCommand(folder),now=Date.now();
+  if(command && command.expires_at_ms>=now)return true;
+  try {
+    const raw=await(await folder.getEntry('menu-context-request.json')).read();
+    if(raw.length>16384)return false;
+    const menu=JSON.parse(raw);
+    return menu?.token===token && menu.session===session && /^[0-9a-f]{32}$/.test(menu.id) && menu.id!==menuRefreshId &&
+      Number.isFinite(menu.expires_at_ms) && menu.expires_at_ms>=now && menu.expires_at_ms<=now+10000;
+  }catch(_){return false;}
+}
+async function ownsCompletionMailbox(folder) {
+  try {
+    const raw=await(await folder.getEntry('probe-last.json')).read();
+    return raw.length<=32768 && JSON.parse(raw)?.session===session;
+  }catch(_){return false;}
+}
+async function runCompletionWork(folder) {
+  if(completionRunning || completionBusy())return;
+  completionRunning=true;
+  let cleaned=0;
+  try {
+    if(!await ownsCompletionMailbox(folder) || completionBusy())return;
+    const work=completionContext;
+    if(work){
+      if(await completionPriority(folder) || completionBusy() || completionContext!==work)return;
+      // Reserve the one Photoshop reader while checking/cooperating at the
+      // same host-read boundaries as an ordinary idle selection refresh.
+      running=true;
+      const generation=contextGeneration;
+      const checkpoint=async()=>{
+        const owned=await ownsCompletionMailbox(folder);
+        const priority=await completionPriority(folder);
+        const reason=!owned?'session-changed':priority?'interactive-request':generation!==contextGeneration?'selection-changed':'';
+        if(reason){const error=Error('Completion read yielded');error.menuReadInterrupted=true;error.reason=reason;throw error;}
+      };
+      try {
+        const value=await updateLayerContext(folder,Date.now(),true,work.generation===generation?work.prepared:null,checkpoint);
+        if(value && completionContext===work)completionContext=null;
+      }catch(error){if(!error.menuReadInterrupted)throw error;}
+      finally{running=false;}
+    }
+    while(cleaned<receiptCleanupBatch && receiptDue() && !completionBusy()){
+      if(!await ownsCompletionMailbox(folder) || await completionPriority(folder) || completionBusy())break;
+      if(!await pruneCompletedReceipt(folder,completedReceipts[0].id))break;
+      completedReceipts.shift();cleaned++;
+    }
+  }finally{completionRunning=false;}
+  // An intervening command, expiry or interrupted refresh is retried by the
+  // ordinary poll, not by a timer spinning against a busy Photoshop worker.
+  if(cleaned===receiptCleanupBatch)scheduleCompletionWork(folder);
+}
+async function pruneCompletedReceipt(folder,id) {
+  // The queue holds no accepted, unknown, unpublished or other-session
+  // requests. Recheck disk identity before deleting a family, not just its name.
+  if(!/^[0-9a-f]{32}$/.test(id))return true;
+  const name=`result-${id}.json`;
+  let result;
+  try {
+    const raw=await(await folder.getEntry(name)).read();
+    if(raw.length>524288)return true;
+    result=JSON.parse(raw);
+  }catch(_){return true;}
+  if(result?.schema!==1 || result.id!==id || result.session!==session || result.result_unknown ||
+      !['completed','failed'].includes(result.phase))return true;
+  let splitFiles=[];
+  try {
+    const raw=await(await folder.getEntry(`legacy-prepared-${id}.json`)).read();
+    if(raw.length<=2097152){
+      const receipt=JSON.parse(raw),groups=receipt.prepared?.split_groups;
+      if(receipt.id===id && receipt.session===session && Array.isArray(groups) && groups.length>=2 && groups.length<=64){
+        const stages=['before-split',...groups.flatMap((_,i)=>['group-'+i,'reference-'+i,'render-'+i])];
+        splitFiles=stages.flatMap(stage=>[`text-object-${stage}-${id}.pdf`,
+          `text-object-${stage}-hash-request-${id}.json`,`text-object-${stage}-hash-response-${id}.txt`]);
       }
-    }catch(_){}
-    // Only IDs whose terminal result was persisted by this session enter this
-    // list. Never sweep an old directory or delete an unknown request's proof.
-    for(const file of [...splitFiles,`text-object-hash-request-${id}.json`,`text-object-hash-response-${id}.txt`,
-      `text-object-before-hash-request-${id}.json`,`text-object-before-hash-response-${id}.txt`,
-      `text-object-before-current-${id}.pdf`,`text-object-rollback-${id}.pdf`,
-      `text-object-rollback-hash-request-${id}.json`,`text-object-rollback-hash-response-${id}.txt`,name,name.replace('result-','text-proof-').replace('.json','.png'),name.replace('result-','mask-preview-'),name.replace('result-','mask-preview-status-'),name.replace('result-','preview-progress-'),name.replace('result-','execution-'),name.replace('result-','legacy-prepared-'),name.replace('result-','legacy-result-'),name.replace('result-','legacy-exited-'),name.replace('result-','text-object-page-').replace('.json','.html'),name.replace('result-','text-object-layout-'),name.replace('result-','text-object-input-'),name.replace('result-','text-object-expected-'),name.replace('result-','text-object-final-'),name.replace('result-','text-object-render-').replace('.json','.pdf'),name.replace('result-','text-object-before-').replace('.json','.pdf'),name.replace('result-','text-object-').replace('.json','.pdf')])
-      try {await (await folder.getEntry(file)).delete();}catch(_){}
+    }
+  }catch(_){}
+  const files=[...splitFiles,`text-proof-${id}.png`,`text-object-page-${id}.html`,
+    ...['text-object-hash-request','text-object-before-hash-request','text-object-rollback-hash-request',
+      'mask-preview','mask-preview-status','preview-progress','execution','legacy-result','legacy-exited','text-object-layout',
+      'text-object-input','text-object-expected','text-object-final','legacy-prepared'].map(prefix=>`${prefix}-${id}.json`),
+    ...['text-object-hash-response','text-object-before-hash-response','text-object-rollback-hash-response'].map(prefix=>`${prefix}-${id}.txt`),
+    ...['text-object-before-current','text-object-rollback','text-object-render','text-object-before','text-object'].map(prefix=>`${prefix}-${id}.pdf`),name];
+  for(const file of files){
+    if(completionBusy())return false;
+    let entry;
+    try{entry=await folder.getEntry(file);}catch(_){continue;}
+    if(completionBusy())return false;
+    // The final result and acceptance fence are removed last. A failed
+    // companion deletion retains them for the next bounded idle cleanup.
+    if(file===name && (!await ownsCompletionMailbox(folder) || completionBusy()))return false;
+    try{await entry.delete();}catch(_){return false;}
   }
+  return true;
 }
 async function updateLayerContext(folder,now,force=false,prepared=null,checkpoint=null) {
   if(!force && now-contextReadAt<contextInterval)return;
@@ -407,14 +518,14 @@ async function updateLayerContext(folder,now,force=false,prepared=null,checkpoin
   const readDone=Date.now();contextReadAt=generation===contextGeneration?readDone:0;
   contextInterval=Math.max(error?1000:100,Math.min(1000,readDone-now));
   observation.background={selection_ms:readDone-now,interval_ms:contextInterval,completed_at_ms:readDone,error};
+  if(generation!==contextGeneration)return;
   // Vector properties and the pattern catalog are only needed for an opened
   // layer menu. Do not continuously reread them while Photoshop is idle.
-  const shape={available:false};
-  value={...value,isolation_id:labels.isolationID(value.document_id)};
-  const signature=JSON.stringify([value,shape]);
-  const snapshot={...value,shape_editor:shape,schema:1,plugin_time_ms:Date.now()};
+  const snapshot=layerContextSnapshot(value,Date.now());
+  const {plugin_time_ms,schema,...state}=snapshot;
+  const signature=JSON.stringify(state);
   if(force || signature!==contextSignature || now-contextWriteAt>=1000) {
-    await record(folder,'layer-context.json',snapshot);
+    if(await record(folder,'layer-context.json',snapshot,()=>generation===contextGeneration)===false)return;
     contextSignature=signature;contextWriteAt=Date.now();
   }
   return snapshot;
@@ -441,8 +552,9 @@ async function saveProof(request,doc) {
   }catch(e){await entry.delete();throw e;}
   setTimeout(async()=>{try{await entry.delete();}catch(_){}},60000);
 }
-async function record(folder, name, value) {
+async function record(folder, name, value, stillCurrent=null) {
   const file = await folder.createFile(name, {overwrite: true});
+  if(stillCurrent && !stillCurrent())return false;
   await file.write(JSON.stringify(value));
 }
 async function readHeartbeat(folder) {
@@ -544,7 +656,7 @@ async function probe(reason) {
       if(now-lastWorkAt<80)return;
       if(await refreshMenuContext(folder,now,()=>{commandYielded=true;}))return;
       if(await refreshLayerSearch(folder,now,idleCheckpoint))return;
-      await updateLayerContext(folder,now,false,null,idleCheckpoint);
+      if(await updateLayerContext(folder,now,false,null,idleCheckpoint))completionContext=null;
       await refreshMetadata(folder,idleCheckpoint);
     }
     let request=await readCommand(folder);
@@ -768,17 +880,10 @@ async function probe(reason) {
     response.completed_at_ms = Date.now();
     timings.operation_ms=Date.now()-operationStarted;
     if(modifying) {
-      // Keep the committed outcome even if metadata storage fails. Prepare the
-      // new selection before confirming completion, so an immediately reopened
-      // menu cannot freeze the previous layer. This never repeats a mutation.
+      // Persist both terminal receipts before any deferred Photoshop refresh.
+      // Without ready inline metadata, the backend fails closed to no context.
       pendingResponse=response;
-      if(response.phase==='completed' && !labels.isShapeTool(request.command) &&
-          (!smartPaste || response.result.executed && !response.result.cancelled)) {
-        const feedbackStarted=Date.now();
-        try {response.layer_context=await updateLayerContext(folder,Date.now(),true,response.result.selection_context);}
-        catch(error) {console.log('Selection feedback unavailable',String(error));}
-        timings.selection_feedback_ms=Date.now()-feedbackStarted;
-      }
+      rememberCompletion(response,request);
       response.timings_ms=timings;
       await executionStage('persist-result');
       await finishResponse(folder,response);
@@ -791,7 +896,7 @@ async function probe(reason) {
     lastWorkAt=modifying||smartCopy?0:Date.now();
   } catch (error) {
     console.log('Offline file probe error', String(error));
-  } finally { running = false; }
+  } finally { running = false;if(heartbeatFolder)scheduleCompletionWork(heartbeatFolder); }
 }
 module.exports = {commands: {probe: () => probe('command')}};
 probe('startup');

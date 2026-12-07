@@ -4,11 +4,11 @@ const source=fs.readFileSync('uxp/offline-probe/main.js','utf8');
 const settle=async()=>{for(let n=0;n<30;n++)await new Promise(resolve=>setImmediate(resolve));};
 async function host(initialCommand=false,registration='ready',cssWidth=null){
   const files=new Map(),c={now:100000,captures:0,preferences:0,documents:0,selection:0};
-  const timers=new Map();let release;
+  const timers=new Map(),completionTimers=[];let release;
   const folder={async getEntry(name){if(!files.has(name))throw Error('missing');return {read:async()=>files.get(name)};},
     async createFile(name){return {write:async text=>files.set(name,text)};}};
   const snapshot=()=>({session:c.session,document_id:1,layer_ids:[2],kind:'pixel',mask:15,quick_mask:127});
-  const labels={isShapeTool:command=>command==='tool.rectangle',selectionContextFresh:async checkpoint=>{if(checkpoint)await checkpoint();c.selection++;if(c.onSelection)c.onSelection();return snapshot();},
+  const labels={isolationID:()=>undefined,isShapeTool:command=>command==='tool.rectangle',selectionContextFresh:async checkpoint=>{if(checkpoint)await checkpoint();c.selection++;if(c.onSelection)c.onSelection();return snapshot();},
     interfacePreferences:async()=>{c.preferences++;if(c.block)await new Promise(resolve=>{release=resolve;});return {ui_theme:'light-gray',ui_font_size:'large',ui_preferences_complete:true,ui_preferences_time_ms:c.now};},
     capture:async()=>{c.captures++;return snapshot();},setLabel:async()=>({verified:true,selection_context:null}),documentTarget:()=>({document_ids:[1]}),paintClipboardAvailable:()=>false};
   const app={get documents(){c.documents++;if(c.onDocuments)c.onDocuments();return [{title:'original'}];},activeDocument:{title:'original'}};
@@ -18,7 +18,7 @@ async function host(initialCommand=false,registration='ready',cssWidth=null){
   const sandbox={console,Date:class extends Date{static now(){return c.now;}},module:{exports:{}},
     ...(cssWidth===null?{}:{document:{createElement:()=>({style:{}}),head:{appendChild:v=>c.cssNodes.push(v)},body:{appendChild:v=>c.cssNodes.push(v)}},
       getComputedStyle:()=>({width:String(c.cssWidth)+'px'})}),
-    setInterval(fn,ms){timers.set(ms,fn);},setTimeout,clearTimeout,
+    setInterval(fn,ms){timers.set(ms,fn);},setTimeout(fn,ms){if(ms===0){completionTimers.push(fn);return;}return setTimeout(fn,ms);},clearTimeout,
     require(name){
       if(name==='photoshop')return {app,action:{addNotificationListener(events,listener){
         assert.deepEqual(Array.from(events),['select','make','delete','set','undo','redo','open','close','toolModalStateChanged','modalStateChanged']);
@@ -31,7 +31,7 @@ async function host(initialCommand=false,registration='ready',cssWidth=null){
       if(name==='./probe-config.js')return 'token';throw Error(name);
     }};
   vm.runInNewContext(source,sandbox);await settle();
-  return {files,c,command,poll:()=>timers.get(16)(),pulse:()=>timers.get(1500)(),release:()=>release(),
+  return {files,c,command,poll:()=>timers.get(16)(),pulse:()=>timers.get(1500)(),release:()=>release(),after:()=>completionTimers.shift()?.(),
     heartbeat:()=>JSON.parse(files.get('probe-last.json')),layer:()=>files.get('layer-context.json'),
     menu:()=>files.set('menu-context-request.json',JSON.stringify({token:'token',session:c.session,id:'a'.repeat(32),expires_at_ms:c.now+9000}))};
 }
@@ -118,12 +118,14 @@ async function host(initialCommand=false,registration='ready',cssWidth=null){
   h.files.set('probe-request.json',JSON.stringify({token:'token',id,operation:'set_label',command:'selectAbove',target:{session:h.c.session,document_id:1,layer_ids:[2]},expires_at_ms:h.c.now+9000}));
   await h.poll();const terminal=JSON.parse(h.files.get('result-'+id+'.json'));
   assert.equal(terminal.probe_version,manifestVersion);
-  assert.equal(terminal.phase,'completed');assert.equal(terminal.layer_context.document_id,1);
+  assert.equal(terminal.phase,'completed');assert.equal(terminal.layer_context,undefined);
+  assert.equal(h.c.selection,selectionBefore,'Native feedback must not precede the terminal');
+  await h.after();assert.equal(JSON.parse(h.layer()).document_id,1);
   const expiredId='c'.repeat(32);
   h.files.set('probe-request.json',JSON.stringify({token:'token',id:expiredId,operation:'set_label',command:'selectAbove',expires_at_ms:h.c.now-1}));
   await h.poll();const expired=JSON.parse(h.files.get('result-'+expiredId+'.json'));
   assert.equal(expired.probe_version,manifestVersion);assert.equal(expired.not_executed,true);
-  assert.equal(h.c.selection,selectionBefore+1,'Fresh native feedback must precede the persisted terminal');
+  assert.equal(h.c.selection,selectionBefore+1,'The expired command must not request another native read');
   const toolId='d'.repeat(32);
   const beforeTool=h.layer(),beforeToolReads=h.c.selection;
   h.files.set('probe-request.json',JSON.stringify({token:'token',id:toolId,operation:'set_label',command:'tool.rectangle',target:{session:h.c.session,document_id:1,layer_ids:[2]},expires_at_ms:h.c.now+9000}));
