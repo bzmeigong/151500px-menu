@@ -3,6 +3,7 @@
 #include "../EditorColorPicker.h"
 #include "../MenuTextGroups.h"
 #include "../TableClipboard.h"
+#include "../TableCellText.h"
 #include "../FontSampleRaster.h"
 #include "../FontSampleWork.h"
 #include "../CanvasTransparency.h"
@@ -124,6 +125,8 @@ struct MenuToolsPanel {
         bool bold=false;
         DWRITE_TEXT_METRICS metrics{};
         FontSampleRaster::DraftLayout glyph;
+        int multilineAlign=-1;
+        float blockHeight=0.f;
     };
     std::array<TableCellLayout,96> tableCellLayouts;
     uint64_t tableGlyphDevice=0;

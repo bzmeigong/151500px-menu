@@ -18,8 +18,8 @@ def table_cells(rows):
     for row in rows:
         if not isinstance(row,list) or len(row)!=len(rows[0]):raise ValueError('表格各行列数必须相同')
         for cell in row:
-            if not isinstance(cell,str) or len(cell)>128 or any(ord(c)<32 or 0xd800<=ord(c)<=0xdfff for c in cell):
-                raise ValueError('单元格支持最多 128 个单行字符')
+            if not isinstance(cell,str) or len(cell)>128 or any((ord(c)<32 and c!='\n') or 0xd800<=ord(c)<=0xdfff for c in cell):
+                raise ValueError('单元格支持最多 128 个字符及换行')
     return rows
 
 

@@ -22,6 +22,8 @@ from .text_object import source
 _GLYPH_TOOL = ROOT / 'native/GlyphOutlineHost.exe'
 _WPF_TOOL = ROOT / 'native/control/ControlHost.exe'
 log = logging.getLogger(__name__)
+_CELL_LINE_HEIGHT = 1.2
+_CELL_BASELINE = .85
 _MAX_GLYPH_RESPONSE = 32 * 1024 * 1024
 _PDF_COORDINATE = re.compile(r'-?\d+(?:\.\d+)?')
 _PATH_OPERANDS = {'m': 2, 'l': 2, 'c': 6, 'h': 0, 'f': 0, 'f*': 0}
@@ -309,18 +311,49 @@ def _table_outlines(rows, family, bold_header):
     for row, values in enumerate(rows):
         cells = bold if row == 0 and bold_header else regular
         for value in values:
-            if _visible_cell(value):
-                cells[value] = None
+            for line in value.split('\n'):
+                if _visible_cell(line):
+                    cells[line] = None
     for weight, cells in ((False, regular), (True, bold)):
         if not cells:
             continue
         values = list(cells)
-        options = dict(glyph_options, text_family=family, bold=True) if weight else glyph_options
-        outlines = _glyphs(values, **options)
-        if outlines is None:
-            raise ValueError('所选表格字体无法生成全部单元格的矢量字形，请选择包含这些字符的字体')
-        for value, outline in zip(values, outlines, strict=True):
-            yield (value, weight), outline
+        for start in range(0,len(values),96):
+            group = values[start:start+96]
+            options = dict(glyph_options, text_family=family, bold=True) if weight else glyph_options
+            outlines = _glyphs(group, **options)
+            if outlines is None:
+                raise ValueError('所选表格字体无法生成全部单元格的矢量字形，请选择包含这些字符的字体')
+            for value, outline in zip(group, outlines, strict=True):
+                yield (value, weight), outline
+
+
+def _draw_cell_lines(ops, value, bold, forms, box, em, align, vertical, ink):
+    lines = [forms.get((line,bold)) for line in value.split('\n')]
+    if not any(lines):
+        return
+    x,y,width,height = box
+    step = em*_CELL_LINE_HEIGHT
+    max_width = max(max(line[3],line[6]) for line in lines if line is not None)*em/100
+    shrink = min(1,width/max_width,height/(len(lines)*step))
+    if shrink<1:
+        em *= shrink*.98
+        step = em*_CELL_LINE_HEIGHT
+    scale = em/100
+    if scale<1e-4:
+        raise ValueError('表格单元格过小')
+    spare = height-len(lines)*step
+    top = y+(spare if vertical=='bottom' else spare/2 if vertical=='center' else 0)
+    ops.extend(['q',_rect(x,top,width,len(lines)*step,0)+' W n'])
+    for index, outline in enumerate(lines):
+        if outline is None:
+            continue
+        name,_,_,_,_,baseline,advance = outline
+        extra = width-advance*scale
+        left = x+(extra if align=='right' else extra/2 if align=='center' else 0)
+        baseline_y = top+index*step+em*_CELL_BASELINE
+        ops.append(_op('q',ink,scale,0,0,scale,left,baseline_y-baseline*scale,'cm',name,'Do Q'))
+    ops.append('Q')
 
 
 def _table_rules(ops, width, height, edges, rows, radius, rule, kind, color, header_rule):
@@ -377,7 +410,7 @@ def render(model, path, progress=None):
                       NameObject('/Resources'):DictionaryObject()})
         name = NameObject(f'/C{i}')
         resources[name] = writer._add_object(glyph)
-        forms[key] = name, x, y, w, h, outline.get('baseline', y+h)
+        forms[key] = name, x, y, w, h, outline.get('baseline', y+h), outline.get('advance',w)
 
     weights = style.get('weights', [1]*len(rows[0]))
     edges = [0]
@@ -414,11 +447,12 @@ def render(model, path, progress=None):
     font_size = style.get('font_size')
     vertical_align = style.get('vertical_align', 'top' if 'padding_sides' in style else 'center')
     nominal_scale = (font_size*density if font_size is not None else min(12*density,row_h*.55))/100
+    single_cells = {(value,r==0 and bold_header) for r,row in enumerate(rows) for value in row if '\n' not in value}
     baseline_offsets = {}
     for bold in (False,True):
-        outlines = [outline for (_,weight),outline in forms.items() if weight==bold]
-        above = max((b-y for _,_,y,_,_,b in outlines), default=0)
-        below = max((y+h-b for _,_,y,_,h,b in outlines), default=0)
+        outlines = [outline for key,outline in forms.items() if key in single_cells and key[1]==bold]
+        above = max((b-y for _,_,y,_,_,b,_ in outlines), default=0)
+        below = max((y+h-b for _,_,y,_,h,b,_ in outlines), default=0)
         baseline_offsets[bold] = (above-below)*nominal_scale/2
     for r,row in enumerate(rows):
         for c,value in enumerate(row):
@@ -430,26 +464,32 @@ def render(model, path, progress=None):
             x,y,w,h = edges[c]+ml,r*row_h+mt,span-mr-ml,row_h-mt-mb
             pt, pr, pb, pl = padding
             bg = header_fill if r==0 and header_fill else alternate if r%2 and alternate else fill
-            if separated and (not tags or key in forms):
+            has_ink = _visible_cell(value)
+            if separated and (not tags or has_ink):
                 if bg:
                     ops.extend([_color(bg),_rect(x,y,w,h,radius)+' f'])
                 if cell_outline:
                     ops.extend([_op(stroke_ink,cell_rule,'w'),
                         _rect(x+cell_rule/2,y+cell_rule/2,w-cell_rule,h-cell_rule,radius-cell_rule/2)+' S'])
-            if key not in forms:
+            if not has_ink:
                 continue
-            name,gx,gy,gw,gh,baseline = forms[key]
             scale = nominal_scale if font_size is not None else min(12*density,h*.55)/100
+            align = style.get('alignments',['inherit']*len(row))[c]
+            if align=='inherit':
+                align = model.get('align','left')
+            tone = 1 if bg and sum(a*b for a,b in zip(bg,(.299,.587,.114)))<255*.42 else .125
+            color = header_text_color if r==0 and header_text_color else style.get('text_color')
+            ink = _color(color) if color is not None else _op(tone,'g')
+            if '\n' in value:
+                _draw_cell_lines(ops,value,bold,forms,(x+pl,y+pt,w-pl-pr,h-pt-pb),scale*100,align,vertical_align,ink)
+                continue
+            name,gx,gy,gw,gh,baseline,_ = forms[key]
             shrink = min(1,(w-pl-pr)/(gw*scale),(h-pt-pb)/(gh*scale))
             if shrink < 1:
                 scale *= shrink*.98
             if scale<1e-4:
                 raise ValueError('表格单元格过小')
-            align = style.get('alignments',['inherit']*len(row))[c]
-            if align=='inherit':
-                align = model.get('align','left')
             left = pl+(w-pl-pr-gw*scale)/2 if align=='center' else w-pr-gw*scale if align=='right' else pl
-            tone = 1 if bg and sum(a*b for a,b in zip(bg,(.299,.587,.114)))<255*.42 else .125
             if vertical_align == 'top':
                 top = pt
             elif vertical_align == 'bottom':
@@ -457,8 +497,6 @@ def render(model, path, progress=None):
             else:
                 top = pt+(h-pt-pb)/2+baseline_offsets[bold]+(gy-baseline)*scale
                 top = max(pt,min(h-pb-gh*scale,top))
-            color = header_text_color if r==0 and header_text_color else style.get('text_color')
-            ink = _color(color) if color is not None else _op(tone,'g')
             ops.append(_op('q',ink,scale,0,0,scale,x+left-gx*scale,y+top-gy*scale,'cm',name,'Do Q'))
         if progress:
             progress(f'表格已排版 {r+1}/{len(rows)} 行')

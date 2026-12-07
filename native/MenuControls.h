@@ -157,19 +157,40 @@ inline bool input(const char* id,const char* hint,char* value,size_t capacity,Em
     requireText(value);
     return enter;
 }
-inline bool gridCellInput(const char* id,char* value,size_t capacity,ImVec2 size,float inset,float em,ImU32 ink) {
+inline bool gridCellInput(const char* id,char* value,size_t capacity,ImVec2 size,float inset,float em,ImU32 ink,
+                          bool allowNewline,bool multipleLines) {
+    const auto& io=ImGui::GetIO();
+    const ImGuiID owner=ImGui::GetID(id);
+    const bool pressed=allowNewline && ImGui::GetActiveID()==owner && !io.KeySuper &&
+        (ImGui::IsKeyPressed(ImGuiKey_Enter,ImGuiInputFlags_None,ImGuiKeyOwner_Any) ||
+         ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,ImGuiInputFlags_None,ImGuiKeyOwner_Any));
+    bool altEnter=pressed && io.KeyAlt && !io.KeyCtrl && !io.KeyShift;
+    const bool modifiedCommit=pressed && !io.KeyAlt && io.KeyCtrl!=io.KeyShift;
+    const auto edit=[](ImGuiInputTextCallbackData* event){
+        if(event->EventFlag==ImGuiInputTextFlags_CallbackCharFilter)return event->EventChar=='\n'?1:0;
+        if(!*static_cast<const bool*>(event->UserData))return 0;
+        const int start=std::min(event->SelectionStart,event->SelectionEnd);
+        const int end=std::max(event->SelectionStart,event->SelectionEnd);
+        const int at=start==end?event->CursorPos:start;
+        if(start!=end)event->DeleteChars(start,end-start);
+        event->InsertChars(at,"\n");
+        event->SelectionStart=event->SelectionEnd=event->CursorPos;
+        return 0;
+    };
     ImGui::PushFont(menuFont(MenuTextRole::Body),em);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,0.f);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,0.f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{inset,std::max(0.f,(size.y-ImGui::GetFontSize())*.5f)});
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{inset,multipleLines?0.f:std::max(0.f,(size.y-ImGui::GetFontSize())*.5f)});
     ImGui::PushStyleColor(ImGuiCol_FrameBg,ImU32(0));
     ImGui::PushStyleColor(ImGuiCol_FrameBgHovered,ImU32(0));
     ImGui::PushStyleColor(ImGuiCol_FrameBgActive,ImU32(0));
     ImGui::PushStyleColor(ImGuiCol_Text,ink);
-    ImGui::SetNextItemWidth(size.x);
-    const bool enter=ImGui::InputText(id,value,capacity,ImGuiInputTextFlags_EnterReturnsTrue|ImGuiInputTextFlags_NoUndoRedo);
-    ImGui::PopStyleColor(4);ImGui::PopStyleVar(3);ImGui::PopFont();
-    return enter;
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize,0.f);
+    const bool enter=ImGui::InputTextMultiline(id,value,capacity,size,
+        ImGuiInputTextFlags_EnterReturnsTrue|ImGuiInputTextFlags_NoUndoRedo|
+        ImGuiInputTextFlags_CtrlEnterForNewLine|ImGuiInputTextFlags_CallbackAlways|ImGuiInputTextFlags_CallbackCharFilter,edit,&altEnter);
+    ImGui::PopStyleColor(4);ImGui::PopStyleVar(4);ImGui::PopFont();
+    return enter || modifiedCommit;
 }
 inline void propertyInput(const char* id,const char* hint,char* value,size_t capacity,const char* unit,float scale) {
     const float available=ImGui::GetContentRegionAvail().x,gap=menuCompactGap*scale;

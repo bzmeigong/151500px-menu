@@ -56,8 +56,9 @@ inline bool MenuToolsPanel::editTableCell(size_t row,size_t column,ImVec2 size,f
     char value[513];
     auto& cell=cells[row][column];
     std::snprintf(value,sizeof(value),"%s",cell.c_str());
-    const bool enter=MenuControls::gridCellInput("##cell",value,sizeof(value),size,inset,em,ink);
-    for(char* ch=value;*ch;++ch)if(static_cast<unsigned char>(*ch)<32)*ch=' ';
+    const bool enter=MenuControls::gridCellInput("##cell",value,sizeof(value),size,inset,em,ink,
+        !composingText(),TableCellText::lines(cell)>1);
+    for(char* ch=value;*ch;++ch)if(static_cast<unsigned char>(*ch)<32 && *ch!='\n')*ch=' ';
     if(cell!=value){
         const char* end=value+std::strlen(value);
         const char* limit=value;
@@ -441,13 +442,16 @@ inline void MenuToolsPanel::fitTableContent(){
     };
     float width=1,height=em;
     for(size_t row=0;row<cells.size();++row)for(int i=0;i<cols;++i){
-        FontSampleRaster::DraftParagraph para;para.text=wideText(cells[row][i]);
+        const auto& text=cells[row][i];
+        const int linesInCell=TableCellText::lines(text);
+        FontSampleRaster::DraftParagraph para;para.text=wideText(text);
+        if(linesInCell>1)para.leading=em*TableCellText::lineHeight;
         const bool bold=row==0 && tableHeader && tableHeaderBold;
         para.runs.push_back({{0,UINT32(para.text.size())},tablePostScriptFaces[tableFontFamily],em,0,{0,0,0},bold,false,false,false,{}});
         std::vector<FontSampleRaster::DraftLayout> lines;DWRITE_TEXT_METRICS metrics{};
         if(!fontRaster.layoutDraft({para},30000,30000,em,false,*painter,lines) || FAILED(lines.front().text->GetMetrics(&metrics)))return;
         width=std::max(width,(metrics.widthIncludingTrailingWhitespace+sides(true))*weight/tableWeights[i]);
-        height=std::max(height,metrics.height);
+        height=std::max(height,linesInCell>1?TableCellText::blockHeight(linesInCell,em):metrics.height);
     }
     height=std::ceil((height+sides(false))*cells.size());
     width=std::ceil(width);
@@ -1024,26 +1028,46 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
                 const float em=tableFontSize?tableFontSize*density:std::min(12*density,h*.55f);
                 const auto color=textColorFor(row);
                 const bool bold=row==0 && tableHeader && tableHeaderBold;
+                const int linesInCell=TableCellText::lines(text);
+                const int align=tableColumnAlign[col]?tableColumnAlign[col]-1:tableAlign;
+                const int multilineAlign=linesInCell>1?align:-1;
                 if(cached.text!=text || std::abs(cached.width-w)>.0001f || cached.height!=h ||
-                   cached.padding!=padding || cached.em!=em || cached.color!=color || cached.font!=tableFontFamily || cached.bold!=bold){
-                    cached={text,w,h,em,padding,color,tableFontFamily,bold,{},{}};
+                   cached.padding!=padding || cached.em!=em || cached.color!=color || cached.font!=tableFontFamily ||
+                   cached.bold!=bold || cached.multilineAlign!=multilineAlign){
+                    cached={text,w,h,em,padding,color,tableFontFamily,bold,{},{},multilineAlign};
                     FontSampleRaster::DraftParagraph para;para.text=wideText(text);
                     para.runs.push_back({{0,UINT32(para.text.size())},tablePostScriptFaces[tableFontFamily],em,0,color,bold,false,false,false,{}});
                     std::vector<FontSampleRaster::DraftLayout> lines;
-                    const auto layout=[&]{return fontRaster.layoutDraft({para},w,h,em,false,*painter,lines) &&
-                        SUCCEEDED(lines.front().text->GetMetrics(&cached.metrics));};
-                    if(!layout()){cached={};continue;}
-                    const float shrink=std::min({1.f,contentWidth/std::max(1.f,cached.metrics.width),
-                        contentHeight/std::max(1.f,cached.metrics.height)});
+                    const auto layout=[&](float fontEm){
+                        if(multilineAlign>=0){
+                            para.align=align==1?DWRITE_TEXT_ALIGNMENT_CENTER:align==2?DWRITE_TEXT_ALIGNMENT_TRAILING:DWRITE_TEXT_ALIGNMENT_LEADING;
+                            para.leading=fontEm*TableCellText::lineHeight;
+                            cached.blockHeight=TableCellText::blockHeight(linesInCell,fontEm);
+                        }
+                        const bool block=multilineAlign>=0;
+                        return fontRaster.layoutDraft({para},block?contentWidth:w,block?cached.blockHeight:h,fontEm,false,*painter,lines) &&
+                            SUCCEEDED(lines.front().text->GetMetrics(&cached.metrics));
+                    };
+                    if(!layout(em)){cached={};continue;}
+                    const float measuredWidth=multilineAlign>=0?cached.metrics.widthIncludingTrailingWhitespace:cached.metrics.width;
+                    const float measuredHeight=multilineAlign>=0?cached.blockHeight:cached.metrics.height;
+                    const float shrink=std::min({1.f,contentWidth/std::max(1.f,measuredWidth),contentHeight/std::max(1.f,measuredHeight)});
                     if(shrink<1){
                         para.runs.front().em*=shrink*.98f;
-                        if(!layout()){cached={};continue;}
+                        if(!layout(multilineAlign>=0?para.runs.front().em:em)){cached={};continue;}
                     }
                     cached.glyph=std::move(lines.front());
+                    cached.glyph.clipToLayout=multilineAlign>=0;
                 }
                 if(!cached.glyph.text)continue;
                 auto line=cached.glyph;
-                const int align=tableColumnAlign[col]?tableColumnAlign[col]-1:tableAlign;
+                if(multilineAlign>=0){
+                    const float freeHeight=std::max(0.f,contentHeight-cached.blockHeight);
+                    line.x=box.Min.x+padding[3];
+                    line.y=box.Min.y+padding[0]+(vertical==0?0.f:vertical==2?freeHeight:freeHeight*.5f);
+                    tableGlyphCells.push_back(index);tableGlyphs.push_back(std::move(line));
+                    continue;
+                }
                 const float spare=contentWidth-cached.metrics.width;
                 line.x=box.Min.x+padding[3]+(align==1?spare*.5f:align==2?spare:0.f);
                 float top=(contentHeight-cached.metrics.height)*.5f;
@@ -1063,12 +1087,13 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
     draw.PopClipRect();
     if(inlineEdit){
         const auto padding=cellPadding(edited.GetWidth(),edited.GetHeight());
-        const bool useContentBox=tablePaddingPerSide || vertical!=1;
+        const bool multipleLines=TableCellText::lines(cells[tableCell/8][tableCell%8])>1;
+        const bool useContentBox=multipleLines || tablePaddingPerSide || vertical!=1;
         auto textBox=useContentBox?ImRect({edited.Min.x+padding[3],edited.Min.y+padding[0]},
             {edited.Max.x-padding[1],edited.Max.y-padding[2]}):edited;
         const float em=std::max(1.f,std::min({(tableFontSize?tableFontSize:12)*density*fit,textBox.GetHeight()*fit*.75f,192.f}));
-        if(vertical==0)textBox.Max.y=textBox.Min.y+em/fit;
-        if(vertical==2)textBox.Min.y=textBox.Max.y-em/fit;
+        if(!multipleLines && vertical==0)textBox.Max.y=textBox.Min.y+em/fit;
+        if(!multipleLines && vertical==2)textBox.Min.y=textBox.Max.y-em/fit;
         const ImVec2 bounds={textBox.GetWidth()*fit,textBox.GetHeight()*fit};
         const ImVec2 center=view.apply(screen(textBox.GetCenter().x,textBox.GetCenter().y));
         const ImVec2 start={center.x-bounds.x*.5f,center.y-bounds.y*.5f},finish={start.x+bounds.x,start.y+bounds.y};

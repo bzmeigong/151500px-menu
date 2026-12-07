@@ -451,7 +451,10 @@ inline void MenuToolsPanel::drawGlyphs(ImDrawList& draw,const CanvasViewTransfor
                     const auto& paragraph=(*glyphs.paragraphs)[i];
                     const auto& marker=paragraph.marker;
                     if(marker.text)painter->DrawTextLayout({marker.x,marker.y},marker.text.Get(),ink,D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
-                    painter->DrawTextLayout({paragraph.x,paragraph.y},paragraph.text.Get(),ink,D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+                    const auto options=paragraph.clipToLayout?
+                        D2D1_DRAW_TEXT_OPTIONS(D2D1_DRAW_TEXT_OPTIONS_NO_SNAP|D2D1_DRAW_TEXT_OPTIONS_CLIP):
+                        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP;
+                    painter->DrawTextLayout({paragraph.x,paragraph.y},paragraph.text.Get(),ink,options);
                 }
                 if(glyphs.axisAligned)painter->PopAxisAlignedClip();
                 else if(box)painter->PopLayer();
