@@ -16,6 +16,7 @@ a = Analysis(
                       (str(root / 'frontend/public/tray-update.ico'), 'frontend/public'),
                       (str(root / 'native/HotkeyHost.exe'), 'native'),
                       (str(root / 'native/MenuHost.exe'), 'native'),
+                      (str(root / 'native/GlyphOutlineHost.exe'), 'native'),
                       (str(root / 'native/InputContext.dll'), 'native'),
                       (str(root / 'native/control/ControlHost.exe'), 'native/control'),
                       (str(root / 'native/fonts'), 'native/fonts'),

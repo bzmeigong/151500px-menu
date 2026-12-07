@@ -32,7 +32,8 @@ for folder, files in [('bin', NATIVE), ('uxp', RECEIVER)]:
         path = f'tools/photoshop-filter-probe/{folder}/{filename}'
         assert digest(filename, archive.extract(names[path])) == REVISIONS[filename][-1], path
 assert not any(Path(name).name.lower()=='inputservice.dll' for name in names), 'Retired machine-wide TIP in package'
-for n in ('native/MenuHost.exe','native/HotkeyHost.exe','native/InputContext.dll'):assert archive.extract(names[n])==(ROOT/n).read_bytes(),n
+for n in ('native/MenuHost.exe','native/HotkeyHost.exe','native/InputContext.dll','native/GlyphOutlineHost.exe'):
+    assert archive.extract(names[n])==(ROOT/n).read_bytes(),n
 control = 'native/control/ControlHost.exe'
 assert archive.extract(names[control]) == (ROOT/control).read_bytes(), control
 assert not any('webview2' in name.lower() for name in names)
