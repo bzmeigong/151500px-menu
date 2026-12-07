@@ -607,7 +607,10 @@ class TextTools:
         ticket=object()
         self.table_layout_request=ticket
         self.table_layout_plan=None
-        params=self._table_parameters(args)
+        params=self._table_parameters(args,extra=('preview_renderer',))
+        renderer=args.get('preview_renderer')
+        if renderer is not None and renderer!='direct2d':
+            raise ValueError('表格预览绘制方式不受支持')
         snapshot=self.snapshot
         if not snapshot or params['revision']!=snapshot['revision']:
             raise ValueError('表格读取已过期，请重新读取')
@@ -615,7 +618,7 @@ class TextTools:
         compiled=await asyncio.to_thread(prepare_wrap,model)
         if self.snapshot is not snapshot or self.table_layout_request is not ticket:
             raise ValueError('表格读取已改变，请重新预览')
-        value=compiled.preview()
+        value=compiled.preview(renderer=renderer)
         identity=secrets.token_hex(16)
         self.table_layout_plan=(identity,snapshot,self.table_proof_key(params),compiled)
         return {'layout_id':identity,'revision':params['revision'],'layout':value}

@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -69,6 +70,36 @@ class TableLayoutProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.worker.call_count,1)
         with self.assertRaisesRegex(ValueError,'最新预览'):
             await self.tools.table({**self.args,'layout_id':response['layout_id']})
+
+    async def test_native_preview_and_pdf_share_the_frozen_outline_and_clips(self):
+        args={**self.args,'preview_renderer':'direct2d'}
+        response=await self.tools.table_layout(args)
+        drawing=response['layout']['drawing']
+        paths=drawing['paths']
+        glyphs=[paint for paint in drawing['draws'] if len(paint['clip'])==2]
+        self.assertEqual(len(glyphs),2)
+        for paint in glyphs:
+            self.assertEqual(paths[paint['path']]['segments'],
+                             (('m',4.,-1.),('l',30.,10.),('l',30.,27.),('h',)))
+            self.assertEqual(paint['at'][0],.1)
+            self.assertEqual(paint['clip'][0][1],(1.,0.,0.))
+            self.assertEqual(paint['clip'][1][1],paint['at'])
+        await self.tools.table({**self.args,'layout_id':response['layout_id']})
+        compiled=self.tools._apply.await_args.kwargs['table_layout']
+        self.assertEqual(compiled.preview(renderer='direct2d'),response['layout'])
+        self.assertEqual(self.worker.call_count,1)
+
+    async def test_native_drawing_keeps_even_odd_glyphs_and_rejects_unknown_ops(self):
+        model=self.tools._table_layout_model(self.tools.snapshot,self.args)
+        compiled=table_pdf.prepare_wrap(model)
+        first,*others=compiled.forms
+        first=replace(first,path=first.path.removesuffix('f\n')+'f*\n')
+        drawing=replace(compiled,forms=(first,*others)).preview(renderer='direct2d')['drawing']
+        self.assertTrue(any(path['alternate'] for path in drawing['paths']))
+        with self.assertRaisesRegex(ValueError,'无法核对'):
+            replace(compiled,commands=(*compiled.commands,'/unexpected Do')).preview(renderer='direct2d')
+        with self.assertRaisesRegex(ValueError,'几何变换'):
+            replace(compiled,commands=(*compiled.commands,'1 1 0 1 0 0 cm')).preview(renderer='direct2d')
 
     async def test_stale_input_and_stale_text_target_never_enter_the_write_path(self):
         response=await self.tools.table_layout(self.args)

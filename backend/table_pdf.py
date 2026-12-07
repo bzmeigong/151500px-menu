@@ -499,15 +499,21 @@ class TableLayout:
     forms: tuple[_TableForm, ...]
     commands: tuple[str, ...]
 
-    def preview(self):
+    def preview(self, *, renderer=None):
         # The PDF page changes from document pixels to points and flips Y.
         # The preview starts in top-left document pixels and uses the same paint operators.
         value = {'schema': 1, 'size': [self.width,self.height], 'density': self.density,
                  'row_edges': self.rows, 'column_edges': self.columns,
                  'cells': [[{'outer': cell.outer, 'content': cell.content, 'lines': cell.lines}
-                            for cell in row] for row in self.cells],
-                 'forms': [{'name': form.name, 'bounds': form.bounds, 'path': form.path} for form in self.forms],
-                 'commands': self.commands[1:]}
+                            for cell in row] for row in self.cells]}
+        if renderer=='direct2d':
+            from .table_preview import native_drawing
+            value['drawing']=native_drawing(self)
+        elif renderer is None:
+            value.update(forms=[{'name': form.name, 'bounds': form.bounds, 'path': form.path} for form in self.forms],
+                         commands=self.commands[1:])
+        else:
+            raise ValueError('表格预览绘制方式不受支持')
         if len(json.dumps(value,separators=(',',':'),allow_nan=False).encode('ascii'))>_MAX_TABLE_PREVIEW_BYTES:
             raise ValueError('表格矢量预览超出大小限制')
         return value
