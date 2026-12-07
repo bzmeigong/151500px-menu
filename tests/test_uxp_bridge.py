@@ -535,6 +535,43 @@ class UxpDiscoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'23.3.0'):_ = self.transport.folder
 
 class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_list_updates_use_original_renderer_under_the_same_reservation(self):
+        from copy import deepcopy
+        from backend import text_list,text_object
+        from tests.test_text_list import OPTIONS
+        from tests.test_text_object import SOURCE
+        source=deepcopy(SOURCE)
+        source.update(schema=2,renderer='list-v1')
+        xml=text_object.write('',source).replace('</rdf:Description>',
+            f'<pxText:render xmlns:pxText="{text_object.NAMESPACE}">{"a"*64}</pxText:render></rdf:Description>')
+        edited=deepcopy(SOURCE)
+        tag=text_list.write(source['layer']['xmp'],OPTIONS)
+        value=edited['layer']['text']['textKey']
+        args={'revision':'r','value':value,'count':0,'origins':list(range(len(value.encode('utf-16-le'))//2+1)),
+              'list_xmp':tag,'object_render':'a'*64,'object_source':source}
+        fixture=Path(self.temp.name)
+        ident={'id':'legacy-list','session':'test','operation':'set_label','token':'fixture','expires_at_ms':int(time.time()*1000)+10000}
+        def dispatch(op,**options):
+            if op=='capture':return {'target':self.target}
+            self.assertNotIn('list_layout',options['text'])
+            self.assertNotIn('list_xmp',options['text'])
+            output=options['native_preview'](fixture,ident,{'prepared':{
+                'kind':'smart-object','before_render':'a'*64,'before_xmp':xml,'source':edited}})
+            self.assertEqual(output,'verified')
+            return {'result':{'verified':True}}
+        self.bridge.transport.call.side_effect=dispatch
+        with patch('backend.uxp_bridge.running_application',return_value=Mock()), \
+             patch('backend.text_object_render.render',return_value=fixture/'isolated.pdf') as render, \
+             patch('backend.text_object_native.invoke',return_value='verified') as invoke:
+            await self.bridge.execute_text_object(self.target,args)
+        render.assert_called_once()
+        model=render.call_args.args[0]
+        self.assertEqual((model['schema'],model['renderer'],model['layer']['xmp']),(2,'list-v1',tag))
+        self.assertEqual(text_object.read(invoke.call_args.args[5]),model)
+        self.assertEqual(render.call_args.args[2],ident['id'])
+        with self.assertRaisesRegex(ValueError,'隔离文档'):
+            await self.bridge.execute_text_object(self.target,args,_migrate_legacy=True)
+
     async def test_split_callback_compares_the_captured_render_digest(self):
         from tests.test_text_object import SOURCE
         digest='a'*64

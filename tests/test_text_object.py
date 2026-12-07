@@ -281,7 +281,8 @@ class TextObjectFlowTests(unittest.IsolatedAsyncioTestCase):
         params=bridge.execute_text_object.call_args.args[1]
         self.assertEqual(params['object_source'],legacy)
         self.assertEqual(params['object_render'],'a'*64)
-        self.assertEqual(params['list_layout']['paragraphs'][0]['prefix'],3)
+        self.assertNotIn('list_layout',params)
+        self.assertEqual(params['list_xmp'],params['object_source']['layer']['xmp'])
         self.assertEqual(text_list.read(params['list_xmp']),OPTIONS)
         self.assertEqual(text_object.read(xml),legacy)
 

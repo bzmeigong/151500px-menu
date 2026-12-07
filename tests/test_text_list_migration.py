@@ -25,7 +25,8 @@ class LegacyMigrationTests(unittest.TestCase):
         model['layer']['xmp']=text_list.write(FOREIGN,OPTIONS)
         snapshot={'object_source':model,'list_xmp':model['layer']['xmp']}
         params={'revision':'r','find':'A','replacement':'中😀'}
-        value=prepare_list_update(snapshot,params)
+        self.assertEqual(prepare_list_update(snapshot,params),params)
+        value=prepare_list_update(snapshot,params,migrate_legacy=True)
         self.assertEqual(value['value'],'9.\t中😀😀a')
         self.assertEqual(value['origins'],[0,1,2,3,3,3,4,5,6,7])
         self.assertEqual(value['count'],1)

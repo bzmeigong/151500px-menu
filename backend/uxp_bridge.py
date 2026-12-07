@@ -774,7 +774,7 @@ class UxpBridge(PhotoshopBridge):
             if proof_frame:proof_frame[0].close()
             raise
 
-    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,progress=None):
+    async def execute_text_object(self,target,params,before_dispatch=None,proof_scale=None,proof_history=None,proof_isolated=False,*,in_place_fixture=None,_fixture_guard=None,_migrate_legacy=False,progress=None):
         from .text_tools import replace_parameters,split_parameters
         from . import text_object
         params=dict(params);existing=params.pop('object_source',None);render=params.pop('object_render',None)
@@ -803,6 +803,12 @@ class UxpBridge(PhotoshopBridge):
             text_object.source(existing)
             if not isinstance(render,str) or not re.fullmatch('[0-9a-f]{64}',render):raise ValueError('文字对象显示校验无效')
             params.update(object_source=existing,object_render=render)
+        if _migrate_legacy and _fixture_guard is None:
+            raise ValueError('旧版排版迁移需要已核验的隔离文档')
+        legacy_list=bool(existing and existing['schema']==2 and 'cells' not in params and not _migrate_legacy)
+        # The original list renderer applies its own hanging indents and marker
+        # columns. Ask UXP only for the ordinary text edit in this case.
+        dispatch={k:v for k,v in params.items() if k not in ('list_layout','list_xmp')} if legacy_list else params
         if self.execution_guard:self.execution_guard()
         # The maintenance profile supplies an owned fixture check. Menu and
         # shortcut actions continue to require the normal Photoshop focus.
@@ -842,8 +848,12 @@ class UxpBridge(PhotoshopBridge):
                                 or text_object.read(prepared['before_xmp'])!=existing
                                 or text_object.render_hash(prepared['before_xmp'])!=render):
                             raise ValueError('旧版文字对象或插件身份不匹配，请更新插件并重新读取')
-                        if model['layer']['xmp']!=params.get('list_xmp',existing['layer']['xmp']):
+                        if model['layer']['xmp']!=dispatch.get('list_xmp',existing['layer']['xmp']):
                             raise ValueError('旧版列表信息已改变，请重新读取')
+                        if legacy_list:
+                            model={**model,'schema':2,'renderer':'list-v1',
+                                   'layer':{**model['layer'],'xmp':params.get('list_xmp',existing['layer']['xmp'])}}
+                            prepared['source']=model
                     if model['schema']==3:
                         layout=params.get('layout',{})
                         if ('position' in params and prepared.get('table_position')!=params['position'] or
@@ -867,8 +877,8 @@ class UxpBridge(PhotoshopBridge):
                     from . import point_text_pdf
                     point_plan = (point_text_pdf.layout(model) if model['schema']==1 and in_place_fixture is None
                                   and not edit.get('previous_fallbacks') else None)
-                    if model['schema']==2:raise ValueError('请更新 Photoshop UXP 插件后再迁移旧版文字对象')
-                    if point_plan or model['schema']==3:
+                    if model['schema']==2 and not legacy_list:raise ValueError('旧版文字对象显示身份未确认')
+                    if point_plan or model['schema'] in (2,3):
                         started=int(time.time()*1000)
                         if started>request['expires_at_ms']:raise ValueError('智能文字对象在开始排版前已过期；未提交修改')
                         pdf=folder/('text-object-'+request['id']+'.pdf')
@@ -876,6 +886,9 @@ class UxpBridge(PhotoshopBridge):
                             from .table_pdf import render as render_table
                             render_table(model,pdf,progress)
                             prepared['external_table']=True
+                        elif legacy_list:
+                            from .text_object_render import render as render_legacy
+                            pdf=render_legacy(model,folder,request['id'])
                         else:
                             previous=prepared.get('before_pdf_bounds')
                             if existing and not previous:
@@ -896,7 +909,7 @@ class UxpBridge(PhotoshopBridge):
                 if progress:progress('正在核对 Photoshop 回执')
                 return result
             try:
-                response=self.transport.call('set_label',command='text.object',target=self._captured_target,text=params,native_preview=native,
+                response=self.transport.call('set_label',command='text.object',target=self._captured_target,text=dispatch,native_preview=native,
                     **({'object_proof':True,'proof_scale':proof_scale} if proof_scale is not None else {}),
                     **({'proof_isolated':True} if proof_isolated else {}),
                     **({'proof_history':proof_history} if proof_history is not None else {}))

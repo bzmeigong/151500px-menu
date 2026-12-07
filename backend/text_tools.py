@@ -368,9 +368,9 @@ def split_parameters(value):
     return {'revision':value['revision'],'breaks':list(value['breaks'])}
 
 
-def prepare_list_update(snapshot,params,proof=False):
+def prepare_list_update(snapshot,params,proof=False,*,migrate_legacy=False):
     model=snapshot.get('object_source')
-    if model and model['schema']==2 and 'cells' not in params and 'list_options' not in params and not proof:
+    if migrate_legacy and model and model['schema']==2 and 'cells' not in params and 'list_options' not in params and not proof:
         # list-v1 computed hanging indents in its PDF, outside the descriptor.
         # Measure the saved list on the explicit update that migrates it.
         options=text_list.read(model['layer']['xmp'])
@@ -387,7 +387,7 @@ def prepare_list_update(snapshot,params,proof=False):
         enabled=params['list_options'] is not None
         xml=text_list.write(snapshot['list_xmp'],params['list_options'])
         model=snapshot.get('object_source')
-        if not model or model['schema'] in (1,2):
+        if not model or model['schema']==1 or migrate_legacy and model['schema']==2:
             current=snapshot.get('list_paragraphs')
             if current is None and model:
                 rows=model['layer']['text']['paragraphStyleRange']
