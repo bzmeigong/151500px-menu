@@ -4910,6 +4910,39 @@ int main() {
                         ImGui::ActivateItemByID(tableOptions->GetID("删除列"));boxFrame();
                         if(editor.cells[0]!=std::vector<std::string>{"first","second"})
                             throw std::runtime_error("Delete column removed the wrong cells");
+                        const auto priorTable=editor.cells;editor.selectTableCell(8+1,false);
+                        const size_t undoBeforePaste=editor.undoDrafts.size();
+                        const char* spreadsheet="中文\t2\t3\t4\t5\r\n6\t7\t8\t9\t10\r\n11\t12\t13\t14\t15\r\n16\t17\t18\t19\t20\r\n";
+                        if(!editor.pasteTableBlock(spreadsheet) || editor.cells.size()!=5 || editor.cells.front().size()!=6 ||
+                           editor.cells[1][1]!="中文" || editor.cells[4][5]!="20" || editor.undoDrafts.size()!=undoBeforePaste+1)
+                            throw std::runtime_error("TSV paste did not extend from the selected cell in one checkpoint");
+                        const auto serialized=TableClipboard::encode(editor.cells),encodedQuote=TableClipboard::encode({{"a\"b","c"}});
+                        const auto limited=TableClipboard::parse("a\tb\tc\nd\te\tf",1,2);
+                        if(TableClipboard::parse(serialized,12,8).rows!=editor.cells ||
+                           TableClipboard::parse(encodedQuote,12,8).rows!=TableClipboard::Grid{{"a\"b","c"}} ||
+                           !limited.clipped || limited.rows!=TableClipboard::Grid{{"a","b"}})
+                            throw std::runtime_error("TSV roundtrip or bounded paste failed");
+                        editor.restoreDraft(false);
+                        if(editor.cells!=priorTable)throw std::runtime_error("Bulk paste did not undo in one step");
+                        editor.changeTableStructure(true,0,0,1,false);editor.changeTableStructure(false,0,0,1,false);
+                        if(editor.cells[1][1]!=priorTable[0][0] || editor.tableColumnAlign[0]!=0)
+                            throw std::runtime_error("Insert above or left changed existing contents");
+                        editor.restoreDraft(false);editor.restoreDraft(false);
+                        editor.selectTableCell(0,true);
+                        const auto original=editor.cells[0][0];const auto undoBeforeTyping=editor.undoDrafts.size();
+                        for(int i=0;i<32;++i){editor.cells[0][0]+="x";editor.tableCellChanged(0,0);}
+                        if(editor.undoDrafts.size()!=undoBeforeTyping+1)throw std::runtime_error("Cell typing flooded undo history");
+                        editor.cancelTableCellEdit();
+                        if(editor.cells[0][0]!=original || editor.undoDrafts.size()!=undoBeforeTyping)
+                            throw std::runtime_error("Cancel cell edit failed to restore the session");
+                        const ImRect initial({15,20},{115,70});
+                        const auto resized=MenuToolsPanel::resizedTable(initial,5,{-10,-20},{480,320},true);
+                        if(resized.Max.x!=115 || resized.Max.y!=70 || std::abs(resized.GetWidth()/resized.GetHeight()-2.f)>.04f)
+                            throw std::runtime_error("Corner resizing lost its fixed edge or aspect ratio");
+                        editor.fitTableContent();
+                        if(editor.tableSize().x<1 || editor.tableSize().y<1 || !editor.tableWidth[0] || !editor.tableHeight[0])
+                            throw std::runtime_error("Measured table dimensions are unavailable");
+                        editor.restoreDraft(false);
                         std::strcpy(editor.tableWidth,"300");std::strcpy(editor.tableHeight,"90");
                         activateIcon(properties,"##table-align",2,"右对齐");boxFrame();
                         if(editor.tableSize().x!=300 || editor.tableSize().y!=90 || editor.tableAlign!=2 || editor.tableGlyphs.empty())
@@ -4972,6 +5005,35 @@ int main() {
                         if(editor.tableCell!=8 || editor.tableEditing)
                             throw std::runtime_error("A fitted wide table cropped its second row header");
                         const auto tableCells=editor.cells;
+                        io.AddInputCharactersUTF8("中");boxFrame();boxFrame();
+                        if(!editor.tableEditing || editor.cells[1][0]!="中")throw std::runtime_error("Typing into selected cell lost its first character");
+                        io.AddKeyEvent(ImGuiKey_Escape,true);boxFrame();io.AddKeyEvent(ImGuiKey_Escape,false);boxFrame();
+                        if(editor.tableEditing || editor.cells!=tableCells)throw std::runtime_error("Esc did not cancel the inline editing session");
+                        io.AddKeyEvent(ImGuiKey_Delete,true);boxFrame();io.AddKeyEvent(ImGuiKey_Delete,false);boxFrame();
+                        if(!editor.cells[1][0].empty())throw std::runtime_error("Delete did not clear selected cell");
+                        editor.restoreDraft(false);editor.selectTableCell(8,false);
+                        auto& clipboard=ImGui::GetPlatformIO();
+                        const auto savedGet=clipboard.Platform_GetClipboardTextFn;
+                        const auto savedSet=clipboard.Platform_SetClipboardTextFn;
+                        auto* savedData=clipboard.Platform_ClipboardUserData;
+                        std::string transfer="甲\t乙\r\n三\t四";
+                        clipboard.Platform_ClipboardUserData=&transfer;
+                        clipboard.Platform_GetClipboardTextFn=[](ImGuiContext* ctx){return static_cast<std::string*>(ctx->PlatformIO.Platform_ClipboardUserData)->c_str();};
+                        clipboard.Platform_SetClipboardTextFn=[](ImGuiContext* ctx,const char* text){*static_cast<std::string*>(ctx->PlatformIO.Platform_ClipboardUserData)=text;};
+                        io.AddKeyEvent(ImGuiMod_Ctrl,true);io.AddKeyEvent(ImGuiKey_V,true);boxFrame();
+                        io.AddKeyEvent(ImGuiKey_V,false);boxFrame();
+                        io.AddKeyEvent(ImGuiKey_C,true);boxFrame();io.AddKeyEvent(ImGuiKey_C,false);io.AddKeyEvent(ImGuiMod_Ctrl,false);boxFrame();
+                        if(editor.cells.size()!=3 || editor.cells[1][1]!="乙" || editor.cells[2][0]!="三" || transfer!="甲")
+                            throw std::runtime_error("Canvas keyboard TSV paste/copy missed the selected cell");
+                        editor.restoreDraft(false);editor.selectTableCell(8,true);boxFrame();boxFrame();
+                        transfer="A\tB\r\nC\tD";
+                        io.AddKeyEvent(ImGuiMod_Ctrl,true);io.AddKeyEvent(ImGuiKey_V,true);boxFrame();
+                        io.AddKeyEvent(ImGuiKey_V,false);io.AddKeyEvent(ImGuiMod_Ctrl,false);boxFrame();
+                        clipboard.Platform_GetClipboardTextFn=savedGet;clipboard.Platform_SetClipboardTextFn=savedSet;
+                        clipboard.Platform_ClipboardUserData=savedData;
+                        if(editor.cells.size()!=3 || editor.cells[1][1]!="B" || editor.cells[2][0]!="C" || editor.tableEditing)
+                            throw std::runtime_error("Inline TSV paste was flattened into one cell");
+                        editor.restoreDraft(false);editor.selectTableCell(8,false);
                         activateIcon(toolbar,"##canvas-background",2,"纯色背景");
                         if(editor.backgroundMode!=2 || editor.cells!=tableCells || editor.tableCell!=8)
                             throw std::runtime_error("Table background choice moved or changed the draft");
