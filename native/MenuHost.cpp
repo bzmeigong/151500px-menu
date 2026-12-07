@@ -273,6 +273,7 @@ static bool editorColorSelfTest() {
 }
 #include "HostInteractionSelfTest.h"
 #include "HostFrames.h"
+#include "HostSurfaceTrial.h"
 
 int main() {
     // Report CRT assertions to overlay.log rather than a blocking OS dialog.
@@ -289,11 +290,12 @@ int main() {
         const int code=LegacyListGlyphs::run();
         CoUninitialize();return code;
     }
-    std::wstring iconPath;DWORD parent=0;POINT testOrigin{100,100};bool managerWindow=false;
+    std::wstring iconPath;DWORD parent=0;POINT testOrigin{100,100};bool managerWindow=false,sharedSurfaceTrial=false;
     for (int i=1;i<argc;++i) {
         std::wstring arg=argv[i];
         if (arg==L"--gradient-window") gradientWindow=true;
         else if (arg==L"--manager-window") managerWindow=true;
+        else if (arg==L"--self-test-shared-surfaces") sharedSurfaceTrial=true;
         else if(i+1<argc && arg==L"--paint-history")PaintHistory::path=argv[++i];
         else if (i+1<argc && arg==L"--gradient-anchor") gradientAnchor=reinterpret_cast<HWND>(std::stoull(argv[++i]));
         else if (i+1<argc && arg==L"--gradient-owner") gradientOwner.hwnd=reinterpret_cast<HWND>(std::stoull(argv[++i]));
@@ -372,7 +374,9 @@ int main() {
         else if (i+1<argc && arg==L"--icon") iconPath=argv[++i];
         else if (i+1<argc && arg==L"--parent") parent=std::stoul(argv[++i]);
     }
-    LocalFree(argv);CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    LocalFree(argv);
+    if(sharedSurfaceTrial && (parent || managerWindow || gradientWindow || gradientAnchor || gradientOwner.hwnd || selfTest || !preview.empty()))return 2;
+    CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     backendParent=parent;
     managerAppearance=managerWindow;
     ImGui_ImplWin32_EnableDpiAwareness();
@@ -446,6 +450,16 @@ int main() {
     ImGui::GetPlatformIO().Platform_ShowWindow=showPopupWindow;
     if (!prepareRendererResources()) {
         std::cerr<<"Unable to initialize menu renderer resources\n";return 1;
+    }
+    if(sharedSurfaceTrial){
+        const bool passed=runSharedSurfaceTrial();
+        ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();
+        releaseDevice();
+        if(IsWindow(window))DestroyWindow(window);
+        UnregisterClassW(wc.lpszClassName,wc.hInstance);
+        if(iconHandle)DestroyIcon(iconHandle);
+        CoUninitialize();
+        return passed?0:1;
     }
     if (preview.empty() && !selfTest) {
         std::cout<<Json({{"type","ready"},{"hwnd",reinterpret_cast<uintptr_t>(window)},{"pid",GetCurrentProcessId()},{"graphics",graphicsInfo()},{"pie_right_inset",pieRightInset},{"canvas_pie_right_inset",canvasPieRightInset}}).dump()<<std::endl;
