@@ -4,7 +4,7 @@ const createLabels=require('../uxp/offline-probe/labels.js');
 function fixture(large=false) {
   const doc={id:70,activeLayers:[]};
   const state={histories:0,commits:0,rollbacks:0,failMove:false,failRollback:false,
-    nativeReads:0,domWalks:0,domLookups:0,moves:0};
+    nativeReads:0,domWalks:0,domLookups:0,moves:0,nativeInfo:new Map()};
   const byId=new Map(),children=new Map();
   function setChildren(owner,layers=[]){
     children.set(owner,layers);
@@ -47,11 +47,15 @@ function fixture(large=false) {
   add(10).isBackgroundLayer=true;
   function readNativeRows(){
     const rows=[];
+    const value=(layer,key)=>Object.getOwnPropertyDescriptor(layer,key)?.value;
     function walk(owner,parentLayerID){
       for(const layer of children.get(owner)){
         const group=children.has(layer);
         rows.push({layerID:layer.id,parentLayerID,group:layer.isClippingMask,
-          layerSection:{_value:group?'layerSectionStart':'layerSectionContent'}});
+          layerSection:{_value:group?'layerSectionStart':'layerSectionContent'},
+          name:value(layer,'name')??'Layer '+layer.id,background:!!value(layer,'isBackgroundLayer'),
+          layerLocking:{protectAll:!!value(layer,'allLocked'),protectPosition:!!value(layer,'positionLocked')},
+          ...state.nativeInfo.get(layer.id)});
         if(group){walk(layer,layer.id);rows.push({layerSection:{_value:'layerSectionEnd'}});}
       }
     }
@@ -78,6 +82,7 @@ function fixture(large=false) {
         state.nativeReads++;
         const rows=readNativeRows(),[properties,range]=d.extendedReference;
         assert.deepEqual(range,{_obj:'layer',index:0,count:rows.length});
+        state.afterNativeRead?.();
         return {list:rows.map(row=>Object.fromEntries(properties.filter(key=>Object.hasOwn(row,key)).map(key=>[key,row[key]])))};
       }
       return {layerID:doc.activeLayers.at(-1).id};
@@ -111,6 +116,7 @@ async function main(){
   for(const change of ['selection','document']){
     const f=fixture();
     f.select([4]);
+    f.state.nativeInfo.set(4,{name:undefined});
     Object.defineProperty(f.byId.get(4),'name',{get(){
       if(change==='selection')f.select([5]);else f.doc.id=71;
       return '4';
@@ -151,7 +157,44 @@ async function main(){
   await assert.rejects(f.run([1],[4]),e=>!e.resultUnknown && /读回/.test(e.message));
   assert.equal(f.state.rollbacks,1);assert.deepEqual(f.order(),[1,2,6,9,10]);
   f.state.failRollback=true;await assert.rejects(f.run([1],[4]),e=>e.resultUnknown===true);
-  assert.equal(f.state.nativeReads,0,'Small documents keep the complete DOM path');
+  assert.equal(f.state.nativeReads,0,'Small writes keep the complete DOM path');
+
+  f=fixture();
+  const observe=(f,sources)=>f.api.inspectLayerMove({mode:'target',source_ids:sources,session:'session',document_id:70});
+  const unavailable=()=>{throw Error('The layer with an id of 2 does not exist.');};
+  for(const key of ['kind','layers','allLocked','positionLocked'])
+    Object.defineProperty(f.byId.get(2),key,{get:unavailable});
+  f.select([3,5]);
+  assert.deepEqual((await f.api.inspectLayerMove({mode:'mark'})).source_ids,[3,5]);
+  f.select([7]);
+  const smallTarget=await observe(f,[3,5]);
+  assert.equal(smallTarget.target_name,'Layer 7');
+  assert.equal(smallTarget.can_before,true);
+  assert.equal(smallTarget.can_after,true);
+  f.state.nativeInfo.set(2,{layerLocking:{protectAll:false,protectPosition:true}});
+  await assert.rejects(observe(f,[3,5]),/解锁/);
+  f.state.nativeInfo.delete(2);
+  f.state.nativeInfo.set(6,{layerLocking:{protectAll:true,protectPosition:false}});
+  assert.equal((await observe(f,[3,5])).reason_before,'目标父组已锁定');
+  f.select([10]);
+  const background=await observe(f,[3,5]);
+  assert.equal(background.can_before,true);
+  assert.equal(background.reason_after,'不能移动到背景层下方');
+  assert.equal(f.state.histories,0);
+  assert.equal(f.state.nativeReads,5);
+  assert.equal(f.state.domWalks,0);
+  assert.equal(f.state.domLookups,0);
+
+  f=fixture();f.select([7]);
+  f.state.nativeInfo.set(2,{layerLocking:{protectAll:false}});
+  f.byId.get(2).allLocked=true;
+  await assert.rejects(observe(f,[3,5]),/解锁/);
+  assert.ok(f.state.domWalks>0,'Missing native lock bits require the complete DOM fallback');
+
+  f=fixture();f.select([7]);
+  f.state.afterNativeRead=()=>f.select([8]);
+  assert.deepEqual(await observe(f,[3,5]),{changed_selection:true});
+  assert.equal(f.state.domWalks,0);
 
   f=fixture(true);
   const baseline=f.order(19);
