@@ -81,7 +81,7 @@ class TablePdfTests(unittest.TestCase):
     def test_warm_cache_requests_only_missing_cells_and_keeps_font_modes_separate(self):
         shapes=[{'path':'first'},{'path':'second'}]
         with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(
-                table_pdf,'_request_outlines',side_effect=[[shapes[0]], [shapes[1]], [shapes[0]]]) as native:
+                table_pdf,'_request_wpf',side_effect=[[shapes[0]], [shapes[1]], [shapes[0]]]) as native:
             first=table_pdf._glyphs(['𠀀','𠀀'])
             second=table_pdf._glyphs(['𠀀','new'])
             styled=table_pdf._glyphs(['𠀀'],text_family='Microsoft YaHei')
@@ -91,7 +91,22 @@ class TablePdfTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in native.call_args_list], [
                 {'cells':['𠀀'],'family':None}, {'cells':['new'],'family':None},
                 {'cells':['𠀀'],'family':'Microsoft YaHei'}])
-            self.assertEqual([call.kwargs['missing_ok'] for call in native.call_args_list], [False,False,True])
+    def test_table_trial_keeps_reference_fallback_and_engine_cache_separate(self):
+        reference = [{'path':'reference'}]
+        directwrite = [{'path':'native'}]
+        with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(table_pdf,'_request_outlines',
+                side_effect=[None,directwrite]) as native, patch.object(table_pdf,'_request_wpf',
+                return_value=reference) as wpf:
+            self.assertEqual(table_pdf._glyphs(['中']),reference)
+            native.assert_not_called()
+            with self.assertLogs(table_pdf.log,level='WARNING'):
+                self.assertEqual(table_pdf._glyphs(['中'],try_directwrite=True),reference)
+            with self.assertLogs(table_pdf.log,level='INFO'):
+                self.assertEqual(table_pdf._glyphs(['中'],try_directwrite=True),directwrite)
+                self.assertEqual(table_pdf._glyphs(['中'],try_directwrite=True),directwrite)
+            self.assertEqual(table_pdf._glyphs(['中']),reference)
+        self.assertEqual(native.call_count,2)
+        self.assertEqual(wpf.call_count,1)
 
     def test_glyph_protocol_checks_metrics_paths_styles_and_missing_face(self):
         path='0 0 m\n1 1 l\n2 4 6 2 8 0 c\nh\nf*\n'

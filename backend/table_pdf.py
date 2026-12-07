@@ -2,7 +2,9 @@
 import atexit
 from collections import OrderedDict
 import json
+import logging
 import math
+import os
 import re
 from queue import Empty, Queue
 import subprocess
@@ -18,6 +20,8 @@ from .text_object import source
 
 
 _GLYPH_TOOL = ROOT / 'native/GlyphOutlineHost.exe'
+_WPF_TOOL = ROOT / 'native/control/ControlHost.exe'
+log = logging.getLogger(__name__)
 _MAX_GLYPH_RESPONSE = 32 * 1024 * 1024
 _PDF_COORDINATE = re.compile(r'-?\d+(?:\.\d+)?')
 _PATH_OPERANDS = {'m': 2, 'l': 2, 'c': 6, 'h': 0, 'f': 0, 'f*': 0}
@@ -25,6 +29,7 @@ _glyph_lock = Lock()
 _glyph_cache = OrderedDict()
 _glyph_process = None
 _glyph_responses = None
+_glyph_worker_wpf = False
 
 
 def _receive_glyphs(stream, responses):
@@ -40,9 +45,10 @@ def _receive_glyphs(stream, responses):
 
 
 def _stop_glyph_worker():
-    global _glyph_process, _glyph_responses
+    global _glyph_process, _glyph_responses, _glyph_worker_wpf
     process = _glyph_process
     _glyph_process = _glyph_responses = None
+    _glyph_worker_wpf = False
     if process is None:
         return
     try:
@@ -93,7 +99,10 @@ def _read_glyph_response(raw, payload, *, missing_ok):
     if status:
         message = value.get('message')
         raise RuntimeError(f'字形排版失败 {message[:500]}' if isinstance(message, str) else '字形排版失败')
-    outlines = value.get('outlines')
+    return _validate_outlines(value.get('outlines'), payload)
+
+
+def _validate_outlines(outlines, payload):
     point = 'lines' in payload
     samples = payload['lines'] if point else payload['cells']
     if not isinstance(outlines, list) or len(outlines) != len(samples):
@@ -119,13 +128,14 @@ def _read_glyph_response(raw, payload, *, missing_ok):
     return outlines
 
 
-def _worker_request(payload):
-    global _glyph_process, _glyph_responses
-    if _glyph_process is None or _glyph_process.poll() is not None:
+def _worker_request(payload, *, wpf=False):
+    global _glyph_process, _glyph_responses, _glyph_worker_wpf
+    if _glyph_process is None or _glyph_process.poll() is not None or _glyph_worker_wpf != wpf:
         _stop_glyph_worker()
-        _glyph_process = subprocess.Popen([str(_GLYPH_TOOL), '--glyph-outlines-daemon'],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW)
+        tool, mode = (_WPF_TOOL, '--table-glyphs-daemon') if wpf else (_GLYPH_TOOL, '--glyph-outlines-daemon')
+        _glyph_process = subprocess.Popen([str(tool), mode], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        _glyph_worker_wpf = wpf
         _glyph_responses = Queue()
         Thread(target=_receive_glyphs, args=(_glyph_process.stdout, _glyph_responses),
                name='photoshop-glyph-outlines', daemon=True).start()
@@ -146,6 +156,24 @@ def _request_outlines(payload, *, missing_ok):
     if result.returncode:
         raise ValueError('DirectWrite 字形组件未能完成排版')
     return _read_glyph_response(result.stdout, payload, missing_ok=missing_ok)
+
+
+def _request_wpf(payload):
+    family = payload['family']
+    try:
+        return _read_glyph_response(_worker_request(payload,wpf=True), payload, missing_ok=bool(family))
+    except (Empty, OSError, ValueError):
+        _stop_glyph_worker()
+    options = ['--text-glyphs', family] if family else ['--table-glyphs']
+    result = subprocess.run([str(_WPF_TOOL), *options], input=_request_bytes(payload['cells']),
+                            capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    if family and result.returncode == 3:
+        return None
+    if result.returncode:
+        raise ValueError('表格字形排版失败 ' + result.stderr.decode('utf-8','replace')[:500])
+    if len(result.stdout) > _MAX_GLYPH_RESPONSE:
+        raise ValueError('表格字形响应超出大小限制')
+    return _validate_outlines([json.loads(row) for row in result.stdout.splitlines()], payload)
 
 
 def _cached_glyphs(keys, request):
@@ -227,17 +255,28 @@ def _cell_insets(style, width, height, density, rule, tags):
     return (top,right,bottom,left),tuple(max(cell_rule,n) for n in content),cell_rule
 
 
-def _glyphs(cells, *, text_family=None):
-    keys = [('table', text_family, cell) for cell in cells]
+def _glyphs(cells, *, text_family=None, try_directwrite=False):
+    if not cells:
+        return []
 
-    def request(items):
-        payload = {'family': text_family, 'cells': [cell for _, _, cell in items]}
-        return _request_outlines(payload, missing_ok=bool(text_family))
+    def cached(engine, reader):
+        keys = [(engine, text_family, cell) for cell in cells]
+        return _cached_glyphs(keys, lambda items: reader(
+            {'family': text_family, 'cells': [cell for _, _, cell in items]}))
 
+    if try_directwrite:
+        try:
+            result = cached('table-directwrite', lambda payload: _request_outlines(payload, missing_ok=True))
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            result = None
+        if result is not None:
+            log.info('DirectWrite 表格试验使用原生字形')
+            return result
+        log.warning('DirectWrite 表格试验回退到已验证的 WPF 字形')
     try:
-        return _cached_glyphs(keys, request)
+        return cached('table-wpf', _request_wpf)
     except FileNotFoundError as error:
-        raise ValueError('缺少 DirectWrite 字形排版组件 GlyphOutlineHost.exe') from error
+        raise ValueError('缺少表格字形排版组件 ControlHost.exe') from error
     except subprocess.TimeoutExpired as error:
         raise ValueError('表格排版超时') from error
     except RuntimeError as error:
@@ -263,7 +302,10 @@ def render(model, path, progress=None):
     if progress:
         progress('正在生成表格字形')
     family = style.get('font_family')
-    outlines = _glyphs(unique, text_family=family) if family else _glyphs(unique)
+    glyph_options = {'text_family': family} if family else {}
+    if os.environ.get('PX_MENU_DIRECTWRITE_TABLE_TRIAL') == '1':
+        glyph_options['try_directwrite'] = True
+    outlines = _glyphs(unique, **glyph_options)
     if outlines is None:
         raise ValueError('所选表格字体无法生成全部单元格的矢量字形，请选择包含这些字符的字体')
     for i, (value, outline) in enumerate(zip(unique, outlines, strict=True)):
