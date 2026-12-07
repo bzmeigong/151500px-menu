@@ -1959,6 +1959,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         ImGui::GetDrawData()->TotalVtxCount<=0)throw std::runtime_error("Completed feedback covered the clipboard chooser");
     setHoldMode(true);
     {
+        if(!LayerMovePanel::selfTestChoiceAnchor())throw std::runtime_error("Layer move choices displaced a pending click");
         ClipboardChoicePanel chooser;
         chooser.open(Json{{"copying",true},{"commands",{"shape.copyFill","copyStyle","shape.copyStroke",
             "shape.copyStrokeColor","shape.copyPaint","shape.copyFillStyle"}}});
