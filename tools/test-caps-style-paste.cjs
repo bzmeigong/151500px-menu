@@ -4,17 +4,20 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync('uxp/offline-probe/labels.js', 'utf8');
 const segment = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
-const scope = vm.runInNewContext([
+const [scope, clipboardLayerWritable] = vm.runInNewContext([
+  segment('  function clipboardLayerWritable(', '  function hasKnownStyleClipboard('),
   segment('function sameDescriptor(', 'function createPaintClipboard('),
   segment('async function readLayerEffects(', 'function createLayerMove('),
   segment('function createCapsActions(', 'function createBatchMasks('),
-  'createCapsActions'
+  '[createCapsActions, clipboardLayerWritable]'
 ].join('\n'));
 
-function fixture(fault = '') {
+function fixture(fault = '', knownStyle = false) {
   const layer = id => ({id, itemIndex: id, kind: 'PIXEL', visible: true, allLocked: false, positionLocked: false,
     isBackgroundLayer: false, parent: null, effects: id === 3 ? {scale: 33} : null});
   const layers = [1, 2, 3, 4, 5].map(layer);
+  if (['locked', 'pixelsLocked', 'transparentPixelsLocked'].includes(fault)) layers[3][fault] = true;
+  if (fault === 'refusal rollback unknown') layers[3].pixelsLocked = true;
   let roots = layers;
   if (fault === 'locked ancestor' || fault === 'group') {
     const group = {...layer(9), kind: 'GROUP', allLocked: fault === 'locked ancestor', layers: layers.slice(1)};
@@ -43,6 +46,7 @@ function fixture(fault = '') {
       stats.history.push(commit ? 'commit' : 'rollback');
       if (commit && fault === 'commit unknown') throw Error('commit acknowledgement lost');
       if (!commit) {
+        if (fault === 'refusal rollback unknown') throw Error('rollback acknowledgement lost');
         for (const [i, layer] of layers.entries()) [layer.visible, layer.itemIndex, layer.effects] = previous[i];
         if (fault === 'bad rollback') layers[1].effects = {unrestored: true};
       }
@@ -84,8 +88,10 @@ function fixture(fault = '') {
     }}
   };
   const capture = async () => {stats.captures++; return target();};
-  const caps = scope(ps, 's', capture, target, () => {throw Error('unneeded document-wide scan');}, capture);
-  const paste = (target = bound) => caps.execute({command: 'pasteStyle', target, expires_at_ms: Date.now()+2000});
+  const caps = scope(ps, 's', capture, target, () => {throw Error('unneeded document-wide scan');}, capture,
+    false, clipboardLayerWritable);
+  const paste = (target = bound) => caps.execute({command: 'pasteStyle', target, expires_at_ms: Date.now()+2000,
+    ...(knownStyle ? {known_style_paste:true} : {})});
   return {paste, stats, snapshot, target, bound};
 }
 
@@ -139,5 +145,23 @@ function fixture(fault = '') {
   const cancelled = fixture('cancel');
   assert.equal((await cancelled.paste()).cancelled, true);
   assert.deepEqual(cancelled.stats.history, ['suspend', 'rollback']);
+  const known = fixture('', true);
+  const knownResult = await known.paste();
+  assert.ok(Number.isFinite(knownResult.style_timings_ms.before_snapshot_ms));
+  assert.deepEqual(known.stats.calls, [snapshot, ['pasteEffects'], snapshot]);
+  for (const mode of ['locked', 'pixelsLocked', 'transparentPixelsLocked', 'locked ancestor']) {
+    const blocked = fixture(mode, true);
+    const result = await blocked.paste();
+    assert.equal(result.not_executed, true);
+    assert.equal(result.count, 0);
+    assert.equal(blocked.stats.writes, 0);
+    assert.deepEqual(blocked.stats.history, ['suspend', 'rollback']);
+  }
+  const changed = fixture('active after suspend', true);
+  await assert.rejects(changed.paste(), error => error.notExecuted === true && !error.resultUnknown);
+  assert.equal(changed.stats.writes, 0);
+  const lost = fixture('refusal rollback unknown', true);
+  await assert.rejects(lost.paste(), error => error.resultUnknown === true && !error.notExecuted);
+  assert.equal(lost.stats.writes, 0);
   console.log('PASS style paste: 3 host batches, exact selection, visibility, legacy, one history and rollback');
 })().catch(error => {console.error(error); process.exitCode = 1;});

@@ -238,7 +238,7 @@ async function readCommand(folder) {
     const raw=await (await folder.getEntry('probe-request.json')).read();
     if(raw.length>32768)return null;
     const command=JSON.parse(raw);
-    if(!command)return null;
+    if(!command || command.known_style_paste!==undefined)return null;
     const move=command.operation==='set_label' && command.command==='layer.moveToTarget' ||
       command.operation==='inspect' && command.layer_move!==undefined;
     const limit=move?32768:command.operation==='set_label' && command.command==='gradient.pasteLayers'?16384:4096;
@@ -735,16 +735,22 @@ async function probe(reason) {
       try{await record(folder,'preview-progress-'+request.id+'.json',{id:request.id,session,token,
         serial:++progressSerial,stage,done,total,frame:progressFrame});}catch(_){}
     }
-    let smartPasteOptions=null,smartPasteStarted=false;
+    let smartPasteOptions=null,smartPasteStarted=false,knownStylePaste=false;
     try {
       if(request.stability_run && request.command!=='stability.internal')labels.stability.guard(request.stability_run);
       if(request.capture_current!==undefined) {
         if(request.capture_current!==true || request.capture_session!==session || request.operation!=='set_label' || request.target!==undefined ||
             !['selectAbove','selectBelow','extendAbove','extendBelow','copyStyle','pasteStyle',smartPasteCommand].includes(request.command))throw Error('Invalid direct Caps binding');
-        // Smart paste already reads the selection while resolving the command.
-        // The existing modal executor checks the same target before any write.
+        // A known style has only one route. Its modal preflight checks both
+        // the captured target and the same clipboard locks before pasteEffects.
         if(smartPaste){
-          smartPasteOptions=await labels.clipboardOptions('paste');
+          const started=Date.now();
+          knownStylePaste=labels.hasKnownStyleClipboard();
+          response.clipboard_route=knownStylePaste?'known-style':'options';
+          try {
+            smartPasteOptions=knownStylePaste?{target:await labels.captureSelection(),commands:['pasteStyle']}:
+              await labels.clipboardOptions('paste');
+          }finally {timings.clipboard_bind_ms=Date.now()-started;}
           const {commands,target}=smartPasteOptions;
           if(target?.session!==session || !Number.isSafeInteger(target.document_id) || target.document_id<=0 ||
               !Array.isArray(target.layer_ids) || !target.layer_ids.length ||
@@ -756,7 +762,9 @@ async function probe(reason) {
         const captured=smartPasteOptions?smartPasteOptions.target:
           await (['selectAbove','selectBelow','extendAbove','extendBelow'].includes(request.command)?labels.captureSelection():labels.capture());
         response.captured_target=captured;
+        const boundAt=Date.now();
         await record(folder,'result-'+request.id+'.json',{...response,phase:'accepted'});
+        if(smartPaste)timings.clipboard_bound_receipt_ms=Date.now()-boundAt;
         request={...request,target:captured};
       }
       if(request.external_text===true){
@@ -846,11 +854,18 @@ async function probe(reason) {
         if(commands.length===1){
           const command=commands[0];
           smartPasteStarted=true;
-          const outcome=await labels.setLabel({...request,command});
-          if(outcome?.verified!==true || outcome.count!==(outcome.cancelled===true?0:target.layer_ids.length)){
-            const error=Error('粘贴回执未通过结果核验');error.resultUnknown=true;throw error;
+          const started=Date.now();
+          let outcome;
+          try {outcome=await labels.setLabel({...request,command,...(knownStylePaste?{known_style_paste:true}:{})});}
+          finally {timings.clipboard_execute_ms=Date.now()-started;}
+          if(knownStylePaste && outcome?.verified===true && outcome.count===0 && outcome.not_executed===true)
+            response.result={...outcome,commands:[],executed:false};
+          else {
+            if(outcome?.verified!==true || outcome.count!==(outcome.cancelled===true?0:target.layer_ids.length)){
+              const error=Error('粘贴回执未通过结果核验');error.resultUnknown=true;throw error;
+            }
+            response.result={...outcome,command,executed:true};
           }
-          response.result={...outcome,command,executed:true};
         }else response.result={verified:true,commands,executed:false,not_executed:true};
       }else if (request.operation === 'set_label' && !['shape.legacy.preview','text.object'].includes(request.command)) response.result = await labels.setLabel(request,
         (request.command==='shape.preview'||request.command==='layer.frame'&&request.frame_preview===true)?{
@@ -875,7 +890,7 @@ async function probe(reason) {
       if(request.stability_run && request.command!=='stability.internal' && request.operation==='set_label')labels.stability.accept(request.stability_run);
     } catch (error) {
       response.phase='failed';response.error=String(error);response.result_unknown=!!error.resultUnknown;
-      if(smartPaste && !smartPasteStarted)response.not_executed=true;
+      if(smartPaste && (!smartPasteStarted || error.notExecuted===true && !response.result_unknown))response.not_executed=true;
     }
     // This executes after the awaited modal function (including its finally)
     // returned or rejected. Content rollback can still be unknown independently.

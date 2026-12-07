@@ -18,13 +18,15 @@ async function main() {
   let selection={session:'test',document_id:1,layer_ids:[2],kind:'pixel',mask:15};
   const manifest = JSON.parse(fs.readFileSync('uxp/offline-probe/manifest.json','utf8'));
   let redrawCalls=0,refreshTokens=0,redrawResult='PSMENU_REDRAW_OK';
-  let pasteCommands=['shape.pasteFill'], pasteFault='', copies=0, pastes=0;
+  let pasteCommands=['shape.pasteFill'], pasteFault='', copies=0, pastes=0, pasteOptions=0, captures=0, knownStyle=false;
   let clipboardTarget;
   function clipboardLabels(session) {
     clipboardTarget={session,document_id:1,active_layer_id:2,layer_ids:[2]};
     return {isolationID:()=>undefined,interfacePreferences:async()=>({}),selectionContext:()=>selection,
       selectionContextFresh:async()=>selection,documentTarget:()=>({session:'test',document_ids:[1],active_document_id:1}),
       isShapeTool:()=>false,selectionMatches:()=>true,
+      hasKnownStyleClipboard:()=>knownStyle,
+      captureSelection:async()=>{captures++;return clipboardTarget;},
       clipboardSmartCopy:async value=>{
         copies++;
         if(value.command)assert.deepEqual(JSON.parse(JSON.stringify(value.target)),clipboardTarget);
@@ -33,6 +35,7 @@ async function main() {
       },
       clipboardOptions:async mode=>{
         assert.equal(mode,'paste');
+        pasteOptions++;
         if(pasteFault==='expiry')now+=6000;
         return {commands:pasteCommands,target:clipboardTarget};
       },
@@ -41,10 +44,15 @@ async function main() {
         const accepted=JSON.parse(files.get('result-'+request.id+'.json'));
         assert.equal(accepted.phase,'accepted');
         assert.deepEqual(accepted.captured_target,clipboardTarget);
-        assert.equal(request.command,pasteCommands[0]);
+        assert.equal(request.command,knownStyle?'pasteStyle':pasteCommands[0]);
+        assert.equal(request.known_style_paste,knownStyle||undefined);
         assert.deepEqual(request.target,clipboardTarget);
         if(pasteFault==='unknown'){
           const failure=Error('rollback evidence unavailable');failure.resultUnknown=true;throw failure;
+        }
+        if(pasteFault==='locked')return {verified:true,count:0,not_executed:true};
+        if(pasteFault==='changed'){
+          const failure=Error('Caps target changed');failure.notExecuted=true;throw failure;
         }
         if(pasteFault==='cancel')return {verified:true,count:0,cancelled:true};
         return {verified:true,count:1,selection_context:{...selection,session}};
@@ -173,6 +181,29 @@ async function main() {
   assert.equal(pending.response.phase,'failed');
   assert.equal(JSON.parse(pending.durable).result_unknown,true);
   await tick();assert.equal(pastes,3,'An accepted paste with unknown rollback is never replayed');
+  assert.equal(pasteOptions,6);assert.equal(captures,0);
+  knownStyle=true;pasteFault='';
+  const forged=await smart({...paste,known_style_paste:true});
+  assert.equal(forged.response,null);assert.equal(forged.durable,undefined);
+  const style=await smart(paste);
+  assert.equal(style.response.clipboard_route,'known-style');
+  assert.equal(style.response.result.command,'pasteStyle');
+  assert.equal(style.response.result.executed,true);
+  for(const key of ['clipboard_bind_ms','clipboard_bound_receipt_ms','clipboard_execute_ms'])
+    assert.ok(Number.isFinite(style.response.timings_ms[key]),key);
+  assert.equal(captures,1);assert.equal(pasteOptions,6);
+  pasteFault='locked';
+  const locked=await smart(paste);
+  assert.equal(locked.response.phase,'completed');assert.equal(locked.response.result.executed,false);
+  assert.equal(locked.response.result.not_executed,true);assert.deepEqual(locked.response.result.commands,[]);
+  pasteFault='changed';
+  const changed=await smart(paste);
+  assert.equal(changed.response.phase,'failed');assert.equal(changed.response.not_executed,true);
+  assert.equal(changed.response.result_unknown,false);
+  pasteFault='unknown';
+  const unknown=await smart(paste);
+  assert.equal(unknown.response.result_unknown,true);assert.equal(unknown.response.not_executed,undefined);
+  await tick();assert.equal(pastes,7);assert.equal(captures,4);assert.equal(pasteOptions,6);
   console.log('PASS: network-free startup, token, expiry, operation and duplicate fencing; smart clipboard receipts');
 }
 async function capabilityMatrix() {

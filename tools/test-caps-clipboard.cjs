@@ -31,7 +31,7 @@ async function run(mode,{shape=true,effects=false,shapeSaved=false,styleSaved=fa
   return Array.from(result.commands);
 }
 
-function smartFixture({shape=true,mask=true,style=false,history=true,nested=false}={}){
+function smartFixture({shape=true,mask=true,style=false,history=true,nested=false,hostVersion}={}){
   const stats={reads:0,modal:0,effectCopies:0},lock={protectAll:false,protectComposite:false,protectPosition:false,protectTransparency:false};
   const dom={kind:0,parent:0,lock:0,ancestorLock:0,history:0,selection:0};
   const count=(object,key,counter)=>{
@@ -60,7 +60,7 @@ function smartFixture({shape=true,mask=true,style=false,history=true,nested=fals
       const value=Object.fromEntries(d.extendedReference[0].filter(k=>k in row).map(k=>[k,structuredClone(row[k])]));
       if(afterRead)afterRead();return value;
     })}};
-  const api=require('../uxp/offline-probe/labels.js')(ps,'s');
+  const api=require('../uxp/offline-probe/labels.js')(ps,'s',{hostVersion});
   const request=()=>({expires_at_ms:Date.now()+3000});
   const smart=payload=>api.clipboardSmartCopy(payload,request());
   const choose=(view,command)=>smart({cache_token:view.cache_token,target:view.target,command});
@@ -163,6 +163,18 @@ async function testSmartCopy(){
   const legacy=smartFixture({history:false,mask:false});
   assert.equal((await legacy.smart({})).verified,true);
   assert.deepEqual(legacy.stats,{reads:2,modal:0,effectCopies:0},'A host without history proof uses fresh copy reads');
+
+  const styleSource=smartFixture({hostVersion:'24.0.1.112',style:true});
+  assert.equal(styleSource.api.hasKnownStyleClipboard(),false);
+  await styleSource.choose(await styleSource.smart({}),'copyStyle');
+  assert.equal(styleSource.api.hasKnownStyleClipboard(),true);
+  const offered=await styleSource.smart({});
+  assert.equal(styleSource.api.hasKnownStyleClipboard(),true,'Offering the chooser does not change the last successful copy');
+  await styleSource.choose(offered,'shape.copyFill');
+  assert.equal(styleSource.api.hasKnownStyleClipboard(),false);
+  const old=smartFixture({hostVersion:'23.3.0',shape:false,mask:false,style:true});
+  assert.equal((await old.smart({})).command,'copyStyle');
+  assert.equal(old.api.hasKnownStyleClipboard(),false);
 }
 
 (async()=>{

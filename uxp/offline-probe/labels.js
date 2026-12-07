@@ -9,17 +9,23 @@ module.exports = function createLabels(ps, session, options={}) {
   // A bounded work-planning hint only. Every result still reads and validates
   // current identity/count/locks; this never supplies target capabilities.
   const nativePlan={total:null,single:true};
-  const caps=createCapsActions(ps,session,capture,selectionContext,capsTree,captureSelection,nativeSelection);
+  const caps=createCapsActions(ps,session,capture,selectionContext,capsTree,captureSelection,nativeSelection,clipboardLayerWritable);
   const colors = new Set(['none','red','orange','yellowColor','grain','blue','violet','gray','seafoam','indigo','magenta','fuchsia']);
   const shapePaint=createShapePaint(ps,session,capture,selectionContext,options.legacyPreview===true);
   const paintClipboard=createPaintClipboard(ps,session,captureSelection,selectionContext,creationTree,shapePaint);
   let lastPasteCommand='',clipboardChoice=null,clipboardSerial=0;
   function clipboardWritable(layer,firstParent) {
     for(let current=layer;current;current=current===layer && firstParent!==undefined?firstParent:current.parent){
-      if(current.isBackgroundLayer || current.allLocked || current===layer && (current.locked || current.pixelsLocked ||
-         current.positionLocked || current.transparentPixelsLocked))return false;
+      if(!clipboardLayerWritable(current,current===layer))return false;
     }
     return true;
+  }
+  function clipboardLayerWritable(layer,selected) {
+    return !(layer.isBackgroundLayer || layer.allLocked || selected && (layer.locked || layer.pixelsLocked ||
+      layer.positionLocked || layer.transparentPixelsLocked));
+  }
+  function hasKnownStyleClipboard() {
+    return /^24\.0\.1(?:\.\d+)*$/.test(options.hostVersion) && lastPasteCommand==='pasteStyle' && caps.styleClipboard();
   }
   function clipboardParentID(parent,documentID) {
     if(!parent)return null;
@@ -1022,7 +1028,7 @@ module.exports = function createLabels(ps, session, options={}) {
     return {samples,equivalent:Object.values(samples).every(sample=>signature(sample.value)===signature(samples.dom.value)),
       constant_contract:{layer_kinds:Object.fromEntries(Object.entries(ps.constants.LayerKind))}};
   }
-  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,clipboardSmartCopy,inspectLayerMove:layerMove.inspect,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
+  return {isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,clipboardSmartCopy,hasKnownStyleClipboard,inspectLayerMove:layerMove.inspect,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
     if(!nativeSelection)return shapePaint.observe(...args);
     // Only explicit optional editor reads enter a short read-only modal scope.
     // Idle selection polling uses batchPlay and never occupies modal execution.
@@ -2293,7 +2299,7 @@ function createLayerMove(ps,session,capture,readNativeTree) {
 }
 
 // Fixed reference-Caps actions. No menu letters, synthetic keys or IME changes.
-function createCapsActions(ps,session,capture,selectionContext,readNativeTree,captureSelection,nativeSelection=false) {
+function createCapsActions(ps,session,capture,selectionContext,readNativeTree,captureSelection,nativeSelection=false,clipboardLayerWritable) {
   let styleClipboard=false;
   // The native strategy prepares fresh feedback after modal exit; its DOM copy is discarded.
   const readFeedback=()=>nativeSelection?null:selectionContext();
@@ -2313,6 +2319,9 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
   }
   async function pasteStyles(request) {
     const target=request.target,ids=target?.layer_ids;
+    const knownStyle=request.known_style_paste===true;
+    const startedAt=Date.now(),timings={};
+    let attempted=false,lockRefused=false;
     if(target?.session!==session || !Number.isSafeInteger(target.document_id) || target.document_id<=0 ||
         !Array.isArray(ids) || !ids.includes(target.active_layer_id) ||
         ids.some((id,index)=>!Number.isSafeInteger(id) || id<1 || index>0 && ids[index-1]>=id))throw Error('Caps target changed');
@@ -2329,13 +2338,17 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
         extendedReference:[layerFields],options:{failOnMissingProperty:false,failOnMissingElement:true},
         _options:{dialogOptions:'dontDisplay'}})),documentProperty('targetLayersIDs'),activeProperty];
     const checkDocument=()=>{if(ps.app.activeDocument.id!==docID)throw Error('Caps target changed');};
-    const checkUnlocked=locked=>{if(locked)throw Error('请先解锁目标图层或父组');};
+    function checkUnlocked(locked) {
+      if(!locked)return;
+      lockRefused=true;
+      throw Error('请先解锁目标图层或父组');
+    }
     function selectedLayers(doc) {
       const selected=new Map(Array.from(doc.activeLayers,layer=>[layer.id,layer]));
       if(selected.size!==ids.length || ids.some(id=>!selected.has(id)))throw Error('Caps target changed');
       return selected;
     }
-    function ancestorState(parentIDs,selected) {
+    function ancestorState(parentIDs,selected,clipboardProof) {
       if(parentIDs.every(id=>id<=0))return [];
       return ids.map((id,index)=>{
         if(parentIDs[index]<=0)return [];
@@ -2344,14 +2357,14 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
         const chain=[],seen=new Set();
         while(parent && parent.kind===ps.constants.LayerKind.GROUP){
           if(!Number.isSafeInteger(parent.id) || seen.has(parent.id) || seen.size>=64)throw Error('Invalid layer ancestry');
-          checkUnlocked(parent.allLocked);
+          checkUnlocked(clipboardProof?!clipboardLayerWritable(parent,false):parent.allLocked);
           seen.add(parent.id);chain.push([parent.id,parent.visible]);parent=parent.parent;
         }
         if(!chain.length || parent && parent.id!==docID)throw Error('Caps target parent changed');
         return chain;
       });
     }
-    async function nativeSnapshot(doc) {
+    async function nativeSnapshot(doc,clipboardProof) {
       let values;
       try{values=await ps.action.batchPlay(descriptors,{});}catch(_){return null;}
       checkDocument();
@@ -2370,7 +2383,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       const parents=rows.map(row=>row.parentLayerID);
       const missingDOM=row=>typeof row.background!=='boolean' || typeof row.visible!=='boolean' ||
         typeof row.layerLocking?.protectAll!=='boolean' || typeof row.layerLocking?.protectPosition!=='boolean';
-      const selected=parents.some(id=>id>0) || rows.some(missingDOM)?selectedLayers(doc):null;
+      const selected=clipboardProof || parents.some(id=>id>0) || rows.some(missingDOM)?selectedLayers(doc):null;
       const position=rows.map(row=>{
         const layer=selected?.get(row.layerID);
         const known=(native,dom)=>typeof native==='boolean'?native:dom;
@@ -2378,24 +2391,24 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
           known(row.layerLocking?.protectPosition,layer?.positionLocked)];
         const visible=known(row.visible,layer?.visible);
         if(locks.some(value=>typeof value!=='boolean') || typeof visible!=='boolean')throw Error('图层锁定或可见性读回不完整');
-        checkUnlocked(locks.some(Boolean));
+        checkUnlocked(locks.some(Boolean) || clipboardProof && !clipboardLayerWritable(layer,true));
         return [row.layerID,row.itemIndex,row.parentLayerID,visible];
       });
-      const ancestors=ancestorState(parents,selected);
+      const ancestors=ancestorState(parents,selected,clipboardProof);
       checkDocument();
       return {scope:'native',effects:rows.map(row=>row.layerEffects??null),
         structure:[total,position,ancestors]};
     }
-    async function legacySnapshot(doc) {
+    async function legacySnapshot(doc,clipboardProof) {
       if(!sameTarget(await capture()))throw Error('Caps target changed');
       const selected=selectedLayers(doc);
       const parents=ids.map(id=>{
         const layer=selected.get(id);
-        checkUnlocked(layer.isBackgroundLayer || layer.allLocked || layer.positionLocked);
+        checkUnlocked(clipboardProof?!clipboardLayerWritable(layer,true):layer.isBackgroundLayer || layer.allLocked || layer.positionLocked);
         const parent=layer.parent;
         return parent?.kind===ps.constants.LayerKind.GROUP?parent.id:null;
       });
-      const ancestors=ancestorState(parents,selected);
+      const ancestors=ancestorState(parents,selected,clipboardProof);
       const rows=await readLayerEffects(ps,doc,ids);
       const tree=[];
       function walk(layers,parent){
@@ -2408,48 +2421,62 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       if(ids.some(id=>!tree.some(row=>row[0]===id)) || !sameTarget(await capture()))throw Error('Caps target changed');
       return {scope:'legacy',effects:rows.map(row=>row.layerEffects??null),structure:[tree,ancestors]};
     }
-    async function snapshot(doc,scope){
+    async function snapshot(doc,scope,clipboardProof=false){
       checkDocument();
       if(scope!=='legacy'){
-        const native=await nativeSnapshot(doc);
+        const native=await nativeSnapshot(doc,clipboardProof);
         if(native)return native;
         if(scope==='native')throw Error('粘贴样式图层状态读回不完整');
       }
-      return legacySnapshot(doc);
+      return legacySnapshot(doc,clipboardProof);
     }
     let uncertain=false,committed=false;
     try{return await ps.core.executeAsModal(async context=>{
+      let at=Date.now();timings.modal_wait_ms=at-startedAt;
       const check=()=>{if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');};
       check();checkDocument();const doc=ps.app.activeDocument;
       const history=await context.hostControl.suspendHistory({documentID:docID,name:'Menu pasteStyle'});
-      let before,attempted=false;
+      timings.history_open_ms=Date.now()-at;at=Date.now();
+      let before;
       try {
         // Snapshot after reserving history. The active selection in this
         // batch is the final check before Photoshop's selection-based paste.
-        before=await snapshot(doc);check();attempted=true;
+        try {before=await snapshot(doc,null,knownStyle);}
+        finally {timings.before_snapshot_ms=Date.now()-at;at=Date.now();}
+        check();attempted=true;
         const [result]=await ps.action.batchPlay([{_obj:'pasteEffects',_options:{dialogOptions:'dontDisplay'}}],{});
+        timings.write_ms=Date.now()-at;at=Date.now();
         if(!result || result._obj==='error'){
           const error=Error(result?.message || 'Photoshop rejected command');error.cancelled=result?.result===-128;throw error;
         }
         const after=await snapshot(doc,before.scope);
         if(after.effects.some(value=>!value) || !sameDescriptor(after.structure,before.structure))
           throw Error('粘贴样式未通过读回核验');
+        timings.after_snapshot_ms=Date.now()-at;at=Date.now();
         const feedback=readFeedback();
+        timings.feedback_ms=Date.now()-at;at=Date.now();
         check();uncertain=true;await context.hostControl.resumeHistory(history,true);committed=true;uncertain=false;
-        return {verified:true,count:ids.length,command:request.command,selection_context:feedback,style_snapshot_scope:before.scope};
+        timings.history_commit_ms=Date.now()-at;
+        return {verified:true,count:ids.length,command:request.command,selection_context:feedback,
+          style_snapshot_scope:before.scope,style_timings_ms:timings};
       }catch(error){
         if(!uncertain)try {
           await context.hostControl.resumeHistory(history,false);
           if(attempted && !sameDescriptor(await snapshot(doc,before.scope),before))throw Error('样式回滚读回不符');
         }catch(_){uncertain=true;}
         uncertain=uncertain || !!error.resultUnknown;
+        if(knownStyle && !attempted && lockRefused && !uncertain)
+          return {verified:true,count:0,not_executed:true,style_timings_ms:timings};
         if(error.cancelled && !uncertain)return {verified:true,cancelled:true,count:0,command:request.command,selection_context:readFeedback()};
         throw error;
       }
     },{commandName:'Menu pasteStyle',timeOut:0});}
     catch(error){
-      if(!uncertain && !committed)throw error;
-      const wrapped=Error(error?.message??String(error));wrapped.resultUnknown=true;throw wrapped;
+      if(!uncertain && !committed && (!knownStyle || attempted))throw error;
+      const wrapped=Error(error?.message??String(error));
+      if(uncertain || committed)wrapped.resultUnknown=true;
+      else wrapped.notExecuted=true;
+      throw wrapped;
     }
   }
   async function styles(request,source) {
