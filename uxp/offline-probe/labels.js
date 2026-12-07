@@ -3418,7 +3418,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     snapshot={target,row,revision,time:Date.now()};
     const doc=ps.app.activeDocument,supportsProof=canProof(doc);
     if(trace)Object.assign(trace,{source_width:doc.width,source_height:doc.height,characters:row.textKey?.textKey?.length??0});
-    const capabilities={canvas_reference_available:typeof ps.imaging?.getPixels==='function'||supportsProof,advanced_typography:true,typography_runs_supported:true,opentype_supported:true,kerning_supported:row.layerKind===5||canKern(row.textKey),
+    const capabilities={split_typography_supported:true,canvas_reference_available:typeof ps.imaging?.getPixels==='function'||supportsProof,advanced_typography:true,typography_runs_supported:true,opentype_supported:true,kerning_supported:row.layerKind===5||canKern(row.textKey),
       east_asian_paragraph_supported:supportsEastAsianParagraph(row.textKey),
       ...(doc.mode===ps.constants.DocumentMode.RGB && doc.bitsPerChannel===ps.constants.BitsPerChannelType.EIGHT
         ?{table_document:[doc.width,doc.height,doc.resolution]}:{}),
@@ -3856,7 +3856,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       const write=value=>batch([prepareWrite(value)]);
       let preparedOriginal=before;
       try {
-        if(prepared&&(measurement||prepared.textKey!==before.textKey.textKey)) {
+        if(prepared&&(measurement||prepared.textKey!==before.textKey.textKey||plannedStyles(params).length)) {
           await write(prepared);
           preparedOriginal=await descriptor(request.target);
           if(preparedOriginal.textKey.textKey!==prepared.textKey||!stylesMatch(preparedOriginal.textKey,prepared,resolution)||!same(layout(preparedOriginal.textKey),layout(before.textKey)))throw Error('拆分前的文字或样式读回不一致');

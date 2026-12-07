@@ -6,6 +6,21 @@ from backend.text_tools import TextTools,replace_parameters,split_parameters,typ
 
 
 class TextToolsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_split_remaps_draft_style_runs_across_omitted_blank_lines(self):
+        tools=TextTools(SimpleNamespace());tools.available=Mock()
+        tools.snapshot={'revision':'r','text':'甲,\r\r😀尾','typography_supported':True,
+                        'typography_runs_supported':True,'style_scope_supported':True}
+        args={'revision':'r','operation':'split','draft':'甲,\n\n😀尾','mode':'lines','groups':'1,2,3',
+              'separator':'','layout':'lines','typography_runs':[{'range':[4,6],'size':30}]}
+        with self.assertRaisesRegex(ValueError,'更新执行插件'):
+            await tools.preview(args)
+        tools.snapshot['split_typography_supported']=True
+        await tools.preview(args)
+        self.assertEqual(tools.plan[2],'text.split')
+        self.assertEqual(tools.plan[1]['value'],'甲,\r😀尾')
+        self.assertEqual(tools.plan[1]['typography_runs'],[{'range':[3,5],'size':30}])
+        self.assertEqual(split_parameters(tools.plan[1]),tools.plan[1])
+
     async def test_extended_styles_require_capability_and_preserve_plan(self):
         from backend.text_plan import compute
         tools=TextTools(SimpleNamespace());tools.available=Mock()
