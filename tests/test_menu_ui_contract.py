@@ -4,6 +4,16 @@ import re
 import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
+NATIVE=ROOT/'native'
+
+
+def tools_panel_sources():
+    return sorted((NATIVE/'tools').glob('*.h'))
+
+
+def tools_panel_source():
+    paths=[NATIVE/'MenuToolsPanel.h',*tools_panel_sources()]
+    return '\n'.join(path.read_text('utf-8') for path in paths)
 
 
 class MenuUiContractTests(unittest.TestCase):
@@ -18,7 +28,7 @@ class MenuUiContractTests(unittest.TestCase):
             self.assertIn(name,host)
 
     def test_native_views_cannot_choose_fixed_fonts_or_local_text_scales(self):
-        for path in (ROOT/'native').iterdir():
+        for path in [*NATIVE.iterdir(),*tools_panel_sources()]:
             if path.suffix not in ('.h','.cpp') or path.name=='MenuTypography.h':
                 continue
             source=path.read_text('utf-8')
@@ -32,7 +42,7 @@ class MenuUiContractTests(unittest.TestCase):
         self.assertIn('AddFontFromFileTTF',(ROOT/'native/HostFonts.h').read_text('utf-8'))
         for name in ('MenuControls.h','ShapeColorEditor.h'):
             self.assertIn('menuFont(MenuTextRole::Control)',(ROOT/'native'/name).read_text('utf-8'))
-        source=(ROOT/'native/MenuToolsPanel.h').read_text('utf-8')
+        source=tools_panel_source()
         self.assertNotIn('menuFonts',source)
         for role in ('Body','Secondary'):
             self.assertIn('MenuTextRole::'+role,source)
@@ -63,13 +73,14 @@ class MenuUiContractTests(unittest.TestCase):
             self.assertNotRegex(css[match.end():end],r'font-size|line-height|font-weight|font:')
 
     def test_tool_views_use_caps_controls_without_local_palette_or_widget_styles(self):
-        for path in (ROOT/'native').glob('*Panel.h'):
+        for path in [*NATIVE.glob('*Panel.h'),*tools_panel_sources()]:
             source=path.read_text('utf-8')
             with self.subTest(panel=path.name):
                 self.assertNotRegex(source,r'ImGui::(?:Button|Selectable|InputText\w*|Checkbox|DragScalar)\s*\(')
                 self.assertNotRegex(source,r'ImGui::PushStyleVar|IM_COL32\(|ImVec4\(')
-                self.assertIn('MenuControls::PanelStyle',source)
-        source=(ROOT/'native/MenuToolsPanel.h').read_text('utf-8')
+                if path.parent==NATIVE and path.name!='MenuToolsPanel.h':
+                    self.assertIn('MenuControls::PanelStyle',source)
+        source=tools_panel_source()
         for shared in ('PanelStyle','button','input','resultRow','previewTile','multiline','textPreview','segments'):
             self.assertIn('MenuControls::'+shared,source)
         caps=(ROOT/'native/CapsPieView.h').read_text('utf-8')
@@ -78,7 +89,7 @@ class MenuUiContractTests(unittest.TestCase):
 
     def test_search_uses_shared_neutral_emphasis_without_disabling_input_navigation(self):
         controls=(ROOT/'native/MenuControls.h').read_text('utf-8')
-        panel=(ROOT/'native/MenuToolsPanel.h').read_text('utf-8')
+        panel=tools_panel_source()
         self.assertIn('enum class Emphasis {Accent,Neutral}',controls)
         self.assertIn('Emphasis emphasis=Emphasis::Accent',controls)
         self.assertIn('ImGui::GetStyleColorVec4(ImGuiCol_Border)',controls)
