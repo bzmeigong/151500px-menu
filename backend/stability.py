@@ -22,6 +22,7 @@ class Stopped(RuntimeError):pass
 
 TEXT_OBJECT_PROFILES=('text-object','text-object-in-place','text-object-list-v1-72','text-object-list-v1-300',
                       'text-object-list-v1-control-72','text-object-list-v1-control-300',
+                      'text-object-list-v1-native-72','text-object-list-v1-native-300',
                       'text-object-list-v1-prerender-72','text-object-list-v1-prerender-300',
                       'text-object-list-v1-mixed-72','text-object-list-v1-mixed-300')
 TEXT_OBJECT_PROFILES+=tuple(profile.rsplit('-',1)[0]+'-appearance-'+profile.rsplit('-',1)[1]

@@ -136,6 +136,7 @@ async def run(test):
     profile=test.report['profile']
     dpi=int(profile.rsplit('-',1)[-1]);prerender='-prerender-' in profile
     control=prerender or '-control-' in profile
+    native_route='-native-' in profile
     appearance='-appearance-' in profile
     test.report['round']=1 if dpi==72 else 2
     name='151500px text acceptance '+test.report['run_id']+' '+str(dpi)
@@ -233,13 +234,14 @@ async def run(test):
           {'value':raw['textKey'],'count':0,'origins':list(range(length+1))})
     params=prepare_list_update({'object_source':previous,'list_xmp':previous['layer']['xmp']},
         {**edit,'revision':before['revision'],
-         'object_source':previous,'object_render':digest},migrate_legacy=not control)
+         'object_source':previous,'object_render':digest},migrate_legacy=not (control or native_route))
     def guard():
         test.check()
         if test.report['text_fixture']!=fixture:raise ValueError('Wrong migration owner')
     write=await test.step('legacy-native-update',lambda:test.app.bridge.execute_text_object(
-        before['target'],params,before_dispatch=test.before_dispatch,_fixture_guard=guard,_migrate_legacy=not control,
-        _published_list_control=published))
+        before['target'],params,before_dispatch=test.before_dispatch,_fixture_guard=guard,
+        _migrate_legacy=not (control or native_route),_published_list_control=published,
+        _require_native_list=native_route))
     test.report['legacy_sample']['task_id']=write['task_id']
     result=json.loads(write['result'])
     if not result.get('verified') or result.get('count')!=1:raise RuntimeError('Missing native confirmation')
@@ -248,7 +250,8 @@ async def run(test):
             after['target']['layer_ids']!=[result['layer_id']]):raise ValueError('Changed migration target')
     migrated=text_object.read(after['object_xmp'])
     render_after=text_object.render_hash(after['object_xmp'])
-    test.report['legacy_source_comparison']={'mode':'published-prerender' if prerender else 'published-control' if control else 'migration',
+    mode='native-only' if native_route else 'published-prerender' if prerender else 'published-control' if control else 'migration'
+    test.report['legacy_source_comparison']={'mode':mode,
         'before_schema':previous['schema'],'after_schema':migrated['schema'],'before_render':digest,'after_render':render_after}
     if published:
         published.verify_prepared(migrated,digest)

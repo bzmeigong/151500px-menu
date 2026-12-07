@@ -10,7 +10,8 @@
     [ValidateSet('undo','appearance')][string]$Sample,
     [switch]$PublishedControl,
     [switch]$PublishedPrerender,
-    [switch]$MixedEdit
+    [switch]$MixedEdit,
+    [switch]$NativeRoute
 )
 $ErrorActionPreference='Stop'
 if($PSVersionTable.PSEdition -ne 'Desktop' -or [Threading.Thread]::CurrentThread.ApartmentState -ne 'STA'){throw 'Use system Windows PowerShell -STA'}
@@ -26,13 +27,15 @@ if($MixedEdit){
 $Output=[IO.Path]::GetFullPath($Output)
 $Backup=(Resolve-Path -LiteralPath $Backup).Path
 if($PublishedPrerender -and $PublishedControl){throw 'Choose a single control profile'}
-$evidencePath=if($MixedEdit){$Output.TrimEnd('\','/')+'-mixed-edit'}elseif($PublishedPrerender){$Output.TrimEnd('\','/')+'-published-prerender'}elseif($PublishedControl){$Output.TrimEnd('\','/')+'-published-control'}else{$Output}
+if($NativeRoute -and ($MixedEdit -or $PublishedControl -or $PublishedPrerender)){throw 'Choose a single legacy rendering profile'}
+$evidencePath=if($NativeRoute){$Output.TrimEnd('\','/')+'-native-route'}elseif($MixedEdit){$Output.TrimEnd('\','/')+'-mixed-edit'}elseif($PublishedPrerender){$Output.TrimEnd('\','/')+'-published-prerender'}elseif($PublishedControl){$Output.TrimEnd('\','/')+'-published-control'}else{$Output}
 if(Test-Path -LiteralPath $evidencePath){throw "Use a fresh evidence directory: $evidencePath"}
 if($Version -notmatch '^\d+\.\d+\.\d+$' -or $Uxp -notmatch '^\d+\.\d+\.\d+$'){throw 'Invalid candidate versions'}
 # Verify both snapshots before looking up Photoshop or taking resource leases.
 $modeArgs=@()
 if($Dpi){$modeArgs+=@('--dpi',[string]$Dpi)}
 if($MixedEdit){$modeArgs+='--mixed-edit'}
+if($NativeRoute){$modeArgs+='--native-route'}
 if($Sample){$modeArgs+=@('--sample',$Sample.ToLowerInvariant())}
 if($PublishedPrerender){$modeArgs+='--published-prerender'}elseif($PublishedControl){$modeArgs+='--published-control'}
 & $Python -B -X utf8 $driver @fixtureArgs @modeArgs
