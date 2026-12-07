@@ -1142,6 +1142,9 @@
             }
             nativeTimes.placement_ms=new Date().getTime()-placementStarted;
             result.native_timing=nativeTimes;
+            var legacyRoute=prepared.legacy_list_route;
+            if(result.verified===true&&(legacyRoute==='native-list-v1'||legacyRoute==='edge-list-v1'))
+                result.legacy_list_route=legacyRoute;
             if(externalPdf){
                 result.source_workspace='external';
                 nativeTimes.render_ms=prepared.render_finished_ms-prepared.render_started_ms;
