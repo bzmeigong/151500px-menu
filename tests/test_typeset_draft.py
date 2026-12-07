@@ -9,7 +9,7 @@ from backend.typeset_settings import DEFAULTS, load, load_styles, save, save_sty
 
 class TypesetDraftTests(unittest.TestCase):
     def test_view_settings_can_reset_without_replacing_style_presets(self):
-        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+        with tempfile.TemporaryDirectory() as folder:
             view=Path(folder)/'typeset-view.json'
             styles=Path(folder)/'typeset-styles.json'
             settings={**DEFAULTS,'background':2,'rgb':[.1,.2,.3],'zoom':2,'scope':2}
