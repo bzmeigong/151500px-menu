@@ -370,7 +370,7 @@ def split_parameters(value):
 
 def prepare_list_update(snapshot,params,proof=False):
     model=snapshot.get('object_source')
-    if model and model['schema']==2 and 'list_options' not in params and not proof:
+    if model and model['schema']==2 and 'cells' not in params and 'list_options' not in params and not proof:
         # list-v1 computed hanging indents in its PDF, outside the descriptor.
         # Measure the saved list on the explicit update that migrates it.
         options=text_list.read(model['layer']['xmp'])

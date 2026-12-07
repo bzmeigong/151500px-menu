@@ -836,7 +836,7 @@ class UxpBridge(PhotoshopBridge):
                     if 'text_edit' in params and (prepared.get('kind')!='new-table' or
                             prepared.get('text_update',{}).get('text',{}).get('textKey')!=params['text_edit'].get('value')):
                         raise ValueError('执行插件未确认文字和表格的合并写入，请更新插件')
-                    if existing and existing['schema']==2:
+                    if existing and existing['schema']==2 and 'cells' not in params:
                         if (proof_scale is not None or prepared.get('kind')!='smart-object' or model.get('schema')!=1
                                 or model.get('canvas')!=existing['canvas'] or prepared.get('before_render')!=render
                                 or text_object.read(prepared['before_xmp'])!=existing

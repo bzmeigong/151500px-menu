@@ -29,6 +29,8 @@ class LegacyMigrationTests(unittest.TestCase):
         self.assertEqual(value['list_layout']['paragraphs'][0]['prefix'],3)
         self.assertEqual(text_list.read(value['list_xmp']),OPTIONS)
         self.assertEqual(prepare_list_update(snapshot,params,proof=True),params)
+        new_table={'revision':'r','cells':[['表格']]}
+        self.assertEqual(prepare_list_update(snapshot,new_table),new_table)
         self.assertEqual(raw['textKey'],'9.\tA😀a')
 
     def test_unknown_fixture_rejected_before_metadata_or_host_access(self):
