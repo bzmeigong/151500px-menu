@@ -8,7 +8,7 @@ static LRESULT CALLBACK managerWindowProcedure(HWND hwnd,UINT msg,WPARAM wp,LPAR
     if(msg==WM_CLOSE){ManagerPanel::cancelDialog();DestroyWindow(hwnd);return 0;}
     if(msg==WM_DESTROY){PostQuitMessage(0);return 0;}
     if(msg==WM_GETMINMAXINFO){
-        const UINT ownerDpi=GetDpiForWindow(hwnd),dpi=ownerDpi?ownerDpi:96;
+        const int dpi=std::lround(96.f*ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd));
         auto* info=reinterpret_cast<MINMAXINFO*>(lp);
         info->ptMinTrackSize={MulDiv(int(ManagerPanel::minWidth),dpi,96),MulDiv(int(ManagerPanel::minHeight),dpi,96)};
         return 0;
