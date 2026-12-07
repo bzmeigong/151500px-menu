@@ -47,21 +47,27 @@ class ControlWindow:
         if not self._owns(self.hwnd):
             self.hwnd = None
             if self.process is None or self.process.poll() is not None:
-                host = ROOT / "native/MenuHost.exe"
+                native = os.environ.get("PX_MENU_NATIVE_MANAGER_TRIAL") == "1"
+                host = ROOT / ("native/MenuHost.exe" if native else "native/control/ControlHost.exe")
                 if not host.is_file():
                     raise RuntimeError(f"后台窗口组件缺失，可手动访问 {self.url}")
-                if self.manager is None or loop is None:
-                    raise RuntimeError(f"后台窗口连接未就绪，可手动访问 {self.url}")
+                command = [str(host), self.url, str(os.getpid())]
+                streams = subprocess.DEVNULL
+                if native:
+                    if self.manager is None or loop is None:
+                        raise RuntimeError(f"后台窗口连接未就绪，可手动访问 {self.url}")
+                    command = [str(host), "--manager-window", "--parent", str(os.getpid()),
+                               "--icon", str(ROOT / "frontend/public/icon.ico")]
+                    streams = subprocess.PIPE
                 self.stopping = threading.Event()
                 with system_dll_search():
                     self.process = subprocess.Popen(
-                        [str(host), "--manager-window", "--parent", str(os.getpid()),
-                         "--icon", str(ROOT / "frontend/public/icon.ico")],
-                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        command, stdin=streams, stdout=streams, stderr=subprocess.DEVNULL,
                         creationflags=subprocess.CREATE_NO_WINDOW,
                     )
-                threading.Thread(target=self.manager.serve, args=(self.process, loop, self.stopping),
-                                 daemon=True, name="native-manager").start()
+                if native:
+                    threading.Thread(target=self.manager.serve, args=(self.process, loop, self.stopping),
+                                     daemon=True, name="native-manager").start()
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline and self.process.poll() is None:
                 self.hwnd = self._find_window()

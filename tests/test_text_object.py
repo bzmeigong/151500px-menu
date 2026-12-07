@@ -417,3 +417,45 @@ class InlineNativePdfTests(unittest.TestCase):
                 invoke(application,folder,{**identity,'command':'text.object'},prepared,SOURCE,text_object.write('',SOURCE))
             self.assertEqual(list(folder.iterdir()),[])
         application.DoJavaScript.assert_called_once()
+
+    def test_wave_two_pipeline_keeps_external_outputs_and_the_legacy_fixture_on_their_own_routes(self):
+        from contextlib import nullcontext
+        import tempfile
+        from backend.text_object_native import invoke
+
+        identity={'id':'8'*32,'session':'session','operation':'set_label','token':'token'}
+        request={**identity,'command':'text.object'}
+        switches={'PX_MENU_NATIVE_PDF_INLINE_TRIAL':'1','PX_MENU_LIST_V1_NATIVE_TRIAL':'1',
+                  'PX_MENU_DIRECTWRITE_POINT_TRIAL':'1','PX_MENU_DIRECTWRITE_TABLE_TRIAL':'1'}
+        table={'schema':3,'canvas':SOURCE['canvas'],'table':[['表头','正文']]}
+        cases=(
+            ('external-point-or-legacy-reflow',SOURCE,{'external_text_bounds':[0,0,600,400]},None),
+            ('external-table',table,{'external_table':True},None),
+            ('legacy-fixture',SOURCE,{'legacy_vector_trial':True},'prepare'),
+            ('usual-native-export',SOURCE,{},'prepare'),
+        )
+        for name,model,route,stage in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                folder=Path(temporary)
+                pdf=folder/('text-object-'+identity['id']+'.pdf')
+                if stage is None:
+                    pdf.write_bytes(b'%PDF-file')
+                prepared={**identity,'phase':'prepared','prepared':route}
+                application=Mock()
+                def run(script):
+                    payload,_=json.JSONDecoder().raw_decode(script.split('var request=',1)[1])
+                    self.assertEqual(payload.get('render_stage'),stage)
+                    if stage is None:
+                        self.assertEqual(payload['prepared']['vector_pdf_sha256'],'a'*64)
+                        self.assertRegex(payload['native_hash_nonce'],r'^[a-f0-9]{32}$')
+                    return json.dumps({**identity,'schema':1,'phase':'failed','not_executed':True})
+                application.DoJavaScript.side_effect=run
+                enabled={**switches,'PX_MENU_NATIVE_PDF_INLINE_TRIAL':'0'} if name=='usual-native-export' else switches
+                with patch.dict('os.environ',enabled), \
+                     patch('backend.text_object_native.locked_pdf_digest',return_value='a'*64), \
+                     patch('backend.text_object_native.hash_worker',return_value=nullcontext()), \
+                     patch('backend.text_object_native.crop_worker') as crop:
+                    result=invoke(application,folder,request,prepared,model,text_object.write('',model))
+                self.assertTrue(json.loads(result)['not_executed'])
+                crop.assert_not_called()
+                application.DoJavaScript.assert_called_once()
