@@ -65,6 +65,7 @@ struct SharedGradientMapDockTrial {
             identities[0].generation==first && identities[0].hwnd==hwnd && identities[0].owner==window &&
             identities[0].epoch==epoch && identities[0].ownerPid==GetCurrentProcessId() &&
             dock.receive(identity,state(first,"editing"));
+        dock.arm();
         const bool applied=apply(dock,identity);
         SendMessageW(hwnd,WM_CLOSE,0,0);
         dock.paint(true);
@@ -80,8 +81,11 @@ struct SharedGradientMapDockTrial {
             !dock.receive(wrongWindow,state(first,"closed")) &&
             !dock.receive(wrongSession,state(first,"closed")) &&
             !dock.receive(identity,state(first,"editing"));
+        EnableWindow(window,FALSE);
+        const bool suspendedOwner=!IsWindowEnabled(window) && dock.matches(identity);
         const bool retired=dock.receive(identity,state(first,"closed")) && !IsWindow(hwnd) &&
             !dock.graphics.surface().swapChain && ImGui::GetCurrentContext()==parentContext && atlas->RefCount==atlasRefs;
+        EnableWindow(window,TRUE);
         if(!dock.open(window,epoch,session,opening(second),frame,hostSurface,context,record))
             return {{"passed",false},{"stage","reopen"},{"first_frame",actualFrame},{"retired",retired}};
 
@@ -90,6 +94,7 @@ struct SharedGradientMapDockTrial {
         const auto frameB=dock.paint(true);
         const bool lateRejected=dock.ready && SUCCEEDED(frameB.presented) && frameB.vertices>0 &&
             !dock.receive(newerIdentity,state(first,"closed")) && IsWindow(newer);
+        dock.arm();
         SendMessageW(newer,WM_CLOSE,0,0);
         dock.paint(true);
         SendMessageW(newer,WM_CLOSE,0,0);
@@ -98,9 +103,9 @@ struct SharedGradientMapDockTrial {
             identities[2].hwnd==newer && identities[2].generation==second &&
             dock.receive(newerIdentity,state(second,"closed")) && !IsWindow(newer);
         const bool intact=IsWindow(window) && ImGui::GetCurrentContext()==parentContext && atlas->RefCount==atlasRefs;
-        return {{"passed",actualFrame && readyMatches && update && fenced && retired && lateRejected && cancelled && intact},
+        return {{"passed",actualFrame && readyMatches && update && fenced && suspendedOwner && retired && lateRejected && cancelled && intact},
             {"first_frame",actualFrame},{"vertices",frameA.vertices},{"ready_matches",readyMatches},
-            {"owned_update",update},{"pending_apply_retained",fenced},{"first_closed",retired},
+            {"owned_update",update},{"pending_apply_retained",fenced},{"suspended_owner_terminal",suspendedOwner},{"first_closed",retired},
             {"old_generation_rejected",lateRejected},{"cancel_once",cancelled},{"primary_intact",intact}};
     }
 };

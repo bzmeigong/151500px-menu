@@ -15,6 +15,7 @@ from backend.gradient_acceptance import MAKE_GRADIENT
 from backend.gradient_css import export_gradient, import_gradient
 from backend.gradient_editor import GradientEditor, GradientWindow, VIEW_SCRIPT, checked_draft, checked_view, draft_path, load_draft, map_window_ready
 from backend.settings import DEFAULTS, DEFAULT_GRADIENT_TINT, validate
+from backend.shared_gradient_map import SharedMapHost, SharedMapIpc, SharedMapTransportError
 from backend.uxp_recovery import PendingUxp
 
 BASE = {
@@ -437,6 +438,97 @@ class GradientMapMenuTargetTests(unittest.IsolatedAsyncioTestCase):
         editor.start_window.assert_awaited_once()
         desktop.hide_if_epoch.assert_called_once_with(6, False)
         editor.app.bridge.execute_gradient_map.assert_not_awaited()
+
+    async def test_shared_map_rechecks_selection_then_routes_one_apply_through_existing_write(self):
+        editor, desktop, transport, target, response = self.opening()
+        host = SimpleNamespace(pid=27)
+        shared_hwnd = 98
+        session = 'a'*32
+        packets = []
+        desktop.gui = SimpleNamespace(IsWindow=lambda hwnd: hwnd in (87,shared_hwnd),
+                                      IsWindowVisible=lambda hwnd: hwnd in (87,shared_hwnd),
+                                      GetWindow=lambda hwnd, relationship: 75,
+                                      GetForegroundWindow=lambda: shared_hwnd)
+        desktop._workspace_root = Mock(return_value=75)
+        desktop._is_photoshop = Mock(return_value=True)
+        desktop.input_focus = None
+        desktop.input_language = None
+        desktop.register_gradient_window = Mock(side_effect=lambda hwnd, owner:
+                                                setattr(desktop, 'gradient_window', (hwnd, owner)))
+        desktop.sync_native = Mock()
+        editor.focus_loading_workspace = AsyncMock()
+
+        def send(_, event):
+            packets.append(event)
+            reply = {**event, 'shared_dock': {**event['shared_dock'], 'hwnd':shared_hwnd}}
+            kind = event['type']
+            if kind == 'gradient.open':
+                ipc.ingest(host, {**reply, 'type':'gradient.shared.ready', 'vertices':12})
+            elif kind == 'gradient.arm':
+                desktop.register_gradient_window.assert_called_once_with(shared_hwnd,75)
+                self.assertEqual(transport.call.call_count, 2)
+                ipc.ingest(host, {**reply, 'type':'gradient.shared.armed'})
+            elif kind == 'gradient.state' and event['phase']=='closed':
+                ipc.ingest(host, {**reply, 'type':'gradient.shared.closed'})
+            return True
+
+        ipc = SharedMapIpc(send, lambda *_a, **_kw: True, lambda _hwnd:True)
+        ipc.attach(SharedMapHost(host, 87, host.pid, session))
+        desktop.shared_map_available = lambda: ipc.supports(host)
+        desktop.shared_map_unresolved = lambda: ipc.busy(host)
+        async def start(owner, epoch, generation, draft, base, expected):
+            self.assertEqual(expected, target)
+            return await ipc.open(host,owner,28,epoch,generation,draft,base)
+        desktop.open_shared_gradient_map = start
+        transport.call.side_effect = [{'gradient_map':response},
+                                      {'gradient_map':{**response, 'revision':'map-'+'b'*32}}]
+        editor.app.broadcast = AsyncMock()
+        editor.app.bridge.busy = False
+        async def execute(payload, *, frozen_target, focus_guard, before_dispatch):
+            self.assertEqual(frozen_target,target)
+            self.assertEqual(payload['revision'],response['revision'])
+            self.assertEqual(payload['history_id'],response['history_id'])
+            self.assertEqual(payload['baseline'],response['gradient'])
+            self.assertEqual(payload['gradient']['stops'][0]['rgb'],[50,60,70])
+            focus_guard()
+            await before_dispatch(frozen_target)
+            return {'result':'{"verified":true}'}
+        editor.app.bridge.execute_gradient_map.side_effect = execute
+        await editor.open({'menu_epoch':6}, map_edit=True)
+        editor.prepare_window.assert_not_awaited()
+        editor.start_window.assert_not_awaited()
+        desktop.hide_if_epoch.assert_called_once_with(6,False)
+        draft = deepcopy(editor.base)
+        draft['fill']['stops'][0]['rgb']=[50,60,70]
+        applied={**packets[-1],'type':'gradient.apply','draft':draft,'pointerReleased':True}
+        ipc.ingest(host,applied)
+        ipc.ingest(host,applied)
+        await asyncio.wait_for(editor.reader,2)
+        editor.app.bridge.execute_gradient_map.assert_awaited_once()
+        self.assertEqual(editor.phase,'closed')
+        self.assertEqual(desktop.gradient_window,(0,0))
+        self.assertFalse(ipc.busy(host))
+        self.assertTrue(ipc.supports(host))
+
+    async def test_selected_shared_route_never_reopens_child_after_ambiguous_delivery(self):
+        editor, desktop, transport, _, response = self.opening()
+        desktop.shared_map_available = lambda:True
+        desktop.shared_map_unresolved = lambda:False
+        desktop.open_shared_gradient_map = AsyncMock(side_effect=SharedMapTransportError('ambiguous send'))
+        editor.focus_loading_workspace = AsyncMock()
+        transport.call.return_value = {'gradient_map':response}
+        with self.assertRaisesRegex(SharedMapTransportError,'ambiguous send'):
+            await editor.open({'menu_epoch':6},map_edit=True)
+        desktop.open_shared_gradient_map.assert_awaited_once()
+        editor.prepare_window.assert_not_awaited()
+        editor.start_window.assert_not_awaited()
+        desktop.hide_if_epoch.assert_not_called()
+        desktop.shared_map_available = lambda:False
+        desktop.shared_map_unresolved = lambda:True
+        with self.assertRaisesRegex(RuntimeError,'已打开的渐变窗口'):
+            await editor.open({'menu_epoch':6},map_edit=True)
+        desktop.open_shared_gradient_map.assert_awaited_once()
+        editor.prepare_window.assert_not_awaited()
 
     async def test_unavailable_or_different_map_readback_does_not_open_a_window(self):
         for result in ({'available': False}, {'available': True, 'target': {'document_id': 99}}):

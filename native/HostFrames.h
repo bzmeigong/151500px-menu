@@ -23,6 +23,9 @@ static void drawGradientWindowFrame() {
     else if(!gradientGeometryCheck && gradientCanvas.visual && IsWindowVisible(gradientCanvas.visual))gradientCanvas.hide();
 }
 
+static void pollSharedMapPipe();
+static void stopSharedMapPipe();
+
 static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) {
     int frames=0;
     std::string scannedDocument,scannedNotice,scannedTask,scannedSearch,scannedGradientMessage;
@@ -62,6 +65,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 if (frames==2) requireText("\xE9\xBE\x98"); // Rare document-name glyph U+9F98.
             }
             if (fabsf(dpi-scale)>.01f || fontDirty) {
+                stopSharedMapPipe();
                 sharedGradientOffer.invalidateGraphics();
                 ImGui_ImplDX11_InvalidateDeviceObjects();scale=dpi;theme();fontAtlas.load();
                 // Inject an early GPU creation failure into the native test.
@@ -82,11 +86,13 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
             }
             // Prepare pending fonts while hidden, on receipt of PS status.
             if(rendererDirty && !IsWindowVisible(window)) {
+                stopSharedMapPipe();
                 sharedGradientOffer.invalidateGraphics();
                 if(!recoverRenderer())throw std::runtime_error("Unable to switch menu graphics device");
                 rendererDirty=false;
                 std::cout<<Json{{"type","graphics"},{"graphics",graphicsInfo()}}.dump()<<std::endl;
             }
+            pollSharedMapPipe();
             // Deferring this until ShowWindow blocked the first CapsLock frame.
             // Preserve an acquired slot if a hide arrived during the wait.
             // Dropping it without Present can strand the next reopen.
@@ -106,6 +112,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 continue;
             }
             if (FAILED(device->GetDeviceRemovedReason()) || !hostSurface.target) {
+                stopSharedMapPipe();
                 sharedGradientOffer.invalidateGraphics();
                 if (!recoverRenderer()) throw std::runtime_error("Unable to recover removed graphics device");
                 continue;

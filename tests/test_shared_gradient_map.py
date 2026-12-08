@@ -4,7 +4,7 @@ from ctypes import wintypes
 import json
 import os
 import subprocess
-from threading import Event, Lock, Thread
+from threading import Event, Lock, RLock, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -59,6 +59,36 @@ class SharedMapCapabilityTests(unittest.TestCase):
                 else:
                     desktop.shared_map_ipc.attach.assert_not_called()
 
+    def test_desktop_checks_frozen_target_again_before_pipe_write(self):
+        desktop=object.__new__(Desktop)
+        desktop.window_lock=RLock()
+        desktop.process=process=SimpleNamespace(pid=17,poll=lambda:None)
+        desktop.overlay_closing=None
+        desktop.shared_map_ipc=SimpleNamespace(supports=lambda current: current is process)
+        desktop.require_action_focus=Mock()
+        desktop.visible=True
+        desktop.menu_epoch=14
+        desktop.target=200
+        desktop.hwnd=101
+        desktop.preview_input_guard=False
+        desktop.panel_context=SimpleNamespace(current={'kind':'layers'})
+        desktop.gui=SimpleNamespace(IsWindowVisible=lambda hwnd:hwnd==101, GetWindow=lambda *_:200)
+        desktop.gradient_window=(0,0)
+        desktop._workspace_root=lambda hwnd: hwnd
+        desktop._send_menu_event=Mock(return_value=True)
+        target={'session':'uxp-fixture','document_id':22,'active_layer_id':33,'layer_ids':[33]}
+        desktop.menu_layer_context={**target,'kind':'adjustment','gradient_map':True}
+        packet={'type':'gradient.open','shared_dock':{'owner':200,'owner_pid':18,'epoch':14},'target':target}
+        with patch('backend.desktop.shared_map_trial',return_value=True), patch(
+                'win32process.GetWindowThreadProcessId',return_value=(1,18)):
+            self.assertTrue(desktop._send_shared_map_packet(process,packet))
+            desktop._send_menu_event.assert_called_once_with(
+                {'type':'gradient.open','shared_dock':packet['shared_dock']},expected_process=process)
+            desktop.menu_layer_context.update(active_layer_id=34,layer_ids=[34])
+            with self.assertRaises(SharedMapNotSent):
+                desktop._send_shared_map_packet(process,packet)
+            desktop._send_menu_event.assert_called_once()
+
     def test_desktop_writer_rechecks_the_exact_process_under_existing_lock(self):
         desktop=object.__new__(Desktop)
         desktop.menu_lock=Lock()
@@ -95,6 +125,13 @@ class SharedMapIpcTests(unittest.IsolatedAsyncioTestCase):
                 'map_mode':True,'map_generation':generation, **values}
         self.assertTrue(self.ipc.ingest(process or self.process, packet))
 
+    async def arm(self, dock):
+        task=asyncio.create_task(dock.arm())
+        while not dock._arm_sent:
+            await asyncio.sleep(0)
+        self.receive('gradient.shared.armed', dock.generation)
+        await task
+
     async def test_stale_ready_and_close_apply_cannot_claim_newer_dock(self):
         dock=await self.open_editor()
         other=SimpleNamespace(pid=17)
@@ -109,6 +146,10 @@ class SharedMapIpcTests(unittest.IsolatedAsyncioTestCase):
         self.receive('gradient.shared.ready',vertices=24)
         self.assertEqual(await dock.wait_ready(),300)
 
+        self.receive('gradient.apply',draft=DRAFT,pointerReleased=True)
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(dock.next_event(), .02)
+        await self.arm(dock)
         self.receive('gradient.apply',generation=26,draft=DRAFT,pointerReleased=True)
         self.receive('gradient.apply',draft=DRAFT,pointerReleased=True)
         self.receive('gradient.apply',draft=DRAFT,pointerReleased=True)
@@ -157,6 +198,7 @@ class SharedMapIpcTests(unittest.IsolatedAsyncioTestCase):
         active=await self.open_editor()
         self.receive('gradient.shared.ready',vertices=5)
         await active.wait_ready()
+        await self.arm(active)
         self.receive('gradient.apply',draft=DRAFT,pointerReleased=True)
         self.assertEqual((await active.next_event())['type'],'gradient.apply')
         self.ipc.eof(fresh)
@@ -174,8 +216,38 @@ class SharedMapIpcTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(SharedMapTransportError,'not confirmed'):
             await self.open_editor(28)
         self.assertTrue(self.ipc.busy(self.process))
+        self.assertTrue(self.ipc.unresolved())
+        self.assertFalse(self.ipc.busy(SimpleNamespace(pid=18)))
         with self.assertRaisesRegex(SharedMapTransportError,'still owns'):
             await self.open_editor(29)
+
+    async def test_renderer_loss_releases_only_the_exact_dead_window(self):
+        dock=await self.open_editor()
+        self.receive('gradient.shared.ready',vertices=12)
+        await dock.wait_ready()
+        await self.arm(dock)
+        self.receive('gradient.apply',draft=DRAFT,pointerReleased=True)
+        self.assertEqual((await dock.next_event())['type'],'gradient.apply')
+        self.closed.return_value=False
+        self.receive('gradient.shared.lost')
+        self.receive('gradient.shared.refused',scope={**self.scope,'hwnd':0})
+        await asyncio.sleep(0)
+        self.assertTrue(self.ipc.busy(self.process))
+        self.closed.return_value=True
+        self.receive('gradient.shared.lost')
+        with self.assertRaisesRegex(SharedMapTransportError,'lost before an exact close'):
+            await dock.wait_closed()
+        self.assertFalse(self.ipc.busy(self.process))
+
+    async def test_matching_prearm_refusal_releases_without_retiring_a_newer_peer(self):
+        dock=await self.open_editor()
+        self.receive('gradient.shared.refused',scope={**self.scope,'hwnd':0})
+        with self.assertRaisesRegex(SharedMapTransportError,'refused'):
+            await dock.wait_ready()
+        peer=await self.open_editor(28)
+        self.receive('gradient.shared.refused',27,scope={**self.scope,'hwnd':0})
+        self.receive('gradient.shared.ready',28,vertices=42)
+        self.assertEqual(await peer.wait_ready(),300)
 
     async def test_cancel_is_once_and_stale_packets_never_look_like_main_actions(self):
         dock=await self.open_editor()
@@ -183,6 +255,7 @@ class SharedMapIpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.ipc.ingest(self.process,{'type':'action','action':'gradient.open'}))
         self.receive('gradient.shared.ready',vertices=24)
         await dock.wait_ready()
+        await self.arm(dock)
         self.assertTrue(await dock.request_close())
         self.assertFalse(await dock.request_close())
         self.receive('gradient.cancel',draft=DRAFT,pointerReleased=False)
@@ -195,6 +268,46 @@ class SharedMapIpcTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SharedMapNativeTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(os.environ.get('PX_MENU_SHARED_MAP_TEST_EXE'), 'Requires the isolated native component')
+    async def test_regular_menuhost_only_advertises_when_both_gates_are_enabled(self):
+        exe = os.environ['PX_MENU_SHARED_MAP_TEST_EXE']
+        sessions = []
+        for first, second in (('0','0'), ('1','0'), ('0','1'), ('1','1'), ('1','1')):
+            env = dict(os.environ, PX_MENU_GRADIENT_MAP_TRIAL=first,
+                       PX_MENU_SHARED_GRADIENT_MAP_TRIAL=second)
+            process = await asyncio.create_subprocess_exec(
+                exe, '--parent', str(os.getpid()), env=env, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                line = await asyncio.wait_for(process.stdout.readline(),5)
+                hello = json.loads(line)
+                self.assertEqual(hello['type'],'ready')
+                host = SharedMapHost.from_ready(process,hello)
+                if (first,second)==('1','1'):
+                    self.assertIsNotNone(host)
+                    sessions.append(host.session)
+                    # This is a real ordinary MenuHost with no Photoshop owner
+                    # or authenticated Caps selection. Even with both flags an
+                    # exact pipe session alone cannot open a production editor.
+                    scope={'session':host.session,'owner':host.hwnd,'owner_pid':host.pid,'epoch':14,'hwnd':0}
+                    packet={'type':'gradient.open','phase':'editing','draft':DRAFT,'base':DRAFT,'shared_dock':scope,
+                            'map_mode':True,'map_generation':27}
+                    process.stdin.write((json.dumps(packet)+'\n').encode())
+                    await process.stdin.drain()
+                    refusal = json.loads(await asyncio.wait_for(process.stdout.readline(),5))
+                    self.assertEqual((refusal['type'],refusal['shared_dock'],refusal['map_generation']),
+                                     ('gradient.shared.refused',scope,27))
+                else:
+                    self.assertIsNone(host)
+                process.stdin.close()
+                self.assertEqual(await asyncio.wait_for(process.wait(),5),0)
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await asyncio.wait_for(process.wait(),5)
+        self.assertEqual(len(set(sessions)),2)
+
     @unittest.skipUnless(os.environ.get('PX_MENU_SHARED_MAP_TEST_EXE'), 'Requires the isolated native CLI diagnostic')
     async def test_real_hidden_dock_uses_shared_pipe_until_main_eof(self):
         # The test deliberately admits the hidden peer. This handshake never
@@ -254,6 +367,7 @@ class SharedMapNativeTests(unittest.IsolatedAsyncioTestCase):
             dock=await ipc.open(process,hint['owner'],hint['owner_pid'],hint['epoch'],27,DRAFT,DRAFT)
             hwnd=await dock.wait_ready()
             scope={**hint,'hwnd':hwnd}
+            await dock.arm()
             send(process,{'type':'gradient.shared.pipe.apply','map_mode':True,'map_generation':27,'shared_dock':scope})
             action=await asyncio.wait_for(dock.next_event(),2)
             self.assertEqual(action['type'],'gradient.apply')

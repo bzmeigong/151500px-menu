@@ -21,7 +21,7 @@ from .paths import ROOT, runtime_dir, overlay_command
 from .plugin_data_watcher import PluginDataSignal
 from .panel_context import PanelContext, panel_flags
 from .layer_context import fresh
-from .gradient_map import trial_enabled as gradient_map_trial
+from .gradient_map import menu_target as gradient_map_menu_target, trial_enabled as gradient_map_trial
 from .shared_gradient_map import SharedMapHost, SharedMapIpc, SharedMapNotSent, trial_enabled as shared_map_trial
 
 TITLE = "151500px-menu - Actions"
@@ -923,46 +923,55 @@ class Desktop:
             'message':str(message)[:160],'epoch':self.menu_epoch,'serial':self.preview_hint_serial,
             'owner':owner,'anchor':self._clipboard_anchor(owner)})
 
-    @window_transition
-    def _shared_map_open_host(self, owner, epoch):
+    def shared_map_available(self):
         process = self.process
-        if not shared_map_trial() or not self.shared_map_ipc.supports(process):
+        return (shared_map_trial() and process is not None and process is not self.overlay_closing and
+                self.shared_map_ipc.supports(process) and process.poll() is None)
+
+    def shared_map_unresolved(self):
+        return self.shared_map_ipc.unresolved()
+
+    @window_transition
+    def _shared_map_open_host(self, owner, epoch, target):
+        process = self.process
+        if not self.shared_map_available():
             return None
         self.require_action_focus()
         context = self.menu_layer_context or {}
         panel = self.panel_context.current if self.panel_context else {}
-        ids = context.get('layer_ids', [])
         if (not self.visible or self.menu_epoch != epoch or self.target != owner or self.preview_input_guard or
-                panel.get('kind') != 'layers' or not fresh(context) or context.get('gradient_map') is not True or
-                len(ids) != 1 or context.get('locked') or context.get('background') or
-                self.gradient_window != (0, 0) or self._workspace_root(owner) != owner):
+                panel.get('kind') != 'layers' or self.gradient_window != (0, 0) or
+                not self.gui.IsWindowVisible(self.hwnd) or self.gui.GetWindow(self.hwnd, 4) != owner or
+                self._workspace_root(owner) != owner or gradient_map_menu_target(context) != target):
             raise SharedMapNotSent('The verified Gradient Map menu or target changed before dispatch')
         import win32process
         return process, win32process.GetWindowThreadProcessId(owner)[1]
 
-    async def open_shared_gradient_map(self, owner, epoch, generation, draft, base):
+    async def open_shared_gradient_map(self, owner, epoch, generation, draft, base, target):
         # The editor supplies its independently revalidated Photoshop draft.
         # Returning None is only capability unavailability, before dispatch.
-        target = self._shared_map_open_host(owner, epoch)
-        if target is None:
+        host = self._shared_map_open_host(owner, epoch, target)
+        if host is None:
             return None
-        process, owner_pid = target
+        process, owner_pid = host
         return await self.shared_map_ipc.open(
-            process, owner, owner_pid, epoch, generation, copy.deepcopy(draft), copy.deepcopy(base))
+            process, owner, owner_pid, epoch, generation, copy.deepcopy(draft), copy.deepcopy(base),
+            target=copy.deepcopy(target))
 
     def _send_shared_map_packet(self, process, event):
         if event['type'] == 'gradient.open':
             scope = event['shared_dock']
             with self.window_lock:
                 try:
-                    target = self._shared_map_open_host(scope['owner'], scope['epoch'])
+                    target = self._shared_map_open_host(scope['owner'], scope['epoch'], event['target'])
                 except SharedMapNotSent:
                     raise
                 except Exception as error:
                     raise SharedMapNotSent('The shared Gradient Map window is no longer available') from error
                 if target is None or target[0] is not process or target[1] != scope['owner_pid']:
                     raise SharedMapNotSent('The shared Gradient Map host changed before dispatch')
-                return self._send_menu_event(event, expected_process=process)
+                return self._send_menu_event({key:value for key,value in event.items() if key != 'target'},
+                                             expected_process=process)
         return self._send_menu_event(event, expected_process=process)
 
     def _is_shared_map_peer(self, host, scope, generation, *, visible=False):
@@ -979,7 +988,8 @@ class Desktop:
             get_prop = ctypes.windll.user32.GetPropW
             get_prop.argtypes = (W.HWND, W.LPCWSTR)
             get_prop.restype = W.HANDLE
-            return get_prop(hwnd, 'PhotoshopMenu.SharedGradientMap.ReadyGeneration.v1') == generation
+            return (get_prop(hwnd, 'PhotoshopMenu.SharedGradientMap.ReadyGeneration.v1') == generation and
+                    get_prop(hwnd, 'PhotoshopMenu.GradientNavigation.Owner.v1') == owner)
         except Exception:
             return False
 

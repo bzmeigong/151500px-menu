@@ -13,6 +13,7 @@ from .gradient_map import trial_enabled as map_trial_enabled
 _PROTOCOL = 1
 _SCOPE_KEYS = {'session', 'owner', 'owner_pid', 'epoch', 'hwnd'}
 _PEER_EVENTS = {'gradient.shared.ready', 'gradient.shared.state', 'gradient.shared.closed',
+                'gradient.shared.armed', 'gradient.shared.lost', 'gradient.shared.refused',
                 'gradient.update', 'gradient.apply', 'gradient.cancel'}
 _DRAFT_EVENTS = {'gradient.update', 'gradient.apply', 'gradient.cancel'}
 _TERMINAL_PHASES = {'closing', 'closed'}
@@ -75,6 +76,8 @@ class SharedMapDock:
         self._fault = None
         self._phase = 'opening'
         self._sent_phase = None
+        self._arm_sent = False
+        self._armed = False
 
     @property
     def hwnd(self):
@@ -85,6 +88,17 @@ class SharedMapDock:
         if self._phase == 'closed':
             raise SharedMapTransportError('The shared Gradient Map dock has closed')
         return self.hwnd
+
+    def is_live(self):
+        return (self._armed and self._fault is None and self._phase != 'closed' and
+                self._bridge._is_peer(self._host, self._scope, self.generation, visible=True))
+
+    async def arm(self, timeout=3):
+        if not self.hwnd or self._phase != 'editing' or self._fault or self._arm_sent:
+            raise SharedMapTransportError('The shared Gradient Map dock cannot be armed')
+        self._arm_sent = True
+        await self._send({'type':'gradient.arm'})
+        await asyncio.wait_for(self._wait_for(lambda: self._armed), timeout)
 
     async def wait_closed(self, timeout=3):
         await asyncio.wait_for(self._wait_for(lambda: self._phase == 'closed'), timeout)
@@ -153,9 +167,17 @@ class SharedMapDock:
             if type(scope[key]) is not int or scope[key] != self._scope[key]:
                 return
         hwnd = scope['hwnd']
-        if scope['session'] != self._scope['session'] or not _uint(hwnd) or hwnd in (self._host.hwnd, scope['owner']):
+        if scope['session'] != self._scope['session']:
             return
         kind = event['type']
+        if kind == 'gradient.shared.refused':
+            if (self._phase in ('opening', 'editing') and not self._armed and type(hwnd) is int and hwnd == 0 and
+                    (not self.hwnd or self._bridge._is_closed(self.hwnd))):
+                self._bridge._release(self)
+                self._lost('The verified MenuHost refused the shared Gradient Map dock before opening')
+            return
+        if not _uint(hwnd) or hwnd in (self._host.hwnd, scope['owner']):
+            return
         if self._phase == 'opening':
             if (kind == 'gradient.shared.ready' and _uint(event.get('vertices')) and
                     self._bridge._is_peer(self._host, scope, self.generation, visible=True)):
@@ -164,6 +186,12 @@ class SharedMapDock:
                 self._changed.set()
             return
         if hwnd != self.hwnd:
+            return
+        if kind == 'gradient.shared.lost':
+            if self._bridge._is_closed(hwnd):
+                # Visual loss is never proof of a Photoshop write or rollback.
+                self._bridge._release(self)
+                self._lost('The shared Gradient Map dock was lost before an exact close receipt')
             return
         if kind == 'gradient.shared.closed':
             if (self._sent_phase in _TERMINAL_PHASES and event.get('phase') == self._sent_phase and
@@ -174,6 +202,11 @@ class SharedMapDock:
             return
         if not self._bridge._is_peer(self._host, scope, self.generation):
             return
+        if kind == 'gradient.shared.armed':
+            if self._arm_sent and self._phase == 'editing':
+                self._armed = True
+                self._changed.set()
+            return
         if kind == 'gradient.shared.state':
             phase = event.get('phase')
             if phase is not None and phase == self._sent_phase and phase not in _TERMINAL_PHASES:
@@ -181,7 +214,7 @@ class SharedMapDock:
                 if phase == 'error' or phase == 'editing' and self._phase == 'error':
                     self._phase = phase
             return
-        if (kind not in _DRAFT_EVENTS or self._sent_phase in _TERMINAL_PHASES or
+        if (kind not in _DRAFT_EVENTS or not self._armed or self._sent_phase in _TERMINAL_PHASES or
                 not isinstance(event.get('draft'), dict) or type(event.get('pointerReleased')) is not bool):
             return
         if kind == 'gradient.cancel':
@@ -229,7 +262,11 @@ class SharedMapIpc:
         with self._lock:
             return self._dock is not None and self._dock._host.process is process
 
-    async def open(self, process, owner, owner_pid, epoch, generation, draft, base):
+    def unresolved(self):
+        with self._lock:
+            return self._dock is not None
+
+    async def open(self, process, owner, owner_pid, epoch, generation, draft, base, *, target=None):
         if (not _uint(owner) or not _uint(owner_pid, 2**32) or not _uint(epoch, 2**53) or
                 not _uint(generation, 2**53) or not isinstance(draft, dict) or not isinstance(base, dict)):
             raise ValueError('Invalid shared Gradient Map identity or draft')
@@ -243,7 +280,10 @@ class SharedMapIpc:
                 raise SharedMapTransportError('This shared Gradient Map generation was already reserved')
             self._generations.add(generation)
             dock = self._dock = SharedMapDock(self, host, owner, owner_pid, epoch, generation)
-        await dock._send({'type':'gradient.open', 'phase':'editing', 'draft':draft, 'base':base})
+        packet = {'type':'gradient.open', 'phase':'editing', 'draft':draft, 'base':base}
+        if target is not None:
+            packet['target'] = target
+        await dock._send(packet)
         return dock
 
     def _send_current(self, dock, event):

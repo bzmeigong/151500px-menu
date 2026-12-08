@@ -100,6 +100,10 @@ def exercise(process, trace):
     first_peer = open_peer(first)
     rejected("gradient.open", host, second, draft=DRAFT, base=DRAFT, phase="editing")
     rejected("gradient.apply", first_peer, first)
+    rejected("gradient.shared.pipe.apply", first_peer, first)
+    rejected("gradient.arm", {**first_peer, "owner_pid": host["owner_pid"] + 1}, first)
+    same_peer(request("gradient.arm", first_peer, first, "gradient.shared.armed"), first_peer, first)
+    rejected("gradient.arm", first_peer, first)
     rejected("gradient.shared.pipe.apply", {**first_peer, "hwnd": host["owner"]}, first)
     rejected("gradient.shared.pipe.apply", first_peer, second)
     action = request("gradient.shared.pipe.apply", first_peer, first, "gradient.apply")
@@ -123,6 +127,7 @@ def exercise(process, trace):
     rejected("gradient.close", {**second_peer, "session": OTHER}, second)
     probe_document("main received document after stale close", second_peer, second)
 
+    same_peer(request("gradient.arm", second_peer, second, "gradient.shared.armed"), second_peer, second)
     same_peer(request("gradient.close", second_peer, second, "gradient.cancel"), second_peer, second)
     rejected("gradient.close", second_peer, second)
     same_peer(request("gradient.state", second_peer, second, "gradient.shared.closed", phase="closing"),

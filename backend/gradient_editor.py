@@ -22,6 +22,7 @@ from .paths import overlay_command
 from .photoshop_com_default import PhotoshopComUnavailable, running_application
 from .settings import atomic_json
 from .shape_paint import metadata, parameters
+from .shared_gradient_map import SharedMapDock, SharedMapTransportError
 from .uxp_management import photoshop_process_ids
 
 VIEW_SCRIPT = r'''(function(){
@@ -170,10 +171,11 @@ def map_window_ready(hwnd, owner, generation):
 class GradientWindow:
     """Identity captured once for an opened native editor."""
 
-    process: asyncio.subprocess.Process
+    process: asyncio.subprocess.Process | None
     hwnd: int
     owner: int
     epoch: int
+    shared: SharedMapDock | None = None
 
 
 class GradientEditor:
@@ -209,6 +211,7 @@ class GradientEditor:
         self.effect_target = False
         self.map_context = None
         self.map_generation = None
+        self.shared_map_generation = 0
         self.live = False
         self.tint = ''
         self.legacy_preview = False
@@ -237,6 +240,13 @@ class GradientEditor:
                 self.preview.cancel()
 
     async def send_state(self, ack=False):
+        shared = self.window.shared if self.window else None
+        if shared is not None:
+            try:
+                await shared.send_state(self.phase, ack=ack, message=self.message[:1000])
+            except SharedMapTransportError:
+                logging.warning('Shared Gradient Map state was not confirmed', exc_info=True)
+            return
         await self.send({'type':'gradient.state','phase':self.phase,'message':self.message,'ack':ack,
                          'live':self.live, **self.map_tags()})
 
@@ -490,18 +500,16 @@ class GradientEditor:
             process.stdin.write((json.dumps(event)+'\n').encode())
             await asyncio.wait_for(process.stdin.drain(),2)
 
-    async def show_loading(self, desktop, epoch, warmup):
-        menu, owner = desktop.hwnd, self.owner
-        snapshot = desktop.menu_layer_context or {}
-        layer_ids = snapshot.get('layer_ids')
-        frozen = {key:snapshot.get(key) for key in ('session', 'document_id', 'active_layer_id')}
-        frozen['layer_ids'] = list(layer_ids) if isinstance(layer_ids, list) else []
+    @staticmethod
+    def require_loading_menu(desktop, menu, owner, epoch):
+        if (not desktop.visible or (desktop.hwnd, desktop.menu_epoch, desktop.target) != (menu, epoch, owner) or
+                not desktop.gui.IsWindow(menu) or not desktop.gui.IsWindowVisible(menu) or
+                desktop.gui.GetWindow(menu, 4) != owner):
+            raise RuntimeError('菜单或 Photoshop 工作区已改变')
 
+    async def focus_loading_workspace(self, desktop, menu, owner, epoch, snapshot):
         def require_menu():
-            if (not desktop.visible or (desktop.hwnd, desktop.menu_epoch, desktop.target) != (menu, epoch, owner) or
-                    not desktop.gui.IsWindow(menu) or not desktop.gui.IsWindowVisible(menu) or
-                    desktop.gui.GetWindow(menu, 4) != owner):
-                raise RuntimeError('菜单或 Photoshop 工作区已改变')
+            self.require_loading_menu(desktop, menu, owner, epoch)
 
         def require_workspace_focus():
             require_menu()
@@ -512,54 +520,62 @@ class GradientEditor:
             if desktop._workspace_root(desktop.gui.GetForegroundWindow()) != owner:
                 raise RuntimeError('Photoshop 工作区未取得焦点，渐变未打开')
 
+        require_menu()
+        layer_ids = snapshot.get('layer_ids')
+        frozen = {key:snapshot.get(key) for key in ('session', 'document_id', 'active_layer_id')}
+        frozen['layer_ids'] = list(layer_ids) if isinstance(layer_ids, list) else []
+        foreground = desktop.gui.GetForegroundWindow()
+        timed_out = False
+        if desktop._is_menu_window(foreground):
+            from pywintypes import error as win32_error
+
+            try:
+                await asyncio.to_thread(desktop.gui.SendMessageTimeout, menu, 0x8019, owner, 0, 2, 500)
+            except win32_error as error:
+                if error.winerror != 1460:
+                    raise
+                # The receiver can finish a timed-out SendMessageTimeout
+                # delivery. Observe the resulting focus without replaying it.
+                timed_out = True
+            for _ in range(50):
+                require_menu()
+                foreground = desktop.gui.GetForegroundWindow()
+                if desktop._workspace_root(foreground) == owner:
+                    break
+                if not desktop._is_menu_window(foreground):
+                    raise RuntimeError('Photoshop 工作区未取得焦点，渐变未打开')
+                await asyncio.sleep(.01)
+        await asyncio.to_thread(require_workspace_focus)
+        if timed_out:
+            if frozen['active_layer_id'] is None and len(frozen['layer_ids']) == 1:
+                frozen['active_layer_id'] = frozen['layer_ids'][0]
+            expected = validate_target(frozen)
+            session = frozen['session']
+            if not isinstance(session, str) or not session:
+                raise RuntimeError('渐变选择或 UXP 会话无法核对')
+            result = await asyncio.to_thread(self.app.bridge.transport.call, 'capture', expected_session=session,
+                                             before_publish=require_workspace_focus, timeout=6)
+            await asyncio.to_thread(require_workspace_focus)
+            current = result.get('target') or {}
+            if current.get('session') != session or validate_target(current) != expected:
+                raise RuntimeError('渐变目标已改变，本次未修改')
+            logging.info('Gradient focus handoff verified after Win32 timeout')
+        if desktop.input_focus:
+            desktop.input_focus.refresh()
+        if desktop.input_language:
+            desktop.input_language.wake.set()
+
+    async def show_loading(self, desktop, epoch, warmup):
+        menu, owner = desktop.hwnd, self.owner
+        snapshot = desktop.menu_layer_context or {}
         process, hwnd = await asyncio.shield(warmup)
         self.process = process
         try:
-            require_menu()
+            self.require_loading_menu(desktop, menu, owner, epoch)
             await asyncio.to_thread(desktop.require_action_focus)
             self.hwnd = hwnd
             await asyncio.to_thread(desktop.register_gradient_window, hwnd, owner)
-            require_menu()
-            foreground = desktop.gui.GetForegroundWindow()
-            timed_out = False
-            if desktop._is_menu_window(foreground):
-                from pywintypes import error as win32_error
-
-                try:
-                    await asyncio.to_thread(desktop.gui.SendMessageTimeout, menu, 0x8019, owner, 0, 2, 500)
-                except win32_error as error:
-                    if error.winerror != 1460:
-                        raise
-                    # The receiver can finish a timed-out SendMessageTimeout
-                    # delivery. Observe the resulting focus without replaying it.
-                    timed_out = True
-                for _ in range(50):
-                    require_menu()
-                    foreground = desktop.gui.GetForegroundWindow()
-                    if desktop._workspace_root(foreground) == owner:
-                        break
-                    if not desktop._is_menu_window(foreground):
-                        raise RuntimeError('Photoshop 工作区未取得焦点，渐变未打开')
-                    await asyncio.sleep(.01)
-            await asyncio.to_thread(require_workspace_focus)
-            if timed_out:
-                if frozen['active_layer_id'] is None and len(frozen['layer_ids']) == 1:
-                    frozen['active_layer_id'] = frozen['layer_ids'][0]
-                expected = validate_target(frozen)
-                session = frozen['session']
-                if not isinstance(session, str) or not session:
-                    raise RuntimeError('渐变选择或 UXP 会话无法核对')
-                result = await asyncio.to_thread(self.app.bridge.transport.call, 'capture', expected_session=session,
-                                                 before_publish=require_workspace_focus, timeout=6)
-                await asyncio.to_thread(require_workspace_focus)
-                current = result.get('target') or {}
-                if current.get('session') != session or validate_target(current) != expected:
-                    raise RuntimeError('渐变目标已改变，本次未修改')
-                logging.info('Gradient focus handoff verified after Win32 timeout')
-            if desktop.input_focus:
-                desktop.input_focus.refresh()
-            if desktop.input_language:
-                desktop.input_language.wake.set()
+            await self.focus_loading_workspace(desktop, menu, owner, epoch, snapshot)
             await self.send({'type':'gradient.loading','epoch':epoch,'theme':self.theme,'font':self.font})
         except BaseException:
             process.stdin.close()
@@ -598,6 +614,41 @@ class GradientEditor:
                 desktop.gradient_window = (0, 0)
                 await asyncio.to_thread(desktop.sync_native)
             raise
+
+    async def start_shared_window(self, desktop, epoch, menu):
+        owner = self.owner
+        await self.focus_loading_workspace(desktop, menu, owner, epoch, self.target)
+        dock = await desktop.open_shared_gradient_map(
+            owner, epoch, self.map_generation, self.draft, self.base, self.target)
+        if dock is None:
+            raise RuntimeError('共享渐变映射宿主已改变，本次未打开')
+        try:
+            hwnd = await dock.wait_ready()
+            self.require_loading_menu(desktop, menu, owner, epoch)
+            await asyncio.to_thread(desktop.register_gradient_window, hwnd, owner)
+            _, observed = await self.inspect_map_target(desktop, epoch, owner, menu, self.target)
+            self.require_loading_menu(desktop, menu, owner, epoch)
+            # Each inspect mints a new revision. The original revision remains
+            # bound to the cached raw descriptor and the pending write contract.
+            if any(observed[key] != self.map_context[key] for key in ('history_id', 'gradient')):
+                raise RuntimeError('渐变映射已改变，请重新打开编辑')
+            await dock.arm()
+            if not dock.is_live():
+                raise RuntimeError('共享渐变映射窗口已失效，本次未打开')
+        except BaseException:
+            if dock.hwnd:
+                try:
+                    await dock.send_state('closing', ack=True)
+                    await dock.wait_closed()
+                except (SharedMapTransportError, asyncio.TimeoutError):
+                    logging.warning('Shared Gradient Map setup ended without a close receipt', exc_info=True)
+                if desktop.gradient_window == (dock.hwnd, owner):
+                    desktop.gradient_window = (0, 0)
+                    await asyncio.to_thread(desktop.sync_native)
+            raise
+        self.process, self.hwnd = None, hwnd
+        self.window = GradientWindow(None, hwnd, owner, epoch, dock)
+        self.reader = asyncio.create_task(self.read_window(self.window))
 
     def owns_window(self, window):
         return (self.window is window and self.process is window.process and
@@ -652,11 +703,16 @@ class GradientEditor:
             # The saved overlay can request a view while open() still owns the Photoshop operation lock.
             async with self.lock:
                 pass
-            while self.owns_window(window) and (line := await window.process.stdout.readline()):
-                if not self.owns_window(window):
+            while self.owns_window(window):
+                if window.shared:
+                    event = await window.shared.next_event()
+                else:
+                    line = await window.process.stdout.readline()
+                    event = json.loads(line) if line else None
+                if event is None or not self.owns_window(window):
                     break
-                view_task = await self.dispatch_window_event(window, json.loads(line), view_task)
-        except (OSError, ValueError):
+                view_task = await self.dispatch_window_event(window, event, view_task)
+        except (OSError, ValueError, SharedMapTransportError):
             logging.exception('Native gradient window stream ended')
         finally:
             await self.finish_window_transport(window, tint_task, view_task)
@@ -727,7 +783,8 @@ class GradientEditor:
         if tint_task:
             tint_task.cancel()
             await asyncio.gather(tint_task, return_exceptions=True)
-        window.process.stdin.close()
+        if window.process:
+            window.process.stdin.close()
         owns_close = self.owns_window(window)
         if owns_close:
             desktop = self.app.desktop
@@ -857,8 +914,14 @@ class GradientEditor:
 
     def in_scope(self):
         desktop = self.app.desktop
-        if (not self.hwnd or self.process.returncode is not None or not desktop.gui.IsWindowVisible(self.hwnd) or
-            desktop.gui.IsIconic(self.hwnd) or not desktop._is_photoshop(self.owner)):
+        if not self.hwnd or not desktop._is_photoshop(self.owner):
+            return False
+        shared = self.window.shared if self.window else None
+        if shared:
+            if not shared.is_live():
+                return False
+        elif (not self.process or self.process.returncode is not None or
+              not desktop.gui.IsWindowVisible(self.hwnd) or desktop.gui.IsIconic(self.hwnd)):
             return False
         foreground = desktop.gui.GetForegroundWindow()
         return self.owns_foreground(foreground) or desktop._workspace_root(foreground) == self.owner
@@ -866,7 +929,7 @@ class GradientEditor:
     def owns_foreground(self, foreground):
         if foreground == self.hwnd:
             return True
-        if not foreground:
+        if not foreground or self.window and self.window.shared:
             return False
         import win32process
         gui = self.app.desktop.gui
@@ -905,7 +968,9 @@ class GradientEditor:
 
     async def open(self, args, *, effect=False, map_edit=False):
         app = self.app
-        if self.lock.locked() or self.process and self.process.returncode is None or self.reader and not self.reader.done():
+        if (self.lock.locked() or self.process and self.process.returncode is None or
+                self.reader and not self.reader.done() or self.task and not self.task.done() or
+                app.desktop and getattr(app.desktop, 'shared_map_unresolved', lambda:False)() is True):
             raise RuntimeError('请先完成已打开的渐变窗口')
         async with self.lock:
             separate_fill = effect or map_edit
@@ -984,10 +1049,12 @@ class GradientEditor:
                 self.theme = status.get('ui_theme') or 'dark-gray'
                 self.font = status.get('ui_font_size') or 'small'
                 map_context = None
+                use_shared = map_edit and getattr(desktop, 'shared_map_available', lambda:False)() is True
                 if map_edit:
                     observed, map_context = await self.inspect_map_target(desktop, epoch, owner, menu, frozen)
-                warmup = await windows.enter_async_context(self.warming_window(desktop, owner))
-                await self.show_loading(desktop, epoch, warmup)
+                if not use_shared:
+                    warmup = await windows.enter_async_context(self.warming_window(desktop, owner))
+                    await self.show_loading(desktop, epoch, warmup)
                 if map_edit:
                     target = frozen
                     base = parameters({'revision':map_context['revision'], 'fill':map_context['gradient'],
@@ -1025,7 +1092,11 @@ class GradientEditor:
                 self.target, self.owner, self.panel_hint, self.channel = target, owner, panel_hint, channel
                 self.effect_target = effect
                 self.map_context = map_context
-                self.map_generation = secrets.randbelow(2**52 - 1) + 1 if map_context else None
+                if use_shared:
+                    self.shared_map_generation += 1
+                    self.map_generation = self.shared_map_generation
+                else:
+                    self.map_generation = secrets.randbelow(2**52 - 1) + 1 if map_context else None
                 self.compared_preview = None
                 self.compare_release_pending = False
                 self.legacy_preview = base.get('preview_engine') == 'legacy-com'
@@ -1045,7 +1116,10 @@ class GradientEditor:
                 self.phase = 'editing'
                 self.message = '已恢复上次草稿' if self.draft != self.base else ''
                 try:
-                    await self.start_window(desktop, epoch, warmup)
+                    if use_shared:
+                        await self.start_shared_window(desktop, epoch, menu)
+                    else:
+                        await self.start_window(desktop, epoch, warmup)
                 except Exception:
                     self.phase = 'closed'
                     raise
@@ -1263,7 +1337,14 @@ class GradientEditor:
         if self.preview:
             self.phase = 'closing'
             self.preview.cancel()
-        if self.process and self.process.returncode is None:self.process.stdin.close()
+        shared = self.window.shared if self.window else None
+        if shared:
+            try:
+                await shared.request_close()
+            except SharedMapTransportError:
+                logging.warning('Shared Gradient Map close was not confirmed', exc_info=True)
+        elif self.process and self.process.returncode is None:
+            self.process.stdin.close()
         if self.task and not self.task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(self.task), 10)

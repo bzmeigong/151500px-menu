@@ -94,6 +94,12 @@ public:
         return ImGui_ImplWin32_WndProcHandler(candidate,message,key,value);
     }
 
+    bool wantsTextInput() const {
+        if(!imgui)return false;
+        const ContextScope active(imgui);
+        return ImGui::GetIO().WantTextInput;
+    }
+
     template<typename Draw>
     Frame render(Draw draw,UINT flags=0) {
         if(!immediate || !presentation.target)return {};

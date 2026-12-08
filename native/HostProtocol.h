@@ -196,11 +196,11 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
     }
 }
 
-static bool routeSharedMapPipeTrial(const Json& event,const std::string& type);
+static bool routeSharedMapPipe(const Json& event,const std::string& type);
 
 static void accept(const Json& event) {
     std::string type=event.value("type","");
-    if(routeSharedMapPipeTrial(event,type))return;
+    if(routeSharedMapPipe(event,type))return;
     if(type=="pattern.thumbnails"){
         if(menuEpoch==event.value("epoch",LPARAM(-1)) && patternThumbnails::request==event.value("request",-1))
             patternThumbnails::load(event.at("tiles"));

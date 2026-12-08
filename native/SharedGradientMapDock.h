@@ -24,7 +24,7 @@ private:
     HostWindowRenderer graphics;
     GradientPanel panel;
     Events events;
-    bool registered=false,closeRequested=false,invalidated=false,ready=false;
+    bool registered=false,closeRequested=false,invalidated=false,ready=false,armed=false;
 
     static LRESULT CALLBACK windowProcedure(HWND hwnd,UINT message,WPARAM key,LPARAM value) {
         if(message==WM_NCCREATE){
@@ -35,8 +35,21 @@ private:
         if(!dock || dock->binding.hwnd!=hwnd)return DefWindowProcW(hwnd,message,key,value);
         switch(message){
         case WM_CLOSE:
-            dock->closeRequested=true;
+            if(dock->armed)dock->closeRequested=true;
+            else dock->invalidated=true;
             return 0;
+        case WM_NCHITTEST:
+            if(!dock->armed)return HTTRANSPARENT;
+            break;
+        case WM_MOUSEACTIVATE:
+            if(!dock->armed)return MA_NOACTIVATEANDEAT;
+            break;
+        case WM_KEYDOWN:
+            if(dock->armed && key==VK_ESCAPE && !dock->graphics.wantsTextInput()){
+                dock->closeRequested=true;
+                return 0;
+            }
+            break;
         case WM_DPICHANGED:
             dock->invalidated=true;
             return 0;
@@ -49,12 +62,11 @@ private:
             BeginPaint(hwnd,&paint);EndPaint(hwnd,&paint);
             return 0;
         }
-        default:
-            if(dock->current()){
-                const auto handled=dock->graphics.windowMessage(hwnd,message,key,value);
-                if(handled)return handled;
-            }
-            break;
+        default:break;
+        }
+        if(dock->armed && dock->current()){
+            const auto handled=dock->graphics.windowMessage(hwnd,message,key,value);
+            if(handled)return handled;
         }
         return DefWindowProcW(hwnd,message,key,value);
     }
@@ -67,8 +79,7 @@ private:
     bool current() const {
         DWORD pid=0;
         GetWindowThreadProcessId(binding.owner,&pid);
-        return !invalidated && binding.ownerPid && pid==binding.ownerPid && IsWindowEnabled(binding.owner) &&
-            !IsIconic(binding.owner) && ownsHwnd() &&
+        return !invalidated && binding.ownerPid && pid==binding.ownerPid && ownsHwnd() &&
             GetWindow(binding.hwnd,GW_OWNER)==binding.owner;
     }
 
@@ -149,6 +160,23 @@ public:
         return result;
     }
 
+    bool show() {
+        if(!current() || !ready ||
+           !SetPropW(binding.hwnd,GradientNavigation::ownerProperty,binding.owner))return false;
+        graphics.setOpacity(1.f);
+        return SetWindowPos(binding.hwnd,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW) &&
+            IsWindowVisible(binding.hwnd);
+    }
+
+    void hide() {
+        if(!ownsHwnd() || !IsWindowVisible(binding.hwnd))return;
+        if(GetCapture()==binding.hwnd)ReleaseCapture();
+        panel.flush(true);
+        ShowWindow(binding.hwnd,SW_HIDE);
+    }
+
+    void arm() {armed=true;}
+
     bool matches(const Binding& expected) const {
         return ready && current() && expected.hwnd==binding.hwnd && expected.owner==binding.owner &&
             expected.ownerPid==binding.ownerPid && expected.epoch==binding.epoch &&
@@ -180,13 +208,14 @@ public:
         graphics.close();
         if(ownsHwnd()){
             if(GetCapture()==binding.hwnd)ReleaseCapture();
+            RemovePropW(binding.hwnd,GradientNavigation::ownerProperty);
             RemovePropW(binding.hwnd,readyProperty);
             DestroyWindow(binding.hwnd);
         }
         if(registered)UnregisterClassW(className,GetModuleHandleW(nullptr));
         binding={};
         events={};panel=GradientPanel{};
-        registered=closeRequested=invalidated=ready=false;
+        registered=closeRequested=invalidated=ready=armed=false;
     }
 
     const Binding& identity() const {return binding;}

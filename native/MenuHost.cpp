@@ -475,7 +475,17 @@ int main() {
         return passed?0:1;
     }
     if (preview.empty() && !selfTest) {
-        std::cout<<Json({{"type","ready"},{"hwnd",reinterpret_cast<uintptr_t>(window)},{"pid",GetCurrentProcessId()},{"graphics",graphicsInfo()},{"pie_right_inset",pieRightInset},{"canvas_pie_right_inset",canvasPieRightInset},{"shared_gradient_offer",!gradientWindow}}).dump()<<std::endl;
+        Json ready{{"type","ready"},{"hwnd",reinterpret_cast<uintptr_t>(window)},{"pid",GetCurrentProcessId()},
+            {"graphics",graphicsInfo()},{"pie_right_inset",pieRightInset},{"canvas_pie_right_inset",canvasPieRightInset},
+            {"shared_gradient_offer",!gradientWindow}};
+        if(!gradientWindow && parent){
+            const auto session=sharedMapPipeSessionId();
+            if(!session.empty()){
+                sharedMapPipe.emplace(window,session,false);
+                ready["shared_gradient_map"]={{"protocol",1},{"session",session}};
+            }
+        }
+        std::cout<<ready.dump()<<std::endl;
         std::thread(readEvents).detach();
         if (parent) std::thread([parent]{HANDLE process=OpenProcess(SYNCHRONIZE,FALSE,parent);if (process){WaitForSingleObject(process,INFINITE);CloseHandle(process);}PostMessageW(window,gradientWindow?WM_APP+32:WM_CLOSE,0,0);}).detach();
     } else {
@@ -762,6 +772,7 @@ int main() {
         }
     }
     const int frameResult=runHostFrames(io,testOrigin,fontAtlas);
+    stopSharedMapPipe();
     sharedGradientOffer.close();
     if(frameResult!=0)return frameResult;
     ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();releaseTarget();
