@@ -1,4 +1,5 @@
 // Local diagnostic for a fresh, independently created WF6 raster fixture.
+const {nativeSelectionProperty}=require('./layer-context.js');
 const armFile='gradient-map-inspect-arm.json';
 const writeArmFile='gradient-map-write-arm.json';
 const writeCommand='gradient.mapDiagnostic';
@@ -29,11 +30,11 @@ function changePlan(hex) {
   return {seed,after:hex.slice(0,144)+'dcdb'+hex.slice(148)};
 }
 
-function structuredSet(target, seed) {
+function structuredSet(seed) {
   const color=(location,red,grain,blue)=>({_obj:'colorStop',location,midpoint:50,
     type:{_enum:'colorStopType',_value:'userStop'},color:{_obj:'RGBColor',red,grain,blue}});
   const opacity=location=>({_obj:'transferSpec',location,midpoint:50,opacity:{_unit:'percentUnit',_value:100}});
-  return {_obj:'set',_target:[{_ref:'adjustmentLayer',_id:target.layer_id},{_ref:'document',_id:target.document_id}],
+  return {_obj:'set',_target:[{_ref:'adjustmentLayer',_enum:'ordinal',_value:'targetEnum'}],
     to:{_obj:'gradientMapClass',reverse:false,dither:false,gradient:{_obj:'gradientClassEvent',
       name:'WF6 RGB synthetic probe',gradientForm:{_enum:'gradientForm',_value:'customStops'},
       randomSeed:seed,interfaceIconFrameDimmed:4096,colors:[color(0,220,44,96),color(4096,244,216,138)],
@@ -174,6 +175,15 @@ function createGradientMapProbe(ps,hostVersion,session,token) {
     return {history:id, count:recordHistory?states.length:null,
       previous:recordHistory && states.length>1?states[states.length-2].id:null,raw:descriptor.legacy_content.hex};
   }
+  async function nativeActiveTarget(target) {
+    const rows=await ps.action.batchPlay([nativeSelectionProperty('documentID'),nativeSelectionProperty('targetLayersIDs'),
+      nativeSelectionProperty('layerID',true)],{});
+    const selected=rows?.[1]?.targetLayersIDs;
+    if(!Array.isArray(rows) || rows.length!==3 || rows.some(row=>!row || row._obj==='error') ||
+        rows[0].documentID!==target.document_id || rows[2].layerID!==target.layer_id || !Array.isArray(selected) ||
+        selected.length!==1 || selected[0]?._ref!=='layer' || selected[0]._id!==target.layer_id)
+      throw Error('Native Gradient Map document or selection changed before Set');
+  }
   async function write(folder,request,onStage) {
     // Synchronous observation only. Never await a stage observer inside modal.
     const mark=stage=>{try{onStage?.(stage);}catch(_){}};
@@ -210,12 +220,17 @@ function createGradientMapProbe(ps,hostVersion,session,token) {
           mark('map-read-suspended');
           const checked=await rawSnapshot(target,target.history_id,false);
           if(checked.raw!==expected || !current())throw Error('Gradient Map changed just before writing');
+          // COM verified the adjustmentLayer ordinal. Fence the native active
+          // target immediately before using it. Fixed IDs still own every RAW read.
+          mark('map-native-selection');
+          await nativeActiveTarget(target);
+          if(!current())throw Error('Gradient Map diagnostic expired before active adjustment Set');
           guard(target,target.history_id,true);
           started=true;
-          mark('map-set');
-          const result=await ps.action.batchPlay([structuredSet(target,plan.seed)],{});
+          mark('map-set-target-enum');
+          const result=await ps.action.batchPlay([structuredSet(plan.seed)],{});
           if(!Array.isArray(result) || result.length!==1 || !result[0] || result[0]._obj==='error')
-            throw Error('Photoshop rejected the fixed Gradient Map Set');
+            throw Error('Photoshop rejected the active Gradient Map Set');
           mark('map-read-applied');
           const applied=await rawSnapshot(target,null,false);
           if(applied.raw!==plan.after || !current())throw Error('Gradient Map color, seed or protected bytes do not match');

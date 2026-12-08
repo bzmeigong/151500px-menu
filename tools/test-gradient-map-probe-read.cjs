@@ -44,7 +44,8 @@ const changedHex=originalHex.slice(0,144)+'dcdb'+originalHex.slice(148);
 const bytes=hex=>Uint8Array.from(Buffer.from(hex,'hex')).buffer;
 
 async function writeCases() {
-  for(const scenario of ['commit','busy-set','observer-fault','wrong-before','no-permit','seed-shift',
+  const rejectedTarget=['native-doc-drift','native-active-drift','native-selection-drift','history-after-native','expired-after-native'];
+  for(const scenario of ['commit','busy-set','observer-fault','wrong-before','no-permit','seed-shift','set-unavailable',...rejectedTarget,
     'rollback-unconfirmed','commit-unconfirmed','modal-exit-unconfirmed']) {
     const f=fixture();
     const {gradient_map_probe:binding,...envelope}=f.request;
@@ -53,7 +54,7 @@ async function writeCases() {
     const previous=f.ps.action.batchPlay;
     f.document.historyStates=[{id:27},{id:28}];
     f.alteration.legacyContentData=bytes(scenario==='wrong-before'?changedHex:originalHex);
-    let setCount=0,modalCount=0,stops=[],reachedSet,releaseSet;
+    let setCount=0,nativeReads=0,modalCount=0,stops=[],reachedSet,releaseSet;
     const stages=[];
     const atSet=new Promise(resolve=>{reachedSet=resolve;});
     const blocked=new Promise(resolve=>{releaseSet=resolve;});
@@ -67,7 +68,10 @@ async function writeCases() {
             f.document.activeHistoryState={id:29};
             f.document.historyStates.push({id:29});
             if(scenario==='commit-unconfirmed')throw Error('lost commit');
-          }else if(scenario!=='rollback-unconfirmed')f.alteration.legacyContentData=bytes(originalHex);
+          }else if(scenario!=='rollback-unconfirmed'){
+            f.document.activeHistoryState={id:28};
+            f.alteration.legacyContentData=bytes(originalHex);
+          }
         },
       }});
       if(scenario==='modal-exit-unconfirmed')throw Error('host exited ambiguously');
@@ -75,13 +79,26 @@ async function writeCases() {
     };
     f.ps.action.batchPlay=async (commands,options)=>{
       const [command]=commands;
+      if(command._obj==='get' && commands.length===3) {
+        const active=(property,ref)=>({_obj:'get',_target:[{_ref:'property',_property:property},
+          {_ref:ref,_enum:'ordinal',_value:'targetEnum'}],_options:{dialogOptions:'silent'}});
+        assert.deepEqual(commands,[active('documentID','document'),active('targetLayersIDs','document'),active('layerID','layer')]);
+        nativeReads++;
+        if(scenario==='history-after-native')f.document.activeHistoryState={id:99};
+        if(scenario==='expired-after-native')request.expires_at_ms=Date.now()-1;
+        return [{documentID:scenario==='native-doc-drift'?77:55},
+          {targetLayersIDs:scenario==='native-selection-drift'?[{_ref:'layer',_id:6},{_ref:'layer',_id:7}]:[{_ref:'layer',_id:7}]},
+          {layerID:scenario==='native-active-drift'?6:7}];
+      }
       if(command._obj==='get')return previous(commands,options);
       assert.equal(command._obj,'set');setCount++;
-      assert.deepEqual(command._target,[{_ref:'adjustmentLayer',_id:7},{_ref:'document',_id:55}]);
+      assert.equal(nativeReads,1);
+      assert.deepEqual(command._target,[{_ref:'adjustmentLayer',_enum:'ordinal',_value:'targetEnum'}]);
       assert.equal(command.to.gradient.randomSeed,84902532);
       assert.equal(command.to.gradient.colors[0].color.red,220);
       assert.deepEqual(command.to.gradient.transparency.map(entry=>entry.opacity._value),[100,100]);
       if(scenario==='busy-set'){reachedSet();await blocked;}
+      if(scenario==='set-unavailable')return [{_obj:'error',message:'The command “Set” is not currently available.'}];
       const wrong=changedHex.slice(0,270)+'b9'+changedHex.slice(272);
       f.alteration.legacyContentData=bytes(['seed-shift','rollback-unconfirmed'].includes(scenario)?wrong:changedHex);
       return [{}];
@@ -99,15 +116,15 @@ async function writeCases() {
     assert.equal(probe.acceptsWrite({...request,gradient_map_write:{binding,before_hex:changedHex}}),false);
     const observe=stage=>{
       stages.push(stage);
-      if(scenario==='observer-fault' && stage==='map-set')throw Error('observer failure');
+      if(scenario==='observer-fault' && stage==='map-set-target-enum')throw Error('observer failure');
     };
     const committed=['commit','busy-set','observer-fault'].includes(scenario);
-    if(committed || scenario==='seed-shift'){
+    if(committed || ['seed-shift','set-unavailable',...rejectedTarget].includes(scenario)){
       const operation=probe.write(folder,request,observe);
       if(scenario==='busy-set'){
         await Promise.race([atSet,operation.then(()=>assert.fail('Set should still be waiting'))]);
         await new Promise(resolve=>setImmediate(resolve));
-        assert.equal(stages.at(-1),'map-set');
+        assert.equal(stages.at(-1),'map-set-target-enum');
         assert.equal(setCount,1);
         assert.deepEqual(stops,[]);
         releaseSet();
@@ -119,7 +136,8 @@ async function writeCases() {
       assert.deepEqual(stages,[
         'map-arm-before-modal','map-permit-before-modal','map-target-before-modal','map-modal-requested',
         'map-modal-entered','map-read-before','map-permit-in-modal','map-arm-in-modal','map-suspend-history',
-        'map-read-suspended','map-set','map-read-applied',
+        'map-read-suspended','map-native-selection',
+        ...(rejectedTarget.includes(scenario)?[]:['map-set-target-enum',...(scenario==='set-unavailable'?[]:['map-read-applied'])]),
         ...(committed?['map-commit-history','map-read-committed','map-await-modal-exit']:
           ['map-rollback-history','map-read-rollback','map-await-rollback-modal-exit']),
         'map-modal-exited',
@@ -128,11 +146,13 @@ async function writeCases() {
       const noWrite=['wrong-before','no-permit'].includes(scenario);
       await assert.rejects(probe.write(folder,request,observe),error=>noWrite?error.notExecuted===true:error.resultUnknown===true);
       assert.equal(stages.at(-1),noWrite?'map-not-executed':'map-result-unknown');
-      assert.equal(stages.includes('map-set'),!noWrite);
+      assert.equal(stages.includes('map-set-target-enum'),!noWrite);
     }
     assert.equal(modalCount,scenario==='no-permit'?0:1);
-    assert.equal(setCount,['wrong-before','no-permit'].includes(scenario)?0:1);
-    assert.deepEqual(stops,['wrong-before','no-permit'].includes(scenario)?[]:[!['seed-shift','rollback-unconfirmed'].includes(scenario)]);
+    assert.equal(nativeReads,['wrong-before','no-permit'].includes(scenario)?0:1);
+    assert.equal(setCount,['wrong-before','no-permit',...rejectedTarget].includes(scenario)?0:1);
+    assert.deepEqual(stops,['wrong-before','no-permit'].includes(scenario)?[]:
+      [!['seed-shift','rollback-unconfirmed','set-unavailable',...rejectedTarget].includes(scenario)]);
   }
 }
 
@@ -227,7 +247,7 @@ async function main() {
   assert.match(main,/request\.operation==='set_label' && request\.command===mapWriteCommand\)\{\s*response\.result=await mapProbe\(\)\.write\(folder,request,stage=>\{/);
   await heartbeat(main);
   console.log('Gradient Map read-only envelope, opt-in grant, isolated identity, native get and RAWTYPE telemetry verified offline');
-  console.log('Gradient Map transaction, synchronous stages, busy wait heartbeat, rollback and unknown receipts verified offline');
+  console.log('Gradient Map native selection fence, single ordinal Set, fixed-ID readback, rollback and unknown receipts verified offline');
 }
 
 main().catch(error=>{console.error(error);process.exitCode=1;});
