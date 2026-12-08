@@ -15,22 +15,26 @@ function sameDescriptor(left,right) {
 const documentLayerCount=doc=>({_obj:'get',_target:[{_ref:'property',_property:'numberOfLayers'},
   {_ref:'document',_id:doc}],_options:{dialogOptions:'dontDisplay'}});
 
-async function readLayerEffects(ps,doc,ids,includeVectorMask=false,includePosition=false,includePaint=false,extraFields=[]) {
+async function readLayerEffects(ps,doc,ids,includeVectorMask=false,includePosition=false,includePaint=false,extraFields=[],onRoute=null) {
   const fields=includeVectorMask?['layerID','layerEffects','hasVectorMask','AGMStrokeStyleInfo']:['layerID','layerEffects'];
   if(includePosition)fields.push('itemIndex','parentLayerID');
   if(includePaint)fields.push('adjustment','parentLayerID','layerLocking','background');
   fields.push(...extraFields);
-  let values;
+  let values,route='multiGet';
   try {values=await ps.action.batchPlay(ids.map(id=>({_obj:'multiGet',
     _target:{_ref:[{_ref:'layer',_id:id},{_ref:'document',_id:doc.id}]},
     extendedReference:[fields],
     options:{failOnMissingProperty:false,failOnMissingElement:true},_options:{dialogOptions:'dontDisplay'}})),{});}
   catch(_) {} // Read-only compatibility fallback; no modifying command is retried.
-  if(!values || Array.isArray(values) && values.some(v=>v?._obj==='error'))values=await ps.action.batchPlay(ids.map(id=>({_obj:'get',
-    _target:[{_ref:'layer',_id:id},{_ref:'document',_id:doc.id}],_options:{dialogOptions:'dontDisplay'}})),{});
+  if(!values || Array.isArray(values) && values.some(v=>v?._obj==='error')){
+    route='get-layer';
+    values=await ps.action.batchPlay(ids.map(id=>({_obj:'get',
+      _target:[{_ref:'layer',_id:id},{_ref:'document',_id:doc.id}],_options:{dialogOptions:'dontDisplay'}})),{});
+  }
   if(!Array.isArray(values) || values.length!==ids.length || values.some((v,i)=>!v || v._obj==='error' || v.layerID!==ids[i] ||
       v.layerEffects!==undefined && (!v.layerEffects || typeof v.layerEffects!=='object' || Array.isArray(v.layerEffects))))
     throw Error('Layer style readback unavailable or target changed');
+  if(onRoute)onRoute(route);
   return values;
 }
 

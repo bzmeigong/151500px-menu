@@ -20,7 +20,7 @@ async function main() {
   let redrawCalls=0,refreshTokens=0,redrawResult='PSMENU_REDRAW_OK';
   let pasteCommands=['shape.pasteFill'], pasteFault='', copies=0, pastes=0, pasteOptions=0, captures=0, knownStyle=false;
   let clipboardTarget,knownFill=false,beforeFreshContext;
-  let splits=0;
+  let splits=0,effectInspects=0;
   const scheduled=[];
   function clipboardLabels(session) {
     clipboardTarget={session,document_id:1,active_layer_id:2,layer_ids:[2]};
@@ -30,6 +30,11 @@ async function main() {
         return selection;
       },documentTarget:()=>({session:'test',document_ids:[1],active_document_id:1}),
       isShapeTool:()=>false,selectionMatches:()=>true,
+      observeEffectGradient:async target=>{
+        effectInspects++;
+        assert.deepEqual(JSON.parse(JSON.stringify(target)),clipboardTarget);
+        return {available:false,diagnostic:{schema:1,route:'multiGet',guard:'layer_effects_missing'}};
+      },
       hasKnownStyleClipboard:()=>knownStyle,
       captureKnownStyleTarget:async()=>{
         captures++;
@@ -287,6 +292,13 @@ async function main() {
   assert.ok(multiFill.response.result.selection_context);
   assert.equal(multiFill.response.result.paint_paste_timing,undefined);
   clipboardTarget={...clipboardTarget,layer_ids:[2]};
+  const effect=await smart({effect_gradient_target:clipboardTarget});
+  assert.equal(effect.response.phase,'completed');
+  assert.deepEqual(effect.response.effect_gradient,
+    {available:false,diagnostic:{schema:1,route:'multiGet',guard:'layer_effects_missing'}});
+  assert.equal(effect.response.token,undefined);
+  assert.equal(effect.durable,undefined);
+  assert.equal(effectInspects,1);
   const splitRequest={operation:'set_label',command:'text.split',target:clipboardTarget,text:{revision:'r',breaks:[2,3]}};
   const split=await smart(splitRequest);
   assert.equal(split.response.phase,'failed');

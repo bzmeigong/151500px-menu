@@ -221,24 +221,97 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     dither:'dither',align:'align',offset_x:'offset',offset_y:'offset'};
   const effectStopKeys={colors:['color','type','location','midpoint'],transparency:['opacity','location','midpoint']};
   const hasUnit=(value,unit)=>value===undefined || value?._unit===unit && Number.isFinite(value._value);
-  function overlayPaint(effects) {
+  const effectClasses=['layer','layerEffects','null','gradientFill','gradientClassEvent','colorStop','transferSpec','paint',
+    'RGBColor','CMYKColorClass','labColor','grayscale'];
+  const effectUnits=['angleUnit','percentUnit','pixelsUnit','pointsUnit'];
+  const effectChannels={red:[0,255],grain:[0,255],green:[0,255],blue:[0,255],
+    redFloat:[],greenFloat:[],blueFloat:[],cyan:[0,100],magenta:[0,100],yellowColor:[0,100],black:[0,100],
+    luminance:[0,100],a:[-128,127],b:[-128,127],gray:[0,100]};
+  const effectValidationErrors={
+    'Invalid paint type':'paint_type','Invalid gradient stops':'color_stops','Invalid gradient interpolation':'interpolation',
+    'Invalid gradient stop details':'color_stop_details','Invalid gradient opacity stops':'opacity_stops',
+    'Invalid gradient options':'gradient_options'
+  };
+  const shapeToken=(value,allowed)=>value===undefined?'missing':value===null?'null-value':allowed.includes(value)?value:'other';
+  const shapeClass=value=>shapeToken(value?._obj,effectClasses);
+  const shapeBoolean=value=>typeof value==='boolean'?value:null;
+  function shapeNumber(value,min,max,integer=false) {
+    if(value===undefined)return 'missing';
+    if(!Number.isFinite(value))return 'invalid';
+    if(value<min || value>max)return 'out-of-range';
+    return integer&&!Number.isInteger(value)?'fractional':'valid';
+  }
+  function shapeUnit(value) {
+    if(value===undefined)return {kind:'missing'};
+    if(!value || typeof value!=='object')return {kind:shapeNumber(value)==='valid'?'number':'other'};
+    return {kind:'descriptor',unit:shapeToken(value._unit,effectUnits),value:shapeNumber(value._value)};
+  }
+  function shapeList(value,item) {
+    if(!Array.isArray(value))return {kind:value===undefined?'missing':'other'};
+    return {count:value.length,items:value.slice(0,32).map(item)};
+  }
+  function effectStructure(effects) {
+    const fill=effects?.gradientFill,gradient=fill?.gradient;
+    return {
+      class:shapeClass(effects),master_visible:shapeBoolean(effects?.masterFXSwitch),
+      multi_present:effects!=null && Object.prototype.hasOwnProperty.call(effects,'gradientFillMulti'),
+      fill_class:shapeClass(fill),enabled:shapeBoolean(fill?.enabled),present:shapeBoolean(fill?.present),
+      gradient_class:shapeClass(gradient),form:shapeToken(gradient?.gradientForm?._value,['customStops','colorNoise']),
+      interpolation:shapeToken(fill?.gradientsInterpolationMethod?._value,['classic','linear','perceptual']),
+      style:shapeToken(fill?.type?._value,gradientStyles),smoothness:shapeNumber(gradient?.interfaceIconFrameDimmed,0,4096,true),
+      units:{angle:shapeUnit(fill?.angle),scale:shapeUnit(fill?.scale),
+        horizontal_offset:shapeUnit(fill?.offset?.horizontal),vertical_offset:shapeUnit(fill?.offset?.vertical)},
+      colors:shapeList(gradient?.colors,stop=>({
+        class:shapeClass(stop),color_class:shapeClass(stop?.color),
+        source:shapeToken(stop?.type?._value,['userStop','foregroundColor','backgroundColor']),
+        location:shapeNumber(stop?.location,0,4096,true),midpoint:shapeNumber(stop?.midpoint,0,100,true),
+        channels:Object.fromEntries(Object.entries(effectChannels)
+          .filter(([key])=>stop?.color?.[key]!==undefined)
+          .map(([key,[min,max]])=>[key,shapeNumber(stop.color[key],min,max)]))
+      })),
+      opacity:shapeList(gradient?.transparency,stop=>({
+        class:shapeClass(stop),location:shapeNumber(stop?.location,0,4096,true),
+        midpoint:shapeNumber(stop?.midpoint,0,100,true),opacity:shapeUnit(stop?.opacity)
+      }))
+    };
+  }
+  function overlayPaint(effects,diagnostic=null) {
+    const reject=guard=>{if(diagnostic)diagnostic.guard=guard;return null;};
     const effect=effects?.gradientFill;
     // Photoshop 24.0.1 can label the fixed layerEffects property as a null
     // descriptor on read, even when it contains a canonical Gradient Fill.
-    if(!['layerEffects','null'].includes(effects?._obj) || effects.masterFXSwitch===false ||
-      Object.prototype.hasOwnProperty.call(effects,'gradientFillMulti') || effect?._obj!=='gradientFill' ||
-      effect.enabled!==true || effect.present===false || effect.gradient?._obj!=='gradientClassEvent' ||
-      effect.gradient.gradientForm?._value!=='customStops')return null;
+    if(effects===undefined)return reject('layer_effects_missing');
+    if(!['layerEffects','null'].includes(effects?._obj))return reject('layer_effects_class');
+    if(effects.masterFXSwitch===false)return reject('effects_switched_off');
+    if(Object.prototype.hasOwnProperty.call(effects,'gradientFillMulti'))return reject('multiple_gradient_effects');
+    if(effect===undefined)return reject('gradient_fill_missing');
+    if(effect?._obj!=='gradientFill')return reject('gradient_fill_class');
+    if(effect.enabled!==true || effect.present===false)return reject('gradient_fill_inactive');
+    if(effect.gradient?._obj!=='gradientClassEvent')return reject('gradient_class');
+    if(effect.gradient.gradientForm?._value!=='customStops')return reject('gradient_form');
+    let stage='units';
     try {
-      if(!hasUnit(effect.angle,'angleUnit') || !hasUnit(effect.scale,'percentUnit') ||
-        !hasUnit(effect.offset?.horizontal,'percentUnit') || !hasUnit(effect.offset?.vertical,'percentUnit') ||
-        (effect.gradient.transparency || []).some(stop=>!hasUnit(stop?.opacity,'percentUnit')))return null;
+      if(!hasUnit(effect.angle,'angleUnit'))return reject('angle_unit');
+      if(!hasUnit(effect.scale,'percentUnit'))return reject('scale_unit');
+      if(!hasUnit(effect.offset?.horizontal,'percentUnit') || !hasUnit(effect.offset?.vertical,'percentUnit'))return reject('offset_unit');
+      if((effect.gradient.transparency || []).some(stop=>!hasUnit(stop?.opacity,'percentUnit')))return reject('opacity_unit');
+      stage='paint_decode';
       const raw={...effect,_obj:'gradientLayer'},basic=paint(raw);
-      if(!basic)return null;
+      if(!basic){
+        if(!diagnostic)return null;
+        const colors=raw.gradient.colors;
+        if(!Array.isArray(colors) || colors.length<1 || colors.length>32)return reject('color_stop_count');
+        return reject(colors.some(stop=>!channels(stop?.color))?'color_channels':'interpolation');
+      }
+      stage='gradient_details';
       const result={...gradientDetail(basic,raw),enabled:true};
+      stage='paint_validation';
       validatePaint(result);
       return result;
-    } catch(_) {return null;}
+    } catch(error) {
+      return reject(stage==='paint_validation' && Object.prototype.hasOwnProperty.call(effectValidationErrors,error?.message)?
+        effectValidationErrors[error.message]:stage);
+    }
   }
   function effectTarget(expected) {
     if(expected?.session!==session || expected.layer_ids?.length!==1 ||
@@ -282,23 +355,62 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     return after.atTip && !before.applied.includes(after.active) && previous.at(-1)===before.active &&
       (trimmed===0 || trimmed===1) && previous.every((id,index)=>id===before.applied[index+trimmed]);
   }
-  async function readEffect(expected) {
+  function effectRowDiagnostic(row) {
+    return {
+      missing:['layerEffects','layerFXVisible'].filter(field=>row[field]===undefined),
+      layer_fx_visible:shapeBoolean(row.layerFXVisible),
+      effects:effectStructure(row.layerEffects)
+    };
+  }
+  async function compareEffectProperties(doc,anchor,guard) {
+    guard();
+    const keys=['layerEffects','layerFXVisible'];
+    let rows;
+    try {
+      rows=await ps.action.batchPlay(keys.map(key=>({_obj:'get',_target:[
+        {_ref:'property',_property:key},{_ref:'layer',_id:anchor.id},{_ref:'document',_id:doc.id}],
+        _options:{dialogOptions:'dontDisplay'}})),{});
+    } catch(_) {}
+    guard();
+    if(rows===undefined)return {status:'get_exception'};
+    if(!Array.isArray(rows) || rows.length!==keys.length)return {status:'incomplete'};
+    if(rows.some(row=>row?.layerID!==undefined && row.layerID!==anchor.id))return {status:'target_mismatch'};
+    const result={},status={};
+    for(const [index,key] of keys.entries()){
+      const row=rows[index];
+      status[key]=!row || row._obj==='error'?'get_rejected':row[key]===undefined?'missing':'present';
+      if(status[key]==='present')result[key]=row[key];
+    }
+    return {status:'returned',properties:status,...effectRowDiagnostic(result)};
+  }
+  async function readEffect(expected,diagnostic=null) {
     const {doc,anchor,identity}=effectTarget(expected),history=effectHistory(doc);
-    const [row]=await readLayerEffects(ps,doc,[anchor.id],true,false,false,['adjustment','layerFXVisible','layerLocking','layerKind']);
-    if(effectTarget(expected).identity!==identity)throw Error('叠加渐变目标图层位置已改变');
-    if(effectHistory(doc)!==history)throw Error('读取期间叠加渐变历史已改变');
+    const [row]=await readLayerEffects(ps,doc,[anchor.id],true,false,false,['adjustment','layerFXVisible','layerLocking','layerKind'],
+      diagnostic?route=>{diagnostic.route=route;}:null);
+    const guard=()=>{
+      if(effectTarget(expected).identity!==identity)throw Error('叠加渐变目标图层位置已改变');
+      if(effectHistory(doc)!==history)throw Error('读取期间叠加渐变历史已改变');
+    };
+    guard();
     const {layerEffects:effects,...layer}=row;
     // The get-layer fallback may include unrelated transient data. Compare
     // the same explicit fields it would return through multiGet.
     const protectedLayer=Object.fromEntries(['adjustment','layerFXVisible','layerLocking','layerKind',
       'hasVectorMask','AGMStrokeStyleInfo'].map(k=>[k,layer[k]]));
     const fields=valueKey({identity,layer:protectedLayer});
-    return {doc,anchor,effects,fields,identity,history,signature:valueKey([fields,effects]),
-      gradient:row.layerFXVisible===false?null:overlayPaint(effects)};
+    const hidden=row.layerFXVisible===false;
+    const gradient=hidden?null:overlayPaint(effects,diagnostic);
+    if(diagnostic && !gradient){
+      if(hidden)diagnostic.guard='layer_fx_hidden';
+      diagnostic.row=effectRowDiagnostic(row);
+      diagnostic.property_get=await compareEffectProperties(doc,anchor,guard);
+    }
+    return {doc,anchor,effects,fields,identity,history,signature:valueKey([fields,effects]),gradient};
   }
   async function observeEffect(expected) {
-    const state=await readEffect(expected);
-    if(!state.gradient)return {available:false};
+    const diagnostic={schema:1};
+    const state=await readEffect(expected,diagnostic);
+    if(!state.gradient)return {available:false,diagnostic};
     const revision='effect-'+(++effectRevision);
     effectObservation={revision,history:state.history,signature:state.signature,target:valueKey(expected)};
     let documentPath='';try {if(typeof state.doc.path==='string')documentPath=state.doc.path;}catch(_){}

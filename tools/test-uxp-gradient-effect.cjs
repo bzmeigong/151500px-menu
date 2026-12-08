@@ -25,14 +25,28 @@ function fixture(historyIds=[88,89,90]) {
           interfaceIconFrameDimmed:4096,colors:[stop(0,30),stop(4096,240)],
           transparency:[transparency(0,100),transparency(4096,41)]}}}};
   let suspended=null;
-  const events=[],flags={};
-  const ps={app,action:{async batchPlay([d]) {
+  const events=[],propertyReads=[],flags={};
+  const ps={app,action:{async batchPlay(descriptors) {
+    const [d]=descriptors;
     if(d._obj==='multiGet'){
       assert.deepEqual(d._target._ref,[{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
       assert.ok(['adjustment','layerFXVisible','layerLocking','layerKind'].every(key=>d.extendedReference[0].includes(key)));
       if(flags.compat)return [{_obj:'error'}];
       if(flags.historyReadRace)doc.activeHistoryState.id++;
-      return [clone(native)];
+      const row=clone(native);
+      if(flags.missingEffects)delete row.layerEffects;
+      return [row];
+    }
+    if(d._obj==='get' && d._target[0]._ref==='property'){
+      const keys=descriptors.map(command=>command._target[0]._property);
+      assert.deepEqual(keys,['layerEffects','layerFXVisible']);
+      for(const command of descriptors)
+        assert.deepEqual(command._target.slice(1),[{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
+      propertyReads.push(keys);
+      if(flags.historyPropertyRace)doc.activeHistoryState.id++;
+      if(flags.selectionPropertyRace)doc.activeLayers.push(sibling);
+      if(flags.propertyFailure)throw Error('never-return-private-file.ai');
+      return keys.map(key=>({[key]:native[key]===undefined?undefined:clone(native[key])}));
     }
     if(d._obj==='get')return [{...clone(native),transient:Math.random()}];
     assert.equal(d._obj,'set');
@@ -71,7 +85,7 @@ function fixture(historyIds=[88,89,90]) {
     try {return await fn({hostControl,isCancelled:false});}catch(error) {throw Error(error.message);}
   }}};
   const labels=createLabels(ps,'test'),target={session:'test',document_id:7,active_layer_id:9,layer_ids:[9]};
-  return {flags,app,doc,anchor,sibling,parent,events,target,labels,native:()=>native,
+  return {flags,app,doc,anchor,sibling,parent,events,propertyReads,target,labels,native:()=>native,
     read:()=>labels.observeEffectGradient(target),
     write:(observed,gradient=observed.gradient,options={})=>labels.setLabel({command:'gradient.effect',
       target,expires_at_ms:Date.now()+5000,effect_gradient:{revision:observed.revision,gradient},...options})};
@@ -84,11 +98,13 @@ async function main() {
     options:{...observed.gradient.options,angle:-30,offset_y:11}});
   const ready=fixture(),before=clone(ready.native()),observed=await ready.read();
   assert.equal(observed.available,true);
+  assert.equal(observed.diagnostic,undefined);
   assert.deepEqual(ready.events,[]);
   assert.deepEqual(await ready.write(observed),{verified:true,count:0,placement_moves:0,target:ready.target});
   assert.deepEqual(ready.events,[]);
   assert.deepEqual(await ready.write(observed,edit(observed)),{verified:true,count:1,placement_moves:0,target:ready.target});
   assert.deepEqual(ready.events,['suspend','set','commit']);
+  assert.deepEqual(ready.propertyReads,[]);
   assert.deepEqual(ready.doc.historyStates.map(state=>state.id),[88,89,90,91]);
   const after=clone(ready.native()),oldEffect=before.layerEffects.gradientFill,newEffect=after.layerEffects.gradientFill;
   assert.deepEqual(newEffect.mode,oldEffect.mode);assert.deepEqual(newEffect.opacity,oldEffect.opacity);
@@ -161,15 +177,55 @@ async function main() {
   await assert.rejects(historyLost.write(known,edit(known)),error=>error.resultUnknown===true);
   assert.deepEqual(historyLost.events,['suspend','set','rollback']);
 
-  for(const mutate of [f=>{f.native().layerEffects.gradientFillMulti=[{}];},
-    f=>{f.native().layerEffects._obj='null';f.native().layerEffects.gradientFillMulti=[{}];},
-    f=>{delete f.native().layerEffects._obj;},
-    f=>{f.native().layerEffects._obj='other';},
-    f=>{f.native().layerEffects.gradientFill.enabled=false;},f=>{f.native().layerFXVisible=false;},
-    f=>{delete f.native().layerEffects.gradientFill;},
-    f=>{f.native().layerEffects.gradientFill.scale._unit='pixelsUnit';},
-    f=>{f.native().layerEffects.gradientFill.gradient.gradientForm._value='colorNoise';}]){
-    const f=fixture();mutate(f);assert.deepEqual(await f.read(),{available:false});assert.deepEqual(f.events,[]);
+  for(const [mutate,guard] of [
+    [f=>{f.native().layerEffects.gradientFillMulti=[{}];},'multiple_gradient_effects'],
+    [f=>{f.native().layerEffects._obj='null';f.native().layerEffects.gradientFillMulti=[{}];},'multiple_gradient_effects'],
+    [f=>{delete f.native().layerEffects._obj;},'layer_effects_class'],
+    [f=>{f.native().layerEffects._obj='never-return-private-file.ai';},'layer_effects_class'],
+    [f=>{f.native().layerEffects.gradientFill.enabled=false;},'gradient_fill_inactive'],
+    [f=>{f.native().layerFXVisible=false;},'layer_fx_hidden'],
+    [f=>{delete f.native().layerEffects.gradientFill;},'gradient_fill_missing'],
+    [f=>{f.native().layerEffects.gradientFill.scale._unit='pixelsUnit';},'scale_unit'],
+    [f=>{f.native().layerEffects.gradientFill.gradient.gradientForm._value='colorNoise';},'gradient_form'],
+    [f=>{f.native().layerEffects.gradientFill.gradient.colors[0].color.red=-1;},'color_channels'],
+    [f=>{f.native().layerEffects.gradientFill.gradient.colors[0].midpoint=101;},'color_stop_details'],
+  ]){
+    const f=fixture();mutate(f);
+    const result=await f.read();
+    assert.equal(result.available,false);
+    assert.equal(result.diagnostic.guard,guard);
+    assert.equal(result.diagnostic.route,'multiGet');
+    assert.equal(result.diagnostic.property_get.status,'returned');
+    assert.equal(f.propertyReads.length,1);
+    assert.deepEqual(f.events,[]);
+    assert.ok(!JSON.stringify(result).includes('never-return-private-file.ai'));
+    assert.ok(!JSON.stringify(result).includes('Fixture.psd'));
+    assert.ok(!JSON.stringify(result).includes('Original'));
+  }
+  const omitted=fixture();
+  omitted.flags.missingEffects=true;
+  const omission=await omitted.read();
+  assert.equal(omission.available,false);
+  assert.equal(omission.diagnostic.guard,'layer_effects_missing');
+  assert.deepEqual(omission.diagnostic.row.missing,['layerEffects']);
+  assert.equal(omission.diagnostic.property_get.effects.fill_class,'gradientFill');
+  assert.deepEqual(omission.diagnostic.property_get.effects.colors.items[0].channels,
+    {red:'valid',grain:'valid',blue:'valid'});
+  assert.deepEqual(omitted.events,[]);
+  const legacyDiagnostic=fixture();
+  legacyDiagnostic.flags.compat=true;
+  legacyDiagnostic.flags.propertyFailure=true;
+  legacyDiagnostic.native().layerFXVisible=false;
+  const fallback=await legacyDiagnostic.read();
+  assert.equal(fallback.diagnostic.route,'get-layer');
+  assert.equal(fallback.diagnostic.row.layer_fx_visible,false);
+  assert.deepEqual(fallback.diagnostic.property_get,{status:'get_exception'});
+  for(const race of ['historyPropertyRace','selectionPropertyRace']){
+    const f=fixture();
+    f.flags.missingEffects=true;
+    f.flags[race]=true;
+    await assert.rejects(f.read(),/历史已改变|目标已改变/);
+    assert.deepEqual(f.events,[]);
   }
   for(const mutate of [f=>{f.native().layerEffects.gradientFill.opacity._value=56;},
     f=>{f.native().AGMStrokeStyleInfo.strokeEnabled=false;},f=>{f.parent.locked=true;},
