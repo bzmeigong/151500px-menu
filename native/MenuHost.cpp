@@ -196,7 +196,7 @@ static void resetMenu() {
     labelRows={};
     quickRows={};
     shapeToolRows={};
-    toolRow={};tableToolRow={};newTextToolRow={};menuTools.reset();
+    toolRow={};tableToolRow={};newTextToolRow={};gradientMapToolRow={};menuTools.reset();
     recentRows.clear();
     pieReady=false;
     if (ImGui::GetCurrentContext()) { ImGui::GetCurrentContext()->OpenPopupStack.clear(); }

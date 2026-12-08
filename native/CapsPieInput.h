@@ -1,6 +1,11 @@
 #pragma once
 
 // Caps input, hit testing, and release dispatch.
+static void openGradientMapMenu() {
+    if(stabilityInspection || gradientLaunching || !gradientMapMenuTarget())return;
+    gradientLaunching=true;
+    send("gradient.map.open");
+}
 static bool quickDividerAt(int i,POINT point) {
     return (i!=0 && i!=3 && point.x<quickRows[i].left+scale) ||
         (i!=2 && i!=6 && point.x>=quickRows[i].right-scale);
@@ -23,6 +28,7 @@ static int holdActionAt(POINT point) {
     if(panelKind==1 && canExecute() && PtInRect(&newTextToolRow,point))return 103;
     if(panelKind==1 && canExecute() && PtInRect(&tableToolRow,point))return tableToolAction;
     if(toolEnabled(1) && PtInRect(&toolRow,point))return 71;
+    if(!gradientLaunching && gradientMapMenuTarget() && PtInRect(&gradientMapToolRow,point))return gradientMapToolAction;
     for(int i=0;i<int(capsRows.size());++i)if(capsEnabled(i) && PtInRect(&capsRows[i],point)){
         if(capsDividerAt(i,point))return -1;
         return 40+i;
@@ -105,6 +111,7 @@ static void finishHold(POINT point,bool requireHighlight=false,const POINT* curr
     if(chosen==103){pinned=true;pieReady=false;menuTools.open("new-text");return;}
     if(chosen==tableToolAction){pinned=true;pieReady=false;menuTools.open("table");return;}
     if(chosen==71){pinned=true;pieReady=false;menuTools.open("typeset");return;}
+    if(chosen==gradientMapToolAction){pinned=true;openGradientMapMenu();return;}
     if(chosen==100){commitShapeDraft();holdFinished=true;pieReady=false;setOpacity(0.f);return;}
     holdFinished=true;pieReady=false;
     setOpacity(0.f);

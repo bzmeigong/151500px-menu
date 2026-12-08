@@ -2981,8 +2981,39 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         send("gradient.map.open");
         if(testedActions.size()!=actionCount+1 || testedActions.back()!="gradient.map.open")
             throw std::runtime_error("Gradient Map must dispatch exactly the current target without parameters");
+        const bool originalSide=shapePanelRight;
+        auto mapPoint=[](){return POINT{(gradientMapToolRow.left+gradientMapToolRow.right)/2,
+                                       (gradientMapToolRow.top+gradientMapToolRow.bottom)/2};};
+        for(bool selectionOnLeft:{false,true}){
+            shapePanelRight=selectionOnLeft;holdMoved=true;numberFrame(ImGuiKey_None,false);
+            const auto row=gradientMapToolRow,selectionRow=holdRows[0];
+            RECT overlap{};
+            if(IsRectEmpty(&row) || !IsRectEmpty(&toolRow) || row.top!=selectionRow.top ||
+               (selectionOnLeft?row.left<=pieCenter.x:row.right>=pieCenter.x) ||
+               IntersectRect(&overlap,&row,&selectionRow) || holdActionAt(mapPoint())!=gradientMapToolAction)
+                throw std::runtime_error("Gradient Map must draw a distinct, hittable row opposite the selection near either edge");
+        }
+        shapePanelRight=originalSide;numberFrame(ImGuiKey_None,false);
+        const auto hit=mapPoint();
+        pinned=true;pointer(float(hit.x),float(hit.y));
+        io.AddMouseButtonEvent(0,true);numberFrame(ImGuiKey_None,false);
+        io.AddMouseButtonEvent(0,false);numberFrame(ImGuiKey_None,false);
+        if(!gradientLaunching || testedActions.size()!=actionCount+2 || testedActions.back()!="gradient.map.open")
+            throw std::runtime_error("Pinned Caps click did not enter the verified Gradient Map editor");
+        openGradientMapMenu();
+        if(testedActions.size()!=actionCount+2 || holdActionAt(hit)==gradientMapToolAction)
+            throw std::runtime_error("A pending Gradient Map open retained a repeatable target");
+        accept({{"type","gradient.open.failed"},{"epoch",menuEpoch}});
+        pinned=false;holdMoved=true;numberFrame(ImGuiKey_None,false);
+        finishHold(mapPoint());
+        if(!gradientLaunching || !pinned || testedActions.size()!=actionCount+3 || testedActions.back()!="gradient.map.open")
+            throw std::runtime_error("Caps release on the visible Gradient Map action did not dispatch once");
+        accept({{"type","gradient.open.failed"},{"epoch",menuEpoch}});
         update["flags"]=flags|(uint64_t(1)<<25);
         if(!packet(update) || gradientMapMenuTarget())throw std::runtime_error("A locked Gradient Map still exposes editing");
+        numberFrame(ImGuiKey_None,false);
+        if(!IsRectEmpty(&gradientMapToolRow) || holdActionAt(hit)==gradientMapToolAction)
+            throw std::runtime_error("A locked Gradient Map retained a visible or hittable row");
         update["flags"]=flags+(uint64_t(1)<<17);
         if(!packet(update) || gradientMapMenuTarget())throw std::runtime_error("A multi-selection still exposes Gradient Map");
         update["flags"]=flags;
@@ -2991,7 +3022,8 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         update["gradient_map"]=true;
         if(!packet(update) || !gradientMapMenuTarget())throw std::runtime_error("Gradient Map could not receive a new grant");
         setHoldMode(true);
-        if(gradientMapMenuTarget())throw std::runtime_error("A reopened menu retained a Gradient Map grant");
+        if(gradientMapMenuTarget() || !IsRectEmpty(&gradientMapToolRow))
+            throw std::runtime_error("A reopened menu retained a Gradient Map grant or row");
         menuEpoch=originalEpoch;layerKind=2;testedActions.resize(actionCount);
     }
     setHoldMode(true);shapePanelOpen=true;holdMoved=true;numberFrame(ImGuiKey_None,false);

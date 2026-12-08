@@ -52,6 +52,7 @@ static void drawLabels() {
 static void colorGrid() {
     layoutLabels(ImGui::GetCursorScreenPos());drawLabels();ImGui::Dummy({float(labelColumns()*36)*scale,float(labelRowCount()*36)*scale});
 }
+static constexpr const char* gradientMapMenuLabel="编辑渐变映射…";
 static void contextItems() {
     ImGui::TextDisabled("%s",panelTitle());ImGui::Separator();
     if (panelKind==3) {
@@ -84,7 +85,7 @@ static void contextItems() {
     }
     if (panelKind==2 && capsReady && layerAware && layerCount==1 && !layerBackground &&
         ImGui::MenuItem("编辑叠加渐变…",nullptr,false,capsEnabled(2))) send("gradient.effect.open");
-    if (gradientMapMenuTarget() && ImGui::MenuItem("编辑渐变映射…")) send("gradient.map.open");
+    if (gradientMapMenuTarget() && ImGui::MenuItem(gradientMapMenuLabel)) send("gradient.map.open");
     ImGui::Separator();
     if (ImGui::MenuItem("后台管理…")) send("control");
     if (ImGui::MenuItem("关闭菜单")) send("hide");
@@ -391,7 +392,8 @@ static ImVec4 actionTipBounds(int action) {
         for(auto r:capsRows)if(tipOverlaps(tip,r,2*scale))return false;
         for(auto r:quickRows)if(tipOverlaps(tip,r,2*scale))return false;
         for(auto r:shapeToolRows)if(tipOverlaps(tip,r,2*scale))return false;
-        if(tipOverlaps(tip,toolRow,2*scale) || tipOverlaps(tip,tableToolRow,2*scale) || tipOverlaps(tip,newTextToolRow,2*scale))return false;
+        if(tipOverlaps(tip,toolRow,2*scale) || tipOverlaps(tip,tableToolRow,2*scale) || tipOverlaps(tip,newTextToolRow,2*scale) ||
+           tipOverlaps(tip,gradientMapToolRow,2*scale))return false;
         for(auto r:recentRows)if(tipOverlaps(tip,r,2*scale))return false;
         if(tipOverlaps(tip,shapeModeBounds,2*scale) || tipOverlaps(tip,shapeEditor.channelBounds,2*scale))return false;
         if(tipOverlaps(tip,shapeEditor.maskBounds,2*scale))return false;
@@ -626,15 +628,22 @@ static void drawToolBar() {
     toolRow={};tableToolRow={};newTextToolRow={};
     if(panelKind==3 || panelKind==4)return;
     const float h=menuControlHeight*scale;
-    const LONG right=LONG(std::lround(pieCenter.x-menuQuickGroupOffset*scale));
     auto* draw=ImGui::GetWindowDrawList();POINT cursor{};GetCursorPos(&cursor);
-    const auto row=[&](RECT& bounds,const char* label,const char* id,const char* mode,LONG top,bool enabled,int icon){
+    const auto row=[&](RECT& bounds,const char* label,const char* id,auto activate,LONG top,bool enabled,int icon,
+                      bool onRight=false,bool requireVisible=false){
         auto* font=menuFont(MenuTextRole::Control);
         const auto extent=font->CalcTextSizeA(basicLabelSize(),FLT_MAX,0,label);
         const float indent=figmaBasicLeftPadding*scale;
         const float iconWidth=icon?menuIconContent*scale+menuCompactGap*scale:0.f;
-        bounds={right-LONG(std::ceil(extent.x+2*indent+iconWidth)),top,right,top+LONG(std::lround(h))};
-        const ImVec2 a={float(bounds.left),float(top)},b={float(right),float(bounds.bottom)};
+        const LONG width=LONG(std::ceil(extent.x+2*indent+iconWidth));
+        const LONG anchor=LONG(std::lround(pieCenter.x+(onRight?menuQuickGroupOffset:-menuQuickGroupOffset)*scale));
+        const LONG left=onRight?anchor:anchor-width;
+        if(requireVisible){
+            const auto pos=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
+            if(left<pos.x || left+width>pos.x+size.x)return;
+        }
+        bounds={left,top,left+width,top+LONG(std::lround(h))};
+        const ImVec2 a={float(bounds.left),float(top)},b={float(bounds.right),float(bounds.bottom)};
         const bool hover=enabled && !pieAnimating && PtInRect(&bounds,cursor);
         MenuControls::surface(draw,a,b,scale);MenuControls::segment(draw,a,b,true,true,hover,scale);
         const auto ink=tint(enabled?ImGuiCol_Text:ImGuiCol_TextDisabled);
@@ -642,18 +651,21 @@ static void drawToolBar() {
         draw->AddText(font,basicLabelSize(),{a.x+indent+iconWidth,a.y+(h-extent.y)*.5f},ink,label);
         if(pinned && !pieAnimating && enabled && !holdFinished){
             ImGui::SetCursorScreenPos(a);
-            if(ImGui::InvisibleButton(id,{b.x-a.x,b.y-a.y}))menuTools.open(mode);
+            if(ImGui::InvisibleButton(id,{b.x-a.x,b.y-a.y}))activate();
         }
         MenuControls::outline(draw,a,b,scale);
     };
-    if(hasTextToolTarget())row(toolRow,textToolLabel(),"##typeset-tool","typeset",holdRows[0].top,toolEnabled(1),0);
+    if(hasTextToolTarget())row(toolRow,textToolLabel(),"##typeset-tool",[]{menuTools.open("typeset");},holdRows[0].top,toolEnabled(1),0);
+    if(gradientMapMenuTarget())row(gradientMapToolRow,gradientMapMenuLabel,"##gradient-map-tool",openGradientMapMenu,
+        holdRows[0].top,!gradientLaunching,14,holdRows[0].right<pieCenter.x,true);
     if(panelKind==1){
         const auto top=holdRows[0].top-(toolRow.right?LONG(std::ceil(h+menuCompactGap*scale)):0);
-        row(tableToolRow,"表格","##canvas-table-tool","table",top,canExecute(),86);
-        row(newTextToolRow,"新建文字","##canvas-new-text","new-text",top-LONG(std::ceil(h+menuCompactGap*scale)),canExecute(),0);
+        row(tableToolRow,"表格","##canvas-table-tool",[]{menuTools.open("table");},top,canExecute(),86);
+        row(newTextToolRow,"新建文字","##canvas-new-text",[]{menuTools.open("new-text");},top-LONG(std::ceil(h+menuCompactGap*scale)),canExecute(),0);
     }
 }
 static void drawPie() {
+    gradientMapToolRow={};
     auto* draw=ImGui::GetWindowDrawList();
     ImVec2 pos=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
     pieCenter={pos.x+size.x*.5f,pos.y+size.y*.5f};
