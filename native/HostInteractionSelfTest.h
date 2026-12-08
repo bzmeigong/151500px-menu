@@ -847,6 +847,90 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             editor.restoreDraft(true);
             if(editor.cells!=grid)throw std::runtime_error("Redo lost the expanded grid");
         }
+        {
+            MenuToolsPanel editor;editor.mode="typeset";editor.tablePlaced=true;
+            TableGrid::Grid grid(TableGrid::maxRows,std::vector<std::string>(TableGrid::maxColumns));
+            std::vector<int> rows(grid.size()),weights(grid.front().size());
+            for(size_t r=0;r<grid.size();++r){
+                rows[r]=int(r)+2;
+                for(size_t c=0;c<grid[r].size();++c)grid[r][c]=std::to_string(r)+"\n"+std::to_string(c);
+            }
+            for(size_t c=0;c<weights.size();++c)weights[c]=int(c)+3;
+            auto alignments=std::vector<std::string>(weights.size(),"inherit");
+            alignments.front()="left";alignments.back()="right";
+            editor.cells=grid;
+            editor.loadTableStyle({{"wrap",true},{"header",true},{"header_bold",true},{"row_weights",rows},
+                                   {"weights",weights},{"alignments",alignments}});
+            editor.captureTable();
+            const auto style=editor.tableStyle();
+            const int source=TableGrid::index(1,0),endRow=TableGrid::maxRows-1,endColumn=TableGrid::maxColumns-1;
+            editor.selectTableCell(source,false);
+            if(editor.reorderTable(true,0,endRow) || editor.reorderTable(true,1,0) ||
+               editor.reorderTable(false,0,TableGrid::maxColumns) || !editor.undoDrafts.empty() || editor.cells!=grid)
+                throw std::runtime_error("Table reorder accepted a pinned header or outside index");
+            if(!editor.reorderTable(true,1,endRow) || editor.undoDrafts.size()!=1 || editor.cells.front()!=grid.front() ||
+               editor.cells[1]!=grid[2] || editor.cells.back()!=grid[1] || editor.tableRowWeights.back()!=rows[1] ||
+               editor.tableRowWeights[1]!=rows[2] || editor.tableCell!=TableGrid::index(endRow,0))
+                throw std::runtime_error("Table row reorder lost text, row heights, or selected cell");
+            editor.restoreDraft(false);
+            if(editor.cells!=grid || editor.tableStyle()!=style || editor.tableCell!=source)
+                throw std::runtime_error("One row reorder undo did not restore the complete grid and selection");
+            editor.restoreDraft(true);
+            if(editor.cells.back()!=grid[1] || editor.tableCell!=TableGrid::index(endRow,0))
+                throw std::runtime_error("Row reorder redo did not restore the moved selection");
+            editor.restoreDraft(false);
+            if(!editor.reorderTable(false,0,endColumn) || editor.undoDrafts.size()!=1 ||
+               editor.cells.front().back()!=grid.front()[0] || editor.cells.back().front()!=grid.back()[1] ||
+               editor.tableWeights[endColumn]!=weights[0] || editor.tableWeights[endColumn-1]!=weights.back() ||
+               editor.tableColumnAlign[endColumn]!=1 || editor.tableColumnAlign[endColumn-1]!=3 ||
+               editor.tableCell!=TableGrid::index(1,endColumn))
+                throw std::runtime_error("Table column reorder lost text, column widths, alignment, or selection");
+            editor.restoreDraft(false);
+            if(editor.cells!=grid || editor.tableStyle()!=style || editor.tableCell!=source)
+                throw std::runtime_error("One column reorder undo did not restore the complete grid and selection");
+        }
+        {
+            MenuToolsPanel editor;editor.mode="typeset";editor.tablePlaced=true;
+            editor.cells={{"a","b","c"},{"d","e","f"},{"g","h","i"}};
+            editor.captureTable();
+            const auto before=editor.cells;
+            const ImRect bounds({100,100},{340,280});
+            const float rowEdges[]={0,60,120,180},columnEdges[]={0,80,160,240};
+            const auto frame=[&](ImVec2 at,int button=-1,bool available=true,bool divider=false){
+                io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);io.AddMousePosEvent(at.x,at.y);
+                if(button>=0)io.AddMouseButtonEvent(ImGuiMouseButton_Left,button!=0);
+                io.DeltaTime=1.f/60.f;ImGui::NewFrame();
+                ImGui::Begin("##table-header-reorder-test",nullptr,ImGuiWindowFlags_NoSavedSettings);
+                const bool moved=editor.trackTableHeaderDrag(bounds,1.f,1.f,rowEdges,columnEdges,available,true,divider);
+                ImGui::End();ImGui::Render();finishPlatformFrame();
+                return moved;
+            };
+            const ImVec2 row1={90,130},row3={90,264},column1={140,90},column3={320,90};
+            frame(row1);frame(row1,1);
+            if(frame({90,132}) || frame({90,132},0) || editor.cells!=before || !editor.undoDrafts.empty())
+                throw std::runtime_error("A row header click created a reorder checkpoint");
+            frame(row1);frame(row1,1);frame(row3);
+            if(editor.cells!=before || !editor.tableHeaderDrag.guide || *editor.tableHeaderDrag.guide!=180.f)
+                throw std::runtime_error("A held row drag moved content early or lost its insertion guide");
+            if(!frame(row3,0) || editor.cells.back()!=before.front() || editor.undoDrafts.size()!=1)
+                throw std::runtime_error("Releasing the last row rail did not reorder exactly once");
+            editor.restoreDraft(false);
+            frame(column1);frame(column1,1);frame(column3);
+            if(!frame(column3,0) || editor.cells.front()!=std::vector<std::string>{"b","c","a"} || editor.undoDrafts.size()!=1)
+                throw std::runtime_error("Releasing the last column rail did not reorder exactly once");
+            editor.restoreDraft(false);
+            frame(row1);frame(row1,1);frame(column3);
+            if(editor.tableHeaderDrag.guide || frame(column3,0) || editor.cells!=before || !editor.undoDrafts.empty())
+                throw std::runtime_error("The row header drag crossed into the other axis");
+            frame(column1);frame(column1,1,true,true);frame(column3);
+            if(frame(column3,0) || editor.tableHeaderDrag.snapshot || editor.cells!=before || !editor.undoDrafts.empty())
+                throw std::runtime_error("A resize-priority press also armed a reorder");
+            frame(row1);frame(row1,1);frame(row3);frame(row3,-1,false);
+            if(frame(row3,0) || editor.tableHeaderDrag.snapshot || editor.cells!=before || !editor.undoDrafts.empty())
+                throw std::runtime_error("A header drop survived focus or availability loss");
+            ImGui::ClearActiveID();
+            std::cout<<"Table headers passed: matching rows and columns, one Undo, insertion, and cancelled drop\n";
+        }
         for(bool navigationOnly:{true,false}){
             MenuToolsPanel editor;editor.active=editor.ready=true;editor.mode="typeset";editor.revision="box";
             editor.canvasTextFrame=editor.canvasWrap=true;

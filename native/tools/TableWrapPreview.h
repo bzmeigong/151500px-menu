@@ -99,7 +99,7 @@ inline void MenuToolsPanel::requestTableNativeLayout(){
     submit("text.table.layout",std::move(args));
 }
 
-inline bool MenuToolsPanel::drawWrappedRowHandles(ImDrawList& draw,const ImRect& bounds,float fit,float scale,bool available){
+inline bool MenuToolsPanel::drawWrappedRowHandles(ImDrawList& draw,const ImRect& bounds,float fit,float scale,bool available,bool& dividerHit){
     const int rows=int(cells.size());
     const float railLeft=bounds.Min.x-menuControlHeight*scale;
     const auto y=[&](int edge){return bounds.Min.y+tableNativeRows[edge]*fit;};
@@ -110,7 +110,7 @@ inline bool MenuToolsPanel::drawWrappedRowHandles(ImDrawList& draw,const ImRect&
     }
     const double spare=tableNativeRowExtra*fit;
     const auto mouse=ImGui::GetIO().MousePos;
-    const bool canDrag=available && tableNativePresented && !pending && !tableEditing && !composingText() &&
+    const bool canDrag=available && tableNativePresented && !tableHeaderDrag.snapshot && !pending && !tableEditing && !composingText() &&
         spare>=1 && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup);
     if(!canDrag || ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
        (tableRowDrag.edge>0 && (tableRowDrag.fit!=fit || tableRowDrag.origin.x!=bounds.Min.x ||
@@ -125,6 +125,7 @@ inline bool MenuToolsPanel::drawWrappedRowHandles(ImDrawList& draw,const ImRect&
             if(distance<nearest){hovered=edge;nearest=distance;}
         }
     }
+    dividerHit=hovered>0;
     if(hovered>0 && tableRowDrag.edge==0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
         tableRowDrag={hovered,mouse.y,fit,bounds.Min};
     const int edge=tableRowDrag.edge>0?tableRowDrag.edge:hovered;
@@ -155,7 +156,7 @@ inline bool MenuToolsPanel::drawWrappedRowHandles(ImDrawList& draw,const ImRect&
 }
 
 inline void MenuToolsPanel::drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 document,float fit,float scale,bool available){
-    if(!tableNativeCurrent()){tableRowDrag={};return;}
+    if(!tableNativeCurrent()){tableHeaderDrag={};tableRowDrag={};return;}
     const auto bounds=tableControlBounds(top,document,fit,0.f);
     const auto screen=[&](float x,float y){return ImVec2{bounds.Min.x+x*fit,bounds.Min.y+y*fit};};
     struct Job {MenuToolsPanel* panel;LPARAM epoch;uint64_t serial;ImVec2 origin;float fit;};
@@ -190,9 +191,15 @@ inline void MenuToolsPanel::drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 d
         gpu->OMSetRenderTargets(1,view.GetAddressOf(),nullptr);
     },&job,sizeof(job));
     draw.AddCallback(ImDrawCallback_ResetRenderState,nullptr);
-    const bool rowGesture=drawWrappedRowHandles(draw,bounds,fit,scale,available);
-    if(tableNativeLayoutId.empty())return;
-    if(!rowGesture && available && ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
+    bool divider=false;
+    const bool rowGesture=drawWrappedRowHandles(draw,bounds,fit,scale,available,divider);
+    if(tableNativeLayoutId.empty()){tableHeaderDrag={};return;}
+    if(trackTableHeaderDrag(bounds,fit,scale,tableNativeRows.data(),nullptr,
+                            available && tableNativePresented && !rowGesture,available,divider)){
+        requestTableNativeLayout();return;
+    }
+    drawTableReorderGuide(draw,bounds,scale);
+    if(!rowGesture && !tableHeaderDrag.snapshot && available && ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
         const auto mouse=ImGui::GetIO().MousePos;
         if(bounds.Contains(mouse)){
             const auto coordinate=[](const auto& edges,float value){

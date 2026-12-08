@@ -9,8 +9,10 @@ inline void MenuToolsPanel::captureTable(){
         tablePlaced,cells.empty()?Json::object():tableStyle()});
 }
 
-inline void MenuToolsPanel::tableChanged(){
+inline void MenuToolsPanel::tableChanged(std::optional<int> priorSelection){
     checkpointDraft(nullptr,true);
+    if(priorSelection && !undoDrafts.empty() && undoDrafts.back().table==tableSnapshot)
+        undoDrafts.back().tableSelection=priorSelection;
     captureTable();
     tableLayoutDirty=true;
 }
@@ -108,7 +110,7 @@ inline void MenuToolsPanel::loadTableStyle(const Json& style){
         tableTextColor[i]=tableTextColorEnabled?textColor.at(i).get<float>()/255.f:.125f;
     }
     tableWrap=style.value("wrap",false);
-    tableRowDrag={};tableRowWeights.clear();
+    tableHeaderDrag={};tableRowDrag={};tableRowWeights.clear();
     const auto rowWeights=style.value("row_weights",Json::array());
     if(tableWrap && rowWeights.is_array() && rowWeights.size()==cells.size() &&
        std::all_of(rowWeights.begin(),rowWeights.end(),[](const auto& weight){
@@ -649,14 +651,104 @@ inline ImRect MenuToolsPanel::tableBackgroundBounds(ImVec2 top,ImVec2 localEnd,f
     return {start,{start.x+extent.x,start.y+extent.y}};
 }
 
+inline bool MenuToolsPanel::reorderTable(bool rowAxis,int source,int destination){
+    if(!TableGrid::valid(cells) || pending || tableEditing || canvasState==CanvasState::stale)return false;
+    const int count=int(rowAxis?cells.size():cells.front().size());
+    if(!TableGrid::canReorder(source,destination,count,rowAxis && tableHeader) ||
+       (rowAxis && !tableRowWeights.empty() && tableRowWeights.size()!=cells.size()))return false;
+    const int selected=tableCell;
+    if(rowAxis){
+        TableGrid::moveItem(cells,source,destination);
+        if(!tableRowWeights.empty())TableGrid::moveItem(tableRowWeights,source,destination);
+    }else{
+        for(auto& row:cells)TableGrid::moveItem(row,source,destination);
+        TableGrid::moveItem(tableWeights,source,destination);
+        TableGrid::moveItem(tableColumnAlign,source,destination);
+    }
+    tableChanged(selected);
+    if(selected>=0){
+        int row=TableGrid::row(selected),column=TableGrid::column(selected);
+        auto& coordinate=rowAxis?row:column;
+        coordinate=TableGrid::movedIndex(coordinate,source,destination);
+        selectTableCell(TableGrid::index(row,column),false);
+    }
+    return true;
+}
+
+inline bool MenuToolsPanel::trackTableHeaderDrag(const ImRect& bounds,float fit,float scale,
+        const float* rows,const float* columns,bool available,bool over,bool resizeHit){
+    const auto& io=ImGui::GetIO();
+    auto& drag=tableHeaderDrag;
+    const bool pressed=ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    const bool released=ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+    if(!available || pending || tableEditing || composingText() || canvasState==CanvasState::stale ||
+       ImGui::IsMouseClicked(ImGuiMouseButton_Right) || ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) ||
+       (pressed && !selfTest && GetCapture()!=window)){
+        drag={};return false;
+    }
+    const float width=menuControlHeight*scale;
+    const auto mouse=io.MousePos;
+    const ImRect rowRail({bounds.Min.x-width,bounds.Min.y},{bounds.Min.x,bounds.Max.y});
+    const ImRect columnRail({bounds.Min.x,bounds.Min.y-width},{bounds.Max.x,bounds.Min.y});
+    const bool rowHit=over && rowRail.Contains(mouse),columnHit=over && columns && columnRail.Contains(mouse);
+    const auto position=[&](bool rowAxis){return rowAxis?mouse.y-bounds.Min.y:mouse.x-bounds.Min.x;};
+    if(!drag.snapshot){
+        if(resizeHit || (!rowHit && !columnHit))return false;
+        const int count=int(rowHit?cells.size():cells.front().size());
+        const auto* edges=rowHit?rows:columns;
+        const int source=TableGrid::railItem(edges,count,position(rowHit)/fit);
+        if(count<=1 || source<0)return false;
+        if(!(rowHit && tableHeader && source==0)){
+            canvasCursor=ImGuiMouseCursor_ResizeAll;
+            ImGui::SetMouseCursor(canvasCursor);
+        }
+        if(ImGui::IsMouseClicked(ImGuiMouseButton_Left) && tableSnapshot)
+            drag={tableSnapshot,bounds,fit,source,rowHit};
+        return false;
+    }
+    if(drag.snapshot!=tableSnapshot || drag.fit!=fit || drag.bounds.Min.x!=bounds.Min.x ||
+       drag.bounds.Min.y!=bounds.Min.y || drag.bounds.Max.x!=bounds.Max.x || drag.bounds.Max.y!=bounds.Max.y ||
+       (!pressed && !released)){
+        drag={};return false;
+    }
+    drag.moving=drag.moving || ImGui::IsMouseDragging(ImGuiMouseButton_Left);
+    if(!drag.moving){if(released)drag={};return false;}
+    const bool rowAxis=drag.rowAxis;
+    const int count=int(rowAxis?cells.size():cells.front().size());
+    const auto* edges=rowAxis?rows:columns;
+    const int insertion=(rowAxis?rowHit:columnHit)?TableGrid::railInsertion(edges,count,position(rowAxis)/fit):-1;
+    const int destination=insertion<0?-1:insertion-(insertion>drag.source);
+    const bool pinnedHeader=rowAxis && tableHeader && (drag.source==0 || destination==0);
+    const bool canDrop=insertion>=0 && !pinnedHeader;
+    canvasCursor=canDrop?ImGuiMouseCursor_ResizeAll:ImGuiMouseCursor_NotAllowed;
+    ImGui::SetMouseCursor(canvasCursor);
+    if(pinnedHeader)MenuControls::tip("表头行位置固定",scale);
+    drag.guide.reset();
+    if(canDrop && destination!=drag.source)drag.guide=edges[insertion]*fit;
+    if(!released)return false;
+    const int source=drag.source;
+    drag={};
+    return canDrop && reorderTable(rowAxis,source,destination);
+}
+
+inline void MenuToolsPanel::drawTableReorderGuide(ImDrawList& draw,const ImRect& bounds,float scale)const{
+    if(!tableHeaderDrag.guide)return;
+    const float edge=*tableHeaderDrag.guide,width=menuControlHeight*scale;
+    const auto ink=ImGui::GetColorU32(ImGuiCol_NavCursor);
+    const auto thickness=menuControlBorder*scale;
+    if(tableHeaderDrag.rowAxis)draw.AddLine({bounds.Min.x-width,bounds.Min.y+edge},{bounds.Max.x,bounds.Min.y+edge},ink,thickness);
+    else draw.AddLine({bounds.Min.x+edge,bounds.Min.y-width},{bounds.Min.x+edge,bounds.Max.y},ink,thickness);
+}
+
+
 inline void MenuToolsPanel::drawTableCanvas(float scale,ImU32 pasteboard,bool available){
-    if(tableWrap && !tableNativeTrial())return;
-    if(cells.empty() || cells.front().empty() || tableCanvas[0]<=0 || tableCanvas[1]<=0)return;
+    if((tableWrap && !tableNativeTrial()) || cells.empty() || cells.front().empty() ||
+       tableCanvas[0]<=0 || tableCanvas[1]<=0){tableHeaderDrag={};return;}
     const auto p=ImGui::GetCursorScreenPos(),extent=ImGui::GetContentRegionAvail();
     const float header=menuControlHeight*scale;
     const ImVec2 viewportStart={p.x+header,p.y+header};
     const ImVec2 viewportSize={extent.x-header,extent.y-header};
-    if(viewportSize.x<=1 || viewportSize.y<=1)return;
+    if(viewportSize.x<=1 || viewportSize.y<=1){tableHeaderDrag={};return;}
     const ImVec2 viewportCenter={viewportStart.x+viewportSize.x*.5f,viewportStart.y+viewportSize.y*.5f};
     const ImVec2 end={p.x+extent.x,p.y+extent.y},size=tableSize();
     const ImVec2 document=tableObject?(tableGrip?tableResizeDocument:size):ImVec2{tableCanvas[0],tableCanvas[1]};
@@ -778,7 +870,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
     auto& draw=*ImGui::GetWindowDrawList();
     draw.PushClipRect(p,end,true);
     const int firstVertex=draw.VtxBuffer.Size;
-    if(!tablePlaced && !draggingTable){draw.PopClipRect();return;}
+    if(!tablePlaced && !draggingTable){tableHeaderDrag={};draw.PopClipRect();return;}
     const ImVec2 origin={top.x+previewPosition.x*travel.x*fit,top.y+previewPosition.y*travel.y*fit};
     const int columns=int(cells.front().size()),rows=int(cells.size());
     auto edges=tableEdges(size.x);
@@ -852,7 +944,13 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
             }
         }
     }
-    if(divider>=0 || tableColumnDrag>=0){
+    std::array<float,TableGrid::maxRows+1> rowEdges{};
+    for(int i=1;i<=rows;++i)rowEdges[i]=rowHeight*i;
+    const ImRect tableBounds(origin,tableEnd);
+    if(trackTableHeaderDrag(tableBounds,fit,scale,rowEdges.data(),edges.data(),
+        available && !draggingTable && !tableMoving && !tableGrip && view.sine==0 && view.cosine==1,over,
+        divider>=0 || tableColumnDrag>=0 || gripHover))edges=tableEdges(size.x);
+    if(!tableHeaderDrag.moving && (divider>=0 || tableColumnDrag>=0)){
         canvasCursor=view.resizeCursor(1);
         ImGui::SetMouseCursor(canvasCursor);
         if(divider>=0 && columnButtonDown && ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
@@ -883,7 +981,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
             selectTableCell(TableGrid::index(int((mouse.y-origin.y)/(rowHeight*fit)),std::max(0,TableGrid::column(tableCell))),false);
         }else selectTableCell(-1,false);
     }
-    const bool cellKeyboard=!draggingTable && available && tableCell>=0 && !composingText() &&
+    const bool cellKeyboard=!tableHeaderDrag.snapshot && !draggingTable && available && tableCell>=0 && !composingText() &&
         ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && (!ImGui::IsAnyItemActive() || tableEditing);
     if(cellKeyboard && io.KeyCtrl && !io.KeyShift && !io.KeyAlt &&
        ImGui::IsKeyPressed(ImGuiKey_V,ImGuiInputFlags_None,ImGuiKeyOwner_Any)){
@@ -1021,6 +1119,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
             drawTableHeaderLabel(draw,{{origin.x-header,screen(0,row*rowHeight).y},screen(0,(row+1)*rowHeight)},
                 name.c_str(),tableCell>=0 && TableGrid::row(tableCell)==row,scale);
         }
+        drawTableReorderGuide(draw,tableBounds,scale);
         if(tableCell>=0){
             const auto box=cellBox(TableGrid::row(tableCell),TableGrid::column(tableCell),false);
             draw.AddRect(screen(box.Min.x,box.Min.y),screen(box.Max.x,box.Max.y),highlight,0,0,menuControlBorder*scale);
@@ -1047,7 +1146,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
             draw.AddRectFilled({point.x-side,point.y-side},{point.x+side,point.y+side},
                 ImGui::GetColorU32((tableGrip==grip || gripHover==grip)?ImGuiCol_NavCursor:ImGuiCol_Border));
         }
-        if(divider>=0 || tableColumnDrag>=0){
+        if(!tableHeaderDrag.moving && (divider>=0 || tableColumnDrag>=0)){
             const int col=tableColumnDrag>=0?tableColumnDrag:divider;
             const float x=screen(edges[col],0).x;
             draw.AddLine({x,origin.y-header},{x,tableEnd.y},highlight,menuControlBorder*scale);
@@ -1178,7 +1277,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
 #include "TableWrapPreview.h"
 
 inline bool MenuToolsPanel::canWriteTable(bool available)const{
-    if(!available || (tableWrap && (tableRowDrag.edge>0 || !tableNativeCurrent() || !tableNativePresented)) ||
+    if(!available || tableHeaderDrag.snapshot || (tableWrap && (tableRowDrag.edge>0 || !tableNativeCurrent() || !tableNativePresented)) ||
        canvasState==CanvasState::stale || !tablePlaced || cells.empty() || cells.front().empty() ||
        tableCanvas[0]<=0 || tableCanvas[1]<=0)return false;
     if(tableMode && std::none_of(cells.begin(),cells.end(),[](const auto& row){
