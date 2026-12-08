@@ -146,5 +146,32 @@ async function parity(m,targeted=true){const got=await m.api.selectionContextNat
   await assert.rejects(benchmark.feedbackReadComparison('owned',2),/Invalid/);
   await assert.rejects(benchmark.feedbackReadComparison('owned',0,async()=>{throw stop;}),e=>e===stop);
   await assert.rejects(benchmark.nativeReadComparison('owned',2,async()=>{throw stop;}),e=>e===stop);
+  // Exercise the two remaining read-comparison exports through the real label entry point.
+  const child=layer(),parent=layer('group',[child]),styles={dropShadow:{enabled:true}};
+  child.parent=parent;
+  const diagnosticDoc={id:17,layers:[parent],activeLayers:[child]};
+  const reads=[];
+  const diagnostic=create({constants:C,app:{documents:[diagnosticDoc],activeDocument:diagnosticDoc},
+    core:{executeAsModal:fn=>fn({isCancelled:false})},action:{async batchPlay(commands){
+      return commands.map(cmd=>{
+        assert.ok(cmd._obj==='get' || cmd._obj==='multiGet');
+        const target=cmd._target._ref || cmd._target;
+        const id=target.find(ref=>ref._ref==='layer')._id;
+        reads.push([cmd._obj,id]);
+        if(target[0]._property==='color')return {color:{_value:'red'}};
+        return {layerID:id,layerEffects:styles};
+      });
+    }}},'s');
+  await assert.rejects(diagnostic.styleReadComparison('unowned'),/ownership/);
+  await assert.rejects(diagnostic.labelInheritanceComparison('unowned'),/ownership/);
+  assert.deepEqual(reads,[]);
+  diagnostic.stability.guard=run=>assert.equal(run,'owned');
+  const style=await diagnostic.styleReadComparison('owned',1);
+  assert.equal(style.equivalent,true);
+  assert.deepEqual(style.samples.after.values,[{layerID:child.id,layerEffects:styles}]);
+  assert.deepEqual(reads.splice(0),[['multiGet',child.id],['get',child.id]]);
+  const inherited=await diagnostic.labelInheritanceComparison('owned',0);
+  assert.equal(inherited.equivalent,true);assert.equal(inherited.samples.after.inherited,1);
+  assert.deepEqual(reads,[['get',parent.id],['get',parent.id]]);
   console.log('PASS '+comparisons+' scalar/DOM capability comparisons, 1/4/100/300/5000 records, backgrounds/groups/modes/locks; bounded reads, one safe fallback, identity/cancel never downgrade');
 })().catch(error=>{console.error(error);process.exitCode=1;});
