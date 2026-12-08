@@ -20,6 +20,7 @@ async function main() {
   let redrawCalls=0,refreshTokens=0,redrawResult='PSMENU_REDRAW_OK';
   let pasteCommands=['shape.pasteFill'], pasteFault='', copies=0, pastes=0, pasteOptions=0, captures=0, knownStyle=false;
   let clipboardTarget,knownFill=false,beforeFreshContext;
+  let splits=0;
   const scheduled=[];
   function clipboardLabels(session) {
     clipboardTarget={session,document_id:1,active_layer_id:2,layer_ids:[2]};
@@ -52,9 +53,14 @@ async function main() {
         return {commands:pasteCommands,target:clipboardTarget,...(knownFill?{route:'known-shape-fill'}:{})};
       },
       setLabel:async (request,_unused,deferFillFeedback)=>{
-        pastes++;
         const accepted=JSON.parse(files.get('result-'+request.id+'.json'));
         assert.equal(accepted.phase,'accepted');
+        if(request.command==='text.split'){
+          splits++;
+          assert.deepEqual(JSON.parse(JSON.stringify(request.target)),clipboardTarget);
+          const failure=Error('文字拆分提交结果待核对');failure.resultUnknown=true;throw failure;
+        }
+        pastes++;
         assert.deepEqual(accepted.captured_target,clipboardTarget);
         assert.equal(request.command,knownStyle?'pasteStyle':pasteCommands[0]);
         assert.equal(request.known_style_paste,knownStyle||undefined);
@@ -280,6 +286,16 @@ async function main() {
   assert.equal(multiFill.response.result.count,2);
   assert.ok(multiFill.response.result.selection_context);
   assert.equal(multiFill.response.result.paint_paste_timing,undefined);
+  clipboardTarget={...clipboardTarget,layer_ids:[2]};
+  const splitRequest={operation:'set_label',command:'text.split',target:clipboardTarget,text:{revision:'r',breaks:[2,3]}};
+  const split=await smart(splitRequest);
+  assert.equal(split.response.phase,'failed');
+  assert.equal(split.response.result_unknown,true);
+  assert.equal(split.response.not_executed,undefined);
+  assert.equal(JSON.parse(split.durable).result_unknown,true);
+  await submit({...splitRequest,id:split.id,session:heartbeat.session,expires_at_ms:now+5000});
+  assert.equal(splits,1);
+  assert.equal(files.get('result-'+split.id+'.json'),split.durable);
   console.log('PASS: network-free startup, token, expiry, operation and duplicate fencing; smart clipboard receipts');
 }
 async function capabilityMatrix() {

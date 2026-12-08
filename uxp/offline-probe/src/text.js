@@ -1257,7 +1257,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         shape.transform&&(['xx','yy'].some(key=>shape.transform[key]!==1)||['xy','yx'].some(key=>shape.transform[key]!==0))||
         ['xx','xy','yx','yy'].some(key=>!Number.isFinite(matrix[key]))||Math.abs(matrix.xx*matrix.yy-matrix.xy*matrix.yx)<.000001)throw Error('此文字的路径或变形暂不能安全拆分');
     if(!measurement)await finishEditing(request,saved);
-    let uncertain=false;
+    let uncertain=false,commitAttempted=false;
     const perform=async context=>{
       if(context.isCancelled||!measurement&&Date.now()>request.expires_at_ms)throw Error('文本操作已取消');
       const sourceReads=descriptorCommands(request.target);
@@ -1394,10 +1394,14 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         const visible=await batch(created.map(id=>visibility({...request.target,active_layer_id:id})));
         if(visible.some((row,i)=>row.layerID!==created[i]||row.visible!==flags.visible||!same(row.opacity,flags.opacity)))throw Error('拆分文字透明度或可见性读回不一致');
         if(context.isCancelled)throw Error('文本操作已取消');
-        await context.hostControl.resumeHistory(history,true);snapshot=null;
+        // The host may commit and then lose its reply. The original history
+        // suspension and draft can no longer authorize another write.
+        commitAttempted=true;snapshot=null;
+        await context.hostControl.resumeHistory(history,true);
         return {verified:true,count:created.length,layer_ids:created,positions};
       } catch(error) {
         if(measurement)throw error; // The caller closes and verifies its owned measurement document.
+        if(commitAttempted)throw error;
         try {
           await context.hostControl.resumeHistory(history,false);
           await batch([{_obj:'select',_target:[{_ref:'layer',_id:original}],makeVisible:false,_options:{dialogOptions:'silent'}}]);
@@ -1408,7 +1412,14 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       }
     };
     try{return measurement?await perform(measurement.context):await ps.core.executeAsModal(perform,{commandName:'拆分文字图层',timeOut:0});}
-    catch(error){if(uncertain){const unknown=Error('文字拆分恢复结果待核对');unknown.resultUnknown=true;throw unknown;}throw error;}
+    catch(error){
+      if(uncertain || commitAttempted){
+        const unknown=Error(commitAttempted?'文字拆分提交结果待核对':'文字拆分恢复结果待核对');
+        unknown.resultUnknown=true;
+        throw unknown;
+      }
+      throw error;
+    }
   }
   // A reference contains the original text. It must never be painted as a background under the draft.
   async function canvas(request,writePixels){

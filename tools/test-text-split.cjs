@@ -3,14 +3,38 @@ const createTextTools=require('../uxp/offline-probe/src/text.js'),createTableToo
 const source=fs.readFileSync(require.resolve('../uxp/offline-probe/src/text.js'),'utf8'),clone=value=>JSON.parse(JSON.stringify(value));
 let layers,active=11,serial=100,rollbackFail=false,failSet=false,history=0,commits=0,before,compactStyles=false,wrapWidth=0,materializeParagraphs=false,wrongParagraph=false,blankPrefixBounds=false,hiddenBoundsUnavailable=false,pointBounds=false,opacityRestoreFail=false,opacityWriteFail=false,baselineReadUnit='pixelsUnit',wrongBaseline=false;
 let batchTrace=[],failProbeAt=-1,cancelInProbe=false,cancelled=false,isolatedStyle=null;
+let resumeCalls=[],commitFailure='',commitBatchCount=0;
 const ink=(text,ranges=[])=>{let points=[],y=0,x=0,offset=0;for(const char of text){if(char==='\r'){y+=10;x=0;}else{const advance=wrapWidth&&char!==' '?2:1;if(wrapWidth&&x+advance>wrapWidth){x=0;y+=10;}const baseline=ranges.find(r=>r.from<=offset&&r.to>offset)?.textStyle.baselineShift;const shift=(baseline?._value||0)*(baseline?._unit==='pointsUnit'?ps.app.activeDocument.resolution/72:1);if(char!==' ')points.push([x,y-shift]);x+=advance;}offset+=char.length;}return {_obj:'boundingBox',...Object.fromEntries(['left','top','right','bottom'].map((key,index)=>[key,{_unit:'pixelsUnit',_value:points.length?(index===0?Math.min(...points.map(p=>p[0])):index===1?Math.min(...points.map(p=>p[1])):index===2?Math.max(...points.map(p=>p[0]))+1:Math.max(...points.map(p=>p[1]))+5):0}]))};};
 const original={layerID:11,parentLayerID:7,name:'source',layerKind:3,layerLocking:{protectAll:false},visible:true,opacity:255,group:false,textKey:{_obj:'textLayer',textKey:'AA\rBB\rCC',
  textStyleRange:[{from:0,to:9,textStyle:{fontPostScriptName:'Font',size:14}}],paragraphStyleRange:[{from:0,to:9,paragraphStyle:{align:'left'}}],kerningRange:[],
  antiAlias:{_value:'antiAliasCrisp'},textShape:[{char:{_value:'paint'},transform:{xx:1,yy:1,xy:0,yx:0}}],warp:{warpStyle:{_value:'warpNone'}},textClickPoint:{horizontal:{_unit:'percentUnit',_value:10},vertical:{_unit:'percentUnit',_value:20}},boundingBox:ink('AA\rBB\rCC')}};
-const reset=()=>{layers=[{layerID:10,parentLayerID:7},clone(original),{layerID:12,parentLayerID:7}];active=11;failSet=false;rollbackFail=false;batchTrace=[];failProbeAt=-1;cancelInProbe=false;cancelled=false;isolatedStyle=null;};reset();
+const reset=()=>{layers=[{layerID:10,parentLayerID:7},clone(original),{layerID:12,parentLayerID:7}];active=11;failSet=false;rollbackFail=false;batchTrace=[];failProbeAt=-1;cancelInProbe=false;cancelled=false;isolatedStyle=null;resumeCalls=[];commitFailure='';commitBatchCount=0;};reset();
 const capture=async()=>({session:'s',document_id:1,active_layer_id:active,layer_ids:[active]});
 const tree=async()=>({order:layers.map(l=>l.layerID),rows:layers.map(l=>({layerID:l.layerID,parentLayerID:l.parentLayerID}))});
-const ps={app:{activeDocument:{id:1,width:400,height:400,resolution:72}},core:{getActiveTool:async()=>({classID:"moveTool",isModal:false}),executeAsModal:async fn=>fn({get isCancelled(){return cancelled;},hostControl:{suspendHistory:async()=>{history++;before={layers:clone(layers),active};return 'h';},resumeHistory:async(_,commit)=>{if(commit)commits++;else{if(rollbackFail)throw Error('rollback');layers=before.layers;active=before.active;if(opacityRestoreFail)layers.find(l=>l.layerID===active).opacity=0;}}}})},action:{batchPlay:async commands=>{
+const ps={app:{activeDocument:{id:1,width:400,height:400,resolution:72}},core:{
+ getActiveTool:async()=>({classID:"moveTool",isModal:false}),
+ async executeAsModal(fn){
+  const hostControl={
+   async suspendHistory(){history++;before={layers:clone(layers),active};return 'h';},
+   async resumeHistory(id,commit){
+    assert.equal(id,'h');resumeCalls.push(commit);
+    if(commit){
+     commits++;commitBatchCount=batchTrace.length;
+     if(commitFailure==='resume')throw Error('Commit reply lost');
+     return;
+    }
+    if(rollbackFail)throw Error('rollback');
+    layers=before.layers;active=before.active;
+    if(opacityRestoreFail)layers.find(l=>l.layerID===active).opacity=0;
+   }
+  };
+  try {
+   const result=await fn({get isCancelled(){return cancelled;},hostControl});
+   if(commitFailure==='modal')throw Error('Modal reply lost');
+   return result;
+  }catch(error){throw Error(error.message);}
+ }
+},action:{batchPlay:async commands=>{
  batchTrace.push(commands.map(c=>({operation:c._obj,placement:!!c.to?.textClickPoint})));
  const probeBatch=commands.length>=4&&commands[0]._obj==='set'&&commands[1]._obj==='multiGet';
  if(probeBatch&&cancelInProbe)cancelled=true;
@@ -155,6 +179,7 @@ assert(!reconstructedEqual({position:[14.777]},{position:[14.778]}));
  reset();req=await request();failProbeAt=2;const batchFailure=clone(layers),beforeBatchFailure=commits;
  await assert.rejects(tools.split(req),/middle of measurement batch/);
  assert.deepEqual(layers,batchFailure);assert.equal(commits,beforeBatchFailure);
+ assert.deepEqual(resumeCalls,[false]);
  assert.ok(!batchTrace.flat().some(row=>row.operation==='delete'));
  reset();req=await request();failProbeAt=2;rollbackFail=true;
  await assert.rejects(tools.split(req),error=>error.resultUnknown===true);
@@ -162,6 +187,22 @@ assert(!reconstructedEqual({position:[14.777]},{position:[14.778]}));
  await assert.rejects(tools.split(req),/文本操作已取消/);
  assert.deepEqual(layers,cancelledSource);
  assert.ok(!batchTrace.flat().some(row=>row.placement||row.operation==='delete'));
+ assert.deepEqual(resumeCalls,[false]);
+
+ for (const failure of ['resume','modal']) {
+  reset();req=await request();commitFailure=failure;
+  const beforeCommit=commits,beforeHistory=history;
+  await assert.rejects(tools.split(req),error=>error.resultUnknown===true&&/文字拆分提交结果待核对/.test(error.message));
+  assert.deepEqual(resumeCalls,[true]);
+  assert.equal(commits,beforeCommit+1);
+  assert.equal(history,beforeHistory+1);
+  assert.deepEqual(layers.slice(1,-1).map(layer=>layer.textKey.textKey),['AA','BB','CC']);
+  assert.ok(!layers.some(layer=>layer.layerID===original.layerID));
+  assert.equal(batchTrace.length,commitBatchCount);
+  await assert.rejects(tools.split(req),/文本预览已过期/);
+  assert.deepEqual(resumeCalls,[true]);
+  assert.equal(batchTrace.length,commitBatchCount);
+ }
 
  // If an isolated read differs from its placement, preserve the full previous
  // comparison. An ignored face label can vary; changing the face is an error.

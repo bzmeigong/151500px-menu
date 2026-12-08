@@ -447,6 +447,41 @@ class UxpDiscoveryTests(unittest.TestCase):
                     self.transport.call('set_label',command='text.split',target={'session':'s'},text=params)
         self.assertFalse((folder/'probe-request.json').exists());self.assertIsNone(self.transport.pending.value)
 
+    def test_split_commit_unknown_keeps_durable_request_fenced_after_reopen(self):
+        from backend.uxp_recovery import PendingUxp
+
+        folder=self.heartbeat(24)
+        self.transport.config.write_text(json.dumps({'token':'a'*64}),'utf-8')
+        heartbeat=folder/'probe-last.json'
+        heartbeat.write_text(json.dumps({**json.loads(heartbeat.read_bytes()),'probe_version':'0.3.200',
+                                         'session':'s'}),'utf-8')
+        self.transport.pending.storage=self.transport.storage
+        self.transport.task_id='b'*32
+        target={'session':'s','document_id':1,'active_layer_id':2,'layer_ids':[2]}
+        args={'command':'text.split','target':target,'text':{'revision':'r','breaks':[2,3]}}
+        message='Error: 文字拆分提交结果待核对'
+
+        def publish(source,destination):
+            request=json.loads(source.read_bytes())
+            self.assertEqual(request['command'],'text.split')
+            response={key:request[key] for key in ('id','session','operation')}
+            response.update(schema=1,phase='failed',result_unknown=True,error=message)
+            (folder/('result-'+request['id']+'.json')).write_text(json.dumps(response),'utf-8')
+            source.replace(destination)
+
+        with patch('backend.uxp_bridge.publish_request',side_effect=publish) as published:
+            with self.assertRaisesRegex(UxpResultUnknown,'文字拆分提交结果待核对'):
+                self.transport.call('set_label',**args)
+            original=self.transport.pending.value
+            reopened=PendingUxp(self.transport.pending.path,self.transport.storage)
+            self.assertEqual(reopened.value,original)
+            self.assertIsNone(reopened.read_result())
+            self.assertEqual(reopened.read_result(allow_unknown=True)['error'],message)
+            self.transport.pending=reopened
+            with self.assertRaisesRegex(RuntimeError,'上一项 UXP 结果待核对'):
+                self.transport.call('set_label',**args)
+            published.assert_called_once()
+
     def test_layer_move_requires_169_for_observation_and_write(self):
         folder=self.heartbeat(24)
         self.transport.config.write_text(json.dumps({'token':'a'*64}),'utf-8')
