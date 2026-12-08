@@ -1,10 +1,13 @@
+import runpy
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from backend.paths import ROOT, resource_root, runtime_dir, overlay_command
 from backend.uxp_files import FILES, MODULES, source_files
+from tools.frontend_build import check
 
 
 class PackagingTests(unittest.TestCase):
@@ -38,6 +41,57 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('backend.text_object_render',spec)
         for helper in ('build-control-host.ps1','build-menu-host.ps1','build-glyph-outlines.ps1'):
             self.assertIn(helper,build)
+
+    def test_prebuilt_frontend_keeps_the_runtime_paths_and_packaging_gate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder) / 'verified bundle'
+            bundle.mkdir()
+            (bundle / 'assets').mkdir()
+            (bundle / 'assets/index.js').write_text('/* Vite output */', encoding='utf-8')
+            (bundle / 'icon.ico').write_bytes(b'ico')
+            (bundle / 'index.html').write_text(
+                '<link rel="icon" href="/icon.ico?v=1"><script type="module" src="/assets/index.js"></script>',
+                encoding='utf-8',
+            )
+            data = {}
+            installer = SimpleNamespace(GetModule=Mock())
+            analysis = Mock(return_value=SimpleNamespace(pure=[], scripts=[], binaries=[], datas=[]))
+
+            def frozen(*args):
+                with patch.object(sys, 'argv', ['151500px-menu.spec', *args]), \
+                     patch.object(sys, 'path', sys.path.copy()), \
+                     patch.dict(sys.modules, {'comtypes.client': installer}), \
+                     patch('subprocess.run') as gate:
+                    runpy.run_path(str(ROOT/'151500px-menu.spec'), init_globals={
+                        'SPECPATH': str(ROOT), 'Analysis': analysis, 'PYZ': Mock(), 'EXE': Mock(),
+                    })
+                    data.update(analysis.call_args.kwargs)
+                    self.assertIn('test_menu_ui_contract.py', gate.call_args.args[0])
+                    return dict(data['datas'])
+
+            prebuilt = frozen('--frontend-fallback', str(bundle))
+            self.assertEqual(prebuilt[str(bundle)], 'frontend/dist')
+            self.assertNotIn(str(ROOT/'frontend/dist'), prebuilt)
+            for name in ('icon.ico', 'tray.ico', 'tray-update.ico'):
+                self.assertIn((name, 'frontend/public'), [(Path(key).name, value) for key, value in prebuilt.items()])
+            self.assertEqual(frozen()[str(ROOT/'frontend/dist')], 'frontend/dist')
+
+    def test_prebuilt_frontend_rejects_incomplete_or_unbuilt_inputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder)
+            entry = bundle / 'index.html'
+            with self.assertRaisesRegex(ValueError, 'Missing index.html'):
+                check(bundle)
+            for script, error in [('https://example.invalid/remote.js', 'Invalid bundled'),
+                                  ('/%2e%2e/outside.js', 'Invalid bundled'),
+                                  ('/assets/missing.js', 'Missing or empty'),
+                                  ('/src/index.jsx', 'not built JavaScript')]:
+                (bundle / 'src').mkdir(exist_ok=True)
+                (bundle / 'src/index.jsx').write_text('source', encoding='utf-8')
+                entry.write_text(f'<script type="module" src="{script}"></script>', encoding='utf-8')
+                with self.subTest(script=script), self.assertRaisesRegex(ValueError, error):
+                    check(bundle)
+
 
     def test_installed_entry_uses_its_own_data_root(self):
         with tempfile.TemporaryDirectory() as folder:

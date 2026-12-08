@@ -1,18 +1,24 @@
 # Build one windowed executable, including its native-menu worker mode.
+import argparse
 from pathlib import Path
 import subprocess
 import sys
 from comtypes.client import GetModule
 
 root = Path(SPECPATH)
+parser = argparse.ArgumentParser(description='151500px-menu frozen resource options')
+parser.add_argument('--frontend-fallback', type=Path)
+fallback = parser.parse_args().frontend_fallback
 sys.path.insert(0, str(root))
 from backend.uxp_files import MODULES
+from tools.frontend_build import check
+frontend_dist = check(fallback) if fallback else root / 'frontend/dist'
 GetModule('UIAutomationCore.dll')
 subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', str(root/'tests'),
                 '-p', 'test_menu_ui_contract.py'], cwd=root, check=True)
 a = Analysis(
     [str(root / 'main.py')], pathex=[str(root)], binaries=[],
-    datas=[(str(root / 'tools/inspect-panels.ps1'), 'tools'),(str(root / 'tools/inspect-uxp.ps1'), 'tools'),(str(root / 'frontend/dist'), 'frontend/dist'),
+    datas=[(str(root / 'tools/inspect-panels.ps1'), 'tools'),(str(root / 'tools/inspect-uxp.ps1'), 'tools'),(str(frontend_dist), 'frontend/dist'),
                       (str(root / 'frontend/public/icon.ico'), 'frontend/public'),
                       (str(root / 'frontend/public/tray.ico'), 'frontend/public'),
                       (str(root / 'frontend/public/tray-update.ico'), 'frontend/public'),
