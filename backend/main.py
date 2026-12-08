@@ -744,10 +744,25 @@ class Application(web.Application):
             await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
             return result
         if action == "status":
-            status = await self.bridge.status(force=True) if args.get('refresh') and isinstance(self.bridge,PhotoshopBridge) else await self.bridge.status()
-            uxp=await asyncio.to_thread(self.uxp.status)
-            recent=await asyncio.to_thread(self.recent_documents.refresh,status.get('photoshop_version'))
-            label_colors=await asyncio.to_thread(self.label_palette.refresh,status)
+            import time as _time
+            async def _input_service_cached():
+                now = _time.monotonic()
+                cached = getattr(self, '_input_service_cache', None)
+                if cached and now - cached[0] < 5.0:
+                    return cached[1]
+                val = await asyncio.to_thread(input_service.status)
+                self._input_service_cache = (now, val)
+                return val
+            status_coro = self.bridge.status(force=True) if args.get('refresh') and isinstance(self.bridge,PhotoshopBridge) else self.bridge.status()
+            status, uxp, input_svc = await asyncio.gather(
+                status_coro,
+                asyncio.to_thread(self.uxp.status),
+                _input_service_cached(),
+            )
+            recent, label_colors = await asyncio.gather(
+                asyncio.to_thread(self.recent_documents.refresh, status.get('photoshop_version')),
+                asyncio.to_thread(self.label_palette.refresh, status),
+            )
             if isinstance(self.bridge,UxpBridge) and not uxp['enabled']:
                 status={**status,'uxp_ready':False,'message':'UXP 执行已禁用'}
             capabilities=UxpCapabilities.from_status(status).public_status(ready=status.get('uxp_ready') is True)
@@ -780,7 +795,7 @@ class Application(web.Application):
                     "input_language": dict(self.desktop.input_language.report) if self.desktop and self.desktop.input_language else {'state':'unavailable'},
                     "input_focus": dict(self.desktop.input_focus.report) if self.desktop and self.desktop.input_focus else {'state':'unavailable'},
                     "input_diagnostics": input_report(self.desktop),
-                    "input_service": input_service.status(),
+                    "input_service": input_svc,
                     "tray_error": self.tray.error if self.tray else ""}
             self.version_health.observe(value)
             value['version_health']=self.version_health.snapshot()
@@ -1005,7 +1020,7 @@ class Application(web.Application):
                 raise RuntimeError("请从当前 Caps 菜单保存设置")
             changes = args.get("params")
             allowed = {"enabled", "right_click_hide", "gradient_direct_overlay", "gradient_layer_tint",
-                       "remote_compatibility", "render_mode", "shortcuts"}
+                       "remote_compatibility", "render_mode", "shortcuts", "shortcut_corner_tip"}
             if not isinstance(changes, dict) or not changes or changes.keys() - allowed:
                 raise ValueError("无效的全局菜单设置")
             if "shortcuts" in changes:
@@ -1069,13 +1084,15 @@ class Application(web.Application):
             asyncio.get_running_loop().call_later(.2, self.stop_event.set)
             return {"message": "服务正在退出"}
         if action == "input.service.status":
-            return input_service.status()
+            self._input_service_cache = None
+            return await asyncio.to_thread(input_service.status)
         if action == "input.service.remove":
             # One elevation prompt per change; never run while a Photoshop
             # operation owns the lock.
             if self.operation_lock.locked() or self.bridge.busy:
                 raise RuntimeError("请等待当前操作结束后再更改输入法服务")
             result = await asyncio.to_thread(input_service.request, "remove", self.runtime)
+            self._input_service_cache = None
             await self.broadcast({"type": "status", "data": await self.dispatch("status", {})})
             return result
         raise ValueError("未知动作")
@@ -1101,7 +1118,20 @@ async def reuse(port, headless):
     print(f"已复用运行中的 151500px-menu v{running_version}：http://127.0.0.1:{port}")
 
 
+def _port_in_use(port):
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.15)
+            return probe.connect_ex(("127.0.0.1", port)) == 0
+    except OSError:
+        return False
+
+
 async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_control=False):
+    if _port_in_use(port):
+        await reuse(port, headless)
+        return
     if not (ROOT / "frontend/dist/index.html").is_file():
         raise RuntimeError("缺少前端构建，请在 frontend 中运行 npm install 和 npm run build")
     app = Application(port, runtime=runtime)
@@ -1225,6 +1255,8 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             try:await asyncio.wait_for(app.stop_event.wait(),10)
             except asyncio.TimeoutError:pass
     async def poll_status():
+        import time as _time
+        started_at = _time.monotonic()
         while not app.stop_event.is_set():
             app.status_wake.clear()
             try:await app.sync_uxp_auto()
@@ -1237,8 +1269,9 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 app.version_health.observe({'version':APP_VERSION, '_status_unavailable':True})
                 await app.broadcast({'type':'version-health','data':app.version_health.snapshot()})
             desktop=app.desktop
-            try:warm_gradient(desktop)
-            except Exception:logging.exception('Gradient standby initialization failed')
+            if _time.monotonic() - started_at >= 3.0:
+                try:warm_gradient(desktop)
+                except Exception:logging.exception('Gradient standby initialization failed')
             idle=desktop and not desktop.photoshop_foreground and not desktop.visible and not app.clients and not (
                 app.bridge.busy or app.operation_lock.locked() or app.photoshop_launcher.active or app.stability.active)
             try:
@@ -1276,19 +1309,21 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 app.desktop.input_tool_observation=tool_observer.snapshot
                 app.desktop.menu_context_requester=app.bridge.request_menu_context
                 app.desktop.menu_context_canceller=app.bridge.cancel_menu_context
-            await asyncio.to_thread(app.desktop.start)
-            await asyncio.to_thread(app.tray.start)
+            await asyncio.gather(
+                asyncio.to_thread(app.desktop.start),
+                asyncio.to_thread(app.tray.start),
+            )
             if app.tray.error:
                 logging.error("Tray: %s", app.tray.error)
-            uxp_install=await asyncio.to_thread(app.uxp.status)
-            if open_control or not headless and (app.preferences.data["open_control_on_start"] or
-                                 isinstance(app.bridge,UxpBridge) and (not uxp_install['installed'] or uxp_install['error'])):
-                await app.dispatch("control.open", {})
-        await app.sync_uxp_auto(force=True)
+            if open_control or not headless:
+                uxp_install = await asyncio.to_thread(app.uxp.status)
+                if open_control or (app.preferences.data["open_control_on_start"] or
+                                    isinstance(app.bridge,UxpBridge) and (not uxp_install['installed'] or uxp_install['error'])):
+                    await app.dispatch("control.open", {})
         status_task = asyncio.create_task(poll_status())
         filter_task = asyncio.create_task(poll_filter())
         app.application_updates.schedule=asyncio.create_task(app.application_updates.periodic())
-        await app.photoshop_launcher.resume()
+        asyncio.create_task(app.photoshop_launcher.resume())
         print(f"151500px-menu：http://127.0.0.1:{port}", flush=True)
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: loop.call_soon_threadsafe(app.stop_event.set))

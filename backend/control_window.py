@@ -74,7 +74,7 @@ class ControlWindow:
                     self.hwnd = self._find_window()
                     if self.hwnd:
                         break
-                    time.sleep(.1)
+                    time.sleep(.015)
             # Recheck ownership after enumeration and again after restoring.
             self._require_running_application()
             hwnd = self.hwnd

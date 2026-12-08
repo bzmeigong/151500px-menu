@@ -1,14 +1,49 @@
 #pragma once
 
-// Keep glyph ranges alive through ImGui shutdown: the atlas holds their pointers.
+#include <fstream>
+#include <vector>
+
+// Keep glyph ranges and cached font bytes alive through ImGui shutdown: the atlas holds their pointers.
 class HostFontAtlas {
     ImGuiIO& io;
     std::string font;
     ImVector<ImWchar> glyphs, supplementaryGlyphs;
     std::filesystem::path fontFolder, extensionFont, extensionGFont;
+    std::vector<unsigned char> interBytes, cjkBytes, fallbackBytes, extBytes, extGBytes;
+    bool bundledLoaded=false, fallbackLoaded=false, extLoaded=false;
 
     static std::string utf8(const std::filesystem::path& path) {
         return path.u8string();
+    }
+    static bool readFileBytes(const std::filesystem::path& path, std::vector<unsigned char>& out) {
+        std::ifstream stream(path, std::ios::binary | std::ios::ate);
+        if (!stream) return false;
+        const auto size = stream.tellg();
+        if (size <= 0) return false;
+        out.resize(size_t(size));
+        stream.seekg(0);
+        if (!stream.read(reinterpret_cast<char*>(out.data()), size)) {
+            out.clear();
+            return false;
+        }
+        return true;
+    }
+    void ensureBaseFonts() {
+        if (bundledLoaded || fallbackLoaded) return;
+        if (readFileBytes(fontFolder/L"Inter.ttf", interBytes) && readFileBytes(fontFolder/L"NotoSansCJK.otf", cjkBytes)) {
+            bundledLoaded = true;
+            return;
+        }
+        interBytes.clear(); cjkBytes.clear();
+        wchar_t windowsPath[MAX_PATH];
+        GetWindowsDirectoryW(windowsPath, MAX_PATH);
+        fallbackLoaded = readFileBytes(std::filesystem::path(windowsPath)/L"Fonts/msyh.ttc", fallbackBytes);
+    }
+    void ensureSupplementaryFonts() {
+        if (extLoaded) return;
+        extLoaded = true;
+        readFileBytes(extensionFont, extBytes);
+        readFileBytes(extensionGFont, extGBytes);
     }
 
 public:
@@ -31,6 +66,7 @@ public:
 
     void load() {
         const ULONGLONG fontStart=GetTickCount64();
+        ensureBaseFonts();
         io.FontDefault=nullptr;
         io.Fonts->Clear();
         glyphs.clear();requiredGlyphs.BuildRanges(&glyphs);
@@ -40,30 +76,49 @@ public:
             supplementaryGlyphs.push_back(std::max<ImWchar>(range[0],0x10000));
             supplementaryGlyphs.push_back(range[1]);
         }
-        if(!supplementaryGlyphs.empty())supplementaryGlyphs.push_back(0);
-        auto inter=utf8(fontFolder/L"Inter.ttf"),cjk=utf8(fontFolder/L"NotoSansCJK.otf");
+        if(!supplementaryGlyphs.empty()){
+            supplementaryGlyphs.push_back(0);
+            ensureSupplementaryFonts();
+        }
         for (int index=0;index<int(std::size(menuFontEms));++index) {
             const float em=menuFontEms[index];
-            if (std::filesystem::exists(fontFolder/L"Inter.ttf") && std::filesystem::exists(fontFolder/L"NotoSansCJK.otf")) {
+            if (bundledLoaded) {
                 // stb_truetype sizes by ascent-descent; Blender/FreeType sizes by
                 // em. Convert hhea metrics; apply monitor DPI exactly once.
-                menuFonts[index]=io.Fonts->AddFontFromFileTTF(inter.c_str(),std::floor(em*scale*(2478.f/2048.f)));
-                ImFontConfig merge;merge.MergeMode=true;
-                io.Fonts->AddFontFromFileTTF(cjk.c_str(),std::floor(em*scale*1.448f),&merge,glyphs.Data);
+                ImFontConfig baseCfg; baseCfg.FontDataOwnedByAtlas=false;
+                menuFonts[index]=io.Fonts->AddFontFromMemoryTTF(interBytes.data(),int(interBytes.size()),
+                    std::floor(em*scale*(2478.f/2048.f)),&baseCfg);
+                ImFontConfig merge; merge.MergeMode=true; merge.FontDataOwnedByAtlas=false;
+                io.Fonts->AddFontFromMemoryTTF(cjkBytes.data(),int(cjkBytes.size()),
+                    std::floor(em*scale*1.448f),&merge,glyphs.Data);
+            } else if (fallbackLoaded) {
+                ImFontConfig baseCfg; baseCfg.FontDataOwnedByAtlas=false;
+                menuFonts[index]=io.Fonts->AddFontFromMemoryTTF(fallbackBytes.data(),int(fallbackBytes.size()),
+                    std::floor(em*scale),&baseCfg,glyphs.Data);
+                if (!menuFonts[index]) menuFonts[index]=io.Fonts->AddFontDefault();
             } else {
                 menuFonts[index]=io.Fonts->AddFontFromFileTTF(font.c_str(),std::floor(em*scale),nullptr,glyphs.Data);
                 if (!menuFonts[index]) menuFonts[index]=io.Fonts->AddFontDefault();
             }
             if(!supplementaryGlyphs.empty()){
-                ImFontConfig merge;merge.MergeMode=true;
-                for(const auto& fallback:{extensionFont,extensionGFont}){
-                    if(std::filesystem::exists(fallback))
-                        io.Fonts->AddFontFromFileTTF(utf8(fallback).c_str(),std::floor(em*scale),&merge,supplementaryGlyphs.Data);
-                }
+                ImFontConfig merge; merge.MergeMode=true; merge.FontDataOwnedByAtlas=false;
+                if(!extBytes.empty())
+                    io.Fonts->AddFontFromMemoryTTF(extBytes.data(),int(extBytes.size()),std::floor(em*scale),&merge,supplementaryGlyphs.Data);
+                if(!extGBytes.empty())
+                    io.Fonts->AddFontFromMemoryTTF(extGBytes.data(),int(extGBytes.size()),std::floor(em*scale),&merge,supplementaryGlyphs.Data);
             }
         }
-        // Preload the same bounded glyph set before opening, including all PS sizes.
-        for(auto* cached:menuFonts) {
+        // Preload glyphs for the active semantic roles so first-frame open is instant
+        // without blocking startup rasterizing all 12 font tiers up front.
+        const int activeIndices[]={
+            menuFontIndex(MenuTextRole::Body),
+            menuFontIndex(MenuTextRole::Control),
+            menuFontIndex(MenuTextRole::Secondary),
+            menuFontIndex(MenuTextRole::Shortcut),
+        };
+        for(int idx:activeIndices) {
+            auto* cached=menuFonts[idx];
+            if(!cached)continue;
             auto* baked=cached->GetFontBaked(cached->LegacySize);
             for(const ImWchar* range=glyphs.Data;range[0];range+=2)
                 for(unsigned c=range[0];c<=range[1];++c)baked->FindGlyph(static_cast<ImWchar>(c));

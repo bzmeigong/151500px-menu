@@ -308,9 +308,11 @@ class Desktop:
         self.ready.wait(3)
         if not self.ready.is_set() or self.native.poll() is not None:
             raise RuntimeError("Windows 热键组件未能启动，请查看服务日志")
-        self._sync_menu_host()
+        # Start the monitor immediately so MenuHost warms up in parallel with
+        # Tray/HTTP/ControlWindow instead of blocking cold startup for 0.5-2s.
         self.monitor = threading.Thread(target=self._monitor, name="photoshop-window", daemon=True)
         self.monitor.start()
+        self.window_wake.set()
         if self.layer_context_provider:
             self.layer_monitor=threading.Thread(target=self._monitor_layer_context,name='photoshop-layer-cache',daemon=True)
             self.layer_monitor.start()
