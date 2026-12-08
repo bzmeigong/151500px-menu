@@ -551,6 +551,13 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 path.write_text(json.dumps({**completed,'result':bad}),'utf-8')
                 self.assertIsNone(pending.read_result())
                 self.assertTrue(pending.read_result(allow_unknown=True)['result_unknown'])
+            uncertain={**record,'phase':'failed','schema':1,'result_unknown':True,
+                       'error':'叠加渐变提交后无法确认一次撤销的历史状态'}
+            path.write_text(json.dumps(uncertain),'utf-8')
+            self.assertIsNone(PendingUxp(journal,root).read_result())
+            restarted=PendingUxp(journal,root)
+            self.assertEqual(restarted.read_result(allow_unknown=True),uncertain)
+            self.assertTrue(restarted.snapshot()['active'])
             path.write_text(json.dumps({**completed,'result':proof}),'utf-8')
             self.assertEqual(pending.read_result()['result'],proof)
 

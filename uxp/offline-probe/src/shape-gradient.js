@@ -261,6 +261,25 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     if(!Number.isSafeInteger(id)||id<=0)throw Error('叠加渐变历史状态不可读取');
     return id;
   }
+  function effectHistoryPath(doc) {
+    const active=effectHistory(doc);
+    const history=doc.historyStates,count=history?.length;
+    if(!Number.isSafeInteger(count) || count<1)throw Error('叠加渐变历史顺序不可确认');
+    const states=Array.from({length:count},(_,index)=>history[index]?.id);
+    const index=states.indexOf(active);
+    if(index<0 || states.some(id=>!Number.isSafeInteger(id) || id<=0) ||
+      new Set(states).size!==count || history.length!==count || effectHistory(doc)!==active)
+      throw Error('叠加渐变历史顺序不可确认');
+    return {active,atTip:index===states.length-1,applied:states.slice(0,index+1)};
+  }
+  function oneEffectHistoryStep(before,after) {
+    const previous=after.applied.slice(0,-1);
+    const trimmed=before.applied.length-previous.length;
+    // Applying from an undone state replaces its redo branch. A full history
+    // can also drop its single oldest entry when the new entry is appended.
+    return after.atTip && !before.applied.includes(after.active) && previous.at(-1)===before.active &&
+      (trimmed===0 || trimmed===1) && previous.every((id,index)=>id===before.applied[index+trimmed]);
+  }
   async function readEffect(expected) {
     const {doc,anchor,identity}=effectTarget(expected),history=effectHistory(doc);
     const [row]=await readLayerEffects(ps,doc,[anchor.id],true,false,false,['adjustment','layerFXVisible','layerLocking','layerKind']);
@@ -335,6 +354,8 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       const verified=overlayPaint(next);
       if(!samePaint(verified,value.gradient) || protectedEffect(before.effects)!==protectedEffect(next))
         throw Error('叠加渐变含有无法保留的样式数据');
+      const beforePath=effectHistoryPath(before.doc);
+      if(beforePath.active!==before.history)throw Error('叠加渐变历史已改变，请重新打开编辑器');
       if(!current())throw Error('叠加渐变请求已取消或过期');
       const history=await context.hostControl.suspendHistory({documentID:expected.document_id,name:'Gradient Overlay'});
       let historyOpen=true;
@@ -348,9 +369,13 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
         const after=await readEffect(expected);
         if(!current() || !samePaint(after.gradient,verified) || after.fields!==before.fields ||
           protectedEffect(after.effects)!==protectedEffect(next))throw Error('叠加渐变或保留样式读回不符');
-        uncertain=true;historyOpen=false;
+        uncertain=true;historyOpen=false;effectObservation=null;
         await context.hostControl.resumeHistory(history,true);
-        uncertain=false;effectObservation=null;
+        const committed=effectTarget(expected);
+        if(!current() || committed.identity!==before.identity ||
+          !oneEffectHistoryStep(beforePath,effectHistoryPath(committed.doc)))
+          throw Error('叠加渐变提交后无法确认一次撤销的历史状态');
+        uncertain=false;
         return {verified:true,count:1,placement_moves:0,target:expected};
       } catch(error) {
         if(historyOpen) {

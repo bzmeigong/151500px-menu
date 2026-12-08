@@ -9,10 +9,11 @@ const stop=(location,red)=>({_obj:'colorStop',color:color(red),location,midpoint
 const transparency=(location,value)=>({_obj:'transferSpec',location,midpoint:50,opacity:unit('percentUnit',value)});
 const clone=structuredClone;
 
-function fixture() {
+function fixture(historyIds=[88,89,90]) {
   const anchor={id:9,name:'Paint',isBackgroundLayer:false},sibling={id:10};
   const parent={id:8,layers:[anchor,sibling]};anchor.parent=parent;
-  const doc={id:7,activeLayers:[anchor],name:'Fixture.psd',layers:[parent],mode:'RGBColor',bitsPerChannel:8,activeHistoryState:{id:90}};
+  const doc={id:7,activeLayers:[anchor],name:'Fixture.psd',layers:[parent],mode:'RGBColor',bitsPerChannel:8,
+    activeHistoryState:{id:90},historyStates:historyIds.map(id=>({id}))};
   const app={documents:[doc],activeDocument:doc};
   let native={layerID:9,layerKind:4,layerFXVisible:true,hasVectorMask:true,layerLocking:{protectAll:false},
     adjustment:[{_obj:'solidColorLayer',color:color(10)}],AGMStrokeStyleInfo:{strokeEnabled:true},
@@ -38,7 +39,7 @@ function fixture() {
     assert.deepEqual(d._target,[{_ref:'property',_property:'layerEffects'},{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
     assert.deepEqual(d._options,{dialogOptions:'dontDisplay'});
     assert.ok(suspended);
-    events.push('set');native.layerEffects=clone(d.to);doc.activeHistoryState.id++;
+    events.push('set');native.layerEffects=clone(d.to);
     if(flags.styleChanged)native.layerEffects.gradientFill.mode._value='normal';
     if(flags.fillChanged)native.adjustment[0].color.red+=1;
     if(flags.reject)return [{_obj:'error',message:'native error'}];
@@ -51,9 +52,18 @@ function fixture() {
     },async resumeHistory(id,commit) {
       assert.equal(id,42);assert.ok(suspended);
       events.push(commit?'commit':'rollback');
-      if(commit && flags.commitLost || !commit && flags.rollbackLost)throw Error('history acknowledgement lost');
-      if(!commit && !flags.rollbackIncomplete)native=suspended.layer;
-      if(!commit && !flags.rollbackHistoryLost)doc.activeHistoryState.id=suspended.history;
+      if(commit) {
+        const index=doc.historyStates.findIndex(state=>state.id===suspended.history);
+        const newId=Math.max(...doc.historyStates.map(state=>state.id))+1;
+        doc.historyStates=[...doc.historyStates.slice(0,index+1),{id:newId}];
+        doc.activeHistoryState.id=newId;
+        flags.afterCommit?.(doc);
+        if(flags.commitLost)throw Error('history acknowledgement lost');
+      } else {
+        if(flags.rollbackLost)throw Error('history acknowledgement lost');
+        if(!flags.rollbackIncomplete)native=suspended.layer;
+        if(flags.rollbackHistoryLost)doc.activeHistoryState.id++;
+      }
       suspended=null;
     }};
     try {return await fn({hostControl,isCancelled:false});}catch(error) {throw Error(error.message);}
@@ -77,6 +87,7 @@ async function main() {
   assert.deepEqual(ready.events,[]);
   assert.deepEqual(await ready.write(observed,edit(observed)),{verified:true,count:1,placement_moves:0,target:ready.target});
   assert.deepEqual(ready.events,['suspend','set','commit']);
+  assert.deepEqual(ready.doc.historyStates.map(state=>state.id),[88,89,90,91]);
   const after=clone(ready.native()),oldEffect=before.layerEffects.gradientFill,newEffect=after.layerEffects.gradientFill;
   assert.deepEqual(newEffect.mode,oldEffect.mode);assert.deepEqual(newEffect.opacity,oldEffect.opacity);
   assert.deepEqual(after.adjustment,before.adjustment);assert.deepEqual(after.AGMStrokeStyleInfo,before.AGMStrokeStyleInfo);
@@ -85,6 +96,35 @@ async function main() {
   assert.deepEqual(newEffect.offset.horizontal,oldEffect.offset.horizontal);assert.equal(newEffect.offset.vertical._value,11);
   assert.equal(newEffect.angle._value,-30);
   await assert.rejects(ready.write(observed,edit(observed)),/已改变/);
+
+  const branched=fixture([88,89,90,91,92]),past=await branched.read();
+  assert.equal((await branched.write(past,edit(past))).verified,true);
+  assert.deepEqual(branched.doc.historyStates.map(state=>state.id),[88,89,90,93]);
+  const capped=fixture(),atLimit=await capped.read();
+  capped.flags.afterCommit=doc=>doc.historyStates.shift();
+  assert.equal((await capped.write(atLimit,edit(atLimit))).verified,true);
+  assert.deepEqual(capped.doc.historyStates.map(state=>state.id),[89,90,91]);
+
+  const unreadable=fixture([88,89]),unbound=await unreadable.read();
+  await assert.rejects(unreadable.write(unbound,edit(unbound)),error=>
+    !error.resultUnknown && /历史顺序不可确认/.test(error.message));
+  assert.deepEqual(unreadable.events,[]);
+
+  for(const unverifiedCommit of [
+    doc=>{doc.historyStates.pop();doc.activeHistoryState.id=90;},
+    doc=>{doc.historyStates.push({id:92});doc.activeHistoryState.id=92;},
+    doc=>{doc.historyStates[1]={id:111};},
+    doc=>{doc.historyStates.push({id:92});},
+    doc=>{doc.historyStates=null;}
+  ]) {
+    const f=fixture(),observed=await f.read();
+    f.flags.afterCommit=unverifiedCommit;
+    await assert.rejects(f.write(observed,edit(observed)),error=>error.resultUnknown===true);
+    assert.deepEqual(f.events,['suspend','set','commit']);
+    assert.equal(f.native().layerEffects.gradientFill.gradient.colors[1].color.red,23);
+    await assert.rejects(f.write(observed,edit(observed)),/已改变/);
+    assert.deepEqual(f.events,['suspend','set','commit']);
+  }
 
   const movedHistory=fixture(),beforeHistoryMove=await movedHistory.read();
   movedHistory.doc.activeHistoryState.id++;
