@@ -1,5 +1,5 @@
 """Build a distributable self-contained EXE without copying local credentials."""
-import argparse,hashlib,json,shutil,subprocess,sys,zipfile
+import argparse,hashlib,json,re,shutil,subprocess,sys,zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
@@ -10,6 +10,15 @@ parser=argparse.ArgumentParser()
 parser.add_argument('--exe',type=Path,default=ROOT/'dist/151500px-menu.exe')
 parser.add_argument('--output-dir',type=Path,default=ROOT/'dist')
 args=parser.parse_args()
+plugin=ROOT/'uxp/offline-probe'
+manifest=json.loads((plugin/'manifest.json').read_text('utf-8-sig'))
+expected_plugin=manifest['version']
+declared_version=re.search(r"""^\s*const\s+probeVersion\s*=\s*(["'])([0-9]+\.[0-9]+\.[0-9]+)\1\s*;""",
+                           (plugin/'main.js').read_text('utf-8-sig'),re.MULTILINE)
+if not declared_version or declared_version.group(2)!=expected_plugin:
+    raise RuntimeError('UXP manifest version differs from the probe heartbeat version')
+if manifest.get('name')!=f'151500px-menu v{expected_plugin}':
+    raise RuntimeError('UXP manifest name differs from the declared version')
 output_directory=args.output_dir.resolve()
 import win32api
 info=win32api.GetFileVersionInfo(str(args.exe),'\\')
@@ -38,7 +47,6 @@ subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--onefile','--w
     '--icon',str(ROOT/'frontend/public/icon.ico'),'--version-file',str(version),'--add-data',str(stage)+';payload',
     str(ROOT/'tools/offline_setup.py')],check=True)
 output=output_directory/('151500px-menu-OfflineSetup-'+APP_VERSION+'.exe')
-expected_plugin=json.loads((stage/'plugin/manifest.json').read_text('utf-8-sig'))['version']
 verify_installer(output, APP_VERSION, expected_plugin)
 output.with_suffix('.exe.sha256').write_text(hashlib.sha256(output.read_bytes()).hexdigest()+'  '+output.name+'\n','ascii')
 archive=output_directory/('151500px-menu-Offline-'+APP_VERSION+'.zip')
