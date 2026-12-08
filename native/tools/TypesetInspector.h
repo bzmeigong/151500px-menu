@@ -399,6 +399,16 @@ inline void MenuToolsPanel::closeFontSamples(){
     if(fontSampleScope){fontSampleWork().cancel(fontSampleScope);fontSampleScope=0;}
 }
 
+inline auto MenuToolsPanel::leastRecentlyUsedFontSample(int frame) -> decltype(fontSamples)::iterator {
+    auto oldest=fontSamples.end();
+    for(auto it=fontSamples.begin();it!=fontSamples.end();++it){
+        // ImGui keeps the raw texture ID until the current draw data is rendered.
+        if(it->second.lastDrawFrame==frame)continue;
+        if(oldest==fontSamples.end() || it->second.lastUse<oldest->second.lastUse)oldest=it;
+    }
+    return oldest;
+}
+
 inline void MenuToolsPanel::drawFontSample(const std::string& id,const std::wstring& sample,ImVec2 at,ImVec2 end){
     const int width=int(std::round(end.x-at.x)),height=int(std::round(end.y-at.y));
     const float em=ImGui::GetFontSize();
@@ -406,13 +416,18 @@ inline void MenuToolsPanel::drawFontSample(const std::string& id,const std::wstr
     const auto frame=ImGui::GetFrameCount();
     if(frame!=fontSampleFrame){
         fontSampleFrame=frame;fontSampleDrawn=0;
-        if(fontSamples.size()>96 || fontSampleText!=sample || fontSampleWidth!=width || fontSampleHeight!=height ||
-           fontSampleEm!=em || fontSampleDevice!=device){closeFontSamples();fontSamples.clear();}
+        if(fontSampleText!=sample || fontSampleWidth!=width || fontSampleHeight!=height ||
+           fontSampleEm!=em || fontSampleDevice!=device){closeFontSamples();fontSamples.clear();fontSampleUseSerial=0;}
         fontSampleText=sample;fontSampleWidth=width;fontSampleHeight=height;fontSampleEm=em;fontSampleDevice=device;
         if(fontSampleScope)fontSampleWork().nextFrame(fontSampleScope,frame);
     }
     auto found=fontSamples.find(id);
     if(found==fontSamples.end() && fontSampleDrawn<3){
+        auto oldest=fontSamples.end();
+        if(fontSamples.size()>=fontSampleLimit){
+            oldest=leastRecentlyUsedFontSample(frame);
+            if(oldest==fontSamples.end())return;
+        }
         if(!fontSampleScope)fontSampleScope=fontSampleWork().begin(GetWindow(window,GW_OWNER));
         auto rendered=fontSampleWork().request(fontSampleScope,frame,id,wideText(id),sample,width,height,em);
         if(!rendered)return;
@@ -420,9 +435,12 @@ inline void MenuToolsPanel::drawFontSample(const std::string& id,const std::wstr
         FontSample image;image.status=rendered->status;
         if(image.status==FontSampleRaster::Result::pixels && !loadPixels(width,height,rendered->pixels.data(),image.image.GetAddressOf()))
             image.status=FontSampleRaster::Result::unavailable;
+        if(oldest!=fontSamples.end())fontSamples.erase(oldest);
         found=fontSamples.emplace(id,std::move(image)).first;
     }
     if(found==fontSamples.end())return;
+    found->second.lastUse=++fontSampleUseSerial;
+    found->second.lastDrawFrame=frame;
     auto* draw=ImGui::GetWindowDrawList();
     if(found->second.image)draw->AddImage((ImTextureID)(intptr_t)found->second.image.Get(),at,end,{0,0},{1,1},ImGui::GetColorU32(ImGuiCol_Text));
     else {

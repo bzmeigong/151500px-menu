@@ -779,6 +779,14 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             if(editor.fontSamples.size()!=2)throw std::runtime_error("The font menu skipped visible samples");
             if(editor.fontSamples.at("ArialMT").image && !editor.fontSamples.at("Arial-BoldMT").image)
                 throw std::runtime_error("An installed font weight failed to preview");
+            const auto regularUsed=editor.fontSamples.at("ArialMT").lastUse;
+            const auto scope=editor.fontSampleScope;
+            const auto regularTexture=editor.fontSamples.at("ArialMT").image.Get();
+            faceFrame();
+            const auto& cached=editor.fontSamples.at("ArialMT");
+            if(!regularUsed || cached.lastUse<=regularUsed || cached.lastDrawFrame!=editor.fontSampleFrame ||
+               cached.image.Get()!=regularTexture || editor.fontSampleScope!=scope || editor.fontSampleDrawn!=0)
+                throw std::runtime_error("A hot font sample did not reuse its texture and update its recency");
             io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);io.AddMousePosEvent(centers[1].x,centers[1].y);faceFrame();
             if(hovered!=1)throw std::runtime_error("Font sample row lost its hover hit");
             io.AddMouseButtonEvent(0,true);faceFrame();io.AddMouseButtonEvent(0,false);faceFrame();
@@ -788,6 +796,34 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                 throw std::runtime_error("Selecting a font sample lost the chosen face or text range");
             editor.closeFontSamples();
             ImGui::ClearActiveID();std::cout<<"Font menu passed: background raster, visible row cache, hover hit, face and weight selection\n";
+        }
+        {
+            MenuToolsPanel editor;
+            const int frame=ImGui::GetFrameCount();
+            const size_t limit=editor.fontSampleLimit;
+            for(size_t i=0;i<limit;++i){
+                auto& entry=editor.fontSamples[std::to_string(i)];
+                entry.lastDrawFrame=i==0?frame:frame-1;
+                entry.lastUse=++editor.fontSampleUseSerial;
+            }
+            editor.fontSamples.at("1").lastUse=++editor.fontSampleUseSerial;
+            for(size_t i=2;i<limit;++i){
+                auto oldest=editor.leastRecentlyUsedFontSample(frame);
+                if(oldest==editor.fontSamples.end() || oldest->first!=std::to_string(i))
+                    throw std::runtime_error("Font sample LRU evicted an active or recently used row");
+                editor.fontSamples.erase(oldest);
+                auto& added=editor.fontSamples[std::to_string(limit+i)];
+                added.lastDrawFrame=frame;added.lastUse=++editor.fontSampleUseSerial;
+            }
+            if(editor.fontSamples.size()!=limit || !editor.fontSamples.count("0") || !editor.fontSamples.count("1"))
+                throw std::runtime_error("Font samples exceeded capacity or lost a retained row");
+            editor.fontSamples.at("1").lastDrawFrame=frame;
+            if(editor.leastRecentlyUsedFontSample(frame)!=editor.fontSamples.end())
+                throw std::runtime_error("Font sample LRU exposed a texture already queued for drawing");
+            auto oldest=editor.leastRecentlyUsedFontSample(frame+1);
+            if(oldest==editor.fontSamples.end() || oldest->first!="0")
+                throw std::runtime_error("Font sample LRU retained a row after its draw frame completed");
+            std::cout<<"Font sample LRU passed: hot cache hits, fixed capacity, and current-frame texture retention\n";
         }
         {
             MenuToolsPanel editor;editor.mode="typeset";

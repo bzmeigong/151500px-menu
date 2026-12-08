@@ -50,9 +50,13 @@ struct MenuToolsPanel {
     struct FontSample {
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> image;
         FontSampleRaster::Result status=FontSampleRaster::Result::unavailable;
+        uint64_t lastUse=0;
+        int lastDrawFrame=-1;
     };
     FontSampleRaster fontRaster;
+    static constexpr size_t fontSampleLimit=96;
     std::map<std::string,FontSample> fontSamples;
+    uint64_t fontSampleUseSerial=0;
     std::wstring fontSampleText;
     ID3D11Device* fontSampleDevice=nullptr;
     int fontSampleFrame=-1,fontSampleDrawn=0,fontSampleWidth=0,fontSampleHeight=0;
@@ -961,6 +965,7 @@ struct MenuToolsPanel {
     std::string sourceFont()const;
     std::wstring chosenFontSample()const;
     void closeFontSamples();
+    decltype(fontSamples)::iterator leastRecentlyUsedFontSample(int frame);
     void drawFontSample(const std::string& id,const std::wstring& sample,ImVec2 at,ImVec2 end);
     void setFont(const std::string& id);
     void updateFontPreview(std::string candidate);
