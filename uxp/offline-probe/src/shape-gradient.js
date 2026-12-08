@@ -478,6 +478,63 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     }
     return {count_changed:expected.length!==actual.length,items};
   }
+  const shadowUnitFields=['_unit','_value'];
+  const shadowDetailFields={
+    mode:['_enum','_value'],
+    color:['_obj',...Object.keys(effectChannels)],
+    opacity:shadowUnitFields,localLightingAngle:shadowUnitFields,angle:shadowUnitFields,
+    distance:shadowUnitFields,chokeMatte:shadowUnitFields,blur:shadowUnitFields,noise:shadowUnitFields,
+    transferSpec:['_obj','name','curve']
+  };
+  const shadowFields=['_obj','enabled','present','showInDialog','useGlobalAngle','antiAlias','layerConceals',
+    ...Object.keys(shadowDetailFields)];
+  function shadowValueKind(value) {
+    if(value===undefined)return 'missing';
+    if(value===null)return 'null';
+    if(Array.isArray(value))return 'list';
+    if(typeof value==='number')return Number.isInteger(value)?'integer':'fractional';
+    return typeof value;
+  }
+  function shadowValueChange(before,after,field) {
+    const change={before_kind:shadowValueKind(before),after_kind:shadowValueKind(after)};
+    const tokens=field==='_unit'?effectUnits:field==='_obj'?[
+      ...effectClasses,'dropShadow','innerShadow','shapeCurveType'
+    ]:null;
+    if(tokens) {
+      change.before_token=shapeToken(before,tokens);
+      change.after_token=shapeToken(after,tokens);
+    }
+    if(Number.isFinite(before) && Number.isFinite(after)) {
+      const distance=Math.abs(before-after);
+      change.absolute_delta=distance<=1e-6?'at_most_1e-6':distance<=.01?'at_most_0.01':
+        distance<=1?'at_most_1':'over_1';
+    }
+    return change;
+  }
+  function shadowDescriptorDiff(before,after) {
+    if(shadowValueKind(before)!=='object' || shadowValueKind(after)!=='object')
+      return shadowValueChange(before,after);
+    const fields=effectDifferences(before,after,shadowFields,true).map(diff=>{
+      if(diff.field==='other')return diff;
+      const left=before[diff.field],right=after[diff.field],keys=shadowDetailFields[diff.field];
+      if(keys && shadowValueKind(left)==='object' && shadowValueKind(right)==='object') {
+        return {...diff,fields:effectDifferences(left,right,keys,true).map(detail=>detail.field==='other'?detail:
+          {...detail,...shadowValueChange(left[detail.field],right[detail.field],detail.field)})};
+      }
+      return {...diff,...shadowValueChange(left,right,diff.field)};
+    });
+    return {fields};
+  }
+  function shadowListDiff(before,after) {
+    if(!Array.isArray(before) || !Array.isArray(after))return shadowValueChange(before,after);
+    const limit=8,size=Math.max(before.length,after.length),items=[];
+    for(let index=0;index<Math.min(limit,size);index++) {
+      if(valueKey(before[index])!==valueKey(after[index]))items.push({index,
+        change:index>=before.length?'added':index>=after.length?'removed':'changed',
+        ...shadowDescriptorDiff(before[index],after[index])});
+    }
+    return {count_changed:before.length!==after.length,truncated:size>limit,items};
+  }
   function writeEffectDiagnostic(read,before,after,expectedPaint,expectedStyle,actualStyle,checks) {
     const diagnostic={schema:1,route:read.route,...checks};
     if(!checks.paint_matches) {
@@ -503,10 +560,19 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       const {gradientFill:actualFill,...actualEffects}=actual;
       const {gradient:expectedGradient,...expectedOverlay}=expectedFill;
       const {gradient:actualGradient,...actualOverlay}=actualFill;
+      const layerEffects=effectDifferences(expectedEffects,actualEffects,['_obj','masterFXSwitch','scale',
+        'bevelEmboss','chromeFX','dropShadow','dropShadowMulti','frameFX','frameFXMulti','innerGlow',
+        'innerShadow','innerShadowMulti','outerGlow','patternFill','solidFill','solidFillMulti'],true);
+      const shadowDetails={};
+      for(const {field} of layerEffects) {
+        if(field==='dropShadow')
+          shadowDetails.dropShadow=shadowDescriptorDiff(expectedEffects.dropShadow,actualEffects.dropShadow);
+        if(field==='innerShadowMulti')
+          shadowDetails.innerShadowMulti=shadowListDiff(expectedEffects.innerShadowMulti,actualEffects.innerShadowMulti);
+      }
       diagnostic.protected_effect={
-        layer_effects:effectDifferences(expectedEffects,actualEffects,['_obj','masterFXSwitch','scale',
-          'bevelEmboss','chromeFX','dropShadow','dropShadowMulti','frameFX','frameFXMulti','innerGlow',
-          'innerShadow','innerShadowMulti','outerGlow','patternFill','solidFill','solidFillMulti'],true),
+        layer_effects:layerEffects,
+        ...(Object.keys(shadowDetails).length?{shadow_details:shadowDetails}:{}),
         gradient_fill:effectDifferences(expectedOverlay,actualOverlay,['_obj','enabled','present','showInDialog',
           'mode','opacity','offset'],true),
         gradient_definition:effectDifferences(expectedGradient,actualGradient,['_obj','name','gradientForm',

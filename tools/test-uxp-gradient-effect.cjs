@@ -61,6 +61,14 @@ function fixture(historyIds=[88,89,90]) {
     if(Object.hasOwn(originalEffects,'_obj'))native.layerEffects._obj=originalEffects._obj;
     else delete native.layerEffects._obj;
     if(flags.styleChanged)native.layerEffects.gradientFill.mode._value='normal';
+    if(flags.shadowsChanged) {
+      native.layerEffects.dropShadow.color.red+=0.0000001;
+      native.layerEffects.dropShadow.opacity._unit='private-unknown-unit';
+      native.layerEffects.dropShadow.privateContourData='private-contour-content';
+      native.layerEffects.innerShadowMulti[1].distance._value+=.5;
+      native.layerEffects.innerShadowMulti[1].transferSpec.name='private-contour-name';
+      native.layerEffects.innerShadowMulti.pop();
+    }
     if(flags.paintChanged)native.layerEffects.gradientFill.gradient.colors[1].color.red=57;
     if(flags.guardChanged)native.layerFXVisible=false;
     if(flags.privateChanged)native.layerEffects['private-arbitrary-field.psd']='PRIVATE_UNRELATED_TEXT';
@@ -105,7 +113,11 @@ function fixture(historyIds=[88,89,90]) {
 
 async function verifyDurableReceipt(rollbackLost) {
   const f=fixture(),files=new Map(),phases=[];
-  f.flags.styleChanged=true;
+  f.flags.shadowsChanged=true;
+  f.native().layerEffects.dropShadow={_obj:'dropShadow',color:{...color(17),red:17.125},
+    opacity:unit('percentUnit',48)};
+  f.native().layerEffects.innerShadowMulti=Array.from({length:9},()=>({_obj:'innerShadow',enabled:false,
+    distance:unit('pixelsUnit',14),transferSpec:{_obj:'shapeCurveType',name:'private-original-curve'}}));
   f.flags.frozenModalError=true;
   f.flags.rollbackLost=rollbackLost;
   f.ps.action.addNotificationListener=()=>{};
@@ -156,8 +168,29 @@ async function verifyDurableReceipt(rollbackLost) {
   assert.deepEqual(phases,['accepted','failed']);
   assert.deepEqual(result,durable);
   assert.equal(result.token,undefined);
-  assert.equal(result.effect_write_diagnostic?.protected_effect_matches,false);
-  assert.deepEqual(result.effect_write_diagnostic.protected_effect.gradient_fill,[{field:'mode',change:'changed'}]);
+  const diagnosis=result.effect_write_diagnostic;
+  assert.equal(diagnosis?.paint_matches,true);
+  assert.equal(diagnosis.layer_fields_match,true);
+  assert.equal(diagnosis.protected_effect_matches,false);
+  assert.deepEqual(diagnosis.protected_effect.layer_effects,[
+    {field:'dropShadow',change:'changed'},{field:'innerShadowMulti',change:'changed'}]);
+  assert.deepEqual(diagnosis.protected_effect.shadow_details,{
+    dropShadow:{fields:[
+      {field:'color',change:'changed',fields:[
+        {field:'red',change:'changed',before_kind:'fractional',after_kind:'fractional',absolute_delta:'at_most_1e-6'}]},
+      {field:'opacity',change:'changed',fields:[
+        {field:'_unit',change:'changed',before_kind:'string',after_kind:'string',
+          before_token:'percentUnit',after_token:'other'}]},
+      {field:'other',change:'changed'}
+    ]},
+    innerShadowMulti:{count_changed:true,truncated:true,items:[{index:1,change:'changed',fields:[
+      {field:'distance',change:'changed',fields:[
+        {field:'_value',change:'changed',before_kind:'integer',after_kind:'fractional',absolute_delta:'at_most_1'}]},
+      {field:'transferSpec',change:'changed',fields:[
+        {field:'name',change:'changed',before_kind:'string',after_kind:'string'}]}
+    ]}]}
+  });
+  assert.doesNotMatch(JSON.stringify(diagnosis),/private-|privateContourData|17\.125|14\.5/);
   assert.deepEqual(f.events,['suspend','set','rollback']);
   assert.deepEqual(f.propertyReads,[]);
   if(!rollbackLost)assert.deepEqual(f.native(),before);
