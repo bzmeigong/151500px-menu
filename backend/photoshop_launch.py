@@ -15,7 +15,7 @@ import uuid
 
 from .paths import ROOT
 from .settings import atomic_json
-from .uxp_management import photoshop_running
+from .uxp_management import photoshop_process_ids, photoshop_running
 from .photoshop_version import exe_version, require_version
 from .version import APP_VERSION
 
@@ -35,6 +35,76 @@ def registered_executable(prog_id='Photoshop.Application'):
     if path.name.lower() != 'photoshop.exe': raise RuntimeError('COM 注册未指向 Photoshop.exe')
     require_version(exe_version(path))
     return path
+
+
+def focus_running_photoshop():
+    """Restore and activate the one existing Photoshop workspace without COM."""
+    import pywintypes
+    import win32api
+    import win32con
+    import win32gui
+    import win32process
+
+    roots = []
+    processes = set(photoshop_process_ids())
+
+    def discover(hwnd, _context):
+        if (win32gui.IsWindowVisible(hwnd) and win32gui.GetClassName(hwnd) == 'Photoshop'
+                and not win32gui.GetWindow(hwnd, win32con.GW_OWNER)):
+            pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+            if pid in processes:
+                roots.append((hwnd, pid))
+        return True
+
+    win32gui.EnumWindows(discover, None)
+    if len(roots) != 1:
+        raise RuntimeError('无法确认唯一的 Photoshop 主窗口，请确认 Photoshop 已打开')
+    hwnd, pid = roots[0]
+    process = win32api.OpenProcess(0x1000, False, pid)
+    try:
+        image = Path(win32process.GetModuleFileNameEx(process, 0))
+        if image.name.lower() != 'photoshop.exe':
+            raise RuntimeError('Photoshop 窗口对应的进程已改变')
+        require_version(exe_version(image))
+
+        def owns_window():
+            return (win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd)
+                    and win32gui.GetClassName(hwnd) == 'Photoshop'
+                    and win32process.GetWindowThreadProcessId(hwnd)[1] == pid)
+
+        if not owns_window():
+            raise RuntimeError('Photoshop 窗口已关闭或改变')
+        foreground = win32gui.GetForegroundWindow()
+        if foreground and win32gui.GetAncestor(foreground, win32con.GA_ROOTOWNER) == hwnd:
+            return
+
+        popup = win32gui.GetWindow(hwnd, win32con.GW_ENABLEDPOPUP)
+        target = hwnd
+        if (popup and win32gui.IsWindowVisible(popup)
+                and win32gui.GetAncestor(popup, win32con.GA_ROOTOWNER) == hwnd
+                and win32process.GetWindowThreadProcessId(popup)[1] == pid):
+            target = popup
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        if (not owns_window() or not win32gui.IsWindow(target)
+                or win32process.GetWindowThreadProcessId(target)[1] != pid):
+            raise RuntimeError('Photoshop 窗口已关闭或改变')
+        try:
+            win32gui.SetForegroundWindow(target)
+        except pywintypes.error:
+            pass  # The actual foreground window is checked below.
+
+        deadline = time.monotonic() + .4
+        while owns_window():
+            foreground = win32gui.GetForegroundWindow()
+            if foreground and win32gui.GetAncestor(foreground, win32con.GA_ROOTOWNER) == hwnd:
+                return
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(.02)
+        raise RuntimeError('Photoshop 已运行，Windows 未允许切换到前台，请从任务栏打开')
+    finally:
+        process.Close()
 
 
 def worker_command(request):
@@ -118,12 +188,13 @@ def execute_worker(request):
 
 
 class PhotoshopLauncher:
-    def __init__(self, runtime, ready, *, running=None, registered=None, launch=None, timeout=90):
+    def __init__(self, runtime, ready, *, running=None, registered=None, launch=None, focus=None, timeout=90):
         self.root = Path(runtime)/'photoshop-start'
         self.ready = ready
         self.running = running or photoshop_running
         self.registered = registered or registered_executable
         self.launch = launch or launch_from_desktop
+        self.focus = focus or focus_running_photoshop
         self.timeout = timeout
         self.task = None
         self.state = {'phase':'idle', 'message':'尚未请求启动 Photoshop'}
@@ -144,12 +215,26 @@ class PhotoshopLauncher:
     def update(self, **values):
         self.state.update(values); atomic_json(self.last, self.state)
 
-    async def start(self, wait_uxp=True):
-        if self.active: raise RuntimeError('Photoshop 启动进行中或结果未确认；未重复启动')
+    async def _focus_existing(self):
+        await asyncio.to_thread(self.focus)
+        return {'message':'已切换到 Photoshop', 'photoshop_start':self.snapshot()}
+
+    async def activate_running(self):
         if await asyncio.to_thread(self.running):
+            return await self._focus_existing()
+        return None
+
+    async def start(self, wait_uxp=True, *, focus_existing=False):
+        if self.active and not focus_existing:
+            raise RuntimeError('Photoshop 启动进行中或结果未确认；未重复启动')
+        if await asyncio.to_thread(self.running):
+            if focus_existing:
+                return await self._focus_existing()
             self.state = {'phase':'already-running', 'message':'Photoshop 已运行，未重复启动'}
             atomic_json(self.last, self.state)
             return {'message':self.state['message'], 'photoshop_start':self.snapshot()}
+        if self.active:
+            raise RuntimeError('Photoshop 启动进行中或结果未确认；未重复启动')
         target = await asyncio.to_thread(self.registered)
         identity = uuid.uuid4().hex
         request = self.root/(identity+'.json')
@@ -181,7 +266,8 @@ class PhotoshopLauncher:
                     self.update(phase='failed', message='Photoshop 启动失败：'+report['error'], worker=report)
                     return
                 if report and report['state'] == 'succeeded':
-                    if not self.state['wait_uxp'] or await self.ready(self.state['started_at_ms']):
+                    started_at = 0 if report.get('existing_instance') is True else self.state['started_at_ms']
+                    if not self.state['wait_uxp'] or await self.ready(started_at):
                         self.update(phase='ready', message='Photoshop 已启动'+('，UXP 已就绪' if self.state['wait_uxp'] else ''), worker=report)
                         return
                     if self.state['phase'] != 'waiting-uxp':

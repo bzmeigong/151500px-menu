@@ -628,6 +628,12 @@ class Application(web.Application):
             await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
             return {**result,'message':result.get('message','没有待核对的 UXP 任务')}
         if action=='photoshop.start':
+            if self.operation_lock.locked() or self.bridge.busy or getattr(self.bridge,'_queue',[]):
+                raise RuntimeError('请等待当前操作结束；启动请求未排队')
+            async with self.operation_lock:
+                opened = await self.photoshop_launcher.activate_running()
+            if opened is not None:
+                return opened
             if self.filter_installing:
                 raise RuntimeError('请先完成或取消滤镜安装，再启动 Photoshop')
             await self.sync_uxp_auto(force=True)
@@ -636,7 +642,8 @@ class Application(web.Application):
                 raise RuntimeError('请等待当前操作结束；启动请求未排队')
             async with self.operation_lock:
                 uxp=await asyncio.to_thread(self.uxp.status)
-                return await self.photoshop_launcher.start(uxp['installed'] and uxp['enabled'] and not uxp['error'])
+                return await self.photoshop_launcher.start(
+                    uxp['installed'] and uxp['enabled'] and not uxp['error'], focus_existing=True)
         if action=='photoshop.com.status':
             return await asyncio.to_thread(self.photoshop_com.status)
         if action in ('photoshop.com.switch','photoshop.com.restore'):

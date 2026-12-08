@@ -20,8 +20,9 @@ class LaunchTests(unittest.IsolatedAsyncioTestCase):
         self.ready = AsyncMock(return_value=True)
         self.registered = Mock(return_value=Path('Photoshop.exe'))
         self.launch = Mock(return_value=123)
+        self.focus = Mock()
         self.manager = PhotoshopLauncher(self.root, self.ready, running=self.running,
-                                         registered=self.registered, launch=self.launch, timeout=.1)
+                                         registered=self.registered, launch=self.launch, focus=self.focus, timeout=.1)
     async def asyncTearDown(self):
         await self.manager.close()
         self.temp.cleanup()
@@ -31,6 +32,39 @@ class LaunchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('未重复',reply['message'])
         self.assertFalse(self.manager.active)
         self.registered.assert_not_called(); self.launch.assert_not_called()
+    async def test_existing_workspace_can_open_while_historical_launch_stays_unknown(self):
+        self.manager.state = {'phase':'unknown','id':'old-launch','started_at_ms':1}
+        bridge = Mock(busy=False,_queue=[],tasks=None)
+        app = Application(0,bridge=bridge,runtime=self.root)
+        app.photoshop_launcher = self.manager
+        app.sync_filter = AsyncMock()
+        app.sync_uxp_auto = AsyncMock()
+        app.filter_installing = True
+        self.running.return_value = True
+        reply = await app.dispatch('photoshop.start',{})
+        self.assertEqual(reply['message'],'已切换到 Photoshop')
+        self.assertEqual(reply['photoshop_start']['id'],'old-launch')
+        self.assertTrue(self.manager.active)
+        self.focus.assert_called_once()
+        self.registered.assert_not_called()
+        self.launch.assert_not_called()
+        app.sync_filter.assert_not_awaited()
+        app.sync_uxp_auto.assert_not_awaited()
+        self.running.return_value = False
+        with self.assertRaisesRegex(RuntimeError,'未重复'):
+            await self.manager.start(focus_existing=True)
+
+    async def test_worker_attaching_to_existing_process_accepts_existing_ready_session(self):
+        def launch(request):
+            data = json.loads(request.read_text())
+            atomic_json(request.with_suffix('.result.json'),
+                        {'id':data['id'],'version':APP_VERSION,'state':'succeeded','existing_instance':True})
+        self.launch.side_effect = launch
+        await self.manager.start()
+        await self.manager.task
+        self.ready.assert_awaited_once_with(0)
+        self.assertEqual(self.manager.snapshot()['phase'],'ready')
+
     async def test_accept_then_ready_and_repeated_request_rejected(self):
         def launch(request):
             data=json.loads(request.read_text())
@@ -113,6 +147,29 @@ class LaunchTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WorkerTests(unittest.TestCase):
+    def test_focus_is_limited_to_the_verified_photoshop_window(self):
+        from backend.photoshop_launch import focus_running_photoshop
+
+        hwnd, popup, pid = 100, 101, 42
+        process = Mock()
+        with patch('backend.photoshop_launch.photoshop_process_ids',return_value=(pid,)), \
+             patch('win32gui.EnumWindows',side_effect=lambda visit,_:visit(hwnd,None)), \
+             patch('win32gui.IsWindowVisible',return_value=True), patch('win32gui.IsWindow',return_value=True), \
+             patch('win32gui.GetClassName',return_value='Photoshop'), \
+             patch('win32gui.GetWindow',side_effect=lambda _hwnd,relation:popup if relation==6 else 0), \
+             patch('win32gui.GetForegroundWindow',side_effect=[51,popup]), \
+             patch('win32gui.GetAncestor',side_effect=lambda window,_:hwnd if window==popup else window), \
+             patch('win32gui.IsIconic',return_value=True), patch('win32gui.ShowWindow') as restore, \
+             patch('win32gui.SetForegroundWindow') as activate, \
+             patch('win32process.GetWindowThreadProcessId',return_value=(41,pid)), \
+             patch('win32process.GetModuleFileNameEx',return_value='C:/Adobe/Photoshop.exe'), \
+             patch('win32api.OpenProcess',return_value=process), \
+             patch('backend.photoshop_launch.exe_version',return_value='24.0.1'):
+            focus_running_photoshop()
+        self.assertEqual(restore.call_args.args[0],hwnd)
+        activate.assert_called_once_with(popup)
+        process.Close.assert_called_once()
+
     def test_registered_unquoted_exe_with_spaces_and_version_floor(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'Adobe Photoshop 2023'/'Photoshop.exe'
