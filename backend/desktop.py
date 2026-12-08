@@ -243,6 +243,15 @@ class Desktop:
         self.message = "桌面功能未启动"
         self.native = None
         self.hook_health=None
+        self.hook_health_logged_at=0.0
+        self.hook_health_reported_drops=0
+        self.hook_deaf_restarts=deque(maxlen=8)
+        self.hook_blocked=False
+        self.hook_last_deaf=None
+        self.hook_last_reconciled=None
+        self.hook_integrity=None
+        from .process_integrity import HookEventLog
+        self.hook_event_log=HookEventLog(self.runtime/'hook-events.jsonl',max_events=500)
         self.frame_host=0;self.frame_grants={};self.frame_grant_lock=threading.Lock()
         self.hotkey_events=deque(maxlen=64)
         self.hook_generation=0
@@ -441,20 +450,63 @@ class Desktop:
                     if self.preview_input_guard is guard:self.preview_input_guard=None
         self.preview_pending_feedback()
 
+    def refresh_hook_integrity(self):
+        from .process_integrity import collect_integrity_report
+        from .uxp_management import photoshop_process_ids
+        try:
+            ps_pids = photoshop_process_ids()
+        except OSError:
+            ps_pids = ()
+        hotkey_pid = self.native.pid if self.native and self.native.poll() is None else None
+        menu_pid = self.process.pid if self.process and self.process.poll() is None else None
+        report = collect_integrity_report(os.getpid(), hotkey_pid, menu_pid, ps_pids)
+        previous = self.hook_integrity
+        self.hook_integrity = report
+        if report.get('mismatch') and (not previous or not previous.get('mismatch')):
+            self.hook_event_log.append('hook.integrity_mismatch',
+                                       hotkey=report.get('hotkey'), photoshop=report.get('photoshop'),
+                                       message=report.get('message', ''))
+            logging.warning('Hook integrity mismatch: %s', report.get('message'))
+        return report
+
     def _native_events(self):
         while not self.stop.is_set():
             self._read_native_events()
             self.ready.clear()
             if self.stop.is_set():
                 break
-            self.message = "热键进程已停止，正在自动恢复"
-            logging.error("Native hotkey process stopped; restarting")
             old = self.native
-            if old.poll() is None:
+            exit_code = old.poll()
+            if exit_code is None:
                 old.terminate()
-                old.wait(3)
+                try:
+                    exit_code = old.wait(3)
+                except subprocess.TimeoutExpired:
+                    exit_code = None
             old.stdin.close()
             old.stdout.close()
+            now = time.monotonic()
+            if exit_code == 4:
+                self.hook_deaf_restarts.append(now)
+                while self.hook_deaf_restarts and now - self.hook_deaf_restarts[0] > 60.0:
+                    self.hook_deaf_restarts.popleft()
+                self.hook_event_log.append('hook.restart', reason='deaf-level-2', exit_code=4,
+                                           recent_count=len(self.hook_deaf_restarts))
+                if len(self.hook_deaf_restarts) >= 3:
+                    integrity = self.refresh_hook_integrity()
+                    self.hook_blocked = True
+                    self.message = integrity.get('message') or '快捷键通道被系统阻止'
+                    self.hook_event_log.append('hook.deaf_blocked', restarts_in_60s=len(self.hook_deaf_restarts),
+                                               integrity_ok=integrity.get('ok'), message=self.message)
+                    logging.error('Native hotkey blocked after %d deaf restarts in 60s: %s',
+                                  len(self.hook_deaf_restarts), self.message)
+                    if self.status_changed:
+                        self.status_changed()
+                    break
+            else:
+                self.hook_event_log.append('hook.restart', reason='process-exited', exit_code=exit_code)
+            self.message = "热键进程已停止，正在自动恢复"
+            logging.error("Native hotkey process stopped (exit=%s); restarting", exit_code)
             delay = 1
             while not self.stop.wait(delay):
                 try:
@@ -480,11 +532,14 @@ class Desktop:
                     from .diagnostics import key_evidence
                     self.hotkey_events.append(key_evidence(event))
                 if event.get("type") == "ready":
+                    self.hook_blocked = False
                     self.message = "C++ / Win32 原生热键 · 仅 Photoshop 前台生效"
                     self.frame_host=event.get('frame_hwnd',0)
                     with self.frame_grant_lock:self.frame_grants.clear()
                     self.ready.set()
                     if self.input_focus:self.input_focus.invalidate(event.get('input_epoch',0))
+                    try:self.refresh_hook_integrity()
+                    except Exception:logging.debug('Initial hook integrity check skipped',exc_info=True)
                 elif event.get('type') == 'panel.click':
                     if self.panel_context:
                         self.panel_context.record_click(event['hwnd'], event['root'])
@@ -528,13 +583,48 @@ class Desktop:
                 elif event.get('type') == 'caps.trace':
                     logging.info('CapsLock hook decision: %s', event)
                 elif event.get('type') == 'hook.health':
-                    self.hook_health=(time.monotonic(),dict(event))
+                    now_mono = time.monotonic()
+                    self.hook_health=(now_mono,dict(event))
                     if self.input_focus:self.input_focus.reconcile_epoch(event.get('input_epoch'))
-                    logging.info('Native hook health: %s', event)
+                    dropped = int(event.get('dropped_total') or 0)
+                    slow_cb = (event.get('callback_peak_us') or 0) > 50000
+                    slow_next = (event.get('next_hook_peak_us') or 0) > 50000
+                    slow_thread = (event.get('hook_thread_gap_ms') or 0) > 500
+                    renew_bad = event.get('renew_ok') is False
+                    dropped_inc = dropped > self.hook_health_reported_drops
+                    abnormal = renew_bad or dropped_inc or slow_cb or slow_next or slow_thread
+                    if abnormal or now_mono - self.hook_health_logged_at >= 30.0:
+                        self.hook_health_logged_at = now_mono
+                        logging.info('Native hook health: %s', event)
+                    if renew_bad:
+                        self.hook_event_log.append('hook.renew_failed', renew_us=event.get('renew_us'), gap_ms=event.get('timer_gap_ms'))
+                    if slow_cb or slow_next or slow_thread:
+                        self.hook_event_log.append('hook.slow_callback',
+                                                   callback_peak_us=event.get('callback_peak_us'),
+                                                   next_hook_peak_us=event.get('next_hook_peak_us'),
+                                                   hook_thread_gap_ms=event.get('hook_thread_gap_ms'))
+                    if dropped_inc:
+                        self.hook_event_log.append('hook.dropped', dropped_total=dropped, delta=dropped - self.hook_health_reported_drops)
+                    self.hook_health_reported_drops = dropped
+                elif event.get('type') == 'hook.reconciled':
+                    self.hook_last_reconciled = self.hook_event_log.append(
+                        'hook.reconciled', key=event.get('key'), count=event.get('count'),
+                        duration_ms=event.get('duration_ms'), reason=event.get('reason', ''))
+                    logging.warning('Native hook state reconciled: %s', event)
+                elif event.get('type') == 'hook.deaf':
+                    self.hook_last_deaf = self.hook_event_log.append(
+                        'hook.deaf', level=event.get('level'), duration_ms=event.get('duration_ms'),
+                        pid=event.get('pid'), window_class=event.get('window_class', ''),
+                        process_scope=event.get('process_scope'), renew_ok=event.get('renew_ok'))
+                    logging.warning('Native hook deafness detected: %s', event)
                 elif event.get('type') == 'caps.tip':
                     self.update_shortcut_tip(bool(event.get('visible')))
                 elif event.get('type') == 'caps.state':
                     logging.info('CapsLock system state: %s', event)
+                    if (event.get('process_scope') and not event.get('baseline') and
+                            not event.get('owned') and event.get('toggle_on') != event.get('previous')):
+                        self.hook_event_log.append('hook.caps_leaked', pid=event.get('pid'),
+                                                   toggle_on=event.get('toggle_on'), tracked_down=event.get('tracked_down'))
                 elif event.get('type') == 'activation.trace':
                     logging.info('Photoshop activation click: %s', event)
                 elif event.get('type') == 'activation.foreground':

@@ -5,6 +5,7 @@
 文字与表格写入已在 0.4.531／UXP 0.3.164 本机候选验证。点文字和表格可外排后置入、独占对象原层更新。后续仍需复验其他宿主、复杂排版耗时及大画布编辑流畅度。[测试条件与结果](PERFORMANCE.md#文字与表格写入)
 
 - 0.4.527 的画布右栏、组合写回及一次撤销已在 Photoshop 24.0.1 验收。后续在其他 Photoshop 版本复验背景读取和拆分。[实测范围](RELEASES.md)
+- [ ] **按键 Hook 反复失效（2026-12-08 计划，0.4.623 已落地代码与单测，待实机长测验收）**。0.4.622 已先修画布文字退出后 `canvas_text_editing` 卡死与 PS 24.0.1 重启版图层面板签名缺失（`6037/6038/6039`）；0.4.623 已落实 H-1 键状态自愈（含全键 `RIDEV_INPUTSINK`、`WM_WTSSESSION_CHANGE`/`WM_POWERBROADCAST`/`EVENT_SYSTEM_DESKTOPSWITCH` 与 `gradientBlocked`/`winRight` 复位）、H-2 钩子失聪检测与三级恢复、H-3 进程完整性级别核查、H-4 钩子线程减负、H-5 首键零阻塞缓存补判与 H-6 `hook-events.jsonl` 持久日志与 30s 降噪。待完成实体键盘锁屏/UAC/Alt+Tab 与 30 分钟双档长测验收。[修复计划](docs/HOTKEY-HOOK-RELIABILITY-PLAN-2026-12-08.md)
 
 **实施顺序（2026-11-24，以 v0.4.444 为基线）**
 

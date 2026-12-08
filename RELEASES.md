@@ -1,5 +1,14 @@
 # 发行记录
 
+## 0.4.623（UXP 0.3.212，目录版）
+
+全面加固原生按键 Hook 通道可靠性（落实 `H-1`–`H-6`）：
+- **H-1 全量按键状态自愈与会话切换重置**：扩展 `RIDEV_INPUTSINK` 原始输入记录全键按下/松开（区分左右修饰键），空闲 ≥250 ms 时由 `KeyMachine::reconcileTracked` 统一校正 `CapsLock`、`Tab`、`F`、`LWin`/`RWin`、已吞掉修饰键、`gradientBlocked` 与 `winRight` 的卡死状态，取消未完成手势而不误触发；新增 `WM_WTSSESSION_CHANGE`（锁屏/解锁/远程会话）、`WM_POWERBROADCAST`（休眠唤醒）与 `EVENT_SYSTEM_DESKTOPSWITCH`（UAC / 安全桌面）监听，立即清零状态并重装钩子。
+- **H-2 钩子失聪检测与三级自动恢复**：对比 `RIDEV_INPUTSINK` 物理按键与 `WH_KEYBOARD_LL` 回调序号，150 ms 无回调即判定失聪；一级立即强制重装钩子并上报 `hook.deaf`，2 秒内连发且处于 PS 范围或重装失败时以退出码 `4` 触发后台自动重启（二级），60 秒内 3 次连发转入三级完整性核查并在状态明确提示。
+- **H-3 进程完整性级别核查**：新增 `backend/process_integrity.py`，读取并比对后台、`HotkeyHost`、`MenuHost` 与 `Photoshop` 的 `TokenIntegrityLevel`（UIPI），权限不匹配时在 `input_diagnostics.integrity` 与 `hook-events.jsonl` 给出明确提示。
+- **H-4 / H-5 首键缓存补判与钩子线程减负**：`photoshopKeyScope` 在前台快照滞后时增加零阻塞已核验 PID 缓存补判，消除 `Alt+Tab` 或浮动面板切换后的首键放行；非 PS 前台的 `EVENT_OBJECT_FOCUS` 跳过 `OpenProcess`；渐变抢焦点前检查 `!IsHungAppWindow` 避免阻塞低级钩子回调；健康上报新增 `hook_thread_gap_ms`。
+- **H-6 持久异常事件日志与日志降噪**：正常 `hook.health` 日志降频为每 30 秒记录一次（异常立即记录），避免冲刷 `service.log`；所有失聪、自愈、重启、权限不匹配、慢回调（>50 ms）与 Caps 泄漏统一写入环形文件 `hook-events.jsonl`（保留最近 500 条）并在 `/api/status` 暴露。
+
 ## 0.4.622（UXP 0.3.212，目录版）
 
 修复渐变形状面板闪烁、画布文字退出后 IME 保护永久失效，以及渐变叠加模式 `Z / F / R` 失效问题：

@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <tlhelp32.h>
+#include <wtsapi32.h>
 #include <array>
 #include <atomic>
 #include <string>
@@ -20,8 +21,8 @@
 #include "GradientNavigation.h"
 #include "TextThumbnailObserver.h"
 
-enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, Ready, Error, Configured, PanelClick, HoldBegin, HoldRelease, HoldCancel, HoldPin, CapsTrace, HookHealth, CapsState, ActivationTrace, SelectAbove, SelectBelow, MoveUp, MoveDown, CopyShapeFill, CopyStyle, CopyFillStyle, PasteStyle, EditStyle, TriggerTrace, ExtendAbove, ExtendBelow, ConvertSmartObject, HoldReveal, SearchLayers, LanguageProtect, LanguageActivity, LanguageEditEnd, SearchTrace, FrameLayers, FrameCommit, FrameRestore, CycleScreenMode, TextThumbnail, TextThumbnailTrace, CutMove, CancelLayerMove, CapsTipShow, CapsTipHide };
-static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyShapeFill", "copyStyle", "copyFillStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace", "cutMove", "layer.move.cancel", "caps.tip.show", "caps.tip.hide"};
+enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, Ready, Error, Configured, PanelClick, HoldBegin, HoldRelease, HoldCancel, HoldPin, CapsTrace, HookHealth, CapsState, ActivationTrace, SelectAbove, SelectBelow, MoveUp, MoveDown, CopyShapeFill, CopyStyle, CopyFillStyle, PasteStyle, EditStyle, TriggerTrace, ExtendAbove, ExtendBelow, ConvertSmartObject, HoldReveal, SearchLayers, LanguageProtect, LanguageActivity, LanguageEditEnd, SearchTrace, FrameLayers, FrameCommit, FrameRestore, CycleScreenMode, TextThumbnail, TextThumbnailTrace, CutMove, CancelLayerMove, CapsTipShow, CapsTipHide, HookReconciled, HookDeaf };
+static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyShapeFill", "copyStyle", "copyFillStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace", "cutMove", "layer.move.cancel", "caps.tip.show", "caps.tip.hide", "hook.reconciled", "hook.deaf"};
 struct Binding { Action action=None; std::array<int,6> keys{}; int count=0; };
 struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true,shortcutCornerTip=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0; std::array<Binding,18> bindings{}; bool layerMoveActive=false; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
 static TextThumbnailGesture::Clicks thumbnailClicks;
@@ -45,11 +46,91 @@ static int alias(int key) {
 }
 struct KeyMachine {
     std::array<bool,256> physical{}, held{}, consumed{};
+    std::array<ULONGLONG,256> downTick{};
     int pending=-1; bool used=false,searchConsumed=false,frameNative=false,frameSolo=false,nativeCaps=false;
     bool capsCopyD=false,capsCopyC=false,capsTipActive=false;
     ULONGLONG pressTime=0,frameId=0,frameStart=0; int framePhase=2;
+    struct ReconcileResult { int count=0; int firstKey=0; ULONGLONG maxAgeMs=0; bool hadPending=false; bool hadCapsTip=false; };
     void cancelGesture() { pending=-1; used=true; capsCopyD=false; capsCopyC=false; }
-    void seed(int raw) { physical[raw]=held[alias(raw)]=true; }
+    void seed(int raw,ULONGLONG now=0) { physical[raw]=held[alias(raw)]=true; downTick[raw]=now; }
+    ReconcileResult resetAll(ULONGLONG now) {
+        ReconcileResult res{};
+        for(int k=0;k<256;++k) {
+            if(physical[k] || held[k] || consumed[k]) {
+                if(!res.firstKey) res.firstKey=k;
+                ++res.count;
+                if(downTick[k] && now>=downTick[k]) {
+                    const ULONGLONG age=now-downTick[k];
+                    if(age>res.maxAgeMs) res.maxAgeMs=age;
+                }
+            }
+            physical[k]=held[k]=consumed[k]=false;
+            downTick[k]=0;
+        }
+        res.hadPending=pending!=-1;
+        res.hadCapsTip=capsTipActive;
+        pending=-1; used=false; searchConsumed=false; nativeCaps=false;
+        capsCopyD=false; capsCopyC=false; capsTipActive=false;
+        return res;
+    }
+    ReconcileResult reconcileTracked(ULONGLONG now,const std::array<bool,256>& rawDown,
+                                     const std::array<ULONGLONG,256>& rawUpTick,
+                                     const std::array<bool,256>& asyncDown,bool idleLong) {
+        ReconcileResult res{};
+        auto recordCleared=[&](int k) {
+            if(!res.firstKey) res.firstKey=k;
+            ++res.count;
+            if(downTick[k] && now>=downTick[k]) {
+                const ULONGLONG age=now-downTick[k];
+                if(age>res.maxAgeMs) res.maxAgeMs=age;
+            }
+            downTick[k]=0;
+        };
+        for(int k=0;k<256;++k) {
+            if(!physical[k]) continue;
+            const int key=alias(k);
+            const bool isConsumed=consumed[key];
+            bool released=false;
+            if(!isConsumed) {
+                released=!asyncDown[k] && !rawDown[k];
+            } else {
+                const bool rawSawUp=!rawDown[k] && rawUpTick[k]>0 && rawUpTick[k]>=downTick[k];
+                const bool rawAliasUp=key!=k && !rawDown[key] && rawUpTick[key]>0 && rawUpTick[key]>=downTick[k];
+                released=rawSawUp || rawAliasUp || (idleLong && !rawDown[k] && !rawDown[key] && !asyncDown[k]);
+            }
+            if(released) {
+                physical[k]=false;
+                recordCleared(k);
+            }
+        }
+        // Recompute aliased held states from physical keys.
+        for(int group=0;group<3;++group) {
+            const int key=VK_SHIFT+group,left=VK_LSHIFT+2*group;
+            held[key]=physical[key] || physical[left] || physical[left+1];
+            if(!held[key] && consumed[key]) consumed[key]=false;
+        }
+        for(int k=0;k<256;++k) {
+            const int key=alias(k);
+            if(key==16 || key==17 || key==18) continue;
+            held[k]=physical[k];
+            if(!held[k] && consumed[k]) {
+                const bool rawSawUp=!rawDown[k] && rawUpTick[k]>0 && rawUpTick[k]>=downTick[k];
+                if(rawSawUp || idleLong || !asyncDown[k]) {
+                    consumed[k]=false;
+                    recordCleared(k);
+                }
+            }
+        }
+        if(!physical[VK_CAPITAL] && !consumed[VK_CAPITAL]) {
+            nativeCaps=false; capsCopyD=false; capsCopyC=false;
+            if(capsTipActive) { capsTipActive=false; res.hadCapsTip=true; }
+        }
+        if(pending!=-1 && !physical[pending] && !consumed[alias(pending)]) {
+            res.hadPending=true;
+            cancelGesture();
+        }
+        return res;
+    }
     void reconcileModifiers(unsigned down) {
         for(int group=0;group<3;++group) {
             const int key=VK_SHIFT+group,left=VK_LSHIFT+2*group;
@@ -75,6 +156,8 @@ struct KeyMachine {
     bool event(int raw,bool down,bool scope,const Config& cfg,bool visible,Action& action,ULONGLONG now=0,bool reserveOnly=false) {
         action=None; if (raw<0 || raw>=256) return false;
         int key=alias(raw); bool repeated=physical[raw]; physical[raw]=down;
+        if(down && !repeated) downTick[raw]=now?now:GetTickCount64();
+        else if(!down) downTick[raw]=0;
         held[key]=false;
         // At most two physical keys share an alias; bounded, stack-only work.
         if (key==16 || key==17 || key==18) {
@@ -241,6 +324,59 @@ struct WinRightMachine {
 static WinRightMachine winRight;
 static bool rightInjected=false;
 static constexpr UINT winRightMessage=WM_APP+20;
+static constexpr UINT resetAndRenewMessage=WM_APP+21;
+static std::array<bool,256> gradientBlocked{};
+static std::array<bool,256> keyPressed{};
+static std::array<bool,256> rawKeyDown{};
+static std::array<ULONGLONG,256> rawKeyUpTick{};
+static std::array<ULONGLONG,256> rawKeyDownTick{};
+static std::atomic<ULONGLONG> hookKeySeq{0};
+static ULONGLONG hookThreadGapPeakMs=0;
+static int exitCodeOverride=0;
+
+// H-2: Detect Windows silently dropping WH_KEYBOARD_LL by comparing physical
+// RIDEV_INPUTSINK presses against hookKeySeq progress.
+struct DeafnessDetector {
+    bool pending=false;
+    ULONGLONG pendingSeq=0,pendingTick=0,lastForcedRenewTick=0;
+    ULONGLONG lastDurationMs=0;
+    void onRawPhysicalKeyDown(ULONGLONG currentHookSeq,ULONGLONG now) {
+        if(!pending) {
+            pending=true;pendingSeq=currentHookSeq;pendingTick=now;
+        }
+    }
+    void onHookKey(ULONGLONG currentHookSeq) {
+        if(pending && currentHookSeq!=pendingSeq) pending=false;
+    }
+    int evaluate(ULONGLONG currentHookSeq,ULONGLONG now) {
+        if(!pending) return 0;
+        if(currentHookSeq!=pendingSeq) { pending=false; return 0; }
+        if(now<pendingTick || now-pendingTick<150) return 0;
+        lastDurationMs=now-pendingTick;
+        pending=false;
+        if(lastForcedRenewTick && now>=lastForcedRenewTick && now-lastForcedRenewTick<=2000) {
+            return 2;
+        }
+        lastForcedRenewTick=now;
+        return 1;
+    }
+    void reset() { pending=false; pendingSeq=0; pendingTick=0; }
+};
+static DeafnessDetector deafness;
+
+static int resolveRawVKey(const RAWKEYBOARD& kb) {
+    int vk=kb.VKey;
+    const bool e0=(kb.Flags&RI_KEY_E0)!=0;
+    if(vk==VK_SHIFT) vk=MapVirtualKeyW(kb.MakeCode,MAPVK_VSC_TO_VK_EX);
+    else if(vk==VK_CONTROL) vk=e0?VK_RCONTROL:VK_LCONTROL;
+    else if(vk==VK_MENU) vk=e0?VK_RMENU:VK_LMENU;
+    return (vk>=0 && vk<256)?vk:0;
+}
+static std::array<bool,256> sampleAsyncKeys() {
+    std::array<bool,256> state{};
+    for(int k=1;k<255;++k) state[k]=(GetAsyncKeyState(k)&0x8000)!=0;
+    return state;
+}
 static bool injectRight(DWORD flags) {
     INPUT input{};input.type=INPUT_MOUSE;input.mi.dwFlags=flags;
     return SendInput(1,&input,sizeof(input))==1;
@@ -375,13 +511,14 @@ struct HookEvent {
     DWORD pid=0,flags=0,time=0;UINT message=0; int key=0,modifiers=0,matched=0;
     bool command=false,process=false,enabled=false,repeat=false,owned=false,blocked=false;
     ULONGLONG decisionUs=0,scanUs=0,renewUs=0,gapMs=0,dropped=0;
-    ULONGLONG keyboardPeakUs=0,pointerPeakUs=0,nextHookPeakUs=0;
+    ULONGLONG keyboardPeakUs=0,pointerPeakUs=0,nextHookPeakUs=0,threadGapMs=0;
     DWORD ageMs=0;
     bool attempted=false,toggleOn=false,previousToggle=false;
     bool activationAllowed=false,activationActive=false,taskbarSwitching=false,directSwitching=false;
     ULONGLONG activationIntent=0,inputEpoch=0,guardEpoch=0,frameId=0; int framePhase=2;
     bool guardAllowed=false,frameSolo=false;
     wchar_t windowClass[64]{};
+    char reason[32]{};
 };
 static std::array<HookEvent,1024> queue{};
 static std::atomic<unsigned> head{0}, tail{0};
@@ -593,6 +730,13 @@ static bool photoshopKeyScope(HWND foreground=GetForegroundWindow()) {
     if(!config.enabled || !foreground)return false;
     if(scopeForeground.load(std::memory_order_acquire)!=foreground) {
         requestForegroundRefresh(foreground);
+        // H-5: Zero-blocking fast-path against the verified Photoshop PID
+        // cache so the first key after Alt+Tab or switching between PS
+        // main/floating windows is not leaked before WinEvent arrives.
+        if(photoshopProcessWindowFast(foreground) ||
+           (menuWindow(foreground) && photoshopProcessWindowFast(target))) {
+            return true;
+        }
         return false;
     }
     return scopeIsPhotoshop.load(std::memory_order_acquire);
@@ -735,6 +879,11 @@ static void CALLBACK languageFocusEvent(HWINEVENTHOOK,DWORD event,HWND hwnd,LONG
         }
         return;
     }
+    if(event==EVENT_SYSTEM_DESKTOPSWITCH) {
+        if(hookThread) PostThreadMessageW(hookThread,resetAndRenewMessage,3,0);
+        return;
+    }
+    if(!photoshopProcessWindowFast(hwnd) && !scopeIsPhotoshop.load(std::memory_order_acquire)) return;
     if(photoshopProcessWindow(hwnd))emit(LanguageActivity,hwnd);
 }
 static bool searchContextMatches(const Config& cfg,HWND root,HWND focus,ULONGLONG epoch) {
@@ -784,11 +933,42 @@ static void observedFrameRelease() {
     finishNativeFrame();emit(keys.framePhase==1?FrameCommit:FrameRestore);
 }
 static LRESULT CALLBACK frameProcedure(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
+    if(message==WM_WTSSESSION_CHANGE) {
+        if(hookThread && (wParam==WTS_SESSION_LOCK || wParam==WTS_SESSION_UNLOCK ||
+                          wParam==WTS_REMOTE_CONNECT || wParam==WTS_REMOTE_DISCONNECT ||
+                          wParam==WTS_CONSOLE_CONNECT || wParam==WTS_CONSOLE_DISCONNECT)) {
+            PostThreadMessageW(hookThread,resetAndRenewMessage,1,static_cast<LPARAM>(wParam));
+        }
+        return 0;
+    }
+    if(message==WM_POWERBROADCAST) {
+        if(hookThread && (wParam==PBT_APMRESUMEAUTOMATIC || wParam==PBT_APMRESUMESUSPEND)) {
+            PostThreadMessageW(hookThread,resetAndRenewMessage,2,static_cast<LPARAM>(wParam));
+        }
+        return TRUE;
+    }
     if(message==WM_INPUT) {
         RAWINPUT input{};UINT bytes=sizeof(input);
         if(GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam),RID_INPUT,&input,&bytes,sizeof(RAWINPUTHEADER))!=UINT(-1) &&
-           input.header.dwType==RIM_TYPEKEYBOARD && input.data.keyboard.VKey=='F' && (input.data.keyboard.Flags&RI_KEY_BREAK) &&
-           static_cast<int32_t>(DWORD(GetMessageTime())-DWORD(keys.frameStart))>=0)observedFrameRelease();
+           input.header.dwType==RIM_TYPEKEYBOARD) {
+            const bool isUp=(input.data.keyboard.Flags&RI_KEY_BREAK)!=0;
+            const auto now=GetTickCount64();
+            const int exactVk=resolveRawVKey(input.data.keyboard);
+            const int rawVk=input.data.keyboard.VKey<256?int(input.data.keyboard.VKey):0;
+            if(exactVk>0 && exactVk<256) {
+                rawKeyDown[exactVk]=!isUp;
+                if(isUp) rawKeyUpTick[exactVk]=now; else rawKeyDownTick[exactVk]=now;
+            }
+            if(rawVk>0 && rawVk<256 && rawVk!=exactVk) {
+                rawKeyDown[rawVk]=!isUp;
+                if(isUp) rawKeyUpTick[rawVk]=now; else rawKeyDownTick[rawVk]=now;
+            }
+            if(!isUp && input.header.hDevice!=nullptr && rawVk>0 && rawVk<255) {
+                deafness.onRawPhysicalKeyDown(hookKeySeq.load(std::memory_order_relaxed),now);
+            }
+            if(input.data.keyboard.VKey=='F' && isUp &&
+               static_cast<int32_t>(DWORD(GetMessageTime())-DWORD(keys.frameStart))>=0)observedFrameRelease();
+        }
         return DefWindowProcW(window,message,wParam,lParam);
     }
     if(message==frameReleaseMessage && wParam==keys.frameId && keys.framePhase==0) {
@@ -871,6 +1051,8 @@ static unsigned physicalModifiers(bool altDown=false) {
 static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
     CallbackTiming timing{keyboardPeakUs};
     if (code>=0) {
+        const auto seq=hookKeySeq.fetch_add(1,std::memory_order_relaxed)+1;
+        deafness.onHookKey(seq);
         lastInputTick=GetTickCount64();
         const auto& input=*reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
         if(input.vkCode=='F' && (message==WM_KEYUP || message==WM_SYSKEYUP)){frameLastUpTime=input.time;frameLastUpKnown=true;}
@@ -891,10 +1073,8 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
            !(GetAsyncKeyState(input.vkCode==VK_LSHIFT?VK_RSHIFT:VK_LSHIFT)&0x8000)){
             keys.framePhase=processScope && GetTickCount64()-keys.frameStart<250?1:2;emit(keys.framePhase==1?FrameCommit:FrameRestore);finishNativeFrame();
         }
-        static std::array<bool,256> gradientBlocked{};
-        static std::array<bool,256> pressed{};
         const auto key=input.vkCode&255;
-        const bool repeated=std::exchange(pressed[key],down);
+        const bool repeated=std::exchange(keyPressed[key],down);
         static HWND compareEditor=nullptr,compareOwner=nullptr;
         if(gradientBlocked[key] && !down && logical==VK_OEM_5 && compareEditor){
             PostMessageW(compareEditor,GradientNavigation::editKeyFirst+GradientNavigation::CompareUp,
@@ -911,7 +1091,7 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
            GetPropW(foreground,GradientNavigation::editorIdleProperty)==config.gradientOwner){
             if(const auto canvas=GradientNavigation::keyboardCanvas(foreground,config.gradientOwner)){
                 const auto workspace=GetAncestor(canvas,GA_ROOT);
-                if(gradientWorkspace(workspace,config) && SetForegroundWindow(workspace)){
+                if(gradientWorkspace(workspace,config) && !IsHungAppWindow(workspace) && SetForegroundWindow(workspace)){
                     foreground=GetForegroundWindow();
                     processScope=photoshopKeyScope(foreground);
                 }
@@ -1434,11 +1614,38 @@ static void writeActions() {
             if (action==HookHealth) {
                 line="{\"type\":\"hook.health\",\"scan_us\":"+std::to_string(event.scanUs)+
                     ",\"renew_us\":"+std::to_string(event.renewUs)+",\"timer_gap_ms\":"+std::to_string(event.gapMs)+
+                    ",\"hook_thread_gap_ms\":"+std::to_string(event.threadGapMs)+
                     ",\"callback_peak_us\":"+std::to_string((std::max)(event.keyboardPeakUs,event.pointerPeakUs))+
                     ",\"keyboard_peak_us\":"+std::to_string(event.keyboardPeakUs)+",\"pointer_peak_us\":"+std::to_string(event.pointerPeakUs)+
                     ",\"next_hook_peak_us\":"+std::to_string(event.nextHookPeakUs)+",\"dropped_total\":"+std::to_string(event.dropped)+
                     ",\"renew_ok\":"+(event.blocked?"true":"false")+",\"renew_attempted\":"+(event.attempted?"true":"false")+
                     ",\"input_epoch\":"+std::to_string(event.inputEpoch)+",\"frame_id\":"+std::to_string(event.frameId)+",\"frame_phase\":"+std::to_string(event.framePhase)+",\"scan_on_worker\":true}\n";
+                DWORD written=0;
+                if (!WriteFile(output,line.data(),static_cast<DWORD>(line.size()),&written,nullptr) || written!=line.size()) {stop();return;}
+                continue;
+            }
+            if (action==HookReconciled) {
+                line="{\"type\":\"hook.reconciled\",\"key\":"+std::to_string(event.key)+
+                    ",\"count\":"+std::to_string(event.modifiers)+
+                    ",\"duration_ms\":"+std::to_string(event.gapMs)+
+                    ",\"reason\":\""+std::string(event.reason)+"\"}\n";
+                DWORD written=0;
+                if (!WriteFile(output,line.data(),static_cast<DWORD>(line.size()),&written,nullptr) || written!=line.size()) {stop();return;}
+                continue;
+            }
+            if (action==HookDeaf) {
+                std::string windowClass;
+                for (wchar_t c:event.windowClass) {
+                    if (!c) break;
+                    if (c==L'"' || c==L'\\') windowClass+='\\';
+                    windowClass+=c>=32 && c<=126?static_cast<char>(c):'?';
+                }
+                line="{\"type\":\"hook.deaf\",\"level\":"+std::to_string(event.modifiers)+
+                    ",\"duration_ms\":"+std::to_string(event.gapMs)+
+                    ",\"pid\":"+std::to_string(event.pid)+
+                    ",\"window_class\":\""+windowClass+
+                    "\",\"process_scope\":"+(event.process?"true":"false")+
+                    ",\"renew_ok\":"+(event.blocked?"true":"false")+"}\n";
                 DWORD written=0;
                 if (!WriteFile(output,line.data(),static_cast<DWORD>(line.size()),&written,nullptr) || written!=line.size()) {stop();return;}
                 continue;
@@ -1771,6 +1978,59 @@ static int selfTest() {
         tabCfg.shortcutCornerTip=false;
         check(m.event(VK_CAPITAL,true,true,tabCfg,false,a,700) && a==None);
         check(m.event(VK_CAPITAL,false,true,tabCfg,false,a,710) && a==None);
+    }
+    {
+        // H-1: Full tracked key self-healing (Caps, Tab, F, Win, consumed Ctrl) and session reset.
+        Config cfg;cfg.enabled=true;cfg.shortcutCornerTip=true;
+        cfg.bindings[0]={Toggle,{VK_TAB},1};
+        cfg.bindings[1]={CopyStyle,{VK_CAPITAL,'C'},2};
+        Action a=None;
+        KeyMachine stuck;
+        std::array<bool,256> rawDown{}, asyncDown{};
+        std::array<ULONGLONG,256> rawUp{};
+        // Real held Caps must NOT be cleared while rawDown[VK_CAPITAL] is true.
+        check(stuck.event(VK_CAPITAL,true,true,cfg,false,a,1000) && a==CapsTipShow && stuck.capsTipActive);
+        rawDown[VK_CAPITAL]=true;
+        auto r0=stuck.reconcileTracked(1300,rawDown,rawUp,asyncDown,false);
+        check(r0.count==0 && stuck.physical[VK_CAPITAL] && stuck.capsTipActive);
+        // Raw Input observes physical release while WH_KEYBOARD_LL missed key-up.
+        rawDown[VK_CAPITAL]=false; rawUp[VK_CAPITAL]=1320;
+        auto r1=stuck.reconcileTracked(1600,rawDown,rawUp,asyncDown,false);
+        check(r1.count>=1 && r1.hadCapsTip && !stuck.physical[VK_CAPITAL] && !stuck.consumed[VK_CAPITAL] && !stuck.capsTipActive);
+        // Next Caps press works immediately without acting as repeat.
+        check(stuck.event(VK_CAPITAL,true,true,cfg,false,a,1700) && a==CapsTipShow);
+        check(stuck.event(VK_CAPITAL,false,true,cfg,false,a,1750) && a==CapsTipHide);
+        // Stuck LWin (e.g. Win+L lock screen) cleared by reconcileTracked when async+raw up.
+        stuck.seed(VK_LWIN,2000);
+        check(stuck.modified());
+        auto r2=stuck.reconcileTracked(2300,rawDown,rawUp,asyncDown,false);
+        check(r2.count>=1 && !stuck.modified() && !stuck.physical[VK_LWIN]);
+        // Stuck consumed Tab pending gesture -> cancels cleanly (hadPending=true), never fires HoldPin.
+        check(stuck.event(VK_TAB,true,true,cfg,false,a,3000) && a==HoldBegin && stuck.pending==VK_TAB);
+        rawUp[VK_TAB]=3050;
+        auto r3=stuck.reconcileTracked(3400,rawDown,rawUp,asyncDown,false);
+        check(r3.count>=1 && r3.hadPending && stuck.pending==-1 && !stuck.consumed[VK_TAB]);
+        // Consumed Ctrl with missed up recovered on long idle (secure desktop).
+        stuck.seed(VK_LCONTROL,4000); stuck.consumed[VK_CONTROL]=true;
+        auto r4=stuck.reconcileTracked(6000,rawDown,rawUp,asyncDown,true);
+        check(r4.count>=1 && !stuck.held[VK_CONTROL] && !stuck.consumed[VK_CONTROL]);
+        // Session/desktop reset clears everything cleanly.
+        check(stuck.event(VK_TAB,true,true,cfg,false,a,7000) && a==HoldBegin);
+        auto r5=stuck.resetAll(7200);
+        check(r5.count>=1 && r5.hadPending && stuck.pending==-1 && !stuck.physical[VK_TAB]);
+        // H-2: DeafnessDetector level 0 -> 1 -> 2 and recovery.
+        DeafnessDetector det;
+        det.onRawPhysicalKeyDown(10,1000);
+        check(det.evaluate(10,1100)==0);           // < 150ms: wait
+        det.onHookKey(11);
+        check(det.evaluate(11,1300)==0);           // hook delivered: healthy
+        det.onRawPhysicalKeyDown(11,2000);
+        check(det.evaluate(11,2160)==1 && det.lastDurationMs==160); // Level 1 forced renew
+        det.onRawPhysicalKeyDown(11,2500);
+        check(det.evaluate(11,2660)==2);           // Repeat within 2s -> Level 2 (exit code 4)
+        det.reset();
+        det.onRawPhysicalKeyDown(12,6000);      // >2s later -> resets back to Level 1
+        check(det.evaluate(12,6200)==1);
     }
     {
         Config c;c.bindings[0]={ConvertSmartObject,{VK_F5},1};KeyMachine state;Action a;
@@ -2466,10 +2726,13 @@ int main(int argc,char** argv) {
     if(!SetPropW(frameEndpoint,frameSoloProp,reinterpret_cast<HANDLE>(1)))return 1;
     RAWINPUTDEVICE keyboardInput{1,6,RIDEV_INPUTSINK,frameEndpoint};
     if(!RegisterRawInputDevices(&keyboardInput,1,sizeof(keyboardInput)))return 1;
+    const bool wtsRegistered=WTSRegisterSessionNotification(frameEndpoint,NOTIFY_FOR_THIS_SESSION)!=FALSE;
+    refreshPhotoshopProcesses();
 
     available=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     if(!available)return 1;
-    for (int vk:{160,161,162,163,164,165,91,92}) if (GetAsyncKeyState(vk)&0x8000) keys.seed(vk);
+    const auto bootTick=GetTickCount64();
+    for (int vk:{160,161,162,163,164,165,91,92}) if (GetAsyncKeyState(vk)&0x8000) keys.seed(vk,bootTick);
     winRight.physical=(GetAsyncKeyState(VK_LWIN)&0x8000)!=0;
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
     HHOOK keyHook=SetWindowsHookExW(WH_KEYBOARD_LL,keyboard,GetModuleHandleW(nullptr),0);
@@ -2479,10 +2742,12 @@ int main(int argc,char** argv) {
         emit(Error); closing.store(true); SetEvent(available); writer.join();
         if (keyHook) UnhookWindowsHookEx(keyHook);
         if (mouseHook) UnhookWindowsHookEx(mouseHook);
+        if (wtsRegistered) WTSUnRegisterSessionNotification(frameEndpoint);
         CloseHandle(available); return 1;
     }
     HWINEVENTHOOK languageForeground=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,languageFocusEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
     HWINEVENTHOOK languageFocus=SetWinEventHook(EVENT_OBJECT_FOCUS,EVENT_OBJECT_FOCUS,nullptr,languageFocusEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
+    HWINEVENTHOOK desktopSwitchHook=SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH,EVENT_SYSTEM_DESKTOPSWITCH,nullptr,languageFocusEvent,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
     std::thread(readSettings).detach();
     thumbnailObserver.start();
     if (parent) std::thread([parent]{
@@ -2492,19 +2757,78 @@ int main(int argc,char** argv) {
     }).detach();
     emit(Ready);
     sampleCapsState(true);
-    // CapsLock can only change through a key this hook already sees, so a
-    // quarter-second diagnostic sample is enough; 16 ms was a 62 Hz idle wake.
-    UINT_PTR capsTimer=SetTimer(nullptr,0,250,nullptr);
+    // 100 ms maintenance tick handles H-2 deafness checks, hook-thread gap
+    // monitoring, and (every 200-300 ms) foreground/Caps sampling without
+    // spinning an extra timer.
+    UINT_PTR fastTimer=SetTimer(nullptr,0,100,nullptr);
     UINT_PTR renewal=SetTimer(nullptr,0,1000,nullptr);
-    if (!renewal || !capsTimer) {stop();}
-    unsigned renewalFailures=0,healthPasses=0;ULONGLONG reportedDrops=0;
-    ULONGLONG previousMaintenance=GetTickCount64();
+    if (!renewal || !fastTimer) {stop();}
+    unsigned renewalFailures=0,healthPasses=0,fastTicks=0;ULONGLONG reportedDrops=0;
+    ULONGLONG previousMaintenance=GetTickCount64(),previousFastTick=previousMaintenance;
+    auto emitReconciled=[&](const KeyMachine::ReconcileResult& res,const char* reason){
+        if(res.hadPending) emit(HoldCancel);
+        if(res.hadCapsTip) emit(CapsTipHide);
+        if(res.count<=0) return;
+        unsigned next=(head.load(std::memory_order_relaxed)+1)%queue.size();
+        if(next!=tail.load(std::memory_order_acquire)) {
+            HookEvent event{};event.action=HookReconciled;event.key=res.firstKey;event.modifiers=res.count;
+            event.gapMs=res.maxAgeMs;std::snprintf(event.reason,sizeof(event.reason),"%s",reason);
+            queue[head.load(std::memory_order_relaxed)]=event;head.store(next,std::memory_order_release);SetEvent(available);
+        } else droppedEvents.fetch_add(1,std::memory_order_relaxed);
+    };
+    auto emitDeaf=[&](int level,ULONGLONG durationMs,HWND fg,bool psScope,bool renewOk){
+        unsigned next=(head.load(std::memory_order_relaxed)+1)%queue.size();
+        if(next!=tail.load(std::memory_order_acquire)) {
+            HookEvent event{};event.action=HookDeaf;event.modifiers=level;event.gapMs=durationMs;
+            event.hwnd=fg;event.process=psScope;event.blocked=renewOk;
+            GetWindowThreadProcessId(fg,&event.pid);
+            GetClassNameW(fg,event.windowClass,64);
+            queue[head.load(std::memory_order_relaxed)]=event;head.store(next,std::memory_order_release);SetEvent(available);
+        } else droppedEvents.fetch_add(1,std::memory_order_relaxed);
+    };
     while (GetMessageW(&message,nullptr,0,0)>0) {
-        if (message.message==WM_TIMER && message.wParam==capsTimer) {
-            HWND foreground=GetForegroundWindow();
-            updateForegroundScope(foreground);
-            observeActivation(foreground,photoshopKeyScopeSlow(foreground),GetTickCount64());
-            sampleCapsState();
+        if (message.message==WM_TIMER && message.wParam==fastTimer) {
+            const auto now=GetTickCount64();
+            const auto tickGap=now>=previousFastTick?now-previousFastTick:0;
+            if(tickGap>hookThreadGapPeakMs) hookThreadGapPeakMs=tickGap;
+            previousFastTick=now;
+            const int deafLevel=deafness.evaluate(hookKeySeq.load(std::memory_order_relaxed),now);
+            if(deafLevel>0) {
+                HWND fg=GetForegroundWindow();
+                updateForegroundScope(fg,true);
+                const bool psScope=photoshopKeyScopeSlow(fg);
+                auto cleared=keys.resetAll(now);
+                gradientBlocked.fill(false);keyPressed.fill(false);rawKeyDown.fill(false);
+                winRight.physical=winRight.mapped=false;
+                emitReconciled(cleared,"deaf");
+                const bool renewed=renewHooks(keyHook,mouseHook);
+                emitDeaf(deafLevel,deafness.lastDurationMs,fg,psScope,renewed);
+                if(deafLevel>=2 && (psScope || !renewed)) {
+                    exitCodeOverride=4;
+                    stop();
+                }
+            }
+            if((++fastTicks%3)==0) {
+                HWND foreground=GetForegroundWindow();
+                updateForegroundScope(foreground);
+                observeActivation(foreground,photoshopKeyScopeSlow(foreground),now);
+                sampleCapsState();
+            }
+        } else if (message.message==resetAndRenewMessage) {
+            const auto now=GetTickCount64();
+            const char* reason=message.wParam==1?"session":message.wParam==2?"power":"desktop";
+            auto cleared=keys.resetAll(now);
+            gradientBlocked.fill(false);keyPressed.fill(false);rawKeyDown.fill(false);
+            if(winRight.physical || winRight.mapped) {
+                winRight.physical=winRight.mapped=false;
+                if(rightInjected && injectRight(MOUSEEVENTF_RIGHTUP)) rightInjected=false;
+                if(!cleared.firstKey) cleared.firstKey=VK_LWIN;
+                ++cleared.count;
+            }
+            deafness.reset();
+            emitReconciled(cleared,reason);
+            if(!renewHooks(keyHook,mouseHook)) emit(Error);
+            updateForegroundScope(GetForegroundWindow(),true);
         } else if (message.message==winRightMessage) {
             if (message.wParam==MOUSEEVENTF_RIGHTDOWN) {
                 // Do not send a new click to a window that gained foreground
@@ -2519,10 +2843,34 @@ int main(int argc,char** argv) {
             }
         } else if (message.message==WM_TIMER && message.wParam==renewal) {
             auto now=GetTickCount64(),started=microseconds();
-            if(now-lastInputTick>=250)keys.reconcileModifiers(physicalModifiers());
+            if(now-lastInputTick>=250) {
+                const auto asyncDown=sampleAsyncKeys();
+                const bool idleLong=now-lastInputTick>=1500;
+                auto cleared=keys.reconcileTracked(now,rawKeyDown,rawKeyUpTick,asyncDown,idleLong);
+                for(int k=0;k<256;++k) {
+                    if((gradientBlocked[k] || keyPressed[k]) && !rawKeyDown[k] && !asyncDown[k] &&
+                       (idleLong || (rawKeyUpTick[k]>0 && rawKeyUpTick[k]>=rawKeyDownTick[k]))) {
+                        if(gradientBlocked[k]) {
+                            gradientBlocked[k]=false;
+                            if(!cleared.firstKey) cleared.firstKey=k;
+                            ++cleared.count;
+                        }
+                        keyPressed[k]=false;
+                    }
+                }
+                if(winRight.physical && !rawKeyDown[VK_LWIN] && !asyncDown[VK_LWIN]) {
+                    winRight.physical=winRight.mapped=false;
+                    if(rightInjected && injectRight(MOUSEEVENTF_RIGHTUP)) rightInjected=false;
+                    if(!cleared.firstKey) cleared.firstKey=VK_LWIN;
+                    ++cleared.count;
+                }
+                if(cleared.count>0 || cleared.hadPending || cleared.hadCapsTip) {
+                    emitReconciled(cleared,"idle-reconcile");
+                }
+            }
             bool mouseHeld=sampleClicks.held[0] || sampleClicks.held[1] || thumbnailClicks.ownsSecondClick();
             for (bool held:mouseConsumed) mouseHeld=mouseHeld || held;
-            bool attempted=renewalAllowed(now,lastInputTick,keys.physical[VK_CAPITAL] || keys.physical['F'] || keys.modified(),winRight.physical,mouseHeld);
+            bool attempted=renewalAllowed(now,lastInputTick,keys.physical[VK_CAPITAL] || keys.physical[VK_TAB] || keys.physical['F'] || keys.modified(),winRight.physical,mouseHeld);
             // Unhooking while Windows has pending hook calls can lose an
             // event. Keep the same hook throughout holds and rapid input.
             bool renewed=!attempted || renewHooks(keyHook,mouseHook);
@@ -2531,8 +2879,8 @@ int main(int argc,char** argv) {
             else {emit(Error);if (++renewalFailures>=3) stop();}
             const auto dropped=droppedEvents.load(std::memory_order_relaxed);
             // Report every two seconds (the diagnostics liveness window is
-            // 3.5 s), or at once when something got worse. One health line per
-            // second per idle host was pure log noise.
+            // 3.5 s), or at once when something got worse. Python throttles
+            // healthy log lines to 30 s so service.log stays clean.
             bool report=!renewed || dropped!=reportedDrops || (++healthPasses%2)==0;
             if(report){
                 unsigned next=(head.load(std::memory_order_relaxed)+1)%queue.size();
@@ -2541,6 +2889,7 @@ int main(int argc,char** argv) {
                     event.inputEpoch=inputEpoch;
                     event.frameId=keys.frameId;event.framePhase=keys.framePhase;
                     event.gapMs=now-previousMaintenance;
+                    event.threadGapMs=std::exchange(hookThreadGapPeakMs,0);
                     event.keyboardPeakUs=std::exchange(keyboardPeakUs,0);
                     event.pointerPeakUs=std::exchange(pointerPeakUs,0);
                     event.nextHookPeakUs=std::exchange(nextHookPeakUs,0);
@@ -2570,9 +2919,11 @@ int main(int argc,char** argv) {
         else { TranslateMessage(&message); DispatchMessageW(&message); }
     }
     if (renewal) KillTimer(nullptr,renewal);
-    if (capsTimer) KillTimer(nullptr,capsTimer);
+    if (fastTimer) KillTimer(nullptr,fastTimer);
     if (languageForeground) UnhookWinEvent(languageForeground);
     if (languageFocus) UnhookWinEvent(languageFocus);
+    if (desktopSwitchHook) UnhookWinEvent(desktopSwitchHook);
+    if (wtsRegistered) WTSUnRegisterSessionNotification(frameEndpoint);
     closing.store(true);
     UnhookWindowsHookEx(keyHook); UnhookWindowsHookEx(mouseHook);
     thumbnailObserver.stop();
@@ -2580,5 +2931,5 @@ int main(int argc,char** argv) {
     for (auto& p:photoshopProcesses) if (p.handle) CloseHandle(p.handle);
     closing.store(true); SetEvent(available); writer.join();
     // Detached pipe/parent threads are terminated with this process.
-    return 0;
+    return exitCodeOverride;
 }
