@@ -21,6 +21,7 @@ module.exports = function createLabels(ps, session, options={}) {
   const nativePlan={total:null,single:true};
   const caps=createCapsActions(ps,session,capture,selectionContext,capsTree,captureSelection,nativeSelection,clipboardLayerWritable);
   const shapePaint=createShapePaint(ps,session,capture,selectionContext,options.legacyPreview===true);
+  const gradientMap=createShapePaint.gradientMap.create(ps,session,options.hostVersion);
   const captureSingleFill=!nativeSelection && /^24\.0\.1(?:\.\d+)*$/.test(options.hostVersion)?capture:null;
   const paintClipboard=createPaintClipboard(ps,session,captureSelection,selectionContext,creationTree,shapePaint,captureSingleFill);
   const {clipboardOptions,clipboardSmartCopy,hasKnownStyleClipboard,clearChoice,rememberClipboardCopy}=
@@ -263,7 +264,10 @@ module.exports = function createLabels(ps, session, options={}) {
     const quickMask=selectionQuickMask(host.constants,doc.mode,doc.bitsPerChannel,ids,kinds,background,locked,parentLocked,sameParent);
     return {session,document_id:doc.id,layer_ids:ids,selection_count:ids.length,
       kind:kinds.every(kind=>kind===kinds[0])?(kinds[0] || 'none'):'mixed',
-      types:[...new Set(kinds)],background,locked,same_parent:sameParent,mask,quick_mask:quickMask};
+      types:[...new Set(kinds)],background,locked,same_parent:sameParent,mask,quick_mask:quickMask,
+      ...(options.gradientMapCommit && selected.length===1 && !locked && !background && k.GRADIENTMAP!==undefined &&
+        read(selected[0],'kind')===k.GRADIENTMAP && doc.mode===host.constants.DocumentMode.RGB &&
+        doc.bitsPerChannel===host.constants.BitsPerChannelType.EIGHT?{gradient_map:true}:{})};
   }
   async function selectionContextFresh(checkpoint=null) {
     if(nativeSelection)return nativeSelectionContext(ps,session,readSelectionContext,checkpoint,true,nativePlan);
@@ -667,7 +671,7 @@ module.exports = function createLabels(ps, session, options={}) {
     return {samples,equivalent:Object.values(samples).every(sample=>signature(sample.value)===signature(samples.dom.value)),
       constant_contract:{layer_kinds:Object.fromEntries(Object.entries(ps.constants.LayerKind))}};
   }
-  return {createGradientMapProbe:token=>createGradientMapProbe(ps,options.hostVersion,session,token),
+  return {createGradientMapProbe:token=>createGradientMapProbe(ps,options.hostVersion,session,token),gradientMap,
     isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,clipboardSmartCopy,hasKnownStyleClipboard,captureKnownStyleTarget,inspectLayerMove:layerMove.inspect,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
     if(!nativeSelection)return shapePaint.observe(...args);
     // Only explicit optional editor reads enter a short read-only modal scope.

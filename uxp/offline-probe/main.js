@@ -114,6 +114,8 @@ async function inputToolEvent(event,descriptor) {
 const legacyPreview=/^24\.0(?:\.\d+)*$/.test(String(uxp.host?.version || ''));
 const nativeSelection=/^24\.2(?:\.\d+)*$/.test(String(uxp.host?.version || ''));
 const hostVersion=uxp.host.version;
+const [probeMajor,probeMinor,probePatch]=probeVersion.split('.').map(Number);
+const gradientMapCommit=hostVersion==='24.0.1' && (probeMajor>0 || probeMinor>3 || probeMinor===3 && probePatch>=199);
 let gradientMapProbe;
 function mapProbe() {
   if(!gradientMapProbe)gradientMapProbe=labels.createGradientMapProbe(token);
@@ -121,7 +123,10 @@ function mapProbe() {
 }
 // Add a host only after its silent PNG, rollback and pixel-equivalence checks pass.
 const verifiedDraftHosts=new Set(['24.0.1']);
-const labels = require('./labels.js')(require('photoshop'), session, {legacyPreview,nativeSelection,hostVersion,saveProof:verifiedDraftHosts.has(hostVersion)?saveProof:undefined});
+const labels = require('./labels.js')(require('photoshop'), session, {legacyPreview,nativeSelection,hostVersion,gradientMapCommit,
+  saveProof:verifiedDraftHosts.has(hostVersion)?saveProof:undefined});
+const gradientMapCommitAvailable=gradientMapCommit && typeof labels.gradientMap?.observe==='function' &&
+  typeof labels.gradientMap?.apply==='function' && typeof labels.gradientMap?.accepts==='function';
 const seen = new Set();
 let sequence = 0;
 let running = false;
@@ -260,6 +265,8 @@ async function readCommand(folder) {
     if(['set_label','new_document'].includes(command.operation) && !/^[0-9a-f]{32}$/.test(command.id))return null;
     if(command.gradient_map_probe!==undefined && !mapProbe().accepts(command))return null;
     if((command.command===mapWriteCommand || command.gradient_map_write!==undefined) && !mapProbe().acceptsWrite(command))return null;
+    if((command.command==='gradient.map' || command.gradient_map!==undefined || command.gradient_map_target!==undefined) &&
+        (!gradientMapCommitAvailable || !labels.gradientMap.accepts(command)))return null;
     if(command.clipboard_smart_copy!==undefined && !validSmartCopy(command))return null;
     if(command.command===smartPasteCommand &&
         (Object.keys(command).sort().join(',')!=='capture_current,capture_session,command,expires_at_ms,id,operation,session,token' ||
@@ -684,6 +691,7 @@ async function probe(reason) {
       heartbeatValue={
         ...await metadata(),
         probe_version: probeVersion, session, transport: 'plugin-data-files',
+        gradient_map_commit_available:gradientMapCommitAvailable,
         scoped_text_lists: true,
         photoshop_version: hostVersion,
         extended_label_colors:labels.extendedLabelColors,
@@ -847,6 +855,8 @@ async function probe(reason) {
         response.gradient_view=await labels.inspectGradientView(request.gradient_view_target);
       else if(request.operation==='inspect'&&request.effect_gradient_target!==undefined)
         response.effect_gradient=await labels.observeEffectGradient(request.effect_gradient_target);
+      else if(request.operation==='inspect'&&request.gradient_map_target!==undefined)
+        response.gradient_map=await labels.gradientMap.observe(request.gradient_map_target);
       else if(request.operation==='inspect'&&request.gradient_map_probe!==undefined)
         response.gradient_map_probe=await mapProbe().read(folder,request);
       else if(request.operation==='inspect'&&request.text_canvas){
@@ -938,6 +948,11 @@ async function probe(reason) {
             response.result={...outcome,command,executed:true};
           }
         }else response.result={verified:true,commands,executed:false,not_executed:true};
+      }else if(request.operation==='set_label' && request.command==='gradient.map'){
+        response.result=await labels.gradientMap.apply(request);
+        if(response.result.rollback_verified===true){
+          response.phase='failed';response.error='Gradient Map changes were rolled back';response.result_unknown=false;
+        }
       }else if(request.operation==='set_label' && request.command===mapWriteCommand){
         response.result=await mapProbe().write(folder,request,stage=>{
           // The existing executionPulse timer persists these in-memory markers.
@@ -969,7 +984,8 @@ async function probe(reason) {
       if(request.stability_run && request.command!=='stability.internal' && request.operation==='set_label')labels.stability.accept(request.stability_run);
     } catch (error) {
       response.phase='failed';response.error=String(error);response.result_unknown=!!error.resultUnknown;
-      if(request.command===mapWriteCommand && error.notExecuted===true && !response.result_unknown)response.not_executed=true;
+      if((request.command===mapWriteCommand || request.command==='gradient.map') && error.notExecuted===true && !response.result_unknown)
+        response.not_executed=true;
       if(smartPaste && (!smartPasteStarted || error.notExecuted===true && !response.result_unknown))response.not_executed=true;
       if(request.command==='text.object' && error.legacyListRoute==='legacy-list-v1-not-executed' &&
          error.notExecuted===true && !response.result_unknown){
@@ -979,7 +995,7 @@ async function probe(reason) {
     }
     // This executes after the awaited modal function (including its finally)
     // returned or rejected. Content rollback can still be unknown independently.
-    if(request.operation==='set_label' && ['shape.preview','layer.frame','text.proof',mapWriteCommand].includes(request.command))
+    if(request.operation==='set_label' && ['shape.preview','layer.frame','text.proof',mapWriteCommand,'gradient.map'].includes(request.command))
       response.execution_exit={schema:1,engine:'uxp-modal',exited:true};
     response.completed_at_ms = Date.now();
     timings.operation_ms=Date.now()-operationStarted;

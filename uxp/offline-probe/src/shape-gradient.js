@@ -1,4 +1,5 @@
 const {implicitShapeStroke,readLayerEffects}=require('./core.js');
+const {nativeSelectionProperty}=require('./layer-context.js');
 
 function createShapePaint(ps,session,capture,selectionContext,legacyPreview=false) {
   const batchMasks=createBatchMasks(ps,session,capture,selectionContext,legacyPreview);
@@ -905,3 +906,386 @@ function createBatchMasks(ps,session,capture,selectionContext,legacyPreview) {
 }
 
 module.exports=createShapePaint;
+
+// Pure Gradient Map model. No mailbox action routes through it directly.
+createShapePaint.gradientMap=(()=>{
+  const VERSION = 3;
+  const CLASSIC_INTERPOLATION = 0x47636c73; // Gcls
+  const HEADER_BYTES = 12;
+  const COLOR_BYTES = 20;
+  const OPACITY_BYTES = 10;
+  const EXPANSION_BYTES = 40;
+  const MAX_BLOCK_BYTES = 16384;
+  const MAX_STOPS = 32;
+  const END = 4096;
+  const RGB_FACTOR = 257;
+
+  function bytesView(data) {
+    if (data instanceof Uint8Array && data.buffer instanceof ArrayBuffer) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    throw new TypeError('Gradient Map data requires a byte array or ArrayBuffer');
+  }
+
+  function stopPosition(view, offset, previous) {
+    const location = view.getUint32(offset);
+    const midpoint = view.getUint32(offset + 4);
+    if (location < previous || location > END || midpoint > 100)
+      throw new RangeError('Invalid Gradient Map stop position or midpoint');
+    return {location, midpoint};
+  }
+
+  function layout(data) {
+    const bytes = bytesView(data);
+    if (bytes.length < HEADER_BYTES + EXPANSION_BYTES || bytes.length > MAX_BLOCK_BYTES)
+      throw new RangeError('Invalid Gradient Map block size');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (view.getUint16(0) !== VERSION || view.getUint32(4) !== CLASSIC_INTERPOLATION)
+      throw new Error('Unsupported Gradient Map version or interpolation method');
+    if (view.getUint8(2) > 1 || view.getUint8(3) > 1)
+      throw new Error('Unsupported Gradient Map flags');
+
+    // The Photoshop 24.0.1 v3 buffer counts the final UTF-16BE NUL in the name.
+    const nameUnits = view.getUint32(8);
+    const nameEnd = HEADER_BYTES + nameUnits * 2;
+    if (!nameUnits || nameEnd + 2 > bytes.length || view.getUint16(nameEnd - 2) !== 0)
+      throw new RangeError('Invalid Gradient Map name extent');
+    let name = '';
+    for (let at = HEADER_BYTES; at < nameEnd - 2; at += 2) {
+      const unit = view.getUint16(at);
+      if (!unit) throw new RangeError('Invalid Gradient Map name terminator');
+      name += String.fromCharCode(unit);
+    }
+
+    const colorCount = view.getUint16(nameEnd);
+    const colorStart = nameEnd + 2;
+    const colorEnd = colorStart + colorCount * COLOR_BYTES;
+    if (!colorCount || colorCount > MAX_STOPS || colorEnd + 2 > bytes.length)
+      throw new RangeError('Invalid Gradient Map color stop count');
+    const opacityCount = view.getUint16(colorEnd);
+    const opacityStart = colorEnd + 2;
+    const expansion = opacityStart + opacityCount * OPACITY_BYTES;
+    if (!opacityCount || opacityCount > MAX_STOPS || expansion + EXPANSION_BYTES !== bytes.length)
+      throw new RangeError('Invalid Gradient Map opacity or expansion extent');
+    // Match the framing of the observed custom block. Keep the entire expansion
+    // opaque except for its framing, custom-vs-noise mode and RGB model.
+    if (view.getUint16(expansion) !== 2 || view.getUint16(expansion + 4) !== 32 ||
+        view.getUint16(expansion + 6) !== 0)
+      throw new Error('Unsupported Gradient Map expansion or noise gradient');
+    if (view.getUint16(expansion + 20) !== 3)
+      throw new Error('Unsupported Gradient Map color model');
+
+    const stops = [];
+    for (let index = 0; index < colorCount; index++) {
+      const at = colorStart + index * COLOR_BYTES;
+      const position = stopPosition(view, at, stops[index - 1]?.location ?? 0);
+      // Adobe color space 0 has three unsigned 16-bit RGB channels. The last
+      // word is an additional zero field in the observed v3 color record.
+      if (view.getUint16(at + 8) !== 0 || view.getUint16(at + 16) !== 0 || view.getUint16(at + 18) !== 0)
+        throw new Error('Unsupported Gradient Map color space or color stop type');
+      const rgb = [10, 12, 14].map(offset => view.getUint16(at + offset) / RGB_FACTOR);
+      stops.push({...position, rgb, source: 'userStop'});
+    }
+    const opacity_stops = [];
+    for (let index = 0; index < opacityCount; index++) {
+      const at = opacityStart + index * OPACITY_BYTES;
+      const position = stopPosition(view, at, opacity_stops[index - 1]?.location ?? 0);
+      const opacityByte = view.getUint16(at + 8);
+      if (opacityByte > 255) throw new RangeError('Invalid Gradient Map opacity value');
+      opacity_stops.push({...position, opacity: opacityByte * 100 / 255});
+    }
+    return {bytes, view, colorStart, expansion, decoded: {
+      name, method: 'classic', reverse: Boolean(view.getUint8(2)), dither: Boolean(view.getUint8(3)), stops, opacity_stops
+    }};
+  }
+
+  function readGradientMapData(data) {
+    return layout(data).decoded;
+  }
+
+  function patchGradientMapData(data, stops) {
+    const {bytes, colorStart, decoded} = layout(data);
+    if (!Array.isArray(stops) || stops.length !== decoded.stops.length)
+      throw new RangeError('Gradient Map patches must preserve the color stop count');
+
+    const output = new Uint8Array(bytes);
+    const view = new DataView(output.buffer);
+    for (let index = 0; index < stops.length; index++) {
+      const stop = stops[index];
+      const original = decoded.stops[index];
+      if (!stop || typeof stop !== 'object' || Array.isArray(stop) ||
+          Object.keys(stop).some(key => !['location', 'rgb', 'midpoint', 'source'].includes(key)) ||
+          ('midpoint' in stop && stop.midpoint !== original.midpoint) ||
+          ('source' in stop && stop.source !== original.source) ||
+          !Number.isInteger(stop.location) || stop.location < 0 || stop.location > END ||
+          (index && stop.location < stops[index - 1].location) ||
+          !Array.isArray(stop.rgb) || stop.rgb.length !== 3 ||
+          [...stop.rgb].some(channel => !Number.isFinite(channel) || channel < 0 || channel > 255))
+        throw new RangeError('Gradient Map patches may only change RGB values and ordered locations');
+      const at = colorStart + index * COLOR_BYTES;
+      view.setUint32(at, stop.location);
+      for (let channel = 0; channel < 3; channel++)
+        view.setUint16(at + 10 + channel * 2, Math.round(stop.rgb[channel] * RGB_FACTOR));
+    }
+    return output;
+  }
+
+  const states=new WeakMap(),plans=new WeakMap();
+  const opaqueExtension=[2,4096,32,0,null,null,0,0,0,2048,3,0,0,0,0,0x8000,0x8000,0x8000,0x8000,0];
+  const id=value=>Number.isSafeInteger(value) && value>0;
+  const ownKeys=(value,expected)=>value && typeof value==='object' && !Array.isArray(value) &&
+    Object.keys(value).sort().join(',')===expected;
+  const sameTarget=(a,b)=>a.session===b.session && a.document_id===b.document_id && a.active_layer_id===b.active_layer_id;
+
+  function singleTarget(target) {
+    return ownKeys(target,'active_layer_id,document_id,layer_ids,session') &&
+      typeof target.session==='string' && target.session.length>0 && target.session.length<=128 &&
+      id(target.active_layer_id) && id(target.document_id) && Array.isArray(target.layer_ids) &&
+      target.layer_ids.length===1 && target.layer_ids[0]===target.active_layer_id;
+  }
+  function sameGradient(a,b) {
+    if(!a || !b || !ownKeys(a,'enabled,kind,method,opacity_stops,options,stops') ||
+        a.kind!==b.kind || a.enabled!==b.enabled || a.method!==b.method ||
+        !ownKeys(a.options,'dither,reverse,smoothness') ||
+        !['dither','reverse','smoothness'].every(key=>a.options[key]===b.options[key]) ||
+        !Array.isArray(a.opacity_stops) || a.opacity_stops.length!==b.opacity_stops.length ||
+        !Array.isArray(a.stops) || a.stops.length!==b.stops.length)return false;
+    return Array.from(a.opacity_stops).every((stop,i)=>ownKeys(stop,'location,midpoint,opacity') &&
+        ['location','midpoint','opacity'].every(key=>stop[key]===b.opacity_stops[i][key])) &&
+      Array.from(a.stops).every((stop,i)=>ownKeys(stop,'location,midpoint,rgb,source') &&
+        ['location','midpoint','source'].every(key=>stop[key]===b.stops[i][key]) &&
+        Array.isArray(stop.rgb) && stop.rgb.length===3 && [0,1,2].every(k=>stop.rgb[k]===b.stops[i].rgb[k]));
+  }
+
+  function editableMap(data) {
+    const {decoded,expansion,view}=data,seed=view.getUint32(expansion+8);
+    return decoded.name.length>0 && decoded.name.length<=256 && !decoded.reverse && !decoded.dither &&
+      id(seed) && seed<=0x7fffffff && opaqueExtension.every((word,i)=>word===null || view.getUint16(expansion+i*2)===word) &&
+      decoded.stops.length===2 && decoded.opacity_stops.length===2 &&
+      decoded.stops.every((stop,i)=>stop.location===i*END && stop.midpoint===50 &&
+        stop.rgb.every(rgb=>{const code=Math.round(rgb*RGB_FACTOR),canonical=Math.round(rgb)*RGB_FACTOR;
+          return code===canonical || code===canonical-1;})) &&
+      decoded.opacity_stops.every((stop,i)=>stop.location===i*END && stop.midpoint===50 && stop.opacity===100);
+  }
+
+  function capture(layer,target,history) {
+    if(!singleTarget(target) || !id(history) || layer?.layerID!==target.active_layer_id ||
+        !Array.isArray(layer.adjustment) || layer.adjustment.length!==1 ||
+        !ownKeys(layer.adjustment[0],'_obj,legacyContentData') || layer.adjustment[0]._obj!=='gradientMapClass')
+      throw Error('Unsupported or changed Gradient Map adjustment');
+    const data=layout(new Uint8Array(bytesView(layer.adjustment[0].legacyContentData))),decoded=data.decoded;
+    const smoothness=data.view.getUint16(data.expansion+2);
+    if(smoothness>4096)throw Error('Unsupported Gradient Map interpolation amount');
+    const gradient=Object.freeze({kind:'gradient',enabled:true,method:decoded.method,
+      options:Object.freeze({reverse:decoded.reverse,dither:decoded.dither,smoothness}),
+      stops:Object.freeze(decoded.stops.map(stop=>Object.freeze({...stop,rgb:Object.freeze(stop.rgb)}))),
+      opacity_stops:Object.freeze(decoded.opacity_stops.map(stop=>Object.freeze(stop)))});
+    const snapshot=Object.freeze({target:Object.freeze({...target,layer_ids:Object.freeze([...target.layer_ids])}),
+      history_id:history,gradient,editable:editableMap(data)});
+    states.set(snapshot,data);
+    return snapshot;
+  }
+
+  function requireState(snapshot) {
+    const data=states.get(snapshot);
+    if(!data)throw Error('Gradient Map snapshot is not owned by this plugin session');
+    return data;
+  }
+  function sameSnapshot(left,right) {
+    const first=requireState(left).bytes,second=requireState(right).bytes;
+    return sameTarget(left.target,right.target) && left.history_id===right.history_id &&
+      first.length===second.length && first.every((byte,i)=>byte===second[i]);
+  }
+
+  function plan(snapshot,draft) {
+    const data=requireState(snapshot),baseline=snapshot.gradient;
+    if(!snapshot.editable || !ownKeys(draft,'enabled,kind,method,opacity_stops,options,stops') ||
+        !Array.isArray(draft.stops) || draft.stops.length!==baseline.stops.length)
+      throw Error('Gradient Map painting is not supported for this model');
+    const projected={...draft,stops:Array.from(draft.stops,(stop,i)=>ownKeys(stop,'location,midpoint,rgb,source')?
+      {...stop,rgb:baseline.stops[i].rgb}:stop)};
+    if(!sameGradient(projected,baseline))throw Error('Only Gradient Map RGB values may change');
+    const edits=[];
+    const colors=Array.from(draft.stops,(stop,index)=>{
+      if(!Array.isArray(stop.rgb) || stop.rgb.length!==3)throw Error('Invalid Gradient Map RGB channels');
+      return Array.from(stop.rgb,(value,channel)=>{
+        const original=baseline.stops[index].rgb[channel],nominal=Math.round(original);
+        if(value===original || value===nominal)return nominal;
+        if(!Number.isInteger(value) || value<0 || value>255)throw Error('Changed Gradient Map RGB values must be 8-bit');
+        const offset=data.colorStart+index*COLOR_BYTES+10+channel*2;
+        edits.push({offset,canonical:value*RGB_FACTOR});
+        return value;
+      });
+    });
+    if(!edits.length)return null;
+    const handle=Object.freeze({target:snapshot.target});
+    plans.set(handle,{snapshot,data,colors,edits});
+    return handle;
+  }
+
+  function requirePlan(handle) {
+    const pending=plans.get(handle);
+    if(!pending)throw Error('Gradient Map plan was not built from the actual captured adjustment');
+    return pending;
+  }
+  function descriptor(handle) {
+    const {snapshot,data,colors}=requirePlan(handle),gradient=snapshot.gradient;
+    return {_obj:'set',_target:[{_ref:'adjustmentLayer',_enum:'ordinal',_value:'targetEnum'}],
+      to:{_obj:'gradientMapClass',reverse:gradient.options.reverse,dither:gradient.options.dither,
+        gradient:{_obj:'gradientClassEvent',name:data.decoded.name,gradientForm:{_enum:'gradientForm',_value:'customStops'},
+          randomSeed:data.view.getUint32(data.expansion+8),interfaceIconFrameDimmed:gradient.options.smoothness,
+          colors:gradient.stops.map(({location,midpoint},index)=>({_obj:'colorStop',location,midpoint,
+            type:{_enum:'colorStopType',_value:'userStop'},
+            color:{_obj:'RGBColor',red:colors[index][0],grain:colors[index][1],blue:colors[index][2]}})),
+          transparency:gradient.opacity_stops.map(({location,midpoint,opacity})=>
+            ({_obj:'transferSpec',location,midpoint,opacity:{_unit:'percentUnit',_value:opacity}}))}},
+      _options:{dialogOptions:'dontDisplay'}};
+  }
+
+  function verified(handle,after) {
+    const {snapshot,data,edits}=requirePlan(handle),actual=requireState(after);
+    if(!sameTarget(snapshot.target,after.target) || data.bytes.length!==actual.bytes.length)return false;
+    const protectedBytes=new Uint8Array(actual.bytes);
+    for(const {offset,canonical} of edits){
+      // Photoshop emitted an adjacent lower 16-bit code for some 8-bit inputs
+      // (the verified 220 red occupies 0xdcdb rather than 0xdcdc).
+      const code=actual.view.getUint16(offset);
+      if(code!==canonical && code!==canonical-1)return false;
+      protectedBytes.set(data.bytes.subarray(offset,offset+2),offset);
+    }
+    return protectedBytes.every((byte,i)=>byte===data.bytes[i]);
+  }
+
+  function create(ps,session,hostVersion) {
+    const recent=new Map(),maxRecent=8;
+    const revisionPattern=/^map-[0-9a-f]{32}$/;
+    function accepts(request) {
+      if(!request || hostVersion!=='24.0.1' || request.session!==session)return false;
+      if(request.operation==='inspect')return ownKeys(request,'expires_at_ms,gradient_map_target,id,operation,session,token') &&
+        singleTarget(request.gradient_map_target) && request.gradient_map_target.session===session;
+      const value=request.gradient_map;
+      return request.operation==='set_label' && request.command==='gradient.map' &&
+        ownKeys(request,'command,expires_at_ms,gradient_map,id,operation,session,target,token') &&
+        singleTarget(request.target) && request.target.session===session &&
+        ownKeys(value,'baseline,gradient,history_id,revision') && id(value.history_id) &&
+        typeof value.revision==='string' && revisionPattern.test(value.revision);
+    }
+    function scope(target) {
+      const doc=ps.app.activeDocument,anchor=doc?.activeLayers?.[0],constants=ps.constants;
+      if(!singleTarget(target) || target.session!==session || doc?.id!==target.document_id ||
+          doc.activeLayers.length!==1 || anchor.id!==target.active_layer_id || constants.LayerKind.GRADIENTMAP===undefined ||
+          anchor.kind!==constants.LayerKind.GRADIENTMAP || doc.mode!==constants.DocumentMode.RGB ||
+          doc.bitsPerChannel!==constants.BitsPerChannelType.EIGHT || !id(doc.activeHistoryState?.id))
+        throw Error('Gradient Map editable target changed');
+      const ancestry=[];
+      for(let layer=anchor;layer;layer=layer.parent) {
+        if(!id(layer.id) || ancestry.includes(layer.id) || ancestry.length>=64 || layer.locked || layer.allLocked ||
+            layer.positionLocked || layer.pixelsLocked || layer.transparentPixelsLocked || layer.isBackgroundLayer)
+          throw Error('Gradient Map or its parent is locked or unavailable');
+        ancestry.push(layer.id);
+      }
+      let profile=null;try {profile=doc.colorProfileName ?? null;}catch(_){}
+      return {doc,anchor,history:doc.activeHistoryState.id,identity:JSON.stringify([ancestry,doc.mode,doc.bitsPerChannel,profile]),
+        color:{mode:doc.mode,depth:doc.bitsPerChannel,profile}};
+    }
+    async function read(target,withHistory=false) {
+      const before=scope(target);
+      const rows=await ps.action.batchPlay([{_obj:'get',_target:[{_ref:'layer',_id:target.active_layer_id},
+        {_ref:'document',_id:target.document_id}],_options:{dialogOptions:'dontDisplay'}}],{});
+      const after=scope(target);
+      if(before.history!==after.history || before.identity!==after.identity || !Array.isArray(rows) || rows.length!==1 ||
+          !rows[0] || rows[0]._obj==='error')throw Error('Gradient Map changed during fixed-ID read');
+      const snapshot=capture(rows[0],target,after.history);
+      if(!withHistory)return {...after,snapshot};
+      const states=after.doc.historyStates,count=states.length;
+      if(!id(count) || states[count-1]?.id!==after.history || (count>1 && !id(states[count-2]?.id)))
+        throw Error('Gradient Map active history is not a verified branch tip');
+      return {...after,snapshot,count,previous:count>1?states[count-2].id:null};
+    }
+    async function fence(target,expected) {
+      const rows=await ps.action.batchPlay([nativeSelectionProperty('documentID'),nativeSelectionProperty('targetLayersIDs'),
+        nativeSelectionProperty('layerID',true)],{}),selected=rows?.[1]?.targetLayersIDs;
+      if(!Array.isArray(rows) || rows.length!==3 || rows.some(row=>!row || row._obj==='error') ||
+          rows[0].documentID!==target.document_id || rows[2].layerID!==target.active_layer_id || !Array.isArray(selected) ||
+          selected.length!==1 || selected[0]?._ref!=='layer' || selected[0]._id!==target.active_layer_id)
+        throw Error('Native Gradient Map document or selection changed');
+      const current=scope(target);
+      if(current.history!==expected.history || current.identity!==expected.identity)throw Error('Gradient Map history or group changed');
+    }
+    async function observe(target) {
+      try {
+        if(hostVersion!=='24.0.1')return {available:false};
+        const state=await read(target);
+        if(!state.snapshot.editable)return {available:false};
+        let revision;
+        do {revision='map-'+Array.from({length:4},()=>Math.floor(Math.random()*0x100000000).toString(16).padStart(8,'0')).join('');}
+        while(recent.has(revision));
+        recent.set(revision,{snapshot:state.snapshot,identity:state.identity});
+        if(recent.size>maxRecent)recent.delete(recent.keys().next().value);
+        let documentPath='';try{if(typeof state.doc.path==='string')documentPath=state.doc.path;}catch(_){}
+        return {available:true,target:state.snapshot.target,revision,history_id:state.history,gradient:state.snapshot.gradient,
+          color:state.color,document_path:documentPath,document_name:state.doc.name,layer_name:state.anchor.name};
+      }catch(_) {return {available:false};}
+    }
+    async function apply(request) {
+      let attempted=false,uncertain=false;
+      try {
+        if(!accepts(request))throw Error('Invalid Gradient Map write request');
+        const {target,gradient_map:value}=request,cached=recent.get(value.revision);
+        if(!cached || !sameTarget(cached.snapshot.target,target) || cached.snapshot.history_id!==value.history_id ||
+            !sameGradient(value.baseline,cached.snapshot.gradient))throw Error('Gradient Map draft baseline or revision expired');
+        recent.delete(value.revision);
+        const change=plan(cached.snapshot,value.gradient);
+        if(!change)throw Error('Gradient Map has no RGB edits');
+        return await ps.core.executeAsModal(async context=>{
+          const current=()=>!context.isCancelled && Date.now()<=request.expires_at_ms;
+          if(!current())throw Error('Gradient Map request expired before writing');
+          const before=await read(target,true);
+          if(before.identity!==cached.identity || !sameSnapshot(cached.snapshot,before.snapshot) || !current())
+            throw Error('Gradient Map was changed since editing began');
+          const details={verified:true,target,revision:value.revision,before_history:before.history,before_count:before.count};
+          uncertain=true;
+          const history=await context.hostControl.suspendHistory({documentID:target.document_id,name:'Gradient Map'});
+          let open=true;
+          try {
+            const live=await read(target);
+            if(live.identity!==before.identity || !sameSnapshot(before.snapshot,live.snapshot) || !current())
+              throw Error('Gradient Map changed before Set');
+            await fence(target,before);
+            if(!current())throw Error('Gradient Map request expired before Set');
+            attempted=true;
+            const result=await ps.action.batchPlay([descriptor(change)],{});
+            if(!Array.isArray(result) || result.length!==1 || !result[0] || result[0]._obj==='error')
+              throw Error('Photoshop refused the active Gradient Map Set');
+            const applied=await read(target);
+            if(applied.identity!==before.identity || !verified(change,applied.snapshot) || !current())
+              throw Error('Gradient Map RGB or preserved data readback differs');
+            open=false;
+            await context.hostControl.resumeHistory(history,true);
+            const after=await read(target,true);
+            if(after.identity!==before.identity || !verified(change,after.snapshot) || after.history===before.history ||
+                after.count!==before.count+1 || after.previous!==before.history)
+              throw Error('One committed Gradient Map history entry could not be verified');
+            return {...details,gradient:after.snapshot.gradient,after_history:after.history,after_count:after.count,
+              previous_history:after.previous};
+          }catch(error){
+            if(!open)throw error;
+            await context.hostControl.resumeHistory(history,false);
+            const restored=await read(target,true);
+            if(restored.identity!==before.identity || !sameSnapshot(before.snapshot,restored.snapshot) ||
+                restored.count!==before.count || restored.previous!==before.previous)throw error;
+            // Return from the modal even for rollback. Failure to exit keeps the original outcome unknown.
+            return {...details,rollback_verified:true,gradient:restored.snapshot.gradient,after_history:restored.history,
+                    after_count:restored.count};
+          }
+        },{commandName:'Gradient Map',timeOut:0});
+      }catch(error) {
+        const result=Error(String(error));
+        if(uncertain || attempted)result.resultUnknown=true;
+        else result.notExecuted=true;
+        throw result;
+      }
+    }
+    return {accepts,observe,apply};
+  }
+  return Object.freeze({capture,sameSnapshot,sameGradient,singleTarget,plan,descriptor,verified,readGradientMapData,patchGradientMapData,create});
+})();
