@@ -181,13 +181,16 @@ async function executionPulse() {
   } catch(error) {console.log('Execution pulse unavailable',String(error));}
   finally {executionPulseRunning=false;}
 }
-async function executionStage(stage,seq) {
+function markExecutionStage(stage,seq) {
   if(!activeExecution)return;
   activeExecution.stage=stage;activeExecution.stageAt=Date.now();
   if(Number.isSafeInteger(seq))activeExecution.seq=seq;
+}
+async function executionStage(stage,seq) {
+  markExecutionStage(stage,seq);
   // Detailed durable checkpoints are opt-in for owned test documents only.
   // Normal dragging does not add per-frame filesystem writes.
-  if(activeExecution.trace)await executionPulse();
+  if(activeExecution?.trace)await executionPulse();
 }
 function boundedPreviewRead(read,timeout=250) {
   let pending=null;
@@ -936,7 +939,10 @@ async function probe(reason) {
           }
         }else response.result={verified:true,commands,executed:false,not_executed:true};
       }else if(request.operation==='set_label' && request.command===mapWriteCommand){
-        response.result=await mapProbe().write(folder,request);
+        response.result=await mapProbe().write(folder,request,stage=>{
+          // The existing executionPulse timer persists these in-memory markers.
+          if(activeExecution?.id===request.id)markExecutionStage(stage,activeExecution.seq+1);
+        });
         if(response.result.mode==='rolled-back'){
           response.phase='failed';response.error='Gradient Map diagnostic Set rejected; rollback verified';response.result_unknown=false;
         }

@@ -1,5 +1,6 @@
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
+const vm=require('node:vm');
 const {createGradientMapProbe}=require('../uxp/offline-probe/src/gradient-map-probe.js');
 
 function fixture() {
@@ -43,7 +44,8 @@ const changedHex=originalHex.slice(0,144)+'dcdb'+originalHex.slice(148);
 const bytes=hex=>Uint8Array.from(Buffer.from(hex,'hex')).buffer;
 
 async function writeCases() {
-  for(const scenario of ['commit','wrong-before','no-permit','seed-shift','rollback-unconfirmed','commit-unconfirmed','modal-exit-unconfirmed']) {
+  for(const scenario of ['commit','busy-set','observer-fault','wrong-before','no-permit','seed-shift',
+    'rollback-unconfirmed','commit-unconfirmed','modal-exit-unconfirmed']) {
     const f=fixture();
     const {gradient_map_probe:binding,...envelope}=f.request;
     const request={...envelope,operation:'set_label',command:'gradient.mapDiagnostic',gradient_map_write:{binding,before_hex:originalHex},
@@ -51,7 +53,10 @@ async function writeCases() {
     const previous=f.ps.action.batchPlay;
     f.document.historyStates=[{id:27},{id:28}];
     f.alteration.legacyContentData=bytes(scenario==='wrong-before'?changedHex:originalHex);
-    let setCount=0,modalCount=0,stops=[];
+    let setCount=0,modalCount=0,stops=[],reachedSet,releaseSet;
+    const stages=[];
+    const atSet=new Promise(resolve=>{reachedSet=resolve;});
+    const blocked=new Promise(resolve=>{releaseSet=resolve;});
     f.ps.core.executeAsModal=async run=>{
       modalCount++;
       const value=await run({isCancelled:false,hostControl:{
@@ -76,6 +81,7 @@ async function writeCases() {
       assert.equal(command.to.gradient.randomSeed,84902532);
       assert.equal(command.to.gradient.colors[0].color.red,220);
       assert.deepEqual(command.to.gradient.transparency.map(entry=>entry.opacity._value),[100,100]);
+      if(scenario==='busy-set'){reachedSet();await blocked;}
       const wrong=changedHex.slice(0,270)+'b9'+changedHex.slice(272);
       f.alteration.legacyContentData=bytes(['seed-shift','rollback-unconfirmed'].includes(scenario)?wrong:changedHex);
       return [{}];
@@ -91,19 +97,76 @@ async function writeCases() {
     assert.equal(probe.acceptsWrite(request),true);
     assert.equal(probe.acceptsWrite({...request,operation:'inspect'}),false);
     assert.equal(probe.acceptsWrite({...request,gradient_map_write:{binding,before_hex:changedHex}}),false);
-    if(scenario==='commit' || scenario==='seed-shift'){
-      const outcome=await probe.write(folder,request);
-      assert.equal(outcome.mode,scenario==='commit'?'committed':'rolled-back');
-      assert.equal(outcome.after_hex,scenario==='commit'?changedHex:originalHex);
-      assert.equal(outcome.after_history,scenario==='commit'?29:28);
+    const observe=stage=>{
+      stages.push(stage);
+      if(scenario==='observer-fault' && stage==='map-set')throw Error('observer failure');
+    };
+    const committed=['commit','busy-set','observer-fault'].includes(scenario);
+    if(committed || scenario==='seed-shift'){
+      const operation=probe.write(folder,request,observe);
+      if(scenario==='busy-set'){
+        await Promise.race([atSet,operation.then(()=>assert.fail('Set should still be waiting'))]);
+        await new Promise(resolve=>setImmediate(resolve));
+        assert.equal(stages.at(-1),'map-set');
+        assert.equal(setCount,1);
+        assert.deepEqual(stops,[]);
+        releaseSet();
+      }
+      const outcome=await operation;
+      assert.equal(outcome.mode,committed?'committed':'rolled-back');
+      assert.equal(outcome.after_hex,committed?changedHex:originalHex);
+      assert.equal(outcome.after_history,committed?29:28);
+      assert.deepEqual(stages,[
+        'map-arm-before-modal','map-permit-before-modal','map-target-before-modal','map-modal-requested',
+        'map-modal-entered','map-read-before','map-permit-in-modal','map-arm-in-modal','map-suspend-history',
+        'map-read-suspended','map-set','map-read-applied',
+        ...(committed?['map-commit-history','map-read-committed','map-await-modal-exit']:
+          ['map-rollback-history','map-read-rollback','map-await-rollback-modal-exit']),
+        'map-modal-exited',
+      ]);
     }else {
       const noWrite=['wrong-before','no-permit'].includes(scenario);
-      await assert.rejects(probe.write(folder,request),error=>noWrite?error.notExecuted===true:error.resultUnknown===true);
+      await assert.rejects(probe.write(folder,request,observe),error=>noWrite?error.notExecuted===true:error.resultUnknown===true);
+      assert.equal(stages.at(-1),noWrite?'map-not-executed':'map-result-unknown');
+      assert.equal(stages.includes('map-set'),!noWrite);
     }
     assert.equal(modalCount,scenario==='no-permit'?0:1);
     assert.equal(setCount,['wrong-before','no-permit'].includes(scenario)?0:1);
     assert.deepEqual(stops,['wrong-before','no-permit'].includes(scenario)?[]:[!['seed-shift','rollback-unconfirmed'].includes(scenario)]);
   }
+}
+
+async function heartbeat(main) {
+  const records=[],id='f'.repeat(32),folder={};
+  let now=1000;
+  const context={Date:{now:()=>now},session:'test',console,record:async (...args)=>records.push(args)};
+  const helpers=main.slice(main.indexOf('let activeExecution=null,executionPulseRunning=false;'),
+    main.indexOf('function boundedPreviewRead('));
+  vm.runInNewContext(helpers+`
+    this.start=value=>activeExecution=value;
+    this.mark=markExecutionStage;
+    this.pulse=executionPulse;
+  `,context);
+  context.start({folder,id,operation:'set_label',command:'gradient.mapDiagnostic',stage:'dispatch',stageAt:now,seq:0});
+  assert.equal(context.mark('map-modal-requested',1),undefined);
+  now+=5;
+  context.mark('map-read-before',2);
+  assert.deepEqual(records,[],'In-memory stages must not trigger a file write');
+  now+=1000;
+  await context.pulse();
+  now+=1000;
+  await context.pulse();
+  assert.equal(records.length,2);
+  for(const [target,path,receipt] of records){
+    assert.equal(target,folder);
+    assert.equal(path,'execution-'+id+'.json');
+    assert.equal(receipt.id,id);
+    assert.equal(receipt.stage,'map-read-before');
+    assert.equal(receipt.stage_started_at_ms,1005);
+    assert.equal(receipt.seq,2);
+    assert.equal(receipt.phase,'running');
+  }
+  assert.equal(records[1][2].plugin_time_ms-records[0][2].plugin_time_ms,1000);
 }
 
 async function main() {
@@ -161,9 +224,10 @@ async function main() {
   assert.match(main,/if\(command\.gradient_map_probe!==undefined && !mapProbe\(\)\.accepts\(command\)\)return null/);
   assert.match(main,/else if\(request\.operation==='inspect'&&request\.gradient_map_probe!==undefined\)\s*response\.gradient_map_probe=await mapProbe\(\)\.read\(folder,request\)/);
   await writeCases();
-  assert.match(main,/request\.operation==='set_label' && request\.command===mapWriteCommand\)\{\s*response\.result=await mapProbe\(\)\.write\(folder,request\)/);
+  assert.match(main,/request\.operation==='set_label' && request\.command===mapWriteCommand\)\{\s*response\.result=await mapProbe\(\)\.write\(folder,request,stage=>\{/);
+  await heartbeat(main);
   console.log('Gradient Map read-only envelope, opt-in grant, isolated identity, native get and RAWTYPE telemetry verified offline');
-  console.log('Gradient Map seeded Set, exact readback, single history, and uncertain modal/rollback fencing verified offline');
+  console.log('Gradient Map transaction, synchronous stages, busy wait heartbeat, rollback and unknown receipts verified offline');
 }
 
 main().catch(error=>{console.error(error);process.exitCode=1;});

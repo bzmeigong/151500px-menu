@@ -174,50 +174,69 @@ function createGradientMapProbe(ps,hostVersion,session,token) {
     return {history:id, count:recordHistory?states.length:null,
       previous:recordHistory && states.length>1?states[states.length-2].id:null,raw:descriptor.legacy_content.hex};
   }
-  async function write(folder,request) {
+  async function write(folder,request,onStage) {
+    // Synchronous observation only. Never await a stage observer inside modal.
+    const mark=stage=>{try{onStage?.(stage);}catch(_){}};
     let risk=false,started=false,rolledBack=null;
     try {
       if(!acceptsWrite(request))throw Error('Invalid Gradient Map diagnostic write');
       const {binding:target,before_hex:expected}=request.gradient_map_write,plan=changePlan(expected);
+      mark('map-arm-before-modal');
       const grant=await arm(folder,request,true);
+      mark('map-permit-before-modal');
       await pendingPermit(folder,request);
       consume(target);
+      mark('map-target-before-modal');
       guard(target,target.history_id,true);
-      return await ps.core.executeAsModal(async context=>{
+      mark('map-modal-requested');
+      const outcome=await ps.core.executeAsModal(async context=>{
+        mark('map-modal-entered');
         const current=()=>!context.isCancelled && Date.now()<=request.expires_at_ms;
         if(!current())throw Error('Gradient Map diagnostic expired before execution');
+        mark('map-read-before');
         const before=await rawSnapshot(target,target.history_id);
         if(before.raw!==expected)throw Error('Gradient Map changed since the isolated read');
+        mark('map-permit-in-modal');
         await pendingPermit(folder,request);
+        mark('map-arm-in-modal');
         const stillArmed=await arm(folder,request,true);
         if(stillArmed.expires_at_ms!==grant.expires_at_ms || !current())throw Error('Gradient Map authorization changed');
         guard(target,target.history_id,true);
         risk=true; // If suspension itself fails, do not assert that its outcome is known.
+        mark('map-suspend-history');
         const history=await context.hostControl.suspendHistory({documentID:target.document_id,name:'Gradient Map diagnostic'});
         let suspended=true;
         try {
+          mark('map-read-suspended');
           const checked=await rawSnapshot(target,target.history_id,false);
           if(checked.raw!==expected || !current())throw Error('Gradient Map changed just before writing');
           guard(target,target.history_id,true);
           started=true;
+          mark('map-set');
           const result=await ps.action.batchPlay([structuredSet(target,plan.seed)],{});
           if(!Array.isArray(result) || result.length!==1 || !result[0] || result[0]._obj==='error')
             throw Error('Photoshop rejected the fixed Gradient Map Set');
+          mark('map-read-applied');
           const applied=await rawSnapshot(target,null,false);
           if(applied.raw!==plan.after || !current())throw Error('Gradient Map color, seed or protected bytes do not match');
           suspended=false;
+          mark('map-commit-history');
           await context.hostControl.resumeHistory(history,true);
+          mark('map-read-committed');
           const committed=await rawSnapshot(target);
           if(committed.raw!==plan.after || committed.history===before.history ||
               committed.count!==before.count+1 || committed.previous!==before.history)
             throw Error('Gradient Map history commit could not be verified');
           // Only the successful return from executeAsModal proves modal exit.
+          mark('map-await-modal-exit');
           return {verified:true,mode:'committed',target:request.target,grant_id:target.grant_id,before_hex:expected,
             after_hex:committed.raw,before_history:before.history,after_history:committed.history,
             before_count:before.count,after_count:committed.count,previous_history:committed.previous};
         } catch(error) {
           if(suspended)try {
+            mark('map-rollback-history');
             await context.hostControl.resumeHistory(history,false);
+            mark('map-read-rollback');
             const restored=await rawSnapshot(target,before.history);
             if(restored.raw===expected && restored.count===before.count && restored.previous===before.previous)
               rolledBack={verified:true,mode:'rolled-back',target:request.target,grant_id:target.grant_id,before_hex:expected,
@@ -225,14 +244,18 @@ function createGradientMapProbe(ps,hostVersion,session,token) {
                 before_count:before.count,after_count:restored.count};
           }catch(_){} // Missing rollback attestation retains PendingUxp.
           // Return a proof only once the modal promise also returns normally.
+          mark(rolledBack?'map-await-rollback-modal-exit':'map-await-failed-modal-exit');
           if(rolledBack)return rolledBack;
           throw error;
         }
       },{commandName:'Gradient Map diagnostic',timeOut:0});
+      mark('map-modal-exited');
+      return outcome;
     } catch(error) {
       const failure=Error(String(error));
       if(risk || started)failure.resultUnknown=true;
       else failure.notExecuted=true;
+      mark(failure.resultUnknown?'map-result-unknown':'map-not-executed');
       throw failure;
     }
   }
