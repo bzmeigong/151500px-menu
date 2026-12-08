@@ -44,7 +44,7 @@ def table_style(value, columns, *, rows=None):
     if not isinstance(value,dict) or set(value)-{'weights','alignments','fill','alternate_fill','padding','radius','mode',
             'padding_sides','margin','margin_sides','font_family','font_size','text_color','vertical_align',
             'header','header_fill','header_text_color','header_bold','header_rule','border_style','border_color','border_width',
-            'tag_border','wrap','row_weights'}:
+            'tag_border','wrap','row_weights','cell_fills'}:
         raise ValueError('表格样式无效')
     for name,valid in (
             ('weights',lambda x:type(x) is int and 1<=x<=100000),
@@ -84,6 +84,22 @@ def table_style(value, columns, *, rows=None):
         if sides in value and (uniform in value or not isinstance(value[sides],list) or len(value[sides])!=4 or
                                any(type(x) is not int or not 0<=x<=15000 for x in value[sides])):
             raise ValueError('上右下左间距必须为四个独立数值')
+    if 'cell_fills' in value:
+        cell_fills=value['cell_fills']
+        max_rows=rows if rows is not None else TABLE_MAX_ROWS
+        if not isinstance(cell_fills,dict) or len(cell_fills)>TABLE_MAX_ROWS*TABLE_MAX_COLUMNS:
+            raise ValueError('单元格背景色设置无效')
+        for coord,color in cell_fills.items():
+            if not isinstance(coord,str) or ',' not in coord:
+                raise ValueError('单元格背景色坐标无效')
+            parts=coord.split(',')
+            if len(parts)!=2 or any(not part.isdigit() or (len(part)>1 and part.startswith('0')) for part in parts):
+                raise ValueError('单元格背景色坐标无效')
+            r_idx,c_idx=int(parts[0]),int(parts[1])
+            if not (0<=r_idx<max_rows and 0<=c_idx<columns):
+                raise ValueError('单元格背景色坐标超出表格范围')
+            if not isinstance(color,list) or len(color)!=3 or any(type(x) is not int or not 0<=x<=255 for x in color):
+                raise ValueError('单元格背景色颜色无效')
     if ('font_family' in value and value['font_family'] not in TABLE_FONT_FAMILIES or
             'font_size' in value and (type(value['font_size']) is not int or not 1<=value['font_size']<=1296)):
         raise ValueError('表格字体或字号无效')

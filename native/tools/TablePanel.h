@@ -149,6 +149,16 @@ inline void MenuToolsPanel::loadTableStyle(const Json& style){
         for(size_t i=0;i<std::min(columns,alignments.size());++i)
             for(int index=1;index<IM_ARRAYSIZE(tableColumnAlignKeys);++index)
                 if(alignments[i]==tableColumnAlignKeys[index])tableColumnAlign[i]=index;
+    tableCellFills.clear();
+    const auto cellFills=style.value("cell_fills",Json::object());
+    if(cellFills.is_object()){
+        const int rowCount=int(cells.size()),colCount=int(columns);
+        for(const auto& [coord,color]:cellFills.items()){
+            int r=-1,c=-1;char extra=0;
+            if(std::sscanf(coord.c_str(),"%d,%d%c",&r,&c,&extra)!=2 || r<0 || r>=rowCount || c<0 || c>=colCount || !validColor(color))continue;
+            tableCellFills[{r,c}]={color.at(0).get<int>(),color.at(1).get<int>(),color.at(2).get<int>()};
+        }
+    }
 }
 
 inline Json MenuToolsPanel::tableStyle()const{
@@ -183,6 +193,15 @@ inline Json MenuToolsPanel::tableStyle()const{
     if(tableBorderColorEnabled)style["border_color"]=rgb(tableBorderColor.data(),true);
     if(tableBorderWidth>0)style["border_width"]=tableBorderWidth;
     if(!tableTagBorder)style["tag_border"]=false;
+    if(!tableCellFills.empty()){
+        Json fills=Json::object();
+        const int rowCount=int(cells.size()),colCount=int(columns);
+        for(const auto& [coord,color]:tableCellFills){
+            if(coord.first>=0 && coord.first<rowCount && coord.second>=0 && coord.second<colCount)
+                fills[std::to_string(coord.first)+","+std::to_string(coord.second)]={color[0],color[1],color[2]};
+        }
+        if(!fills.empty())style["cell_fills"]=std::move(fills);
+    }
     return style;
 }
 
@@ -502,8 +521,70 @@ inline void MenuToolsPanel::changeTableStructure(bool rowAxis,int row,int column
         std::move(tableColumnAlign.begin()+index+1,tableColumnAlign.begin()+cols,tableColumnAlign.begin()+index);
         tableWeights[cols-1]=1024;tableColumnAlign[cols-1]=0;
     }
+    remapTableCellFillsForStructure(rowAxis,index,delta);
     if(delta<0)index=std::min(index,count-2);
     selectTableCell(TableGrid::index(row,column),false);tableChanged();
+}
+
+inline void MenuToolsPanel::remapTableCellFillsForMove(bool rowAxis,int source,int destination){
+    if(tableCellFills.empty())return;
+    std::map<std::pair<int,int>,std::array<int,3>> next;
+    for(const auto& [coord,color]:tableCellFills){
+        int r=coord.first,c=coord.second;
+        if(rowAxis)r=TableGrid::movedIndex(r,source,destination);
+        else c=TableGrid::movedIndex(c,source,destination);
+        next[{r,c}]=color;
+    }
+    tableCellFills=std::move(next);
+}
+
+inline void MenuToolsPanel::remapTableCellFillsForStructure(bool rowAxis,int index,int delta){
+    if(tableCellFills.empty())return;
+    std::map<std::pair<int,int>,std::array<int,3>> next;
+    for(const auto& [coord,color]:tableCellFills){
+        int r=coord.first,c=coord.second;
+        int& axis=rowAxis?r:c;
+        if(delta>0){
+            if(axis>=index)++axis;
+            next[{r,c}]=color;
+        }else if(delta<0){
+            if(axis==index)continue;
+            if(axis>index)--axis;
+            next[{r,c}]=color;
+        }
+    }
+    tableCellFills=std::move(next);
+}
+
+inline void MenuToolsPanel::pruneTableCellFills(){
+    if(tableCellFills.empty() || cells.empty())return;
+    const int rowCount=int(cells.size()),colCount=int(cells.front().size());
+    for(auto it=tableCellFills.begin();it!=tableCellFills.end();){
+        if(it->first.first<0 || it->first.first>=rowCount || it->first.second<0 || it->first.second>=colCount)
+            it=tableCellFills.erase(it);
+        else ++it;
+    }
+}
+
+inline bool MenuToolsPanel::applyTableSelectionFill(const std::array<int,3>* color){
+    if(cells.empty() || cells.front().empty() || tableCell<0)return false;
+    const auto range=selectedTableRange();
+    if(!range.valid(int(cells.size()),int(cells.front().size())))return false;
+    bool changed=false;
+    for(int r=range.top;r<range.bottom;++r){
+        for(int c=range.left;c<range.right;++c){
+            if(color){
+                auto it=tableCellFills.find({r,c});
+                if(it==tableCellFills.end() || it->second!=*color){
+                    tableCellFills[{r,c}]=*color;changed=true;
+                }
+            }else{
+                if(tableCellFills.erase({r,c})>0)changed=true;
+            }
+        }
+    }
+    if(changed)tableChanged();
+    return changed;
 }
 
 inline bool MenuToolsPanel::drawTableStructure(bool rowAxis,int row,int col,float scale){
@@ -622,6 +703,7 @@ inline void MenuToolsPanel::drawTable(float scale){
             }
         }
         selectTableCell(TableGrid::index(std::min(selectedRow,int(cells.size())-1),std::min(selectedCol,int(cells.front().size())-1)),false);
+        pruneTableCellFills();
         tableChanged();
     };
     MenuControls::propertyPair("##table-counts",scale,true,[&]{countControl(true);},[&]{countControl(false);});
@@ -655,6 +737,19 @@ inline void MenuToolsPanel::drawTable(float scale){
         ImGui::EndDisabled();
         const char* columnAlign[]={"继承","靠左","居中","靠右"};
         if(MenuControls::segments("##table-column-align",columnAlign,tableColumnAlign[column],scale))tableChanged();
+        MenuControls::sectionHeading("选区单元格底色",scale);
+        editorColor("##table-cell-fill",tableCellFillDraft.data());
+        ImGui::SameLine();
+        if(MenuControls::button("填充选区",scale)){
+            const std::array<int,3> rgb{
+                int(std::lround(std::clamp(tableCellFillDraft[0],0.f,1.f)*255.f)),
+                int(std::lround(std::clamp(tableCellFillDraft[1],0.f,1.f)*255.f)),
+                int(std::lround(std::clamp(tableCellFillDraft[2],0.f,1.f)*255.f))
+            };
+            applyTableSelectionFill(&rgb);
+        }
+        ImGui::SameLine();
+        if(MenuControls::button("清除底色",scale))applyTableSelectionFill(nullptr);
     }
     ImGui::EndDisabled();
     MenuControls::sectionHeading("外观",scale);
@@ -707,6 +802,7 @@ inline bool MenuToolsPanel::reorderTable(bool rowAxis,int source,int destination
         TableGrid::moveItem(tableWeights,source,destination);
         TableGrid::moveItem(tableColumnAlign,source,destination);
     }
+    remapTableCellFillsForMove(rowAxis,source,destination);
     tableChanged(selected);
     if(selected>=0){
         int row=TableGrid::row(selected),column=TableGrid::column(selected);
@@ -984,10 +1080,19 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
         if(row==0 && tableHeader && tableHeaderFillEnabled)return tableHeaderFill.data();
         return row%2 && tableAlternateEnabled?tableAlternate:tableFillEnabled?tableFill:nullptr;
     };
-    const auto textColorFor=[&](int row){
+    const auto cellFillColor=[&](int row,int col,std::array<float,3>& storage)->const float*{
+        const auto it=tableCellFills.find({row,col});
+        if(it!=tableCellFills.end()){
+            storage={it->second[0]/255.f,it->second[1]/255.f,it->second[2]/255.f};
+            return storage.data();
+        }
+        return rowFill(row);
+    };
+    const auto textColorFor=[&](int row,int col){
         if(row==0 && tableHeader && tableHeaderTextEnabled)return tableHeaderText;
         if(tableTextColorEnabled)return tableTextColor;
-        const auto* fill=rowFill(row);
+        std::array<float,3> custom{};
+        const auto* fill=cellFillColor(row,col,custom);
         const auto* backdrop=fill?fill:backgroundMode==2?backgroundRgb:nullptr;
         const float tone=backdrop && .299f*backdrop[0]+.587f*backdrop[1]+.114f*backdrop[2]<.42f?1.f:.125f;
         return std::array<float,3>{tone,tone,tone};
@@ -1156,9 +1261,10 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
     };
     if(separated){
         for(int row=0;row<rows;++row)for(int col=0;col<columns;++col)
-            if(!tableMode || tableCellHasInk(cells[row][col]) || (tableEditing && tableCell==TableGrid::index(row,col)))
-                shape(cellBox(row,col,true),float(tableRadius),rowFill(row),cellOutline);
-            else{
+            if(!tableMode || tableCellHasInk(cells[row][col]) || (tableEditing && tableCell==TableGrid::index(row,col))){
+                std::array<float,3> custom{};
+                shape(cellBox(row,col,true),float(tableRadius),cellFillColor(row,col,custom),cellOutline);
+            }else{
                 const auto box=cellBox(row,col,true);
                 const auto a=screen(box.Min.x,box.Min.y),b=screen(box.Max.x,box.Max.y);
                 const auto color=ImGui::GetColorU32(ImGuiCol_Border);
@@ -1177,6 +1283,20 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
             const bool last=row==rows-1;
             draw.AddRectFilled(screen(0,row*rowHeight),screen(size.x,(row+1)*rowHeight),fillInk(tableAlternate),
                 last?radius*fit:0.f,last?ImDrawFlags_RoundCornersBottom:ImDrawFlags_None);
+        }
+        if(!tableCellFills.empty()){
+            for(const auto& [coord,rgb]:tableCellFills){
+                const int r=coord.first,c=coord.second;
+                if(r<0 || r>=rows || c<0 || c>=columns)continue;
+                const float custom[3]={rgb[0]/255.f,rgb[1]/255.f,rgb[2]/255.f};
+                ImDrawFlags corners=ImDrawFlags_None;
+                if(r==0 && c==0)corners|=ImDrawFlags_RoundCornersTopLeft;
+                if(r==0 && c==columns-1)corners|=ImDrawFlags_RoundCornersTopRight;
+                if(r==rows-1 && c==0)corners|=ImDrawFlags_RoundCornersBottomLeft;
+                if(r==rows-1 && c==columns-1)corners|=ImDrawFlags_RoundCornersBottomRight;
+                draw.AddRectFilled(screen(edges[c],r*rowHeight),screen(edges[c+1],(r+1)*rowHeight),
+                    fillInk(custom),corners?radius*fit:0.f,corners);
+            }
         }
     }
     const auto horizontal=[&](int row){
@@ -1282,7 +1402,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
                 const float contentWidth=w-padding[1]-padding[3],contentHeight=h-padding[0]-padding[2];
                 if(text.empty() || contentWidth<=0 || contentHeight<=0){cached={};continue;}
                 const float em=tableFontSize?tableFontSize*density:std::min(12*density,h*.55f);
-                const auto color=textColorFor(row);
+                const auto color=textColorFor(row,col);
                 const bool bold=row==0 && tableHeader && tableHeaderBold;
                 const int linesInCell=TableCellText::lines(text);
                 const int align=tableColumnAlign[col]?tableColumnAlign[col]-1:tableAlign;
@@ -1358,7 +1478,7 @@ inline void MenuToolsPanel::drawTableControl(float scale,bool available,ImVec2 p
         ImGui::SetCursorScreenPos(start);ImGui::PushID(tableCell);
         ImGui::BeginDisabled(!available);
         if(tableFocus){ImGui::SetKeyboardFocusHere();tableFocus=false;}
-        const auto color=textColorFor(TableGrid::row(tableCell));
+        const auto color=textColorFor(TableGrid::row(tableCell),TableGrid::column(tableCell));
         const bool enter=editTableCell(TableGrid::row(tableCell),TableGrid::column(tableCell),bounds,inset,em,fillInk(color.data()));
         if(!composingText() && (enter || (ImGui::IsItemActive() &&
             ImGui::IsKeyPressed(ImGuiKey_Tab,ImGuiInputFlags_None,ImGuiKeyOwner_Any)))){

@@ -124,7 +124,66 @@ inline Json MenuToolsPanel::captureStylePreset(bool paragraph)const {
     return fields;
 }
 
+inline bool MenuToolsPanel::captureFormatPainter() {
+    if(!scopedStyles)return false;
+    Json captured=captureStylePreset(false);
+    const Json paragraph=captureStylePreset(true);
+    if(!paragraph.empty())captured.update(paragraph);
+    if(captured.empty()){
+        formatPainterStatus="当前选区没有可吸取的统一格式";
+        return false;
+    }
+    formatPainterStyles=std::move(captured);
+    formatPainterArmed=true;
+    formatPainterStatus="已吸取格式（"+std::to_string(formatPainterStyles.size())+" 项），选中目标文字即可刷入";
+    return true;
+}
+
+inline bool MenuToolsPanel::applyFormatPainter() {
+    if(!scopedStyles || formatPainterStyles.empty())return false;
+    checkpointDraft();
+    int applied=0;
+    for(const auto& [key,value]:formatPainterStyles.items()){
+        if((key=="color" && !textRgb) || (eastAsianParagraphProperty(key) && !eastAsianParagraphSupported) ||
+           (paragraphProperty(key) && key!="spaceBefore" && key!="spaceAfter" &&
+            ((!paragraphIndentsSupported && key!="align") || !paragraphAlignmentSupported || listParagraphsManaged())))continue;
+        stageStyle(key.c_str(),value,false);
+        ++applied;
+    }
+    editorStyleRange={-1,-1,-1,-1};
+    if(!formatPainterLocked)formatPainterArmed=false;
+    formatPainterStatus=applied>0?
+        (formatPainterLocked?"已连续应用格式（Esc 退出连刷）":"已应用格式，可按 Ctrl+Z 撤销"):
+        "当前选区无支持应用的格式项";
+    return applied>0;
+}
+
+inline void MenuToolsPanel::drawFormatPainter(float scale) {
+    if(!scopedStyles)return;
+    MenuControls::sectionHeading("格式刷",scale);
+    if(MenuControls::button("吸取格式",scale))captureFormatPainter();
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+        MenuControls::tip("吸取当前选区字符与段落样式（Ctrl+Alt+C）",scale);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(formatPainterStyles.empty());
+    if(MenuControls::button("应用格式",scale))applyFormatPainter();
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+        MenuControls::tip("应用已吸取的样式到当前选区（Ctrl+Alt+V）",scale);
+    ImGui::SameLine();
+    bool locked=formatPainterLocked;
+    if(MenuControls::check("连刷",locked)){
+        formatPainterLocked=locked;
+        if(locked)formatPainterArmed=true;
+    }
+    ImGui::EndDisabled();
+    if(!formatPainterStatus.empty()){
+        MenuTextStyle note(MenuTextRole::Secondary);
+        ImGui::TextWrapped("%s",formatPainterStatus.c_str());
+    }
+}
+
 inline void MenuToolsPanel::drawStylePresets(float scale){
+    drawFormatPainter(scale);
     if(!scopedStyles || !MenuControls::section("样式预设",false))return;
     const char* kinds[]={"字符","段落","组合"};
     const char* keys[]={"character","paragraph","combined"};
@@ -180,6 +239,7 @@ inline void MenuToolsPanel::loadStyleRanges(const Json& profiles) {
     styleDraft={};scopedStyles=mode=="typeset" && profiles.is_object();
     editorStyleRange={-1,-1,-1,-1};
     nextCharacterStyles.clear();nextCharacterAt=-1;
+    formatPainterStyles=Json::object();formatPainterArmed=false;formatPainterLocked=false;formatPainterStatus.clear();
     typingWidget=0;undoDrafts.clear();redoDrafts.clear();groupFields.clear();groupDraft.clear();groupFieldActive=false;pendingGroupGeneration=-1;pendingGroupFields.clear();
     styleAnchor=draft;
     if(!scopedStyles)return;

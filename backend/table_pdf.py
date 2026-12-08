@@ -563,6 +563,7 @@ def _compose(model, progress=None):
     radius = style.get('radius',0)
     outer = min(radius,smallest/2,row_h/2)
     fill, alternate = style.get('fill'), style.get('alternate_fill')
+    cell_fills = style.get('cell_fills') or {}
     header = style.get('header',False)
     header_fill = style.get('header_fill') if header else None
     header_text_color = style.get('header_text_color') if header else None
@@ -605,6 +606,14 @@ def _compose(model, progress=None):
             ops.extend(['q',_rect(0,0,width,height,outer)+' W n',_color(alternate)])
             ops.extend(_op(0,row_edges[r],width,row_heights[r],'re f') for r in range(1,len(rows),2))
             ops.append('Q')
+        if cell_fills:
+            ops.extend(['q',_rect(0,0,width,height,outer)+' W n'])
+            for r in range(len(rows)):
+                for c in range(len(rows[0])):
+                    custom_fill = cell_fills.get(f'{r},{c}')
+                    if custom_fill is not None:
+                        ops.extend([_color(custom_fill),_op(edges[c],row_edges[r],edges[c+1]-edges[c],row_heights[r],'re f')])
+            ops.append('Q')
         _table_rules(ops,width,height,edges,row_edges,outer,rule,border_kind,border_color,header_rule)
     vertical_align = style.get('vertical_align', 'top' if 'padding_sides' in style else 'center')
     nominal_scale = nominal_em/100
@@ -629,7 +638,8 @@ def _compose(model, progress=None):
             if wrap:
                 cell_rule = min(cell_rule, min(w,h)*.49)
             pt, pr, pb, pl = padding
-            bg = header_fill if r==0 and header_fill else alternate if r%2 and alternate else fill
+            custom_fill = cell_fills.get(f'{r},{c}')
+            bg = custom_fill if custom_fill is not None else (header_fill if r==0 and header_fill else alternate if r%2 and alternate else fill)
             has_ink = _visible_cell(value)
             if wrap:
                 line_count = wrap.outlines[wrap.cells[r,c]]['line_count'] if has_ink else value.count('\n')+1

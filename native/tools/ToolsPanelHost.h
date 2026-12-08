@@ -215,6 +215,9 @@ struct MenuToolsPanel {
     char styleName[193]{};
     int stylePresetKind=0;
     std::string stylePresetError;
+    Json formatPainterStyles=Json::object();
+    bool formatPainterArmed=false,formatPainterLocked=false;
+    std::string formatPainterStatus;
     Json tablePresetLibrary=Json::object();
     char tablePresetName[193]{};
     std::string selectedTablePreset,tablePresetError;
@@ -245,6 +248,8 @@ struct MenuToolsPanel {
         TableGrid::Range preview;
     } tableCellDrag;
     TableGrid::Range tableRange;
+    std::map<std::pair<int,int>,std::array<int,3>> tableCellFills;
+    std::array<float,3> tableCellFillDraft{1.f,.94f,.72f};
     int lastTableEdit=-1;
     std::string tableEditOriginal,tablePasteStatus;
 
@@ -254,6 +259,10 @@ struct MenuToolsPanel {
         return editorColors.draw(id,rgb,target,mixed);
     }
     void tableChanged(std::optional<int> priorSelection={});
+    void remapTableCellFillsForMove(bool rowAxis,int source,int destination);
+    void remapTableCellFillsForStructure(bool rowAxis,int index,int delta);
+    void pruneTableCellFills();
+    bool applyTableSelectionFill(const std::array<int,3>* color);
     bool reorderTable(bool rowAxis,int source,int destination);
     bool trackTableHeaderDrag(const ImRect& bounds,float fit,float scale,const float* rows,const float* columns,
                               bool available,bool over,bool resizeHit,bool reorderColumns=true);
@@ -416,6 +425,9 @@ struct MenuToolsPanel {
     static Json parseDisplayedStyle(const std::string& key,const std::string& shown);
     Json captureStylePreset(bool paragraph)const;
     void drawStylePresets(float scale);
+    bool captureFormatPainter();
+    bool applyFormatPainter();
+    void drawFormatPainter(float scale);
     void loadStyleRanges(const Json& profiles);
     void stageStyle(const char* key,Json value,bool remember=true);
     void refreshStyleEditor();
@@ -1077,8 +1089,20 @@ struct MenuToolsPanel {
                     changedView();
                 }
             }
+            if(available && hostForeground && !composingText() && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) &&
+               !resizeHandle && !standaloneTable && scopedStyles && io.KeyCtrl && io.KeyAlt && !io.KeyShift && !io.KeySuper){
+                if(ImGui::IsKeyPressed(ImGuiKey_C,false))captureFormatPainter();
+                else if(ImGui::IsKeyPressed(ImGuiKey_V,false))applyFormatPainter();
+            }
+            if(available && hostForeground && scopedStyles && formatPainterArmed && !formatPainterStyles.empty() &&
+               !composingText() && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) &&
+               (canvasTextActive || sideTextActive || fallbackDraftActive) &&
+               ImGui::IsMouseReleased(ImGuiMouseButton_Left) && selectionStart!=selectionEnd){
+                applyFormatPainter();
+            }
             if(keyboard && !io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Escape,false)){
-                if(tableHeaderDrag.snapshot){tableHeaderDrag={};ImGui::ClearActiveID();}
+                if(formatPainterArmed){formatPainterArmed=false;formatPainterLocked=false;formatPainterStatus="已取消格式刷";ImGui::ClearActiveID();}
+                else if(tableHeaderDrag.snapshot){tableHeaderDrag={};ImGui::ClearActiveID();}
                 else if(tableCellDrag.snapshot){tableCellDrag={};ImGui::ClearActiveID();}
                 else if(tableRowDrag.edge>0){tableRowDrag={};ImGui::ClearActiveID();}
                 else if(canvasTextActive || fallbackDraftActive || sideTextActive || groupFieldActive || findInputActive || tableEditing){
