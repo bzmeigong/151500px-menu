@@ -403,7 +403,31 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                     full.at("opacity_stops")[0].at("opacity")!=100 || reduced.contains("options") ||
                     reduced.contains("opacity_stops") || reduced.at("stops")!=paint.at("stops"))
                     throw std::runtime_error("Compact and overlay paint histories did not round-trip");
-                PaintHistory::path=previous;PaintHistory::items=nullptr;
+                for(int idx=0;idx<22;++idx){
+                    auto s=Json{{"kind","solid"},{"enabled",true},{"rgb",Json::array({idx*10,idx*5,255-idx*10})}};
+                    if(!PaintHistory::save(s,false))throw std::runtime_error("Could not persist 20-item recent history");
+                }
+                if(!PaintHistory::load(loaded) || loaded["solid-recent"].size()!=20 ||
+                   loaded["solid-recent"][0].at("rgb")!=Json::array({210,105,45}) ||
+                   loaded["solid-recent"][19].at("rgb")!=Json::array({20,10,235}))
+                    throw std::runtime_error("Recent paint history did not retain the newest 20 items");
+                {
+                    GradientPanel midTest;
+                    auto midPaint=paint;
+                    midPaint["stops"][0]["midpoint"]=28;
+                    midPaint["opacity_stops"][0]["midpoint"]=74;
+                    midTest.embeddedPaint=&midPaint;
+                    if(!midTest.hasCustomMidpoint())throw std::runtime_error("hasCustomMidpoint did not detect custom midpoints");
+                    midTest.select(1,0,false,false);
+                    midTest.resetMidpoints();
+                    if(midPaint["stops"][0]["midpoint"]!=50 || midPaint["opacity_stops"][0]["midpoint"]!=74)
+                        throw std::runtime_error("Scoped resetMidpoints did not reset selected midpoint first");
+                    midTest.resetMidpoints();
+                    if(midTest.hasCustomMidpoint() || midPaint["opacity_stops"][0]["midpoint"]!=50)
+                        throw std::runtime_error("resetMidpoints did not reset remaining midpoints to 50");
+                    midTest.embeddedPaint=nullptr;
+                }
+                PaintHistory::path=previous;PaintHistory::items=nullptr;PaintHistory::loadedOnce=false;
                 std::filesystem::remove(file);std::filesystem::remove(file.wstring()+L".lock");
             }
             Canvas overlay;overlay.handles={{{30,30},Canvas::center,0,0,6},{{90,30},Canvas::color,1,0,5}};

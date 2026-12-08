@@ -277,28 +277,48 @@ inline void MenuToolsPanel::applyFindReplacement(const Json& result){
 
 inline void MenuToolsPanel::drawFindBar(float scale,bool wide){
     const float gap=ImGui::GetStyle().ItemSpacing.x;
+    const float padX=2*ImGui::GetStyle().FramePadding.x;
     const float width=ImGui::GetContentRegionAvail().x;
-    const float field=wide?std::max(1.f,(width-gap)*.5f):-1.f;
-    const float findWidth=wide?field:width;
-    const float countWidth=std::min(findWidth*.47f,ImGui::CalcTextSize("40001 / 40001").x+2*gap);
+    const float countWidth=std::min(width*.22f,ImGui::CalcTextSize("999 / 999").x+2*gap);
     bool edited=false;
+    const char* labels[]={"正则","大小写"};
+    const float optWidth=ImGui::CalcTextSize("正则").x+ImGui::CalcTextSize("大小写").x+2*padX;
+    const float prevW=ImGui::CalcTextSize("上一个").x+padX,nextW=ImGui::CalcTextSize("下一个").x+padX;
+    const float repW=ImGui::CalcTextSize("替换").x+padX,allW=ImGui::CalcTextSize("全部替换").x+padX,selW=ImGui::CalcTextSize("选区替换").x+padX;
     if(focusFind){ImGui::SetKeyboardFocusHere();focusFind=false;}
-    const bool jump=MenuControls::input("##find","查找内容",find,sizeof(find),MenuControls::Emphasis::Neutral,
-        std::max(1.f,findWidth-countWidth-gap));
+    const float row1Right=wide?(countWidth+prevW+nextW+optWidth+4*gap):(countWidth+gap);
+    const bool jump=MenuControls::input("##find","查找内容（Ctrl+F）",find,sizeof(find),MenuControls::Emphasis::Neutral,
+        std::max(80.f*scale,width-row1Right));
     findInputActive=ImGui::IsItemActive();
     edited|=ImGui::IsItemEdited();
     ImGui::SameLine();
-    const auto count=findCount<0?std::string(find[0]?"查找中…":"匹配数"):
+    const auto count=findCount<0?std::string(find[0]?"查找中…":"0 / 0"):
         std::to_string(findIndex>=0?findIndex+1:0)+" / "+std::to_string(findCount);
     MenuControls::countLabel(findError.empty()?count.c_str():"查找失败",countWidth,scale);
     if(!findError.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip(findError.c_str(),scale);
-    if(wide)ImGui::SameLine();
-    const bool enter=MenuControls::input("##replacement","替换为（可留空）",replacement,sizeof(replacement),MenuControls::Emphasis::Neutral,field);
+    if(wide){
+        ImGui::SameLine();
+        ImGui::BeginDisabled(findRanges.empty() || composingText() || findReplacing);
+        if(MenuControls::button("上一个",scale))findStep=-1;
+        ImGui::SameLine();
+        if(MenuControls::button("下一个",scale))findStep=1;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        MenuControls::textSegments("##find-options",labels,scale,[&](size_t i){return i?caseMode==0:replaceMode==1;},
+            [&](size_t i){if(i)caseMode=1-caseMode;else replaceMode=1-replaceMode;edited=true;},true);
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("正则支持捕获组；大小写控制是否区分大小写",scale);
+    }
+    const float row2Right=wide?(repW+allW+selW+3*gap):(optWidth+gap);
+    const bool enter=MenuControls::input("##replacement","替换为（可留空）",replacement,sizeof(replacement),MenuControls::Emphasis::Neutral,
+        std::max(80.f*scale,width-row2Right));
     findInputActive|=ImGui::IsItemActive();
     edited|=ImGui::IsItemEdited();
-    const char* labels[]={"正则","区分大小写"};
-    MenuControls::textSegments("##find-options",labels,scale,[&](size_t i){return i?caseMode==0:replaceMode==1;},
-        [&](size_t i){if(i)caseMode=1-caseMode;else replaceMode=1-replaceMode;edited=true;},true);
+    if(!wide){
+        ImGui::SameLine();
+        MenuControls::textSegments("##find-options",labels,scale,[&](size_t i){return i?caseMode==0:replaceMode==1;},
+            [&](size_t i){if(i)caseMode=1-caseMode;else replaceMode=1-replaceMode;edited=true;},true);
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("正则支持捕获组；大小写控制是否区分大小写",scale);
+    }
     if(edited && directTextTool>=0){directTextTool=-1;textTab=0;changedText();}
     const int flags=replaceMode|caseMode<<1;
     if(findTracked!=find || findDraft!=draftGeneration || findFlags!=flags){
@@ -314,24 +334,28 @@ inline void MenuToolsPanel::drawFindBar(float scale,bool wide){
         findDirty=false;requestedFindEpoch=findEpoch;
         submit("text.find",findParams());
     }
-    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("正则表达式支持捕获组",scale);
-    ImGui::BeginDisabled(findRanges.empty() || composingText() || findReplacing);
-    if(MenuControls::button("上一个",scale))findStep=-1;
-    ImGui::SameLine();
-    if(MenuControls::button("下一个",scale))findStep=1;
-    ImGui::EndDisabled();
+    if(!wide){
+        ImGui::BeginDisabled(findRanges.empty() || composingText() || findReplacing);
+        if(MenuControls::button("上一个",scale))findStep=-1;
+        ImGui::SameLine();
+        if(MenuControls::button("下一个",scale))findStep=1;
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+    }else ImGui::SameLine();
     if(findStep && findCount>=0){jumpFind(findStep);findStep=0;}
     ImGui::BeginDisabled(pending || composingText() || scopedListSaved || localListRange[0]>=0 || findRanges.empty());
-    if((MenuControls::button("替换当前",scale) || enter) && !pending && !composingText() && !findRanges.empty()){
+    if((MenuControls::button("替换",scale) || enter) && !pending && !composingText() && !findRanges.empty()){
         if(findIndex<0)jumpFind(1);
         if(findIndex>=0)replaceFind(true,std::array<int,2>{findRanges[findIndex].first,findRanges[findIndex].second});
     }
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("替换当前匹配项（Enter）",scale);
     ImGui::SameLine();
     if(MenuControls::button("全部替换",scale))replaceFind(false,std::nullopt);
     ImGui::SameLine();
     ImGui::BeginDisabled(selectionStart==selectionEnd);
-    if(MenuControls::button("仅在选区替换",scale))replaceFind(false,
+    if(MenuControls::button("选区替换",scale))replaceFind(false,
         std::array<int,2>{std::min(selectionStart,selectionEnd),std::max(selectionStart,selectionEnd)});
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("仅在当前选中文字范围内替换",scale);
     ImGui::EndDisabled();
     ImGui::EndDisabled();
 }
@@ -411,7 +435,14 @@ inline void MenuToolsPanel::drawTextKind(float scale,bool available){
 
 inline void MenuToolsPanel::drawText(float scale,bool available,bool pinnedAction) {
     if(!revision.empty()){
-        MenuControls::detailLine(layerName.c_str(),scale,ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.x);
+        int chars=0,lines=1;
+        for(const unsigned char* p=reinterpret_cast<const unsigned char*>(draft);*p;++p){
+            if((*p&0xc0)!=0x80)++chars;
+            if(*p=='\n')++lines;
+        }
+        char meta[192];
+        std::snprintf(meta,sizeof(meta),"%s · %d 字 / %d 行",layerName.c_str(),chars,lines);
+        MenuControls::detailLine(meta,scale,ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.x);
         ImGui::SameLine();
     }
     ImGui::BeginDisabled(pending || !available);

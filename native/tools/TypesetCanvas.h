@@ -932,11 +932,11 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
     // Only canvasPan moves this viewport. ImGui can otherwise scroll the
     // child to reveal an off-screen text caret, leaving a bare strip.
     const bool showFind=textTab!=3 && !tableObject && !revision.empty();
-    const bool wideFind=centerWidth>=340*scale;
-    const float findHeight=showFind?(wideFind?4.f:5.f)*(h+ImGui::GetStyle().ItemSpacing.y):0.f;
+    const bool wideFind=centerWidth>=420*scale;
+    const float findHeight=showFind?(wideFind?2.f:3.f)*(h+ImGui::GetStyle().ItemSpacing.y)+menuDenseGap*scale:0.f;
     ImGui::BeginGroup();
     const bool showCharacterBar=!tableObject && sourceStyles.is_object() && !revision.empty();
-    const float characterHeight=showCharacterBar?std::min(bodyHeight*.35f,6*(h+gap)):0;
+    const float characterHeight=showCharacterBar?std::min(bodyHeight*.33f,5.5f*(h+gap)):0;
     if(showCharacterBar){
         MenuControls::PropertyRowSpacing spacing(scale);
         ImGui::BeginChild("##layout-character-bar",{centerWidth,characterHeight},ImGuiChildFlags_Borders);
@@ -1356,7 +1356,8 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
     if(showFind){
         const auto separator=ImGui::GetCursorScreenPos();
         ImGui::GetWindowDrawList()->AddLine(separator,{separator.x+centerWidth,separator.y},ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
-        ImGui::BeginChild("##canvas-find-bar",{centerWidth,findHeight},ImGuiChildFlags_None);
+        ImGui::BeginChild("##canvas-find-bar",{centerWidth,findHeight},ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::Dummy({0,menuDenseGap*scale});
         ImGui::BeginDisabled(!available || !hostForeground);drawFindBar(scale,wideFind);ImGui::EndDisabled();
         ImGui::EndChild();
     }

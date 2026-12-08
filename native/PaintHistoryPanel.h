@@ -1,7 +1,12 @@
 #pragma once
 
 namespace PaintHistory {
+static constexpr size_t maxRecent=20;
 static std::filesystem::path path;
+static std::filesystem::path loadedPath;
+static std::filesystem::file_time_type loadedMtime{};
+static ULONGLONG lastCheckMs=0;
+static bool loadedOnce=false;
 static Json items;
 static std::string feedback;
 static bool feedbackError=false;
@@ -110,7 +115,7 @@ static bool save(const Json& value,bool pinned,bool remove=false){
         if(pinned && rows.size()>=32)return false;
         rows.insert(rows.begin(),std::move(entry));
     }
-    if(!pinned && rows.size()>12)rows.erase(rows.end()-1);
+    while(!pinned && rows.size()>maxRecent)rows.erase(rows.end()-1);
     const auto tmp=path.wstring()+L".tmp";
     {std::ofstream stream(std::filesystem::path(tmp),std::ios::binary|std::ios::trunc);stream<<data.dump();stream.close();if(!stream)return false;}
     // Windows readers can briefly hold the old file without FILE_SHARE_DELETE.
@@ -123,7 +128,24 @@ static bool save(const Json& value,bool pinned,bool remove=false){
         }
         Sleep(5);
     }
-    items=std::move(data);return true;
+    items=std::move(data);
+    loadedPath=path;loadedOnce=true;lastCheckMs=GetTickCount64();
+    {std::error_code ec;if(std::filesystem::exists(path,ec))loadedMtime=std::filesystem::last_write_time(path,ec);}
+    return true;
+}
+static void ensureLoaded(){
+    if(path.empty()){items=Json::object();loadedOnce=false;loadedPath.clear();return;}
+    const ULONGLONG now=GetTickCount64();
+    if(loadedOnce && loadedPath==path && now-lastCheckMs<500)return;
+    lastCheckMs=now;
+    std::error_code ec;
+    const bool exists=std::filesystem::exists(path,ec);
+    if(ec)return;
+    const auto mtime=exists?std::filesystem::last_write_time(path,ec):std::filesystem::file_time_type{};
+    if(loadedOnce && loadedPath==path && !ec && mtime==loadedMtime)return;
+    Json next;
+    if(load(next)){items=std::move(next);loadedPath=path;loadedMtime=mtime;loadedOnce=true;}
+    else if(!loadedOnce){items=Json::object();loadedPath=path;loadedOnce=true;}
 }
 static const char* gradientType(const std::string& style){
     if(style=="linear")return "线性";
@@ -132,6 +154,144 @@ static const char* gradientType(const std::string& style){
     if(style=="reflected")return "对称";
     if(style=="diamond")return "菱形";
     return "渐变";
+}
+static float inlineHeight(int rows,float tileHeight,float scale){
+    const float gap=3.f*scale;
+    return rows*tileHeight*scale+std::max(0,rows-1)*gap;
+}
+static bool drawInlineStrip(Json& paint,float scale,ImU32(*sampleRamp)(const Json&,const Json&,float,const std::string&),
+                            int columns,int maxRows,float tileLogicalHeight,const ImRect* surface=nullptr){
+    ensureLoaded();
+    const float width=std::max(1.f,ImGui::GetContentRegionAvail().x);
+    const float gap=3.f*scale,tileH=tileLogicalHeight*scale;
+    const int cols=std::max(1,columns);
+    const int rows=std::max(1,maxRows);
+    const int capacity=std::min(int(maxRecent),cols*rows);
+    const float totalHeight=inlineHeight(rows,tileLogicalHeight,scale);
+    const float tileW=std::max(4.f,std::floor((width-(cols-1)*gap)/cols));
+    const auto origin=ImGui::GetCursorScreenPos();
+    const auto kind=paint.at("kind").get<std::string>(),savedKey=kind+"-saved",recentKey=kind+"-recent";
+    struct Entry { Json row; bool pinned; };
+    std::vector<Entry> entries;
+    entries.reserve(capacity);
+    auto appendKey=[&](const std::string& key,bool pinned){
+        if(!items.is_object() || !items.contains(key))return;
+        for(const auto& row:items.at(key)){
+            if(int(entries.size())>=capacity)break;
+            if(!compatible(row,paint))continue;
+            const bool dup=std::any_of(entries.begin(),entries.end(),[&](const Entry& e){return e.row==row;});
+            if(!dup)entries.push_back({row,pinned});
+        }
+    };
+    appendKey(savedKey,true);
+    appendKey(recentKey,false);
+
+    bool picked=false;
+    Json pinAdd,pinRemove,recentRemove;
+    auto* draw=ImGui::GetWindowDrawList();
+    const float rounding=std::min(ImGui::GetStyle().FrameRounding,3.f*scale);
+    const auto* viewport=ImGui::GetMainViewport();
+    const float margin=menuCompactGap*scale;
+    ImRect tipBounds(viewport->WorkPos,{viewport->WorkPos.x+viewport->WorkSize.x,viewport->WorkPos.y+viewport->WorkSize.y});
+    if(surface)tipBounds.ClipWith(*surface);
+
+    ImGui::PushID("##paint-history-inline");
+    if(entries.empty()){
+        const ImVec2 end={origin.x+width,origin.y+totalHeight};
+        draw->AddRectFilled(origin,end,ImGui::GetColorU32(ImGuiCol_FrameBg,.35f),rounding);
+        draw->AddRect(origin,end,ImGui::GetColorU32(ImGuiCol_Border,.45f),rounding,0,menuControlBorder*scale);
+        MenuTextStyle sec(MenuTextRole::Secondary);
+        const char* emptyMsg=kind=="gradient"?"最近渐变（最多 20 项）":"最近颜色（最多 20 项）";
+        const auto ts=ImGui::CalcTextSize(emptyMsg);
+        draw->AddText({origin.x+std::max(4.f*scale,(width-ts.x)*.5f),origin.y+(totalHeight-ts.y)*.5f},
+            ImGui::GetColorU32(ImGuiCol_TextDisabled),emptyMsg);
+    }else{
+        for(int idx=0;idx<int(entries.size());++idx){
+            const int r=idx/cols,c=idx%cols;
+            const ImVec2 at={origin.x+c*(tileW+gap),origin.y+r*(tileH+gap)};
+            const ImVec2 end={at.x+tileW,at.y+tileH};
+            const auto& entry=entries[idx];
+            const auto& row=entry.row;
+            ImGui::PushID(idx);
+            ImGui::SetCursorScreenPos(at);
+            const bool click=ImGui::InvisibleButton("swatch",{tileW,tileH});
+            MenuControls::buttonCursor();
+            const bool solid=row.at("kind")=="solid";
+            if(model(row)=="rgb"){
+                if(solid){
+                    const auto& v=row.at("rgb");
+                    const auto col=ImGui::ColorConvertFloat4ToU32({v[0].get<float>()/255.f,v[1].get<float>()/255.f,v[2].get<float>()/255.f,1.f});
+                    draw->AddRectFilled(at,end,col,rounding);
+                }else{
+                    const auto& stops=row.at("stops");
+                    const auto opacity=row.value("opacity_stops",Json::array());
+                    const float inset=menuControlBorder*scale;
+                    const ImVec2 lo={at.x+inset,at.y+inset},hi={end.x-inset,end.y-inset};
+                    ImGui::RenderColorRectWithAlphaCheckerboard(draw,lo,hi,0,std::max(3.f*scale,tileH*.35f),{0,0});
+                    constexpr int samples=20;
+                    const auto method=row.value("method",std::string("classic"));
+                    const bool reverse=row.value("options",Json::object()).value("reverse",false);
+                    auto left=sampleRamp(stops,opacity,reverse?4096.f:0.f,method);
+                    for(int s=0;s<samples;++s){
+                        const float pos=(s+1)*4096.f/samples;
+                        const auto right=sampleRamp(stops,opacity,reverse?4096.f-pos:pos,method);
+                        const float x0=lo.x+(hi.x-lo.x)*s/samples,x1=lo.x+(hi.x-lo.x)*(s+1)/samples;
+                        draw->AddRectFilledMultiColor({x0,lo.y},{x1,hi.y},left,right,right,left);left=right;
+                    }
+                }
+            }else{
+                draw->AddRectFilled(at,end,ImGui::GetColorU32(ImGuiCol_FrameBg),rounding);
+                const auto colorModel=model(row);
+                const auto* lbl=colorModel=="gray"?"灰":colorModel=="cmyk"?"CMYK":"Lab";
+                MenuTextStyle sec(MenuTextRole::Secondary);
+                const auto ts=ImGui::CalcTextSize(lbl);
+                draw->AddText({at.x+std::max(1.f,(tileW-ts.x)*.5f),at.y+(tileH-ts.y)*.5f},ImGui::GetColorU32(ImGuiCol_Text),lbl);
+            }
+            const bool hovered=ImGui::IsItemHovered();
+            draw->AddRect(at,end,ImGui::GetColorU32(hovered?ImGuiCol_CheckMark:ImGuiCol_Border),rounding,0,(hovered?1.5f:1.f)*menuControlBorder*scale);
+            if(entry.pinned){
+                const float dot=std::max(2.f*scale,tileH*.16f);
+                const ImVec2 dc={end.x-dot-1.5f*scale,at.y+dot+1.5f*scale};
+                draw->AddCircleFilled(dc,dot+.8f*scale,ImGui::GetColorU32(ImGuiCol_WindowBg,.85f),12);
+                draw->AddCircleFilled(dc,dot,ImGui::GetColorU32(ImGuiCol_CheckMark),12);
+            }
+            if(hovered && !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId)){
+                char label[96];
+                if(solid && model(row)=="rgb"){
+                    const auto& c=row.at("rgb");
+                    std::snprintf(label,sizeof(label),"#%02X%02X%02X",int(c[0]),int(c[1]),int(c[2]));
+                }else if(!solid){
+                    std::snprintf(label,sizeof(label),"%s · %d 色标",
+                        gradientType(row.value("options",Json::object()).value("style",std::string())),int(row.at("stops").size()));
+                }else std::snprintf(label,sizeof(label),"纯色");
+                auto help=std::string(label)+(entry.pinned?" (已收藏)\n右键取消收藏":"\n右键收藏或移除");
+                MenuControls::tip(help.c_str(),scale,&tipBounds);
+            }
+            if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup) && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
+                ImGui::OpenPopup("##inline-swatch-menu");
+            if(ImGui::BeginPopup("##inline-swatch-menu")){
+                MenuControls::PanelStyle popup(scale,true);
+                if(MenuControls::button(entry.pinned?"取消收藏":"收藏",scale,true)){
+                    if(entry.pinned)pinRemove=row;else pinAdd=row;
+                    ImGui::CloseCurrentPopup();
+                }
+                if(!entry.pinned && MenuControls::button("移除记录",scale,true)){
+                    recentRemove=row;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+            }
+            if(click){paint=adapt(row,paint);picked=true;}
+            ImGui::PopID();
+        }
+    }
+    if(!pinRemove.is_null())save(pinRemove,true,true);
+    if(!pinAdd.is_null())save(pinAdd,true);
+    if(!recentRemove.is_null())save(recentRemove,false,true);
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(origin);
+    ImGui::Dummy({width,totalHeight});
+    return picked;
 }
 static bool button(Json& paint,float scale,ImU32(*sampleRamp)(const Json&,const Json&,float,const std::string&),const ImRect* surface=nullptr){
     if(MenuControls::button("历史",scale,true)){

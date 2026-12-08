@@ -658,18 +658,24 @@
       "shapes": [
         {
           "kind": "path",
-          "data": "M 0 2 L 8 2 L 6 0",
+          "data": "M 1.35 2.9 L 3.6 2.9 C 5.25 2.9 6.1 3.75 6.1 5.4 L 6.1 7.65",
           "tone": 0,
           "stroke": 1
         },
         {
           "kind": "path",
-          "data": "M 8 6 L 0 6 L 2 8",
+          "data": "M 2.95 1.3 L 1.35 2.9 L 2.95 4.5",
+          "tone": 0,
+          "stroke": 1
+        },
+        {
+          "kind": "path",
+          "data": "M 4.5 6.05 L 6.1 7.65 L 7.7 6.05",
           "tone": 0,
           "stroke": 1
         }
       ],
-      "adaptation": "Project-authored shape editor extension; nine-unit grid, one-unit linework; not an exported original."
+      "adaptation": "Curved 90-degree double-headed swap arrow on the nine-unit grid, one-unit linework; not an exported original."
     },
     {
       "index": 19,

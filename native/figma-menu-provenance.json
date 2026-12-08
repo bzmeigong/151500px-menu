@@ -267,8 +267,8 @@
       "operation": "shape.swapPaint",
       "authorship": "Figma-style extension, not an original component",
       "asset": "native/figma-inspired-assets/shape-swapPaint.svg",
-      "sha256": "90e7f5ccb7f7647f0ef65b6e5dbe66f464e1c544711d3e7e613f006e72d1d3ec",
-      "adaptation": "Project-authored shape editor extension; nine-unit grid, one-unit linework; not an exported original."
+      "sha256": "b9fc3e635fa8569d1cbec7a8fb1075e361c04be0a92229ad722638273e03d79b",
+      "adaptation": "Curved 90-degree double-headed swap arrow on the nine-unit grid, one-unit linework; not an exported original."
     },
     {
       "operation": "shape.black",
@@ -903,7 +903,7 @@
   ],
   "extension_source": {
     "file": "native/figma-inspired-icons.json",
-    "sha256": "34ee3aa5221652aa2417aad653dd62b3583966006f9d0617bbc01f362245cb3b",
+    "sha256": "930ca9555fd3104ce9adb39a24f2a6720a5b461223ef0a22b6757ba20513ea00",
     "reference_nodes": [
       "809:619",
       "346:6",

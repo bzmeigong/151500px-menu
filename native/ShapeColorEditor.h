@@ -239,6 +239,7 @@ static void copyShapeHex(const Json& rgb) {
 static void commitShapeDraft(bool returnToMenu=false) {
     if(stabilityInspection)return;
     if(!shapeEditor.ready() || (!shapeEditor.dirty && !maskPreviewStarted) || !shapeEditor.valid()){send("hide");return;}
+    shapeEditor.rememberChanges();
     // Both draft and preview confirmation return from the foreground menu to
     // its own backend. Preserve the same bounded focus grant for both paths.
     if(selfTest)++testedShapeGrants;
@@ -846,6 +847,9 @@ static void drawSimpleGradient(float width,float cell){
     ImGui::BeginDisabled(!g.canRemove());
     if(MenuControls::button("删除",scale,true))g.remove();
     ImGui::EndDisabled();ImGui::SameLine();
+    ImGui::BeginDisabled(!g.hasCustomMidpoint());
+    if(MenuControls::button("重置中点",scale,true))g.resetMidpoints();
+    ImGui::EndDisabled();ImGui::SameLine();
     if(shapeIconButton("gradient-editor",14,shapeEditor.dirty || maskPreviewStarted?shapeGradientConfirmTip:shapeGradientEditorTip,cell,
         shapeGradientReady(),false,figmaDisplayWidgetHeight))openShapeGradient();
     ImGui::SetNextWindowSize({std::min(ImGui::GetMainViewport()->WorkSize.x,GradientPanel::minWidth*scale),0},ImGuiCond_Appearing);
@@ -918,9 +922,15 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
     const bool browseOther=!showMask && shapeHoverMode>=0 && kind!=shapePaintKinds[shapeHoverMode];
     const auto& currentColor=shapeEditor.batchMask?shapeEditor.draft:kind=="gradient"?shapeEditor.current()["stops"][std::clamp(shapeEditor.stop,0,int(shapeEditor.current()["stops"].size())-1)]:shapeEditor.current();
     const int nativeRows=currentColor.contains("native")?int(currentColor["native"]["values"].size()):1;
+    const bool showHistory=!showMask && !shapeEditor.batchMask && !browseOther && kind!="pattern";
+    const int historyCols=kind=="gradient"?5:10;
+    const int historyRows=kind=="gradient"?4:2;
+    const float historyTileH=kind=="gradient"?13.f:16.f;
+    const float historyHeight=showHistory?PaintHistory::inlineHeight(historyRows,historyTileH,scale)+gap:0.f;
+    const float maxHistoryHeight=!shapeEditor.batchMask?PaintHistory::inlineHeight(4,13.f,scale)+gap:0.f;
     const float content=2*menuControlPadding*scale+toolsHeight+(shapeEditor.vector && shapeEditor.channel?row:0)+
         (browseOther?2*row:(kind=="pattern"?row:(nativeChannels?(nativeRows+2)*row:colorSquare+(wrapValues?2:1)*row)+
-            (kind=="gradient"?menuGradientEditorHeight*scale+gap:0))+iconRow*(wrapActions?2:1));
+            (kind=="gradient"?menuGradientEditorHeight*scale+gap:0))+iconRow*(wrapActions?2:1))+historyHeight;
     const float panelPadding=(showMask?menuCompactGap:menuControlPadding)*scale;
     const float panelGap=(showMask?menuCompactGap:menuPanelGap)*scale;
     const float controlTextSize=panelFont->LegacySize;
@@ -934,7 +944,7 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
     const bool layoutWrapActions=shapeEditor.vector && width-2*menuControlPadding*scale<4*cell+2*gap;
     const float largestContent=!shapeEditor.batchMask?
         2*menuControlPadding*scale+toolsHeight+(shapeEditor.vector?row:0)+(nativeChannels?6*row:colorSquare+(wrapValues?2:1)*row)+
-        menuGradientEditorHeight*scale+gap+iconRow*(layoutWrapActions?2:1):content;
+        menuGradientEditorHeight*scale+gap+iconRow*(layoutWrapActions?2:1)+maxHistoryHeight:content;
     const float placementHeight=actionHeight+(showMask?maskHeight:std::min(largestContent,windowSize.y-24*scale-actionHeight));
     const float panelX=maskBesidePalette?maskRight-width:shapePanelRight?rightStart:
         std::max(windowPos.x+16*scale,panelEntry.left-menuPanelGap*scale-width);
@@ -1087,7 +1097,7 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
             {MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("确认后更新PS；颜色以画布为准。");}
         } else {
         Json& c=paintKind=="solid"?p["rgb"]:p["stops"][shapeEditor.stop]["rgb"];
-        const float reserve=(wrapValues?2:1)*row+iconRow*(wrapActions?2:1)+(shapeEditor.channel?row:0.f);
+        const float reserve=(wrapValues?2:1)*row+iconRow*(wrapActions?2:1)+(shapeEditor.channel?row:0.f)+historyHeight;
         const float pickerWidth=fixedRgbPicker?std::max(120*scale,inner-pickerReduction):std::min(inner,std::max(120*scale,ImGui::GetContentRegionAvail().y-reserve+(2*menuPanelGap+menuHueBarWidth+menuHarmonyLaneWidth)*scale));
         ImGui::SetNextItemWidth(pickerWidth);
         if(drawShapePicker(c,pickerWidth)){p["enabled"]=true;shapeEditor.changed();}
@@ -1116,15 +1126,22 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
         if(shapeIconButton("##screen-eyedrop",34,shapeEyedropTip,cell,true,false,figmaDisplayWidgetHeight))beginShapeEyedrop();
         ImGui::SameLine();
     }
-    if(paintKind!="pattern" && PaintHistory::button(p,scale,GradientPanel::rampColor)){
-        shapeEditor.methodExplicit[shapeEditor.channel]=true;
-        shapeEditor.gradients[shapeEditor.channel]=GradientPanel{};
-        shapeEditor.stop=0;shapeEditor.changed();
+    if(paintKind!="pattern" && MenuControls::button("收藏",scale,true)){
+        if(!PaintHistory::save(p,true))notice="收藏保存失败或已满";
+        else notice="已收藏到历史";
     }
     ImGui::SetCursorScreenPos({actionsAt.x,actionsAt.y+iconRow*(wrapActions?2:1)});
     }
     if(shapeEditor.channel){double strokeWidth=p.value("width",1.);
         if(MenuControls::number("px",strokeWidth,std::max(55*scale,inner-18*scale),.25f,0,1000,"%.2f")){p["width"]=strokeWidth;shapeEditor.changed();}shapeItemTip(6);}
+    if(showHistory){
+        const ImRect panelArea{at,{at.x+width,at.y+height}};
+        if(PaintHistory::drawInlineStrip(p,scale,GradientPanel::rampColor,historyCols,historyRows,historyTileH,&panelArea)){
+            shapeEditor.methodExplicit[shapeEditor.channel]=true;
+            shapeEditor.gradients[shapeEditor.channel]=GradientPanel{};
+            shapeEditor.stop=0;shapeEditor.changed();
+        }
+    }
     ImGui::Dummy({0,0});
     ImGui::EndDisabled();ImGui::EndChild();
     }

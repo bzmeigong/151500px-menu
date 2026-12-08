@@ -292,6 +292,23 @@ struct GradientCanvasPanel {
                 if(msg==WM_CANCELMODE && GetCapture()==hwnd)ReleaseCapture();
                 return 0;
             }
+            if(msg==WM_LBUTTONDBLCLK){
+                POINT point{short(LOWORD(lp)),short(HIWORD(lp))};ClientToScreen(hwnd,&point);
+                if(self->foreground() && self->view.current() && self->panel->editable() && !navigationKeyHeld()){
+                    const int hit=self->at({double(point.x),double(point.y)});
+                    if(hit>=0 && self->handles[hit].kind==midpoint){
+                        const auto& h=self->handles[hit];
+                        auto& stop=self->panel->track(h.lane)[h.index];
+                        if(stop.value("midpoint",50)!=50){
+                            stop["midpoint"]=50;
+                            self->panel->paintChanged();self->panel->checkpoint();self->panel->flush(true);
+                            self->panel->showNotice("已重置中点为 50%");
+                        }
+                        return 0;
+                    }
+                }
+                return 0;
+            }
             if(msg==WM_LBUTTONDOWN || msg==WM_MOUSEMOVE || msg==WM_LBUTTONUP){
                 POINT point{short(LOWORD(lp)),short(HIWORD(lp))};ClientToScreen(hwnd,&point);
                 if(msg==WM_MOUSEMOVE && self->active<0){
@@ -302,7 +319,7 @@ struct GradientCanvasPanel {
                             const auto& h=self->handles[hover];
                             self->panel->handleHint=h.kind==center?"拖动移动渐变中心":h.kind==range?
                                 (self->axis.linear?"拖动独立端点 · Alt 对称缩放":"拖动调整渐变范围"):
-                                h.kind==direction?"拖动调整方向 · Shift 吸附 15°":h.kind==midpoint?"拖动调整中点":
+                                h.kind==direction?"拖动调整方向 · Shift 吸附 15°":h.kind==midpoint?"拖动调整中点 · 双击重置为 50%":
                                 h.lane?"颜色标 · Alt 拖动复制":"透明度 · Alt 拖动复制";
                         }
                     }
@@ -336,7 +353,7 @@ struct GradientCanvasPanel {
         if(hit && visual)return true;
         sampleCursor();
         if(!graphics)return false;
-        WNDCLASSW wc{};wc.lpfnWndProc=procedure;wc.hInstance=GetModuleHandleW(nullptr);
+        WNDCLASSW wc{};wc.style=CS_DBLCLKS;wc.lpfnWndProc=procedure;wc.hInstance=GetModuleHandleW(nullptr);
         wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.lpszClassName=hitClass;
         if(!RegisterClassW(&wc))return false;
         constexpr DWORD style=WS_EX_LAYERED|WS_EX_TOOLWINDOW;

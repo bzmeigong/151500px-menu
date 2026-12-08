@@ -6,7 +6,7 @@
 
 struct GradientPanel {
     static constexpr int end=4096;
-    static constexpr int minWidth=560,maxWidth=900,overlayHeight=171;
+    static constexpr int minWidth=560,maxWidth=900,overlayHeight=206;
     static constexpr int pickerBodyWidth=216;
     static constexpr int pickerWidth=int(pickerBodyWidth+2*menuDenseGap);
     static constexpr int pickerHeight=247;
@@ -56,6 +56,30 @@ struct GradientPanel {
     }
     void resetDraft(){
         if(baseDraft.is_object() && draft!=baseDraft){checkpoint();replaceDraft(baseDraft);checkpoint();flush(true);}
+    }
+    bool hasCustomMidpoint(bool selectedOnly=false) const {
+        const auto& current=embeddedPaint?*embeddedPaint:draft.at(channel==0?"fill":"stroke");
+        for(int lane=0;lane<2;++lane){
+            const auto& nodes=track(current,lane);
+            for(int i=0;i+1<int(nodes.size());++i)
+                if((!selectedOnly || selected(lane,i)) && nodes[i].value("midpoint",50)!=50)return true;
+        }
+        return false;
+    }
+    void resetMidpoints(){
+        const bool scoped=hasCustomMidpoint(true);
+        bool changed=false;
+        for(int lane=0;lane<2;++lane){
+            auto& nodes=track(lane);
+            for(int i=0;i+1<int(nodes.size());++i){
+                if(scoped && !selected(lane,i))continue;
+                if(nodes[i].value("midpoint",50)!=50){nodes[i]["midpoint"]=50;changed=true;}
+            }
+        }
+        if(changed){
+            paintChanged();
+            if(!embeddedPaint){checkpoint();flush(true);showNotice("已重置中点为 50%");}
+        }
     }
     void compare(bool active){
         if(mapMode())return;
@@ -253,13 +277,14 @@ struct GradientPanel {
         ImGui::BeginDisabled(clipboardPending || !compatible);
         if(MenuControls::button(pasteLabel,scale,true))pasteGradient();
         ImGui::EndDisabled();
-        const float historyLeft=copyLeft-menuDenseGap*scale-ImGui::CalcTextSize("历史").x-padding;
-        ImGui::SetCursorScreenPos({historyLeft,y});
-        if(PaintHistory::button(paint(),scale,rampColor,&timelineBounds)){
-            selection={};primaryColor=anchorLane=anchorIndex=-1;gesture=none;picker.key.clear();
-            released=true;paintChanged();
+        const float pinLeft=copyLeft-menuDenseGap*scale-ImGui::CalcTextSize("收藏").x-padding;
+        ImGui::SetCursorScreenPos({pinLeft,y});
+        if(MenuControls::button("收藏",scale,true)){
+            if(!PaintHistory::save(paint(),true))showNotice("收藏保存失败或已满");
+            else showNotice("已收藏到渐变历史");
         }
-        return historyLeft;
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("收藏当前渐变到下方历史栏",scale);
+        return pinLeft;
     }
     void receive(const Json& state){
         phase=state.at("phase").get<std::string>();message=state.value("message","");
@@ -750,6 +775,10 @@ struct GradientPanel {
             ImGui::EndDisabled();
             ImGui::TableSetColumnIndex(1);
             selectionValue("中点",-1,0,100,.2f,"%.0f%%",[](const Json& stop){return stop.at("midpoint").get<double>();},[](Json& stop,double value){stop["midpoint"]=int(std::lround(value));});
+            ImGui::TableSetColumnIndex(2);
+            ImGui::BeginDisabled(!hasCustomMidpoint());
+            if(MenuControls::button("重置中点",scale,true))resetMidpoints();
+            ImGui::EndDisabled();
             ImGui::TableNextRow();ImGui::TableSetColumnIndex(0);
             const char* methods[]={"classic","linear","perceptual"},*methodNames[]={"经典","线性","感知"};
             choice("插值",paint()["method"],methods,methodNames);
@@ -1064,6 +1093,7 @@ struct GradientPanel {
                 ImGui::BeginDisabled(track(1).size()>=32);if(MenuControls::button("加色标",scale,true))add(1,cursor);ImGui::EndDisabled();
                 ImGui::SameLine();ImGui::BeginDisabled(track(0).size()>=32);if(MenuControls::button("加透明度",scale,true))add(0,cursor);ImGui::EndDisabled();
                 ImGui::SameLine();ImGui::BeginDisabled(!canRemove());if(MenuControls::button("删除",scale,true))remove();ImGui::EndDisabled();
+                ImGui::SameLine();ImGui::BeginDisabled(!hasCustomMidpoint());if(MenuControls::button("重置中点",scale,true))resetMidpoints();ImGui::EndDisabled();
             };
             if(bothChannels){ImGui::SameLine();channels();}
             ImGui::SameLine();
@@ -1118,6 +1148,15 @@ struct GradientPanel {
                 viewBlocked?"等待 Photoshop 更新画布位置":GetTickCount64()<noticeUntil?noticeText.c_str():
                 !handleHint.empty()?handleHint.c_str():"空格平移 · Z 缩放 · R 旋转 · Enter 应用 · Esc 取消";
             MenuControls::detailLine(hint,scale,0,phase=="error");
+            {
+                const ImRect dockArea{at,{at.x+size.x,at.y+size.y}};
+                ImGui::BeginDisabled(!canEdit);
+                if(PaintHistory::drawInlineStrip(paint(),scale,rampColor,10,2,16.f,&dockArea)){
+                    selection={};primaryColor=anchorLane=anchorIndex=-1;gesture=none;picker.key.clear();
+                    released=true;paintChanged();checkpoint();flush(true);
+                }
+                ImGui::EndDisabled();
+            }
             if(checkLayout && (ImGui::GetCursorPosY()-ImGui::GetStyle().ItemSpacing.y+ImGui::GetStyle().WindowPadding.y>size.y ||
                 ImGui::GetScrollMaxY()>0 || ImGui::GetScrollMaxX()>0))
                 throw std::runtime_error("Gradient controls exceeded the minimum client size: bottom="+std::to_string(ImGui::GetCursorPosY())+

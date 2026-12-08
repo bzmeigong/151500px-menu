@@ -161,12 +161,15 @@ inline bool MenuToolsPanel::applyFormatPainter() {
 inline void MenuToolsPanel::drawFormatPainter(float scale) {
     if(!scopedStyles)return;
     MenuControls::sectionHeading("格式刷",scale);
-    if(MenuControls::button("吸取格式",scale))captureFormatPainter();
+    const bool hasStyle=!formatPainterStyles.empty();
+    if(formatPainterArmed && hasStyle){
+        if(MenuControls::primaryButton("吸取",0,true))captureFormatPainter();
+    }else if(MenuControls::button("吸取",scale))captureFormatPainter();
     if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
         MenuControls::tip("吸取当前选区字符与段落样式（Ctrl+Alt+C）",scale);
     ImGui::SameLine();
-    ImGui::BeginDisabled(formatPainterStyles.empty());
-    if(MenuControls::button("应用格式",scale))applyFormatPainter();
+    ImGui::BeginDisabled(!hasStyle);
+    if(MenuControls::button("应用",scale))applyFormatPainter();
     if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
         MenuControls::tip("应用已吸取的样式到当前选区（Ctrl+Alt+V）",scale);
     ImGui::SameLine();
@@ -175,6 +178,8 @@ inline void MenuToolsPanel::drawFormatPainter(float scale) {
         formatPainterLocked=locked;
         if(locked)formatPainterArmed=true;
     }
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+        MenuControls::tip("开启后选中目标文字松开鼠标即自动刷入，按 Esc 退出",scale);
     ImGui::EndDisabled();
     if(!formatPainterStatus.empty()){
         MenuTextStyle note(MenuTextRole::Secondary);
@@ -608,7 +613,7 @@ inline void MenuToolsPanel::drawTypography(float scale,TypographyRegion region) 
     const bool characters=region!=TypographyRegion::paragraph;
     if(inBar){
         const int columns=ImGui::GetContentRegionAvail().x>=880*scale?4:2;
-        if(!ImGui::BeginTable("##character-fields",columns,ImGuiTableFlags_SizingStretchSame))return;
+        if(!ImGui::BeginTable("##character-fields",columns,ImGuiTableFlags_SizingStretchSame|ImGuiTableFlags_BordersInnerV|ImGuiTableFlags_PadOuterX))return;
         ImGui::TableNextColumn();
     }
     std::string hoveredFont;
@@ -816,7 +821,7 @@ inline void MenuToolsPanel::drawTypography(float scale,TypographyRegion region) 
             MenuControls::detailLine(original(styleKeys[0]).c_str(),scale);
             unavailableFace("沿用原值");
         }else field(0);
-        if(inBar)ImGui::TableNextColumn();
+        if(inBar){ImGui::TableNextColumn();MenuControls::sectionHeading("字号与颜色",scale,false);}
         if(flat && !inBar && extendedTypography){field(1);field(2);}
         else pair("##size-leading",[&]{field(1);},[&]{field(2);});
         pair("##kerning-tracking",[&]{

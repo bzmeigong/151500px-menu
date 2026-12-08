@@ -1234,6 +1234,13 @@ struct MenuToolsPanel {
                     else canvasZoom=std::clamp(zoomAction==0?canvasZoom/1.2f:canvasZoom*1.2f,.25f,8.f);
                     changedView();
                 }
+                {
+                    char zoomText[16];std::snprintf(zoomText,sizeof(zoomText),"%.0f%%",canvasZoom*100.f);
+                    const float zoomPillW=ImGui::CalcTextSize("800%").x+2*ImGui::GetStyle().FramePadding.x;
+                    joinToolbar(zoomPillW,false);
+                    if(MenuControls::button(zoomText,scale,false,toolbarHeight)){fitView=true;canvasZoom=1;canvasPan={};changedView();}
+                    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("当前画布倍率 · 点击适合窗口（Ctrl+0）",scale);
+                }
                 if(newText && thumbnail){
                     const char* labels[]={"文字起点"};const int icons[]={77};int selected=pickTextOrigin?0:-1;
                     joinToolbar(toolbarWidth(labels)+iconWidth);
@@ -1339,10 +1346,16 @@ struct MenuToolsPanel {
             ImGui::BeginChild("##text-body",{0,bodyHeight},ImGuiChildFlags_None);
             const float stacked=showTable && !tableBeside?std::floor((bodyHeight-h-gap)*.45f):0.f;
             if(stacked>0)drawTableInspector({0,stacked},scale);
-            const float actionsHeight=(offersPlainTextCreate() || (offersOriginalTextWrite() && !scopedListSaved && localListRange[0]<0)?2.f:1.f)*(h+gap);
+            const float actionsHeight=(offersPlainTextCreate() || (offersOriginalTextWrite() && !scopedListSaved && localListRange[0]<0)?2.f:1.f)*(h+gap)+menuDenseGap*scale;
             if(typeset)ImGui::BeginChild("##text-options",{0,std::max(h,bodyHeight-actionsHeight-(stacked>0?stacked+gap:0))},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
             drawText(scale,canEdit,typeset);
-            if(typeset){ImGui::EndChild();drawTypesetAction(scale,canEdit,true);}
+            if(typeset){
+                ImGui::EndChild();
+                const auto sepAt=ImGui::GetCursorScreenPos();
+                ImGui::GetWindowDrawList()->AddLine(sepAt,{sepAt.x+ImGui::GetContentRegionAvail().x,sepAt.y},ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
+                ImGui::Dummy({0,menuDenseGap*scale});
+                drawTypesetAction(scale,canEdit,true);
+            }
             ImGui::EndChild();
         }
         ImGui::EndDisabled();

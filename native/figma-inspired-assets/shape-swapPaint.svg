@@ -1,6 +1,7 @@
 <svg width="18" height="24" viewBox="0 0 18 24" xmlns="http://www.w3.org/2000/svg">
 <g transform="translate(5 7)">
-<path d="M 0 2 L 8 2 L 6 0" fill="none" stroke="#252525" stroke-width="1"/>
-<path d="M 8 6 L 0 6 L 2 8" fill="none" stroke="#252525" stroke-width="1"/>
+<path d="M 1.35 2.9 L 3.6 2.9 C 5.25 2.9 6.1 3.75 6.1 5.4 L 6.1 7.65" fill="none" stroke="#252525" stroke-width="1"/>
+<path d="M 2.95 1.3 L 1.35 2.9 L 2.95 4.5" fill="none" stroke="#252525" stroke-width="1"/>
+<path d="M 4.5 6.05 L 6.1 7.65 L 7.7 6.05" fill="none" stroke="#252525" stroke-width="1"/>
 </g>
 </svg>
