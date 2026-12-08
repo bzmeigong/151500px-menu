@@ -9,7 +9,7 @@ import threading
 from .commands import PAINT_CLIPBOARD, validate_command
 from .operation_target import validate_target
 from .tasks import STATES
-from . import gradient_map_diagnostic
+from . import gradient_map, gradient_map_diagnostic
 
 
 CLIPBOARD_ACTIONS = {
@@ -139,6 +139,17 @@ class PendingUxp:
             if value['operation'] != 'set_label' or 'task_record' in value:
                 raise ValueError('Invalid private map diagnostic journal')
             gradient_map_diagnostic.validated_record(value['gradient_map_write'],value['session'])
+        if 'gradient_map_edit' in value:
+            content=value['gradient_map_edit']
+            target=content.get('target') if isinstance(content,dict) else None
+            record=value.get('task_record',{})
+            task_target={key:item for key,item in record.get('target',{}).items() if key!='instance_binding'}
+            if (value['operation']!='set_label' or record.get('action')!=gradient_map.COMMAND or
+                    task_target!=target or not target):
+                raise ValueError('Invalid production Gradient Map journal')
+            data={key:item for key,item in content.items() if key!='target'}
+            if gradient_map.request_data(data,target,value['session'])!=content:
+                raise ValueError('Invalid persisted Gradient Map draft')
 
     def _validate_task_record(self, value):
         record=value['task_record']
@@ -148,7 +159,8 @@ class PendingUxp:
             raise ValueError('Invalid task recovery record')
         action=validate_command(record['action']).id
         if ((value['operation']=='new_document')!=(action=='document.recent') or value.get('smart_paste') and action!='pasteStyle' or
-                value.get('layer_move_count') is not None and action!='layer.moveToTarget'):
+                value.get('layer_move_count') is not None and action!='layer.moveToTarget' or
+                action==gradient_map.COMMAND and 'gradient_map_edit' not in value):
             raise ValueError('Mismatched UXP task recovery action')
         _dated(record['created_at'])
         timeline=record['timeline']
@@ -214,6 +226,8 @@ class PendingUxp:
         if request.get('command')=='gradient.effect':value['effect_gradient_target']=request['target']
         if request.get('command')==gradient_map_diagnostic.COMMAND:
             value['gradient_map_write']=gradient_map_diagnostic.request_record(request)
+        if request.get('command')==gradient_map.COMMAND:
+            value['gradient_map_edit']=gradient_map.request_data(request.get('gradient_map'),request.get('target'),request['session'])
         if request.get('command') in ('shape.preview','shape.legacy.preview','layer.frame','text.proof'):value['preview_command']=request['command']
         value.update(schema=1, folder=str(Path(folder).resolve()), task_id=task_id,
                      submitted_at_ms=int(time.time()*1000))
@@ -295,6 +309,9 @@ class PendingUxp:
             if value.get('gradient_map_write') and not gradient_map_diagnostic.validated_terminal(result,value['gradient_map_write']):
                 uncertain=True
                 result={**result,'error':'渐变映射缺少完整的固定目标写入或回滚收据，保留原请求'}
+            if value.get('gradient_map_edit') and not gradient_map.terminal(result,value['gradient_map_edit']):
+                uncertain=True
+                result={**result,'error':'渐变映射的单步写入或回滚尚待核对，保留原请求'}
             if uncertain:
                 if not allow_unknown: return None
                 result = {**result, 'result_unknown':True}

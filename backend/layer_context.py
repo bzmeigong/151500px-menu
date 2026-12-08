@@ -33,6 +33,9 @@ def validate(value,session,now_ms=None):
     if type(quick) is not int or not 0<=quick<=127 or quick and not ids:
         return unavailable()
     result={**value,'label':LABELS[kind]}
+    map_candidate=result.pop('gradient_map',None)
+    if map_candidate is True and kind=='adjustment' and len(ids)==1 and not value.get('locked') and not value.get('background'):
+        result['gradient_map']=True
     xmp=result.pop('text_source_xmp',None)
     result.pop('text_source',None)
     result.pop('table_source',None)

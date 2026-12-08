@@ -6,10 +6,12 @@ import logging
 import math
 import ntpath
 import os
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .capabilities import UxpCapabilities
+from . import gradient_map
 from .gradient_css import export_gradient, import_gradient
 from .layer_search import require_available
 from .layer_context import fresh
@@ -174,13 +176,15 @@ class GradientEditor:
         self.phase = 'closed'
         self.message = ''
         self.effect_target = False
+        self.map_context = None
+        self.map_generation = None
         self.live = False
         self.tint = ''
         self.legacy_preview = False
         self.clipboard = None
 
     def owns_overlay(self, root):
-        if root != self.owner or self.phase not in ('editing','preview') or not self.in_scope():
+        if self.map_context or root != self.owner or self.phase not in ('editing','preview') or not self.in_scope():
             return False
         import ctypes
         owner = ctypes.windll.user32.GetPropW
@@ -198,7 +202,10 @@ class GradientEditor:
             if self.preview:self.preview.cancel()
 
     async def send_state(self, ack=False):
-        await self.send({'type':'gradient.state','phase':self.phase,'message':self.message,'ack':ack})
+        await self.send({'type':'gradient.state','phase':self.phase,'message':self.message,'ack':ack, **self.map_tags()})
+
+    def map_tags(self):
+        return {'map_mode': True, 'map_generation': self.map_generation} if self.map_context else {}
 
     def clipboard_for_document(self):
         if self.clipboard and self.clipboard['color'] == json.loads(self.baseline)['color']:
@@ -471,8 +478,9 @@ class GradientEditor:
                 raise RuntimeError('渐变加载已取消')
             await self.send({'type':'gradient.open','phase':self.phase,'message':self.message,'draft':self.draft,'base':self.base,
                              'title':self.title,'live':self.live,'theme':self.theme,'font':self.font,'channel':self.channel,
-                             'legacy_preview':self.legacy_preview,'clipboard':self.clipboard_for_document(),
-                             'vector':self.vector,'layer_tint':self.tint if len(self.target['layer_ids'])==1 else ''})
+                             'legacy_preview':self.legacy_preview,'clipboard':None if self.map_context else self.clipboard_for_document(),
+                             'vector':self.vector,'layer_tint':self.tint if len(self.target['layer_ids'])==1 else '',
+                             **self.map_tags()})
             for _ in range(200):
                 if desktop.gui.IsWindowVisible(hwnd):break
                 if process.returncode is not None:raise RuntimeError('原生渐变窗口已退出')
@@ -537,6 +545,11 @@ class GradientEditor:
             while line := await process.stdout.readline():
                 event = json.loads(line)
                 action = event.get('type')
+                if self.map_context and (
+                    action not in ('gradient.update','gradient.apply','gradient.cancel') or
+                    type(event.get('map_generation')) is not int or event['map_generation'] != self.map_generation
+                ):
+                    continue
                 if action == 'gradient.compare':
                     await self.compare_original(event.get('active'))
                     continue
@@ -742,26 +755,33 @@ class GradientEditor:
         if any(target.get(key) != value for key, value in self.target.items()):
             raise RuntimeError('渐变目标已改变，本次未修改')
 
-    async def open(self, args, *, effect=False):
+    async def open(self, args, *, effect=False, map_edit=False):
         app = self.app
         if self.lock.locked() or self.process and self.process.returncode is None or self.reader and not self.reader.done():
             raise RuntimeError('请先完成已打开的渐变窗口')
         async with self.lock:
+            separate_fill = effect or map_edit
+            if effect and map_edit:
+                raise ValueError('渐变编辑类型无效')
             desktop = app.desktop
             epoch = args.get('menu_epoch')
             if (not desktop or type(epoch) is not int or not desktop.visible or epoch != desktop.menu_epoch or
-                    not effect and not desktop.color_editor_active):
+                    not separate_fill and not desktop.color_editor_active):
                 raise RuntimeError('请从当前图层菜单打开渐变')
             await asyncio.to_thread(desktop.require_action_focus)
             snapshot = desktop.menu_layer_context or {}
             source = snapshot.get('shape_editor', {})
             request = args.get('params', {})
-            if effect:
+            if separate_fill:
                 if request or not desktop.panel_context or desktop.panel_context.current.get('kind') != 'layers':
-                    raise RuntimeError('请从 Photoshop 图层面板菜单打开叠加渐变')
+                    raise RuntimeError('请从 Photoshop 图层面板菜单打开渐变')
                 ids = snapshot.get('layer_ids', [])
                 if (not fresh(snapshot) or len(ids) != 1 or snapshot.get('locked') or snapshot.get('background')):
                     raise RuntimeError('请选择一个未锁定的 Photoshop 图层')
+                if map_edit and (
+                        not gradient_map.trial_enabled() or snapshot.get('gradient_map') is not True or
+                        not UxpCapabilities.from_status(app.bridge._status_snapshot()).gradient_map_commit):
+                    raise RuntimeError('当前选中的渐变映射调整层无法编辑')
                 frozen = {key:snapshot.get(key) for key in ('session','document_id','layer_ids')}
                 frozen['active_layer_id'] = ids[0]
                 validate_target(frozen)
@@ -772,7 +792,7 @@ class GradientEditor:
             if channel not in ('fill', 'stroke') or type(request['preview']) is not bool:
                 raise ValueError('无效的渐变通道')
             paint = parameters(request['draft']) if request['draft'] is not None else None
-            if not effect and ((paint or source).get(channel, {}).get('kind') != 'gradient' or
+            if not separate_fill and ((paint or source).get(channel, {}).get('kind') != 'gradient' or
                     paint and (paint.get('mask_batch') or paint['revision'] != source.get('revision'))):
                 raise ValueError('Caps 渐变状态已改变，请重新打开')
             panel_hint = dict(desktop.panel_context.current)
@@ -797,7 +817,7 @@ class GradientEditor:
                     if proof.get('verified') is not True or proof.get('cancelled'):
                         raise RuntimeError('Caps 调整结果未确认，渐变编辑未打开')
             if (not desktop.visible or desktop.menu_epoch != epoch or desktop.target != owner or
-                    not effect and not desktop.color_editor_active or desktop.preview_input_guard):
+                    not separate_fill and not desktop.color_editor_active or desktop.preview_input_guard):
                 raise RuntimeError('菜单或 Photoshop 工作区已改变')
             await asyncio.to_thread(desktop.require_action_focus)
             require_available(app)
@@ -809,7 +829,17 @@ class GradientEditor:
                 self.theme = status.get('ui_theme') or 'dark-gray'
                 self.font = status.get('ui_font_size') or 'small'
                 await self.show_loading(desktop, epoch, warmup)
-                if effect:
+                map_context = None
+                if map_edit:
+                    result = await asyncio.to_thread(app.bridge.transport.call, 'inspect', gradient_map_target=frozen)
+                    target = frozen
+                    observed = result.get('gradient_map', {})
+                    map_context = gradient_map.snapshot(observed, target)
+                    base = parameters({'revision':map_context['revision'], 'fill':map_context['gradient'],
+                                       'stroke':{'kind':'solid','enabled':False,'width':0,'rgb':[0,0,0]}})
+                    baseline = json.dumps({'map':base['fill'],'history':map_context['history_id']}, sort_keys=True)
+                    shape = {**observed,'baseline':baseline}
+                elif effect:
                     result = await asyncio.to_thread(app.bridge.transport.call, 'inspect', effect_gradient_target=frozen)
                     target = frozen
                     observed = result.get('effect_gradient', {})
@@ -835,8 +865,12 @@ class GradientEditor:
                 await self.flush_draft()
                 self.path = draft_path(app.runtime, target, shape)
                 self.draft = await asyncio.to_thread(load_draft, self.path, self.base)
+                if map_context:
+                    gradient_map.gradient(self.draft['fill'])
                 self.target, self.owner, self.panel_hint, self.channel = target, owner, panel_hint, channel
                 self.effect_target = effect
+                self.map_context = map_context
+                self.map_generation = secrets.randbelow(2**52 - 1) + 1 if map_context else None
                 self.compared_preview = None
                 self.compare_release_pending = False
                 self.live = base.get('live_preview') is True
@@ -847,9 +881,10 @@ class GradientEditor:
                 self.resume_preview_after_view = False
                 self.cancel_requested = False
                 self.overlay_tool = None
-                self.tint = getattr(desktop,'settings',{}).get('gradient_layer_tint','')
+                self.tint = '' if map_edit else getattr(desktop,'settings',{}).get('gradient_layer_tint','')
                 self.title = ' · '.join(str(shape.get(key, ''))[:256] for key in ('document_name', 'layer_name'))
                 if effect:self.title += ' · 叠加渐变'
+                if map_edit:self.title = '渐变映射' if not any(shape.get(k) for k in ('document_name','layer_name')) else self.title+' · 渐变映射'
                 self.phase = 'editing'
                 self.message = '已恢复上次草稿' if self.draft != self.base else ''
                 try:
@@ -907,17 +942,26 @@ class GradientEditor:
         self.revision = fresh['revision']
         self.refresh_revision = False
 
+    def check_window_draft(self, value):
+        draft = checked_draft(self.base, value)
+        if self.map_context:
+            gradient_map.gradient(draft['fill'])
+        return draft
+
     async def request(self, action, args, *, view_generation=None):
         async with self.lock:
             if view_generation is not None and (view_generation != self.view_generation or self.cancel_requested):
                 return
+            if self.map_context and (type(args.get('map_generation')) is not int or
+                                     args['map_generation'] != self.map_generation):
+                raise ValueError('渐变映射编辑会话已改变')
             allowed = ('editing', 'preview', 'error') if action == 'gradient.cancel' else ('editing', 'preview')
             if self.phase not in allowed:
                 raise RuntimeError('渐变编辑已结束或正在确认')
             if action == 'gradient.cancel':
                 self.cancel_requested = True
                 if 'draft' in args:
-                    await self.save(checked_draft(self.base, args['draft']))
+                    await self.save(self.check_window_draft(args['draft']))
                 if self.preview:
                     self.phase = 'closing'
                     self.preview.cancel()
@@ -925,7 +969,7 @@ class GradientEditor:
                     self.phase = 'closed'
                 await self.flush_draft()
                 return
-            value = checked_draft(self.base, args.get('draft'))
+            value = self.check_window_draft(args.get('draft'))
             changed = value != self.draft
             await self.save(value)
             commit = action == 'gradient.apply'
@@ -989,10 +1033,14 @@ class GradientEditor:
         async def before_dispatch(target):
             await asyncio.to_thread(self.require_target, target)
         try:
-            action = 'gradient.effect' if self.effect_target else 'shape.paint'
+            action = gradient_map.COMMAND if self.map_context else 'gradient.effect' if self.effect_target else 'shape.paint'
             await self.app.broadcast({'type': 'operation', 'busy': True, 'action': action})
             routing = {'frozen_target':self.target,'focus_guard':self.require_focus,'before_dispatch':before_dispatch}
-            if self.effect_target:
+            if self.map_context:
+                payload = {'revision':self.map_context['revision'],'history_id':self.map_context['history_id'],
+                           'baseline':self.base['fill'],'gradient':value['fill']}
+                result = await self.app.bridge.execute_gradient_map(payload,**routing)
+            elif self.effect_target:
                 result = await self.app.bridge.execute_gradient_effect(value['revision'],value['fill'],**routing)
             else:
                 result = await self.app.bridge.execute_shape(value,**routing)

@@ -21,6 +21,7 @@ from .paths import ROOT, runtime_dir, overlay_command
 from .plugin_data_watcher import PluginDataSignal
 from .panel_context import PanelContext, panel_flags
 from .layer_context import fresh
+from .gradient_map import trial_enabled as gradient_map_trial
 
 TITLE = "151500px-menu - Actions"
 MAX_CONTEXT_PACKET_BYTES = 256 * 1024
@@ -1775,6 +1776,8 @@ class Desktop:
                     or panel.get('input_focused') or not self._scope()):return
             active=not text_target and shape_editor_allowed(panel,shape,True,value)
             envelope={'epoch':pending['epoch'],'flags':flags(value),'shape':shape if active else {'available':False}}
+            if panel.get('kind')=='layers' and value.get('gradient_map') is True and gradient_map_trial():
+                envelope['gradient_map']=True
             if pending.get('hover_return'):envelope.update(hover_return=True,next_epoch=self.menu_epoch+1)
             if pending.get('busy_wake'):envelope.update(busy_wake=True,next_epoch=self.menu_epoch+1)
             payload=json.dumps(envelope).encode('utf-8')

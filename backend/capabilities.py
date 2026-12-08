@@ -1,6 +1,7 @@
 """Host/executor eligibility and the observed UXP capability flags."""
 from dataclasses import dataclass
 
+from . import gradient_map
 from .photoshop_version import MIN_PHOTOSHOP, version_tuple
 from .plugins import version
 
@@ -28,6 +29,7 @@ class UxpCapabilities:
     legacy_preview_reported: bool
     extended_labels_reported: bool
     imaging_get_pixels: bool
+    gradient_map_commit_reported: bool = False
 
     @classmethod
     def _from_signals(cls, value, executor_field):
@@ -39,6 +41,7 @@ class UxpCapabilities:
             value.get('legacy_preview_available') is True,
             value.get('extended_label_colors') is True,
             value.get('layer_preview_available') is True,
+            value.get('gradient_map_commit_available') is True,
         )
 
     @classmethod
@@ -87,6 +90,11 @@ class UxpCapabilities:
         return self._executor_at_least((0, 3, 110))
 
     @property
+    def gradient_map_commit(self):
+        return (self.host == gradient_map.ACTIVE_HOST and self._executor_at_least(gradient_map.MIN_EXECUTOR) and
+                self.gradient_map_commit_reported)
+
+    @property
     def layer_pixel_preview_protocol(self):
         return self._executor_at_least((0, 3, 70))
 
@@ -99,6 +107,7 @@ class UxpCapabilities:
             'legacy_preview': active and self.legacy_preview,
             'extended_label_colors': active and self.extended_label_colors,
             'gradient_view': active and self.gradient_view,
+            'gradient_map_commit': active and self.gradient_map_commit,
             'imaging_get_pixels': active and self.imaging_get_pixels,
             'layer_pixel_preview': active and self.imaging_get_pixels and self.layer_pixel_preview_protocol,
         }

@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import os
 from pathlib import Path
@@ -10,9 +11,53 @@ from unittest.mock import patch
 
 from backend.uxp_bridge import SMART_CLIPBOARD_VERSION, UxpBridge, UxpResultUnknown, publish_request
 from backend.uxp_recovery import PendingUxp
+from tests.test_gradient_map import BASE as MAP_BASE, REVISION as MAP_REVISION
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gradient_map_reconciles_only_the_exact_task_and_native_history(self):
+        from backend.gradient_map import MODAL_EXIT
+
+        pulse = self.folder/'probe-last.json'
+        heartbeat = json.loads(pulse.read_text('utf-8'))
+        heartbeat.update(probe_version='0.3.199', gradient_map_commit_available=True)
+        pulse.write_text(json.dumps(heartbeat), 'utf-8')
+        target = {'session':'one','document_id':1,'active_layer_id':2,'layer_ids':[2]}
+        changed = copy.deepcopy(MAP_BASE)
+        changed['stops'][0]['rgb'][0] = 220
+        request = {'revision':MAP_REVISION,'history_id':83,'baseline':MAP_BASE,'gradient':changed}
+
+        async def before_dispatch(actual):
+            self.assertEqual(actual['document_id'],target['document_id'])
+
+        def bind(frozen, *, focus_guard):
+            self.assertEqual(frozen,target)
+            focus_guard()
+            self.bridge._captured_app=target['session']
+            self.bridge._captured_target=dict(target)
+            return {**target,'instance_binding':target['session']}
+
+        with patch.dict(os.environ, {'PX_MENU_GRADIENT_MAP_TRIAL':'1'}), \
+                patch.object(self.bridge, '_bind_menu_target', side_effect=bind), \
+                patch('backend.uxp_bridge.publish_request', wraps=publish_request) as publish:
+            with self.assertRaises(UxpResultUnknown):
+                await self.bridge.execute_gradient_map(request,frozen_target=target,
+                    focus_guard=lambda: None,before_dispatch=before_dispatch)
+            pending = self.bridge.transport.pending
+            rebound = PendingUxp(pending.path, pending.storage)
+            self.assertEqual(rebound.value['gradient_map_edit'],{**request,'target':target})
+            self.assertEqual(rebound.value['task_record']['action'],'gradient.map')
+            original = (self.folder/'probe-request.json').read_bytes()
+            proof = {'verified':True,'target':target,'revision':MAP_REVISION,'gradient':changed,
+                     'before_history':83,'after_history':86,'previous_history':83,'before_count':4,'after_count':5}
+            self.receipt(result={**proof,'after_count':6}, execution_exit=MODAL_EXIT)
+            self.assertTrue((await self.bridge.reconcile_result())['active'])
+            self.assertEqual(pending.value,rebound.value)
+            self.receipt(result=proof, execution_exit=MODAL_EXIT)
+            self.assertFalse((await self.bridge.reconcile_result())['active'])
+            self.assertEqual(publish.call_count,1)
+            self.assertEqual(original,(self.folder/'probe-request.json').read_bytes())
+
     async def test_frame_exit_requires_original_modal_receipt(self):
         pending=self.bridge.transport.pending
         pending.begin({'id':'a'*32,'session':'one','operation':'set_label','command':'layer.frame'},self.folder,'b'*32)

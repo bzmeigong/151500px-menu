@@ -745,6 +745,7 @@ class UxpBridge(PhotoshopBridge):
             value['uxp_ready']=compatible(heartbeat.get('probe_version')) and time.time()*1000-heartbeat.get('plugin_time_ms',0)<15000
             value['uxp_version']=heartbeat.get('probe_version')
             value['layer_preview_available']=heartbeat.get('layer_preview_available') is True
+            value['gradient_map_commit_available']=heartbeat.get('gradient_map_commit_available') is True
             value['layer_thumbnail_available']=False
             value['photoshop_version']=heartbeat.get('photoshop_version')
             value['extended_label_colors']=heartbeat.get('extended_label_colors') is True
@@ -1328,6 +1329,30 @@ class UxpBridge(PhotoshopBridge):
             finally:self._uxp_worker_active=False
         return await self._execute_task('gradient.effect',before_dispatch,
                                         capture=lambda:self._bind_menu_target(frozen_target,focus_guard=focus_guard),execute=write)
+
+    async def execute_gradient_map(self, payload, *, frozen_target, focus_guard, before_dispatch):
+        from . import gradient_map
+
+        gradient_map.request_data(payload,frozen_target,frozen_target.get('session'))
+        if (not gradient_map.trial_enabled() or
+                not UxpCapabilities.from_status(self._status_snapshot()).gradient_map_commit):
+            raise RuntimeError('当前 Photoshop 或 UXP 未通过渐变映射写入核验')
+        if self.execution_guard:self.execution_guard()
+
+        def write(action):
+            focus_guard()
+            self.transport.task_id=self._active_task_id
+            self._uxp_worker_active=True
+            try:
+                response=self.transport.call('set_label',command=action,target=self._captured_target,gradient_map=payload)
+                value=validate(response.get('layer_context'),self._captured_app)
+                self.layer_context=value if fresh(value) else unavailable()
+                return json.dumps(response['result'])
+            finally:
+                self._uxp_worker_active=False
+
+        return await self._execute_task(gradient_map.COMMAND,before_dispatch,
+                capture=lambda:self._bind_menu_target(frozen_target,focus_guard=focus_guard),execute=write)
 
     async def execute_gradient_paste(self, clipboard, before_dispatch):
         if self.execution_guard:self.execution_guard()
