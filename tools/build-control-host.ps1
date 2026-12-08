@@ -1,13 +1,24 @@
+param([string]$Python)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+if (!$Python) {
+    $Python = Join-Path $root '.venv\Scripts\python.exe'
+    if (!(Test-Path -LiteralPath $Python -PathType Leaf)) {
+        $Python = Join-Path $root 'Scripts\python.exe'
+    }
+}
+if (!(Test-Path -LiteralPath $Python -PathType Leaf)) {
+    throw 'Create .venv or pass the project Python executable with -Python.'
+}
+$Python = (Resolve-Path -LiteralPath $Python).ProviderPath
 $target = (New-Item -ItemType Directory -Force -Path "$root/native/control").FullName
 $cache = (New-Item -ItemType Directory -Force -Path "$root/.runtime/control-build").FullName
 $locale = Join-Path $cache 'management.en.json'
 $palette = Join-Path $cache 'management.theme.json'
 Push-Location $root
 try {
-    & node --input-type=module -e "import en from './frontend/src/locales/en.mjs'; import {menuThemes} from './frontend/src/theme.mjs'; import fs from 'node:fs'; fs.writeFileSync(process.argv[1], JSON.stringify(en)); fs.writeFileSync(process.argv[2], JSON.stringify(menuThemes));" $locale $palette
-    if ($LASTEXITCODE) { throw 'Management language resource build failed.' }
+    & $Python (Join-Path $PSScriptRoot 'control_resources.py') $locale $palette
+    if ($LASTEXITCODE) { throw 'Management resource build failed.' }
     $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     & $compiler /nologo /optimize+ /target:winexe /platform:x64 /codepage:65001 "/out:$target\ControlHost.exe" `
         "/win32icon:$root\frontend\public\icon.ico" "/resource:$locale,management.en.json" "/resource:$palette,management.theme.json" `

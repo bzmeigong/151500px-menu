@@ -25,7 +25,7 @@ try {
     & (Join-Path $PSScriptRoot 'tools\build-menu-host.ps1')
     & (Join-Path $PSScriptRoot 'tools\build-glyph-outlines.ps1')
     & (Join-Path $PSScriptRoot 'tools\build-input-context.ps1')
-    & (Join-Path $PSScriptRoot 'tools\build-control-host.ps1')
+    & (Join-Path $PSScriptRoot 'tools\build-control-host.ps1') -Python $menuPython
     if (-not $SkipFrontend -and -not $FrontendFallbackDirectory) {
         Push-Location (Join-Path $PSScriptRoot 'frontend')
         try {
