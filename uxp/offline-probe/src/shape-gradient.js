@@ -278,10 +278,12 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
   function overlayPaint(effects,diagnostic=null) {
     const reject=guard=>{if(diagnostic)diagnostic.guard=guard;return null;};
     const effect=effects?.gradientFill;
-    // Photoshop 24.0.1 can label the fixed layerEffects property as a null
-    // descriptor on read, even when it contains a canonical Gradient Fill.
+    // The bound layerEffects property from Photoshop 24.0.1 can omit its
+    // class or use "null". The single Gradient Fill still has to pass every guard.
     if(effects===undefined)return reject('layer_effects_missing');
-    if(!['layerEffects','null'].includes(effects?._obj))return reject('layer_effects_class');
+    if(!effects || typeof effects!=='object' || Array.isArray(effects) ||
+      (Object.prototype.hasOwnProperty.call(effects,'_obj') && !['layerEffects','null'].includes(effects._obj)))
+      return reject('layer_effects_class');
     if(effects.masterFXSwitch===false)return reject('effects_switched_off');
     if(Object.prototype.hasOwnProperty.call(effects,'gradientFillMulti'))return reject('multiple_gradient_effects');
     if(effect===undefined)return reject('gradient_fill_missing');

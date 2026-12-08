@@ -54,8 +54,10 @@ function fixture(historyIds=[88,89,90]) {
     assert.deepEqual(d._options,{dialogOptions:'dontDisplay'});
     assert.equal(d.to._obj,'layerEffects');
     assert.ok(suspended);
-    const rootClass=native.layerEffects._obj;
-    events.push('set');native.layerEffects={...clone(d.to),_obj:rootClass};
+    const originalEffects=native.layerEffects;
+    events.push('set');native.layerEffects=clone(d.to);
+    if(Object.hasOwn(originalEffects,'_obj'))native.layerEffects._obj=originalEffects._obj;
+    else delete native.layerEffects._obj;
     if(flags.styleChanged)native.layerEffects.gradientFill.mode._value='normal';
     if(flags.fillChanged)native.adjustment[0].color.red+=1;
     if(flags.reject)return [{_obj:'error',message:'native error'}];
@@ -115,25 +117,44 @@ async function main() {
   assert.equal(newEffect.angle._value,-30);
   await assert.rejects(ready.write(observed,edit(observed)),/已改变/);
 
-  const fixed=fixture(),nativeEffects=fixed.native().layerEffects,gradientFill=nativeEffects.gradientFill;
-  // Photoshop 24.0.1 native observations from the isolated RGB text layer.
-  nativeEffects._obj='null';
-  nativeEffects.innerShadowMulti=[{_obj:'innerShadow',enabled:false}];
-  nativeEffects.frameFXMulti=[{_obj:'frameFX',enabled:false}];
-  gradientFill.gradient.colors[0].color=color(40.00000141561031);
-  gradientFill.gradient.colors[1].color=color(200.00000327825546);
-  gradientFill.gradient.transparency[1].opacity._value=74.11764705882354;
-  const fixedInitial=clone(nativeEffects),fixedRead=await fixed.read();
-  assert.equal(fixedRead.available,true);
-  assert.deepEqual(fixedRead.gradient.stops.map(stop=>stop.rgb[0]),[40,200]);
-  assert.deepEqual(fixed.events,[]);
-  const fixedPaint={...fixedRead.gradient,stops:fixedRead.gradient.stops.map((stop,index)=>
-    index===1?{...stop,rgb:[213,stop.rgb[1],stop.rgb[2]]}:stop)};
-  assert.equal((await fixed.write(fixedRead,fixedPaint)).verified,true);
-  const wanted=clone(fixedInitial);
-  wanted.gradientFill.gradient.colors[1].color.red=213;
-  assert.deepEqual(fixed.native().layerEffects,wanted);
-  assert.deepEqual(fixed.events,['suspend','set','commit']);
+  function nativeFixture(rootClass) {
+    const f=fixture(),effects=f.native().layerEffects,fill=effects.gradientFill;
+    // Native 24.0.1 readback uses RGB grain and omits interpolation for Classic.
+    if(rootClass===undefined)delete effects._obj;
+    else effects._obj=rootClass;
+    effects.innerShadowMulti=[{_obj:'innerShadow',enabled:false}];
+    effects.frameFXMulti=[{_obj:'frameFX',enabled:false}];
+    fill.gradient.colors[0].color={...color(40.00000141561031),grain:72,blue:140};
+    fill.gradient.colors[1].color={...color(200.00000327825546),grain:94,blue:104};
+    fill.gradient.transparency[1].opacity._value=74.11764705882354;
+    fill.offset.vertical=unit('percentUnit',0);
+    return f;
+  }
+  for(const rootClass of ['null',undefined]) {
+    const fixed=nativeFixture(rootClass),initial=clone(fixed.native()),observed=await fixed.read();
+    assert.equal(observed.available,true);
+    assert.equal(observed.gradient.method,'classic');
+    assert.deepEqual(observed.gradient.stops.map(stop=>stop.rgb),[[40,72,140],[200,94,104]]);
+    assert.deepEqual(fixed.events,[]);
+    assert.deepEqual(fixed.propertyReads,[]);
+    const gradient={...observed.gradient,stops:observed.gradient.stops.map((stop,index)=>
+      index===1?{...stop,rgb:[213,stop.rgb[1],stop.rgb[2]]}:stop)};
+    assert.equal((await fixed.write(observed,gradient)).verified,true);
+    const wanted=clone(initial);
+    wanted.layerEffects.gradientFill.gradient.colors[1].color.red=213;
+    assert.deepEqual(fixed.native(),wanted);
+    assert.equal(Object.hasOwn(fixed.native().layerEffects,'_obj'),rootClass!==undefined);
+    assert.deepEqual(fixed.events,['suspend','set','commit']);
+    assert.deepEqual(fixed.doc.historyStates.map(state=>state.id),[88,89,90,91]);
+  }
+  const failedClassless=nativeFixture(),originalClassless=clone(failedClassless.native());
+  const classless=await failedClassless.read();
+  failedClassless.flags.styleChanged=true;
+  await assert.rejects(failedClassless.write(classless,edit(classless)),error=>
+    !error.resultUnknown && /读回不符/.test(error.message));
+  assert.deepEqual(failedClassless.events,['suspend','set','rollback']);
+  assert.deepEqual(failedClassless.native(),originalClassless);
+  assert.deepEqual(failedClassless.doc.historyStates.map(state=>state.id),[88,89,90]);
 
   const branched=fixture([88,89,90,91,92]),past=await branched.read();
   assert.equal((await branched.write(past,edit(past))).verified,true);
@@ -180,7 +201,9 @@ async function main() {
   for(const [mutate,guard] of [
     [f=>{f.native().layerEffects.gradientFillMulti=[{}];},'multiple_gradient_effects'],
     [f=>{f.native().layerEffects._obj='null';f.native().layerEffects.gradientFillMulti=[{}];},'multiple_gradient_effects'],
-    [f=>{delete f.native().layerEffects._obj;},'layer_effects_class'],
+    [f=>{const e=f.native().layerEffects;delete e._obj;e.gradientFillMulti=[{}];},'multiple_gradient_effects'],
+    [f=>{const e=f.native().layerEffects;delete e._obj;delete e.gradientFill;},'gradient_fill_missing'],
+    [f=>{f.native().layerEffects._obj=null;},'layer_effects_class'],
     [f=>{f.native().layerEffects._obj='never-return-private-file.ai';},'layer_effects_class'],
     [f=>{f.native().layerEffects.gradientFill.enabled=false;},'gradient_fill_inactive'],
     [f=>{f.native().layerFXVisible=false;},'layer_fx_hidden'],
@@ -190,7 +213,7 @@ async function main() {
     [f=>{f.native().layerEffects.gradientFill.gradient.colors[0].color.red=-1;},'color_channels'],
     [f=>{f.native().layerEffects.gradientFill.gradient.colors[0].midpoint=101;},'color_stop_details'],
   ]){
-    const f=fixture();mutate(f);
+    const f=nativeFixture();mutate(f);
     const result=await f.read();
     assert.equal(result.available,false);
     assert.equal(result.diagnostic.guard,guard);
