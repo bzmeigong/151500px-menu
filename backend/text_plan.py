@@ -76,6 +76,16 @@ def find_byte_offsets(draft):
     return offsets
 
 
+def _find_matches(params):
+    draft = params['draft']
+    offsets = find_byte_offsets(draft)
+    matches = [
+        [offsets[match.start()], offsets[match.end()]]
+        for match in matching_pattern(params).finditer(normalize(draft))
+    ]
+    return {'count': len(matches), 'matches': matches}
+
+
 def mapping(source,text):
     normalized=[];positions=[];offset=0;skip=False
     for char in source:
@@ -182,13 +192,7 @@ def compute(source,params, *, selected_list=None, owned_list=None, list_updates=
     params=parameters(params)
     if not isinstance(source,str) or units(source)>20000 or '\0' in source:raise ValueError('原文无效或超过处理上限')
     if params['operation']=='find':
-        draft=params['draft'];text=normalize(draft)
-        offsets=find_byte_offsets(draft)
-        count=0;matches=[]
-        for match in matching_pattern(params).finditer(text):
-            count+=1
-            matches.append([offsets[match.start()],offsets[match.end()]])
-        return {'count':count,'matches':matches}
+        return _find_matches(params)
     text=normalize(params['draft']);origins=params.get('source_origins');operation=params['operation'];count=0;breaks=None;preview=None;matches=[]
     if origins is None:origins=mapping(source,text)
     elif origins[-1]>units(source):raise ValueError('原始文字样式位置超出当前文字层')
@@ -380,11 +384,15 @@ atexit.register(_close_evaluator)
 
 def evaluate(source,params):
     global _evaluator
-    import win32con,win32event,win32process
     params=parameters(params)
     if not isinstance(source,str) or units(source)>20000 or '\0' in source:raise ValueError('原文无效或超过处理上限')
     if not _evaluation_lock.acquire(blocking=False):raise ValueError('文字预览计算中，本次未接受')
     try:
+        if params['operation'] == 'find' and not params['regex']:
+            # Escaped input has no regex operators. Both the draft and needle are validated above.
+            return _find_matches(params)
+
+        import win32con,win32event,win32process
         if _evaluator and win32process.GetExitCodeProcess(_evaluator.process)!=win32con.STILL_ACTIVE:_close_evaluator()
         if _evaluator is None:_evaluator=_Evaluator()
         worker=_evaluator;identity=secrets.token_hex(16)

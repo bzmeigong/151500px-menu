@@ -180,6 +180,23 @@ class TextPlanTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.plan('a','replace',find='a',replacement='',regex=False,ignore_case=False)
         with self.assertRaises(ValueError):mapped_parameters({'revision':'r','value':'ab','origins':[1,0,1],'count':1})
 
+    def test_literal_find_avoids_worker_and_preserves_normalized_utf8_offsets(self):
+        from unittest.mock import patch
+        from backend import text_plan
+
+        draft = '😀.*\r\nİx\n.*\riX'
+        params = {'revision': 'r', 'draft': draft, 'operation': 'find', 'find': '.*\nix',
+                  'regex': False, 'ignore_case': True}
+        with patch.object(text_plan, '_evaluator', None), patch.object(text_plan, '_Evaluator') as worker:
+            self.assertEqual(evaluate(draft, params), {'count': 2, 'matches': [[4, 11], [12, 17]]})
+            self.assertEqual(evaluate(draft, {**params, 'ignore_case': False}), {'count': 0, 'matches': []})
+            with self.assertRaises(ValueError):
+                evaluate(draft, {**params, 'find': 'a' * 201})
+            with text_plan._evaluation_lock:
+                with self.assertRaisesRegex(ValueError, '本次未接受'):
+                    evaluate(draft, params)
+            worker.assert_not_called()
+
     def test_real_owned_worker_finishes_and_regex_timeout_stops_only_worker(self):
         from backend import text_plan
         import win32api,win32con,win32event,win32process
@@ -190,6 +207,11 @@ class TextPlanTests(unittest.TestCase):
         self.assertIs(text_plan._evaluator,worker)
         self.assertEqual(evaluate('猫1',p),first)
         self.assertIs(text_plan._evaluator,worker)
+        from unittest.mock import patch
+        with patch.object(text_plan, '_find_matches', side_effect=AssertionError('Regex ran in the parent')):
+            self.assertEqual(evaluate('猫1', {'revision': 'r', 'draft': '猫1', 'operation': 'find',
+                                            'find': r'\d', 'regex': True, 'ignore_case': False}),
+                             {'count': 1, 'matches': [[3, 4]]})
         self.assertEqual(win32process.GetExitCodeProcess(worker.process),win32con.STILL_ACTIVE)
         self.assertFalse((worker.path/'request.json').exists())
         self.assertFalse((worker.path/'response.json').exists())
