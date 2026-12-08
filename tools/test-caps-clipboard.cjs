@@ -297,6 +297,27 @@ async function testKnownFillBinding(){
   assert.equal(otherHost.maskReads(),1);
 }
 
+async function testDirectCopyModes(){
+  // Shape layer WITH layer effects: Caps+D, Caps+C, Caps+D+C all execute directly with zero chooser popup.
+  const f=smartFixture({hostVersion:'24.0.1',shape:true,mask:true,style:true});
+  const fill=await f.smart({direct:'shape.copyFill'});
+  assert.equal(fill.executed,true);assert.equal(fill.command,'shape.copyFill');assert.equal(fill.last_paste_command,'shape.pasteFill');
+  assert.deepEqual((await f.api.clipboardOptions('paste')).commands,['shape.pasteFill']);
+
+  const style=await f.smart({direct:'copyStyle'});
+  assert.equal(style.executed,true);assert.equal(style.command,'copyStyle');assert.equal(style.last_paste_command,'pasteStyle');
+  assert.deepEqual((await f.api.clipboardOptions('paste')).commands,['pasteStyle']);
+
+  const both=await f.smart({direct:'shape.copyFillStyle'});
+  assert.equal(both.executed,true);assert.equal(both.command,'shape.copyFillStyle');assert.equal(both.last_paste_command,'shape.pasteFillStyle');
+  assert.deepEqual((await f.api.clipboardOptions('paste')).commands,['shape.pasteFillStyle']);
+
+  // Shape layer WITHOUT effects: direct copyStyle returns empty commands without popup.
+  const noStyle=smartFixture({hostVersion:'24.0.1',shape:true,mask:true,style:false});
+  const missed=await noStyle.smart({direct:'copyStyle'});
+  assert.equal(Boolean(missed.executed),false);assert.deepEqual(missed.commands,[]);
+}
+
 (async()=>{
   assert.deepEqual(await run('copy'),['shape.copyFill','shape.copyPaint','shape.copyStroke','shape.copyStrokeColor']);
   assert.deepEqual(await run('copy',{shape:false,effects:true}),['copyStyle']);
@@ -337,5 +358,6 @@ async function testKnownFillBinding(){
   await testSmartCopy();
   await testCachedStyleGuards();
   await testKnownFillBinding();
+  await testDirectCopyModes();
   console.log('PASS Caps clipboard: direct/choice, single descriptor, native style, expiry, changed target/history/locks, and one-shot cache');
 })().catch(error=>{console.error(error);process.exit(1);});

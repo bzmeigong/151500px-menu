@@ -258,7 +258,7 @@ sealed partial class ControlHost : Form
             else if(control is ComboBox)((ComboBox)control).SelectedIndexChanged+=change;
             else control.TextChanged+=change;
         };
-        field("enabled","启用菜单与快捷键",new CheckBox());field("ime_hook","启用输入法钩子",new CheckBox());
+        field("enabled","启用菜单与快捷键",new CheckBox());field("shortcut_corner_tip","按住 CapsLock 显示角落快捷键提示",new CheckBox());field("ime_hook","启用输入法钩子",new CheckBox());
         field("right_click_hide","在菜单内右键收起",new CheckBox());field("remote_compatibility","远程操作兼容",new CheckBox());
         field("open_control_on_start","启动时打开后台管理",new CheckBox());
         table=SettingsTable("advanced","高级设置");
@@ -267,8 +267,8 @@ sealed partial class ControlHost : Form
         field("menu_width","菜单宽度",new NumericUpDown {Minimum=300,Maximum=1200});
         field("menu_height","菜单高度",new NumericUpDown {Minimum=240,Maximum=1000});
         table=keysTable;
-        string[] keys={"toggle","hide","select","color","moveToTop","moveToBottom","selectAbove","selectBelow","extendAbove","extendBelow","copyStyle","pasteStyle","editStyle","convertSmartObject","cutMove"};
-        string[] labels={"按住唤出 / 松开执行","收起菜单","选择组内图层","橙色图层标签","移到顶部","移到底部","单选上一个图层","单选下一个图层","向上扩展多选","向下扩展多选","复制图层样式","粘贴图层样式","打开图层样式","转换为智能对象","剪切移动图层"};
+        string[] keys={"toggle","hide","select","color","moveToTop","moveToBottom","selectAbove","selectBelow","extendAbove","extendBelow","copyShapeFill","copyStyle","pasteStyle","editStyle","convertSmartObject","cutMove"};
+        string[] labels={"按住唤出 / 松开执行","收起菜单","选择组内图层","橙色图层标签","移到顶部","移到底部","单选上一个图层","单选下一个图层","向上扩展多选","向下扩展多选","复制形状填充","复制图层样式","粘贴样式 / 填充","打开图层样式","转换为智能对象","剪切移动图层"};
         for(int i=0;i<keys.Length;i++)field("shortcuts."+keys[i],labels[i],new TextBox());
     }
     void LoadFields()

@@ -8,13 +8,13 @@ struct GlobalSettingsPanel {
     std::string error;
 
     void receive(const Json& settings){
-        static constexpr const char* fields[]={"enabled","right_click_hide","remote_compatibility","render_mode","shortcuts","gradient_direct_overlay","gradient_layer_tint"};
+        static constexpr const char* fields[]={"enabled","right_click_hide","remote_compatibility","render_mode","shortcuts","gradient_direct_overlay","gradient_layer_tint","shortcut_corner_tip"};
         for(auto key:fields)if(!settings.contains(key))return;
         for(auto key:fields)latest[key]=settings.at(key);
     }
     void keys(){
-        const char* actions[]={"toggle","hide","select","color","moveToTop","moveToBottom","selectAbove","selectBelow","extendAbove","extendBelow","copyStyle","pasteStyle","editStyle","convertSmartObject","cutMove"};
-        const char* names[]={"唤出菜单","收起菜单","选择组内图层","橙色图层标签","移到顶部","移到底部","单选上一个图层","单选下一个图层","向上扩展多选","向下扩展多选","复制图层样式","粘贴图层样式","打开图层样式","转换为智能对象","剪切移动图层"};
+        const char* actions[]={"toggle","hide","select","color","moveToTop","moveToBottom","selectAbove","selectBelow","extendAbove","extendBelow","copyShapeFill","copyStyle","pasteStyle","editStyle","convertSmartObject","cutMove"};
+        const char* names[]={"唤出菜单","收起菜单","选择组内图层","橙色图层标签","移到顶部","移到底部","单选上一个图层","单选下一个图层","向上扩展多选","向下扩展多选","复制形状填充","复制图层样式","粘贴样式/填充","打开图层样式","转换为智能对象","剪切移动图层"};
         ImGui::SetNextItemWidth(-1);
         MenuControls::choice("##shortcut-action",names,binding);
         auto& value=draft.at("shortcuts").at(actions[binding]);
@@ -53,6 +53,7 @@ struct GlobalSettingsPanel {
                 check("remote_compatibility","远程操作兼容");
             }else{
                 check("enabled","启用菜单与快捷键");
+                check("shortcut_corner_tip","按住 CapsLock 显示角落快捷键提示");
                 check("right_click_hide","在菜单内右键收起");
                 std::string tint=draft.at("gradient_layer_tint");
                 bool highlight=!tint.empty();

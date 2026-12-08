@@ -20,10 +20,10 @@
 #include "GradientNavigation.h"
 #include "TextThumbnailObserver.h"
 
-enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, Ready, Error, Configured, PanelClick, HoldBegin, HoldRelease, HoldCancel, HoldPin, CapsTrace, HookHealth, CapsState, ActivationTrace, SelectAbove, SelectBelow, MoveUp, MoveDown, CopyStyle, PasteStyle, EditStyle, TriggerTrace, ExtendAbove, ExtendBelow, ConvertSmartObject, HoldReveal, SearchLayers, LanguageProtect, LanguageActivity, LanguageEditEnd, SearchTrace, FrameLayers, FrameCommit, FrameRestore, CycleScreenMode, TextThumbnail, TextThumbnailTrace, CutMove, CancelLayerMove };
-static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace", "cutMove", "layer.move.cancel"};
+enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, Ready, Error, Configured, PanelClick, HoldBegin, HoldRelease, HoldCancel, HoldPin, CapsTrace, HookHealth, CapsState, ActivationTrace, SelectAbove, SelectBelow, MoveUp, MoveDown, CopyShapeFill, CopyStyle, CopyFillStyle, PasteStyle, EditStyle, TriggerTrace, ExtendAbove, ExtendBelow, ConvertSmartObject, HoldReveal, SearchLayers, LanguageProtect, LanguageActivity, LanguageEditEnd, SearchTrace, FrameLayers, FrameCommit, FrameRestore, CycleScreenMode, TextThumbnail, TextThumbnailTrace, CutMove, CancelLayerMove, CapsTipShow, CapsTipHide };
+static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyShapeFill", "copyStyle", "copyFillStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace", "cutMove", "layer.move.cancel", "caps.tip.show", "caps.tip.hide"};
 struct Binding { Action action=None; std::array<int,6> keys{}; int count=0; };
-struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0; std::array<Binding,17> bindings{}; bool layerMoveActive=false; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
+struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true,shortcutCornerTip=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0; std::array<Binding,18> bindings{}; bool layerMoveActive=false; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
 static TextThumbnailGesture::Clicks thumbnailClicks;
 static TextThumbnailObserver::Observer thumbnailObserver;
 // Opt-in remote clicks qualify only on a matching release in the same verified
@@ -46,8 +46,9 @@ static int alias(int key) {
 struct KeyMachine {
     std::array<bool,256> physical{}, held{}, consumed{};
     int pending=-1; bool used=false,searchConsumed=false,frameNative=false,frameSolo=false,nativeCaps=false;
+    bool capsCopyD=false,capsCopyC=false,capsTipActive=false;
     ULONGLONG pressTime=0,frameId=0,frameStart=0; int framePhase=2;
-    void cancelGesture() { pending=-1; used=true; }
+    void cancelGesture() { pending=-1; used=true; capsCopyD=false; capsCopyC=false; }
     void seed(int raw) { physical[raw]=held[alias(raw)]=true; }
     void reconcileModifiers(unsigned down) {
         for(int group=0;group<3;++group) {
@@ -93,6 +94,9 @@ struct KeyMachine {
         }
         if (!down && consumed[key]) {
             consumed[key]=false;
+            if(key==VK_CAPITAL){
+                capsCopyD=false;capsCopyC=false;
+            }
             if(key=='F'){
                 if(!searchConsumed && frameId && framePhase==0){framePhase=scope && !reserveOnly && now-frameStart<250?1:2;action=framePhase==1?FrameCommit:FrameRestore;}
                 searchConsumed=false;
@@ -100,6 +104,10 @@ struct KeyMachine {
             if (key==pending) {
                 action=scope && !reserveOnly && !used?(now && now-pressTime<=220?HoldPin:HoldRelease):HoldCancel;
                 pending=-1;
+            }
+            if(key==VK_CAPITAL && capsTipActive){
+                capsTipActive=false;
+                if(action==None)action=CapsTipHide;
             }
             return true;
         }
@@ -136,6 +144,8 @@ struct KeyMachine {
         const Binding* match=nullptr;
         bool tabPrefix=false;
         for (const auto& b:cfg.bindings) {
+            if (b.action==Toggle && b.count==1 && b.keys[0]==VK_TAB &&
+                (cfg.textInput || cfg.editorInput || (cfg.colorEditor && visible))) continue;
             if (!menuKeys && (cfg.textInput || (cfg.colorEditor && visible)) &&
                 ((b.action>=Select && b.action<=Bottom) || b.action>=SelectAbove)) continue;
             if (b.action==CutMove && !menuKeys && (!cfg.searchAllowed || !cfg.evidenceFresh || cfg.textInput || cfg.editorInput))continue;
@@ -158,13 +168,28 @@ struct KeyMachine {
                 if (visible) {pending=-1;action=cfg.colorEditor?Toggle:Hide;}
                 else {pending=key;used=false;pressTime=now;action=HoldBegin;}
             } }
-            else { if (pending!=-1) used=true; if (!repeated) action=match->action; }
+            else {
+                if (pending!=-1) used=true;
+                if (!repeated) {
+                    Action resolved=match->action;
+                    if (held[VK_CAPITAL] && !modified()) {
+                        if (resolved==CopyShapeFill) {
+                            if (capsCopyC) { capsCopyD=true; resolved=CopyFillStyle; }
+                            else capsCopyD=true;
+                        } else if (resolved==CopyStyle) {
+                            if (capsCopyD) { capsCopyC=true; resolved=CopyFillStyle; }
+                            else capsCopyC=true;
+                        }
+                    }
+                    action=resolved;
+                }
+            }
             return true;
         }
         if(menuKeys && !held[VK_CONTROL] && !held[VK_MENU] && !held[VK_LWIN] && !held[VK_RWIN]){
             const bool shift=held[VK_SHIFT];
             if(key=='W' || key=='S')action=key=='W'?(shift?ExtendAbove:SelectAbove):(shift?ExtendBelow:SelectBelow);
-            else if(!shift)action=key=='C'?CopyStyle:key=='V'?PasteStyle:key=='F'?EditStyle:None;
+            else if(!shift)action=key=='D'?CopyShapeFill:key=='C'?CopyStyle:key=='V'?PasteStyle:key=='F'?EditStyle:None;
             if(action!=None){
                 consumed[key]=true;
                 if(pending!=-1)used=true;
@@ -183,7 +208,13 @@ struct KeyMachine {
         // the global CapsLock state. Do not synthesize a corrective keypress.
         if (key==VK_CAPITAL) {
             for (const auto& b:cfg.bindings) for (int i=0;i<b.count;++i)
-                if (b.keys[i]==VK_CAPITAL) {consumed[key]=true;return true;}
+                if (b.keys[i]==VK_CAPITAL) {
+                    consumed[key]=true;
+                    if(cfg.enabled && cfg.shortcutCornerTip && !visible && !cfg.textInput && !cfg.editorInput && !modified()){
+                        capsTipActive=true;action=CapsTipShow;
+                    }
+                    return true;
+                }
         }
         if (pending!=-1 && key!=pending && !(cfg.colorEditor && visible)) used=true;
         return consumed[key];
@@ -356,7 +387,7 @@ static POINT intentOrigin{};
 static bool intentRevealed=false;
 static bool directCommand(Action a) {
     return a==Select || a==Color || a==Top || a==Bottom || a==SelectAbove || a==SelectBelow ||
-        a==ExtendAbove || a==ExtendBelow || a==MoveUp || a==MoveDown || a==CopyStyle || a==PasteStyle || a==EditStyle || a==ConvertSmartObject || a==CutMove;
+        a==ExtendAbove || a==ExtendBelow || a==MoveUp || a==MoveDown || a==CopyShapeFill || a==CopyStyle || a==CopyFillStyle || a==PasteStyle || a==EditStyle || a==ConvertSmartObject || a==CutMove;
 }
 // Coalesce only input already queued together; never wait for a future chord.
 // Drain the queue before revealing the prefix so Caps alone opens immediately.
@@ -375,7 +406,7 @@ struct InvocationGate {
             bool close=active && shown;active=false;
             // The command owns the transient popup for these routes.
             // Only a physical Caps tap may turn it into a pinned window.
-            if(close && e.action!=CopyStyle && e.action!=PasteStyle && e.action!=CutMove){
+            if(close && e.action!=CopyShapeFill && e.action!=CopyStyle && e.action!=CopyFillStyle && e.action!=PasteStyle && e.action!=CutMove){
                 HookEvent transition{};
                 transition.action=HoldCancel;
                 return {transition,e};
@@ -981,9 +1012,21 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
             localConfig.searchAllowed=searchInputAllowed(localConfig,foreground);
             localConfig.evidenceFresh=localConfig.searchAllowed;
         }
+        if(down && commandScope && logical==VK_TAB && !visible &&
+            std::any_of(localConfig.bindings.begin(),localConfig.bindings.end(),[](const Binding& b){
+                return b.action==Toggle && b.count==1 && b.keys[0]==VK_TAB;
+            })){
+            // Verify the live Photoshop focus directly so Tab always passes
+            // through to rename boxes, numeric inputs, dialogs, and text edits.
+            if(!searchInputAllowed(localConfig,foreground))localConfig.textInput=true;
+        }
         bool unusedPrefix=keys.pending!=-1 && !keys.used;
         bool blocked=routeKey(keys,input.vkCode,message==WM_KEYDOWN || message==WM_SYSKEYDOWN,
                      commandScope,processScope,localConfig,visible,action,GetTickCount64());
+        if(keys.capsTipActive && (!commandScope || visible)){
+            keys.capsTipActive=false;
+            emit(CapsTipHide);
+        }
         if(gradientFrame && down && !blocked && !localConfig.frameThread){
             keys.physical['F']=keys.held['F']=false;
             gradientBlocked[key]=true;
@@ -1262,6 +1305,7 @@ static Config parse(const std::string& line) {
     next.overlay = reinterpret_cast<HWND>(number(data.at("hwnd")));
     next.layerMoveActive=data.value("layer_move_active",false);
     next.imeHook = data.value("ime_hook",next.imeHook);
+    next.shortcutCornerTip = data.value("shortcut_corner_tip",next.shortcutCornerTip);
     next.textInput = data.value("text_input",false);
     next.searchAllowed = data.value("search_non_input",false);
     next.editorInput = data.value("editor_input",false);
@@ -1285,7 +1329,7 @@ static Config parse(const std::string& line) {
                           number(thumb[2]), number(thumb[3])};
     }
     const auto& bindings = data.at("bindings");
-    const Action actions[]={Toggle,Hide,Select,Color,Top,Bottom,SelectAbove,SelectBelow,MoveUp,MoveDown,CopyStyle,PasteStyle,EditStyle,ExtendAbove,ExtendBelow,ConvertSmartObject,CutMove};
+    const Action actions[]={Toggle,Hide,Select,Color,Top,Bottom,SelectAbove,SelectBelow,MoveUp,MoveDown,CopyShapeFill,CopyStyle,PasteStyle,EditStyle,ExtendAbove,ExtendBelow,ConvertSmartObject,CutMove};
     int index=0;
     for (Action a:actions) {
         Binding& binding=next.bindings[index++];
@@ -1403,6 +1447,12 @@ static void writeActions() {
                     ",\"activation_intent_tick\":"+std::to_string(event.activationIntent)+
                     ",\"decision_us\":"+std::to_string(event.decisionUs)+",\"delivery_age_ms\":"+std::to_string(event.ageMs)+
                     ",\"dropped_total\":"+std::to_string(event.dropped)+"}\n";
+                DWORD written=0;
+                if (!WriteFile(output,line.data(),static_cast<DWORD>(line.size()),&written,nullptr) || written!=line.size()) {stop();return;}
+                continue;
+            }
+            if (action==CapsTipShow || action==CapsTipHide) {
+                line=std::string("{\"type\":\"caps.tip\",\"visible\":")+(action==CapsTipShow?"true":"false")+"}\n";
                 DWORD written=0;
                 if (!WriteFile(output,line.data(),static_cast<DWORD>(line.size()),&written,nullptr) || written!=line.size()) {stop();return;}
                 continue;
@@ -1651,6 +1701,56 @@ static int selfTest() {
         gate.feed(begin);auto moved=gate.feed(move);check(moved.size()==1 && moved[0].action==HoldBegin);
         up.action=HoldRelease;auto released=gate.feed(up);check(released.size()==1 && released[0].action==HoldRelease);
         gate.feed(begin);up.action=HoldCancel;check(gate.feed(up).empty() && !gate.due());
+    }
+    {
+        // S1-1 & S1-2 & S1-5: Tab menu toggle + Caps+D/C/D+C direct clipboard + corner tip.
+        Config tabCfg;tabCfg.enabled=true;tabCfg.shortcutCornerTip=true;
+        tabCfg.bindings[0]={Toggle,{VK_TAB},1};
+        tabCfg.bindings[1]={CopyShapeFill,{VK_CAPITAL,'D'},2};
+        tabCfg.bindings[2]={CopyStyle,{VK_CAPITAL,'C'},2};
+        tabCfg.bindings[3]={PasteStyle,{VK_CAPITAL,'V'},2};
+        tabCfg.bindings[4]={CutMove,{VK_CAPITAL,'X'},2};
+        tabCfg.searchAllowed=true;tabCfg.evidenceFresh=true;
+        KeyMachine m;Action a=None;
+        // Tab opens menu when idle, passes through with modifiers or in text/editor inputs.
+        check(m.event(VK_TAB,true,true,tabCfg,false,a,100) && a==HoldBegin);
+        check(m.event(VK_TAB,false,true,tabCfg,true,a,150) && a==HoldPin);
+        check(m.event(VK_TAB,true,true,tabCfg,true,a,200) && a==Hide);
+        check(m.event(VK_TAB,false,true,tabCfg,false,a,220) && a==None);
+        for(int mod:{VK_LSHIFT,VK_LCONTROL,VK_LMENU,VK_LWIN}){
+            KeyMachine modState;modState.seed(mod);
+            check(!modState.event(VK_TAB,true,true,tabCfg,false,a,300) && a==None);
+        }
+        tabCfg.textInput=true;
+        check(!m.event(VK_TAB,true,true,tabCfg,false,a,310) && a==None);
+        tabCfg.textInput=false;tabCfg.editorInput=true;
+        check(!m.event(VK_TAB,true,true,tabCfg,false,a,320) && a==None);
+        tabCfg.editorInput=false;
+        // CapsLock is a pure prefix: holding shows corner tip, never fires HoldBegin.
+        check(m.event(VK_CAPITAL,true,true,tabCfg,false,a,400) && a==CapsTipShow);
+        check(m.event('D',true,true,tabCfg,false,a,410) && a==CopyShapeFill);
+        check(m.event('C',true,true,tabCfg,false,a,420) && a==CopyFillStyle);
+        check(m.event('D',false,true,tabCfg,false,a,430) && a==None);
+        check(m.event('C',false,true,tabCfg,false,a,435) && a==None);
+        check(m.event(VK_CAPITAL,false,true,tabCfg,false,a,450) && a==CapsTipHide);
+        // Reverse order C -> D also upgrades to CopyFillStyle; releasing Caps resets state.
+        check(m.event(VK_CAPITAL,true,true,tabCfg,false,a,500) && a==CapsTipShow);
+        check(m.event('C',true,true,tabCfg,false,a,510) && a==CopyStyle);
+        check(m.event('D',true,true,tabCfg,false,a,520) && a==CopyFillStyle);
+        check(m.event('C',false,true,tabCfg,false,a,525) && a==None);
+        check(m.event('D',false,true,tabCfg,false,a,530) && a==None);
+        check(m.event(VK_CAPITAL,false,true,tabCfg,false,a,540) && a==CapsTipHide);
+        // Caps+X remains CutMove without conflict, and Caps+V remains PasteStyle.
+        check(m.event(VK_CAPITAL,true,true,tabCfg,false,a,600) && a==CapsTipShow);
+        check(m.event('X',true,true,tabCfg,false,a,610) && a==CutMove);
+        check(m.event('X',false,true,tabCfg,false,a,615) && a==None);
+        check(m.event('V',true,true,tabCfg,false,a,620) && a==PasteStyle);
+        check(m.event('V',false,true,tabCfg,false,a,625) && a==None);
+        check(m.event(VK_CAPITAL,false,true,tabCfg,false,a,630) && a==CapsTipHide);
+        // Disabled corner tip still reserves CapsLock with action==None.
+        tabCfg.shortcutCornerTip=false;
+        check(m.event(VK_CAPITAL,true,true,tabCfg,false,a,700) && a==None);
+        check(m.event(VK_CAPITAL,false,true,tabCfg,false,a,710) && a==None);
     }
     {
         Config c;c.bindings[0]={ConvertSmartObject,{VK_F5},1};KeyMachine state;Action a;

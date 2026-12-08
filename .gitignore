@@ -172,6 +172,7 @@ frontend/dist/
 native/HotkeyHost.exe
 
 /native/MenuHost.exe
+/native/GlyphOutlineHost.exe
 /native/InputContext.dll
 /native/InputService.dll
 /native/control/

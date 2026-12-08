@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 from tornado import web, websocket
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from .photoshop_bridge import ACTIONS, COMMANDS, PhotoshopBridge, load_scripts
-from .uxp_bridge import SMART_CLIPBOARD_VERSION, UxpBridge
+from .uxp_bridge import DIRECT_CLIPBOARD_VERSION, SMART_CLIPBOARD_VERSION, UxpBridge
 from .uxp_recovery import CLIPBOARD_ACTIONS
 from .layer_labels import LabelPalette
 from .commands import PAINT_CLIPBOARD, command_contracts, validate_command
@@ -34,6 +34,7 @@ from .recent_documents import RecentDocuments
 from .application_updates import ApplicationUpdates
 from .uxp_auto_update import UxpAutoUpdate
 from .filter_install import FilterInstall, PLUGIN_ID as FILTER_ID
+from .canvas_install import CanvasInstall
 from .diagnostics import Diagnostics,input_report
 from .version_health import VersionHealth
 from .stability import StabilityTest
@@ -213,12 +214,15 @@ class Application(web.Application):
         self.operation_lock = asyncio.Lock()
         self.filter_lock = asyncio.Lock()
         self.filter_installing = False
+        self.canvas_lock = asyncio.Lock()
+        self.canvas_installing = False
         self._dialog_tasks=set()
         self.recent_documents = RecentDocuments()
         self.label_palette = LabelPalette()
         self.application_updates = ApplicationUpdates(self.runtime)
         self.uxp_auto=UxpAutoUpdate(self.runtime)
         self.filter_install = FilterInstall(self.runtime, self.uxp.plugin.with_name(FILTER_ID + '_PS'))
+        self.canvas_install = CanvasInstall(self.runtime)
         self.diagnostics=Diagnostics(self.runtime,ROOT/"tools/inspect-panels.ps1",port)
         self.stability=StabilityTest(self)
         self.version_health=VersionHealth(self.runtime)
@@ -296,6 +300,8 @@ class Application(web.Application):
     def require_update_idle(self, operation='安装应用更新', *, resume_recovery=False):
         if getattr(self,'filter_installing',False):
             raise RuntimeError('请先完成或取消滤镜安装，再'+operation)
+        if getattr(self,'canvas_installing',False):
+            raise RuntimeError('请先完成或取消画布组件安装，再'+operation)
         stability=getattr(self,'stability',None)
         if stability and (stability.report.get('original_restore_pending') or stability.report.get('normal_quit',{}).get('phase') in ('submitted','unknown')):
             raise RuntimeError(f'请先核对原稿恢复或正常退出，再{operation}')
@@ -343,6 +349,47 @@ class Application(web.Application):
                     await asyncio.to_thread(manager.check, authorize)
                 finally:
                     self.filter_installing = False
+            manager.next_check = time.monotonic() + (10 if manager.state['phase'] == 'waiting' else 120)
+
+    async def sync_canvas(self, *, authorize=False, force=False, enabled=None):
+        import time
+        manager = self.canvas_install
+        async with self.canvas_lock:
+            if enabled is not None:
+                manager.set_enabled(enabled)
+            if not isinstance(self.bridge, UxpBridge) or self.closing:
+                return
+            try:
+                install_enabled = manager.enable_after_update()
+            except (OSError, ValueError) as error:
+                manager.state = {'phase': 'error', 'message': '无法读取或更新画布组件自动安装设置', 'detail': str(error)}
+                return
+            if not force and time.monotonic() < manager.next_check:
+                return
+            await asyncio.to_thread(manager.check, authorize=authorize, inspect_only=True)
+            if not install_enabled:
+                manager.next_check = time.monotonic() + 120
+                if manager.state['phase'] in ('waiting', 'permission'):
+                    manager.state = {'phase': 'disabled', 'message': ''}
+                return
+            if manager.state['phase'] in ('waiting', 'permission') and not await asyncio.to_thread(self.uxp.running):
+                if manager.state['phase'] == 'permission' and not authorize:
+                    manager.next_check = time.monotonic() + 120
+                    return
+                try:
+                    self.require_update_idle('安装画布背景组件')
+                    if self.closing or self.stability.active:
+                        raise RuntimeError('后台正在处理其他操作')
+                except RuntimeError:
+                    if authorize:
+                        raise
+                    return
+                # Generator installation uses its own lock and never blocks Caps operations.
+                self.canvas_installing = True
+                try:
+                    await asyncio.to_thread(manager.check, authorize)
+                finally:
+                    self.canvas_installing = False
             manager.next_check = time.monotonic() + (10 if manager.state['phase'] == 'waiting' else 120)
 
     async def sync_uxp_auto(self, force=False):
@@ -458,18 +505,25 @@ class Application(web.Application):
             else:
                 installed,session=await asyncio.to_thread(self.bridge.clipboard_protocol) if isinstance(self.bridge,UxpBridge) else ((0,0,0),None)
                 if installed<(0,3,147):
-                    command=name
+                    command={'copyShapeFill':'shape.copyFill','copyFillStyle':'shape.copyFillStyle'}.get(name,name)
                 else:
                     self.require_uxp_enabled()
                     if self.operation_lock.locked() or self.bridge.busy:
                         raise RuntimeError('操作进行中，请完成后再使用剪贴板')
-                    copying=name=='copyStyle'
+                    direct_copy={'copyShapeFill':'shape.copyFill','copyStyle':'copyStyle','copyFillStyle':'shape.copyFillStyle'}
+                    copying=name in direct_copy
                     inspect_started=time.perf_counter()
                     async with self.operation_lock:
                         await asyncio.to_thread(require_publication)
-                        if installed>=SMART_CLIPBOARD_VERSION:
+                        if installed>=DIRECT_CLIPBOARD_VERSION and copying:
+                            if not isinstance(session,str) or not session:raise TaskCancelled('剪贴板会话不可用')
+                            details=await asyncio.to_thread(self.bridge.copy_clipboard,session,
+                                {'direct':direct_copy[name]},before_publish=require_publication,action_name=name)
+                        elif installed>=SMART_CLIPBOARD_VERSION:
                             if not isinstance(session,str) or not session:raise TaskCancelled('剪贴板会话不可用')
                             if copying:
+                                if name!='copyStyle':
+                                    raise RuntimeError('请重启 Photoshop 加载新版 UXP 插件以使用直出复制快捷键')
                                 details=await asyncio.to_thread(self.bridge.copy_clipboard,session,before_publish=require_publication)
                             else:
                                 outcome=await self.bridge.paste_clipboard(session,before_paste,require_publication)
@@ -478,15 +532,23 @@ class Application(web.Application):
                                 if details.get('executed') and not details.get('cancelled'):
                                     layer_context=dict(self.bridge.layer_context)
                         else:
-                            response=await asyncio.to_thread(self.bridge.transport.call,'inspect',
-                                clipboard_options='copy' if copying else 'paste')
-                            details=response['clipboard_options']
+                            if name in ('copyShapeFill','copyFillStyle'):
+                                command=direct_copy[name]
+                            else:
+                                response=await asyncio.to_thread(self.bridge.transport.call,'inspect',
+                                    clipboard_options='copy' if copying else 'paste')
+                                details=response['clipboard_options']
                     logging.info('Clipboard %s options completed in %.1fms',name,(time.perf_counter()-inspect_started)*1000)
 
             if details is not None and not details.get('executed'):
                 commands=list(dict.fromkeys(command for command in details['commands'] if command in CLIPBOARD_ACTIONS[name]))
                 if not commands:
-                    await finish('当前没有可复制的外观或样式' if copying else
+                    empty_messages={
+                        'copyShapeFill':'当前图层不是可复制填充的形状或填充图层',
+                        'copyStyle':'当前图层没有可复制的图层样式',
+                        'copyFillStyle':'当前图层缺少可一起复制的形状填充或图层样式',
+                    }
+                    await finish(empty_messages.get(name,'当前没有可复制的外观或样式') if copying else
                                  '当前图层不支持最近复制的内容，或图层已锁定')
                     return
                 source=details['target']
@@ -509,6 +571,8 @@ class Application(web.Application):
             if details is not None and details.get('executed'):
                 command=details['command']
                 cancelled=details.get('cancelled') is True
+                if not cancelled and hasattr(desktop,'note_clipboard_command'):
+                    desktop.note_clipboard_command(command)
                 message='已取消剪贴板操作' if cancelled else (
                     '已'+PAINT_CLIPBOARD[command]['label'] if command in PAINT_CLIPBOARD else messages[command])
                 await finish(message,close=not cancelled or choice is not None,
@@ -517,6 +581,8 @@ class Application(web.Application):
                 await asyncio.to_thread(require_scope)
                 result=await self.dispatch('action.execute',{'name':command,**({'menu_epoch':epoch} if epoch is not None else {})},
                                            clipboard_context=(owner,target) if target else None)
+                if not result.get('cancelled') and hasattr(desktop,'note_clipboard_command'):
+                    desktop.note_clipboard_command(command)
                 message=result['message'] if result.get('cancelled') else (
                     '已'+PAINT_CLIPBOARD[command]['label'] if command in PAINT_CLIPBOARD else messages[command])
                 await finish(message,after_legacy=True)
@@ -588,6 +654,13 @@ class Application(web.Application):
                                    enabled=args.get('enabled') if action == 'filter.auto' else None)
             await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
             return self.filter_install.state
+        if action in ('canvas.auto', 'canvas.authorize'):
+            if action == 'canvas.auto' and type(args.get('enabled')) is not bool:
+                raise ValueError('画布组件自动安装选项无效')
+            await self.sync_canvas(authorize=action == 'canvas.authorize', force=True,
+                                   enabled=args.get('enabled') if action == 'canvas.auto' else None)
+            await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
+            return self.canvas_install.state
         if action=='uxp.auto':
             self.uxp_auto.set_enabled(args.get('enabled'))
             if self.uxp_auto.enabled:await self.sync_uxp_auto(force=True)
@@ -692,6 +765,7 @@ class Application(web.Application):
                     "application_update": self.application_updates.snapshot(),
                     "uxp_auto_update": self.uxp_auto.snapshot(), "diagnostics": self.diagnostics.snapshot(),
                     "filter_install": {**self.filter_install.state, **self.filter_install.inspection, "enabled": self.filter_install.enabled()},
+                    "canvas_install": {**self.canvas_install.state, **self.canvas_install.inspection, "enabled": self.canvas_install.enabled()},
                     "menu": {"ready": bool(self.desktop and self.desktop.hwnd),
                              "waiting_for_photoshop": bool(self.desktop and self.desktop.photoshop_absent is True),
                              "hwnd": self.desktop.hwnd if self.desktop else None,
@@ -1092,7 +1166,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             if action=='isolation.exit':
                 await app.dispatch('action.execute',{'name':'layer.frame','exit_isolation':event_args['params']['id']})
                 return
-            if action in ('copyStyle','pasteStyle','clipboard.choice'):
+            if action in ('copyShapeFill','copyStyle','copyFillStyle','pasteStyle','clipboard.choice'):
                 await app.clipboard_action(action,event_args)
                 return
             if action in ('shape.copyPaint','shape.pastePaint','gradient.pasteLayers') and app.desktop:
@@ -1146,6 +1220,8 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
         while not app.stop_event.is_set():
             try:await app.sync_filter()
             except Exception:logging.exception('Filter installation check failed')
+            try:await app.sync_canvas()
+            except Exception:logging.exception('Canvas installation check failed')
             try:await asyncio.wait_for(app.stop_event.wait(),10)
             except asyncio.TimeoutError:pass
     async def poll_status():

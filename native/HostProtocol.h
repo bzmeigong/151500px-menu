@@ -260,6 +260,7 @@ static void accept(const Json& event) {
     if (type=="diagnostic.progress") {DiagnosticHint::update(event);return;}
     if (type=="layer.move.state") {LayerMovePanel::update(event);return;}
     if (type=="isolation.tip") {IsolationHintPanel::update(event);return;}
+    if (type=="shortcut.tip") {ShortcutCornerTip::update(event);return;}
     if(type=="clipboard.chooser"){
         if(event.value("epoch",LPARAM(-1))==menuEpoch && holdMode && IsWindowVisible(window) &&
            taskRecovery.empty() && !maskPreviewStarted){

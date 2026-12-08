@@ -219,6 +219,8 @@ class Desktop:
         self.typeset_open = False
         self.restore_pending = False
         self.menu_epoch = 0
+        self.clipboard_mode = ""
+        self.caps_tip_visible = False
         self.menu_context_requester=None
         self.pie_right_inset=None
         self.canvas_pie_right_inset=None
@@ -343,6 +345,7 @@ class Desktop:
             "diagnostic_trace": bool(getattr(self,"diagnostic_trace",False)),
             "remote_compatibility": self.settings.get("remote_compatibility",False),
             "ime_hook": self.settings.get("ime_hook",True),
+            "shortcut_corner_tip": bool(self.settings.get("shortcut_corner_tip",True)),
             "layer_move_active": getattr(self,"layer_move_active",False),
             "right_click_open": False,
             "hwnd": self.hwnd or 0, "visible": self.visible,
@@ -526,6 +529,8 @@ class Desktop:
                     self.hook_health=(time.monotonic(),dict(event))
                     if self.input_focus:self.input_focus.reconcile_epoch(event.get('input_epoch'))
                     logging.info('Native hook health: %s', event)
+                elif event.get('type') == 'caps.tip':
+                    self.update_shortcut_tip(bool(event.get('visible')))
                 elif event.get('type') == 'caps.state':
                     logging.info('CapsLock system state: %s', event)
                 elif event.get('type') == 'activation.trace':
@@ -914,6 +919,77 @@ class Desktop:
         left,top,right,bottom=self.gui.GetWindowRect(owner)
         if left<=x<right and top<=y<bottom:return x,y
         return (left+right)//2,(top+bottom)//2
+
+    def note_clipboard_command(self, command):
+        modes = {
+            'shape.copyFill': '填充', 'shape.pasteFill': '填充',
+            'copyStyle': '样式', 'pasteStyle': '样式',
+            'shape.copyFillStyle': '填充+样式', 'shape.pasteFillStyle': '填充+样式',
+            'shape.copyPaint': '外观', 'shape.pastePaint': '外观',
+            'shape.copyStroke': '描边', 'shape.pasteStroke': '描边',
+            'shape.copyStrokeColor': '描边色', 'shape.pasteStrokeColor': '描边色',
+        }
+        mode = modes.get(command)
+        if not mode:
+            return
+        self.clipboard_mode = mode
+        if self.caps_tip_visible:
+            self.update_shortcut_tip(True)
+
+    def _shortcut_tip_text(self):
+        shortcuts = self.settings.get('shortcuts') or {}
+        def caps_key(name):
+            raw = str(shortcuts.get(name, '')).strip().lower()
+            if not raw:
+                return ''
+            parts = raw.split('+')
+            if 'capslock' not in parts[:-1]:
+                return ''
+            others = [p.upper() for p in parts if p != 'capslock']
+            return '+'.join(others)
+        items = []
+        d_key = caps_key('copyShapeFill')
+        c_key = caps_key('copyStyle')
+        v_key = caps_key('pasteStyle')
+        x_key = caps_key('cutMove')
+        f_key = caps_key('editStyle')
+        w_key = caps_key('selectAbove')
+        s_key = caps_key('selectBelow')
+        if d_key: items.append(f'{d_key} 复制填充')
+        if c_key: items.append(f'{c_key} 复制样式')
+        if d_key and c_key: items.append(f'{d_key}+{c_key} 一起复制')
+        if v_key:
+            suffix = f'[{self.clipboard_mode}]' if self.clipboard_mode else ''
+            items.append(f'{v_key} 粘贴{suffix}')
+        if x_key: items.append(f'{x_key} 移动')
+        if f_key: items.append(f'{f_key} 样式窗')
+        if w_key and s_key: items.append(f'{w_key}/{s_key} 选层')
+        return 'Caps: ' + ' · '.join(items) if items else ''
+
+    def update_shortcut_tip(self, visible):
+        enabled = bool(self.settings.get('shortcut_corner_tip', True))
+        show = bool(visible and enabled and not self.visible)
+        self.caps_tip_visible = show
+        if not self.hwnd:
+            return
+        owner = 0
+        if show:
+            try:
+                fg = self.gui.GetForegroundWindow()
+                root = self._workspace_root(fg) if fg else 0
+                if root and self._is_photoshop(root):
+                    owner = root
+            except Exception:
+                owner = 0
+            if not owner:
+                self.caps_tip_visible = False
+                show = False
+        self._send_menu_event({
+            'type': 'shortcut.tip',
+            'visible': show,
+            'owner': owner,
+            'text': self._shortcut_tip_text() if show else '',
+        })
 
     @window_transition
     def clipboard_feedback(self, owner, message):
@@ -1940,6 +2016,8 @@ class Desktop:
 
     @window_transition
     def hold_begin(self, cursor=None):
+        if self.caps_tip_visible:
+            self.update_shortcut_tip(False)
         if self.visible:
             self.hide()
         result=self.open(hold=True,origin=cursor,activate=False)

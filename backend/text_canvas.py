@@ -39,9 +39,14 @@ def connection(runtime, hwnd):
             handle = win32api.OpenProcess(0x1000,False,pid)
             try:return Path(win32process.GetModuleFileNameEx(handle,0))
             finally:handle.Close()
-        host=executable(ready['photoshopPid'])
-        if host.name.lower()=='photoshop.exe' and executable(ready['pid'])==host.with_name('node.exe'):
-            return ready
+        host=executable(ready['photoshopPid']).resolve()
+        node=executable(ready['pid']).resolve()
+        if host.name.lower()=='photoshop.exe' and node.name.lower()=='node.exe':
+            try:
+                if node.is_relative_to(host.parent):
+                    return ready
+            except ValueError:
+                pass
     except (OSError,ValueError,TypeError,KeyError,win32api.error):
         pass
     return None
@@ -98,9 +103,12 @@ async def _legacy_empty_background(bridge,identity,target,data):
                   'text_frame':_legacy_text_frame(value[6:],width,height)}
 
 
-async def read(runtime, hwnd, target, *, background=False, trace=None, legacy_bridge=None):
+async def read(runtime, hwnd, target, *, background=False, trace=None, legacy_bridge=None, installed=False):
     ready = connection(runtime,hwnd)
-    if not ready:raise CanvasUnavailable('当前 Photoshop 尚未连接画布读取组件',state='limited')
+    if not ready:
+        message=('画布读取组件已安装但未连接：请在 Photoshop「编辑 → 首选项 → 增效工具」勾选「启用生成器」并重启 PS（正文仍可直接编辑）'
+                 if installed else '当前 Photoshop 尚未连接画布读取组件；关闭 PS 后后台会自动安装（正文仍可直接编辑）')
+        raise CanvasUnavailable(message,state='limited')
     if background and ready['version']<2:
         raise CanvasUnavailable('请更新画布读取组件后重开 Photoshop',state='limited')
     folder = Path(runtime)/'text-canvas'

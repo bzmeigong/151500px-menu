@@ -491,7 +491,8 @@ class Panel {
                 {"moveToTop",{"移到顶部","Move to top"}},{"moveToBottom",{"移到底部","Move to bottom"}},
                 {"selectAbove",{"单选上一个图层","Select previous layer"}},{"selectBelow",{"单选下一个图层","Select next layer"}},
                 {"extendAbove",{"向上扩展多选","Extend selection up"}},{"extendBelow",{"向下扩展多选","Extend selection down"}},
-                {"copyStyle",{"复制图层样式","Copy layer style"}},{"pasteStyle",{"粘贴图层样式","Paste layer style"}},
+                {"copyShapeFill",{"复制形状填充","Copy shape fill"}},
+                {"copyStyle",{"复制图层样式","Copy layer style"}},{"pasteStyle",{"粘贴样式 / 填充","Paste style / fill"}},
                 {"editStyle",{"打开图层样式","Open layer style"}},{"convertSmartObject",{"转换为智能对象","Convert to smart object"}},
                 {"cutMove",{"剪切移动图层","Cut and move layers"}},
             };
@@ -501,6 +502,7 @@ class Panel {
             }
         }else if(selected==Page::Behavior){
             editToggle("enabled",{"启用菜单与快捷键","Enable menu and shortcuts"});
+            editToggle("shortcut_corner_tip",{"按住 CapsLock 显示角落快捷键提示","Show corner shortcut tip on CapsLock"});
             editToggle("ime_hook",{"启用输入法钩子","Enable IME hook"});
             editToggle("right_click_hide",{"在菜单内右键收起","Right-click to dismiss menu"});
             editToggle("remote_compatibility",{"远程操作兼容","Remote control compatibility"});
@@ -533,11 +535,15 @@ class Panel {
         action({"应用插件名称语言","Apply plugin name language"},"uxp.apply-language",idle() && uxp() && flag({"uxp","language_pending"}));
         action({"回退上次安装","Roll back installation"},uxp()?"uxp.rollback":"plugin.rollback",idle());
         action({"卸载","Uninstall"},uxp()?"uxp.uninstall":"plugin.uninstall",idle());
-        const bool autoUxp=flag({"uxp_auto_update","enabled"}),autoFilter=flag({"filter_install","enabled"});
+        const bool autoUxp=flag({"uxp_auto_update","enabled"}),autoFilter=flag({"filter_install","enabled"}),autoCanvas=flag({"canvas_install","enabled"});
         action(autoUxp?Label{"关闭 UXP 自动更新","Turn off UXP auto-update"}:Label{"开启 UXP 自动更新","Turn on UXP auto-update"},
             "uxp.auto",true,{{"enabled",!autoUxp}});
         action(autoFilter?Label{"关闭滤镜自动安装","Turn off filter auto-install"}:Label{"开启滤镜自动安装","Turn on filter auto-install"},
             "filter.auto",true,{{"enabled",!autoFilter}});
+        action(autoCanvas?Label{"关闭画布组件自动安装","Turn off canvas auto-install"}:Label{"开启画布组件自动安装","Turn on canvas auto-install"},
+            "canvas.auto",true,{{"enabled",!autoCanvas}});
+        if(s({"canvas_install","phase"})=="permission")
+            action({"授权安装画布组件","Authorize canvas install"},"canvas.authorize",true);
         if(autoFilter && s({"filter_install","phase"})=="permission")
             action({"授权安装滤镜","Authorize filter installation"},"filter.authorize",idle());
         action({"卸载输入法服务（管理员）","Remove input service (administrator)"},"input.service.remove",idle() && flag({"input_service","registered"}));

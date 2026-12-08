@@ -519,12 +519,28 @@ class TextTools:
                                 size,public['object_text_frame']=geometry
                                 if size and snapshot.get('box_resize_available'):public['box_size']=snapshot['box_size']=size
                     public['styles']=summarize_ranges(ranges)
-                    if public.get('box_size'):
-                        resolution=model['canvas']['resolution'] if model else snapshot['resolution']
-                        try:
-                            em=float(ranges['textStyle'][0]['values']['size'])*resolution/72
-                        except (ValueError, TypeError, KeyError):
-                            em=0
+                    resolution=model['canvas']['resolution'] if model else snapshot.get('resolution')
+                    transform_scale=1.0
+                    raw_transform=raw.get('transform') if isinstance(raw,dict) else None
+                    if isinstance(raw_transform,dict):
+                        xx=raw_transform.get('xx',1);yy=raw_transform.get('yy',1)
+                        xy=raw_transform.get('xy',0);yx=raw_transform.get('yx',0)
+                        if (all(type(v) in (int,float) and math.isfinite(v) for v in (xx,yy,xy,yx))
+                                and abs(xy)<1e-5 and abs(yx)<1e-5 and abs(xx-yy)<1e-4 and xx>0.01):
+                            transform_scale=float(xx)
+                    doc_px_per_pt=(float(resolution)/72.0)*transform_scale if (type(resolution) in (int,float) and math.isfinite(resolution) and resolution>0) else 0.0
+                    if math.isfinite(doc_px_per_pt) and doc_px_per_pt>0:
+                        public['doc_px_per_pt']=doc_px_per_pt
+                    if public.get('box_size') and doc_px_per_pt>0:
+                        em=0.0
+                        for entry in ranges.get('textStyle',[]):
+                            try:
+                                candidate=float(entry['values']['size'])*doc_px_per_pt
+                            except (ValueError, TypeError, KeyError):
+                                continue
+                            if math.isfinite(candidate) and candidate>0:
+                                em=candidate
+                                break
                         if math.isfinite(em) and em>0:
                             public['box_font_pixels']=em
                     if snapshot.get('typography_runs_supported'):public['style_ranges']=ranges

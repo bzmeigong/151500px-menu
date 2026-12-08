@@ -3,7 +3,7 @@
 - **基线版本**：主程序 `0.4.531` / UXP `0.3.164`（流畅度基线 `0.4.481`）
 - **制定日期**：2026-12-06
 - **对应待办来源**：[TODO.md](../TODO.md) 第 6 项「标记图层，到目标位置粘贴移动」与 [TODO-IMPLEMENTATION.md](TODO-IMPLEMENTATION.md#6-标记图层到目标上方或下方移动) 的完整交互细化方案
-- **核心交互目标**：在 Photoshop 中选中 1 个或多个图层/组 → 按剪切快捷键（默认 **`CapsLock+X`**）进入临时标记状态 → 自由点选另一个目标图层 B → 基于图层 B 的位置立即浮出「**↑ 上方** / **↓ 下方**」定位选项（悬停带插入线预览）→ 点击即把已标记图层一次性移动到目标 B 的上方或下方，保留原对象身份与相对顺序，支持一次 Photoshop 撤销。
+- **核心交互目标**：在 Photoshop 中选中 1 个或多个图层/组 → 按剪切标记快捷键（默认 **`CapsLock+X`**；与 `Caps+D` 复制形状填充、`Caps+C` 复制图层样式、`Caps+D+C` 一起复制、`Caps+V` 持续粘贴构成左手完整键位组，设置页可自定义）进入临时标记状态 → 自由点选另一个目标图层 B → 基于图层 B 的位置立即浮出「**↑ 上方** / **↓ 下方**」定位选项（悬停带插入线预览）→ 点击即把已标记图层一次性移动到目标 B 的上方或下方，保留原对象身份与相对顺序，支持一次 Photoshop 撤销。
 
 ---
 
@@ -15,7 +15,7 @@
 4. **遵循 UI 契约与既有入口**：
    - 新增原生面板 [native/LayerMovePanel.h](../native/LayerMovePanel.h) 严格遵守 [tests/test_menu_ui_contract.py](../tests/test_menu_ui_contract.py)（使用 `MenuControls::PanelStyle`、`surface`/`outline`/`segment`/`iconText`、`MenuTypography` 语义字号与 `MenuHost.cpp::theme()` 主题色，禁止 `IM_COL32`/`ImVec4`/裸 ImGui 控件）。
    - 保留现有全部 Caps 快捷键、普通 Caps 读层顺序、剪贴板圆环、中文输入法临时禁用、`Ctrl+Alt+CapsLock` 透传与 `filter_lock` 独立锁。
-   - 默认快捷键 `CapsLock+X` 接入既有快捷键配置体系（[backend/settings.py](../backend/settings.py)），允许用户在设置中自定义或清空，且对历史配置文件自动补齐默认值不破坏旧配置加载。
+   - 默认快捷键 **`CapsLock+X`** 接入既有快捷键配置体系（[backend/settings.py](../backend/settings.py)），允许用户在设置中自定义或清空，且对历史配置文件自动补齐默认值不破坏旧配置加载。
 
 ---
 

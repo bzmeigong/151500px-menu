@@ -23,6 +23,7 @@ from .uxp_recovery import CLIPBOARD_ACTIONS,PendingUxp,captured_target,checked_c
 from . import gradient_map_diagnostic
 
 SMART_CLIPBOARD_VERSION = (0, 3, 179)
+DIRECT_CLIPBOARD_VERSION = (0, 3, 212)
 SMART_PASTE = 'clipboard.smartPaste'
 READ_ONLY_PAINT_COPY = frozenset(('shape.copyFill','shape.copyStroke','shape.copyStrokeColor','shape.copyPaint'))
 DIRECT_CAPS=frozenset(('selectAbove','selectBelow','extendAbove','extendBelow','copyStyle','pasteStyle'))
@@ -895,7 +896,7 @@ class UxpBridge(PhotoshopBridge):
         except (OSError, ValueError, RuntimeError):
             return (0, 0, 0), None
 
-    def copy_clipboard(self, session, selection=None, before_publish=None):
+    def copy_clipboard(self, session, selection=None, before_publish=None, action_name='copyStyle'):
         if self.execution_guard:self.execution_guard()
         if self.focus_guard:self.focus_guard()
         response = self.transport.call('inspect', clipboard_smart_copy={} if selection is None else selection,
@@ -906,10 +907,14 @@ class UxpBridge(PhotoshopBridge):
         target = None
         if details.get('executed') or details.get('commands'):
             target = captured_target({'captured_target': details.get('target')},session)
-        checked_clipboard_reply('copyStyle', details, target)
-        if selection is not None and (not details.get('executed') or details.get('command') != selection['command'] or
-                details.get('target') != selection['target']):
-            raise UxpRequestFailed('剪贴板复制回执与原选项或目标不符')
+        checked_clipboard_reply(action_name, details, target)
+        if selection is not None:
+            if 'direct' in selection:
+                if details.get('executed') and details.get('command') != selection['direct']:
+                    raise UxpRequestFailed('剪贴板直出复制回执与请求不符')
+            elif (not details.get('executed') or details.get('command') != selection['command'] or
+                    details.get('target') != selection['target']):
+                raise UxpRequestFailed('剪贴板复制回执与原选项或目标不符')
         if details.get('commands') and (not isinstance(details.get('cache_token'), str) or
                 not details['cache_token'].startswith(session+':clipboard:') or len(details['cache_token'])>128):
             raise UxpRequestFailed('剪贴板读取回执缺少缓存身份')

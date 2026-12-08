@@ -52,7 +52,7 @@ class ManagerProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.app.dispatch.assert_not_awaited()
         with self.assertRaises(ValueError):
             validate({**DEFAULTS, 'shortcuts': {**DEFAULTS['shortcuts'], **shortcuts}})
-        shortcuts.update(toggle=stock['toggle'], hide=stock['hide'], color='', moveToTop='tab', editStyle='f')
+        shortcuts.update(toggle=stock['toggle'], hide=stock['hide'], color='', moveToTop='f8', editStyle='f')
         reply = await self.protocol.request('settings.shortcuts.validate', {'shortcuts': shortcuts})
         self.assertEqual(reply, {'issues': {}})
         effective = validate({**DEFAULTS, 'shortcuts': {**DEFAULTS['shortcuts'], **shortcuts}})

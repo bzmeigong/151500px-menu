@@ -135,7 +135,16 @@ function createClipboardRoutes(ps,session,captureSelection,paintClipboard,caps,s
       return {target,executed:true,command,...result};
     }
     let source,command,optionsMs=0;
-    if(keys){
+    if(keys==='direct'){
+      clipboardChoice=null;
+      const wanted=payload.direct;
+      if(!/^(copyStyle|shape\.copy(?:Fill|FillStyle))$/.test(wanted))throw Error('无效的直出复制请求');
+      const started=Date.now();
+      source=await clipboardOptions('copy',true);checkExpiry();
+      optionsMs=Date.now()-started;
+      if(!source.commands.includes(wanted))return {target:source.target,commands:[],last_paste_command:lastPasteCommand};
+      command=wanted;
+    }else if(keys){
       if(keys!=='cache_token,command,target' || typeof payload.cache_token!=='string' ||
           payload.cache_token!==clipboardChoice?.token)throw Error('剪贴板选项已过期');
       source=clipboardChoice;clipboardChoice=null;
@@ -201,7 +210,7 @@ function createClipboardRoutes(ps,session,captureSelection,paintClipboard,caps,s
     rememberClipboardCopy(command,result);
     const timing=clock?{copy_timing:{route:paint?'cached':'fixed-read',checks:guardCount,
       guard_ms:Math.max(0,Math.round(guardMs)),total_ms:Math.max(0,Math.round(clock()-started))}}:{};
-    return {target,executed:true,command,...result,...timing};
+    return {target,executed:true,command,last_paste_command:lastPasteCommand,...result,...timing};
   }
   function clearChoice() { clipboardChoice=null; }
   return {clipboardOptions,clipboardSmartCopy,hasKnownStyleClipboard,clearChoice,rememberClipboardCopy};

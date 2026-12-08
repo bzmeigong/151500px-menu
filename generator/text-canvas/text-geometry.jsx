@@ -7,17 +7,61 @@
     var a=executeActionGet(r).getObjectValue(s('textKey')),t=l.textItem,shapes=a.getList(s('textShape'));
     if(shapes.count!==1||typeIDToStringID(a.getEnumerationValue(s('orientation')))!=='horizontal')return '';
     if(a.hasKey(s('warp'))&&typeIDToStringID(a.getObjectValue(s('warp')).getEnumerationValue(s('warpStyle')))!=='warpNone')return '';
-    // An axis-aligned canvas editor cannot represent rotated or skewed text.
-    function upright(desc){
-        if(!desc.hasKey(s('transform')))return true;
+    // An axis-aligned canvas editor cannot represent rotated or skewed text,
+    // but uniform Ctrl+T scaling can be projected accurately into doc pixels.
+    function uniformScale(desc){
+        if(!desc.hasKey(s('transform')))return 1;
         var m=desc.getObjectValue(s('transform'));
-        return Math.abs(m.getDouble(s('xy')))<.00001&&Math.abs(m.getDouble(s('yx')))<.00001
-            &&Math.abs(m.getDouble(s('xx'))-1)<.00001&&Math.abs(m.getDouble(s('yy'))-1)<.00001;
+        var xx=m.getDouble(s('xx')),yy=m.getDouble(s('yy'));
+        if(Math.abs(m.getDouble(s('xy')))>=.00001||Math.abs(m.getDouble(s('yx')))>=.00001)return 0;
+        if(Math.abs(xx-yy)>=.0001||xx<=.01||yy<=.01)return 0;
+        return xx;
     }
-    if(!upright(a)||!upright(shapes.getObjectValue(0)))return '';
-    var box=t.kind===TextType.PARAGRAPHTEXT,p=t.position,x=p[0].as('px'),y=p[1].as('px');
-    var em=t.size.as('pt')*d.resolution/72;
+    var shape0=shapes.getObjectValue(0);
+    var scaleA=uniformScale(a),scaleS=uniformScale(shape0);
+    if(scaleA<=0||scaleS<=0)return '';
+    var scale=scaleA*scaleS;
+    var docW=d.width.as('px'),docH=d.height.as('px');
+    var box=t.kind===TextType.PARAGRAPHTEXT;
+    var x=0,y=0,w=0,h=0,havePos=false;
+    if(a.hasKey(s('textClickPoint'))){
+        var click=a.getObjectValue(s('textClickPoint'));
+        if(click.hasKey(s('horizontal'))&&click.hasKey(s('vertical'))&&
+           click.getUnitDoubleType(s('horizontal'))===s('percentUnit')&&
+           click.getUnitDoubleType(s('vertical'))===s('percentUnit')){
+            x=click.getUnitDoubleValue(s('horizontal'))*docW/100;
+            y=click.getUnitDoubleValue(s('vertical'))*docH/100;
+            havePos=true;
+        }
+    }
+    if(!havePos){
+        var p=t.position;
+        x=p[0].as('px');y=p[1].as('px');
+    }
+    if(box){
+        if(shape0.hasKey(s('bounds'))){
+            var b=shape0.getObjectValue(s('bounds'));
+            var bl=b.getDouble(s('left')),bt=b.getDouble(s('top')),br=b.getDouble(s('right')),bb=b.getDouble(s('bottom'));
+            w=(br-bl)*scale;h=(bb-bt)*scale;
+            if(havePos){x+=bl*scale;y+=bt*scale;}
+        }else{
+            w=t.width.as('pt')*d.resolution/72*scale;
+            h=t.height.as('pt')*d.resolution/72*scale;
+        }
+    }
+    var em=0;
+    try {
+        var ranges=a.getList(s('textStyleRange'));
+        if(ranges.count>0){
+            var st=ranges.getObjectValue(0).getObjectValue(s('textStyle'));
+            if(st.hasKey(s('size'))){
+                var szType=st.getUnitDoubleType(s('size')),szVal=st.getUnitDoubleValue(s('size'));
+                em=(szType===s('pixelsUnit')?szVal:szVal*d.resolution/72)*scale;
+            }
+        }
+    }catch(_){}
+    if(!(em>0))em=t.size.as('pt')*d.resolution/72*scale;
     var color=t.color.rgb;
-    return [box?'box':'point',x,y,box?t.width.as('px'):0,box?t.height.as('px'):0,em,color.red,color.green,color.blue].join('|');
+    return [box?'box':'point',x,y,box?w:0,box?h:0,em,color.red,color.green,color.blue].join('|');
     }catch(e){return '';}
 })()

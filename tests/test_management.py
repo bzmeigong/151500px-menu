@@ -51,19 +51,23 @@ class ManagementTests(unittest.TestCase):
             self.assertFalse(desktop._scope())
     def test_default_capslock_toggle_and_combination(self):
         from backend.settings import chord
-        self.assertEqual(chord(DEFAULTS['shortcuts']['toggle']), (20,))
+        self.assertEqual(chord(DEFAULTS['shortcuts']['toggle']), (9,))
+        self.assertEqual(chord(DEFAULTS['shortcuts']['copyShapeFill']), (20, 68))
         state = KeyState()
-        self.assertEqual(state.event(20,True,True),(True,'hold_begin'))
-        self.assertEqual(state.event(20,True,True),(True,None))
-        self.assertEqual(state.event(20,False,True),(True,'hold_release'))
+        self.assertEqual(state.event(9,True,True),(True,'hold_begin'))
+        self.assertEqual(state.event(9,True,True),(True,None))
+        self.assertEqual(state.event(9,False,True),(True,'hold_release'))
         state.event(20,True,True)
         self.assertEqual(state.event(65,True,True),(True,'select'))
         state.event(65,False,True)
-        self.assertEqual(state.event(20,False,True),(True,'hold_cancel'))
+        state.event(20,False,True)
         self.assertEqual(state.event(20,True,False),(False,None))
         self.assertEqual(state.event(20,False,False),(False,None))
-        self.assertEqual(state.event(9,True,True),(False,None))
-        self.assertEqual(state.event(9,False,True),(False,None))
+        caps_state = KeyState({**DEFAULTS['shortcuts'], 'toggle': 'capslock'})
+        self.assertEqual(caps_state.event(20,True,True),(True,'hold_begin'))
+        self.assertEqual(caps_state.event(65,True,True),(True,'select'))
+        caps_state.event(65,False,True)
+        self.assertEqual(caps_state.event(20,False,True),(True,'hold_cancel'))
 
     def test_legacy_stock_tab_prefix_migrates_without_overwriting_custom_bindings(self):
         with tempfile.TemporaryDirectory() as folder:

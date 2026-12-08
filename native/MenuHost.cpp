@@ -55,6 +55,7 @@ using Json=nlohmann::json;
 #include "LegacyListGlyphs.h"
 #include "DiagnosticHint.h"
 #include "IsolationHintPanel.h"
+#include "ShortcutCornerTip.h"
 #include "PreviewPendingHint.h"
 #include "HostState.h"
 
@@ -780,6 +781,7 @@ int main() {
     DiagnosticHint::shutdown();
     LayerMovePanel::clear();
     IsolationHintPanel::clear();
+    ShortcutCornerTip::clear();
     PreviewPendingHint::shutdown();
     if (IsWindow(window)) DestroyWindow(window);UnregisterClassW(wc.lpszClassName,wc.hInstance);
     if (iconHandle) DestroyIcon(iconHandle);CoUninitialize();return 0;

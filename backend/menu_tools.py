@@ -255,10 +255,14 @@ class MenuTools:
                 reference=saved.get('canvas_reference_available') is True
                 if (saved.get('table_only') or saved.get('new_text')) and background:
                     raise ValueError('放置新对象需要原画布')
-                if background or not reference:
+                canvas_conn=text_canvas.connection(self.app.runtime,self.app.desktop.target) if getattr(self.app,'runtime',None) else None
+                canvas_installed=getattr(getattr(self.app,'canvas_install',None),'inspection',{}).get('installation')=='installed'
+                # On PS 24.2+ where ps.imaging.getPixels is available and Generator is not connected,
+                # skip waiting on Generator and read the reference canvas directly.
+                if (background and (canvas_conn or not reference)) or (not background and not reference):
                     try:
                         memory,result=await text_canvas.read(self.app.runtime,self.app.desktop.target,saved['target'],background=background,
-                                                             trace=(epoch,value['request']),legacy_bridge=self.app.bridge)
+                                                             trace=(epoch,value['request']),legacy_bridge=self.app.bridge,installed=canvas_installed)
                     except text_canvas.CanvasUnavailable as error:
                         if type(saved.get('canvas_history')) is int and type(error.history) is int and error.history!=saved['canvas_history']:
                             raise text_canvas.CanvasTargetChanged() from error

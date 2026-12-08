@@ -78,6 +78,7 @@ struct MenuToolsPanel {
     std::array<float,4> textBox{};
     std::array<float,2> sourceBoxSize{},draftBoxSize{};
     float boxFontPixels=0;
+    float docPxPerPt=0;
     float draftBoxOffset=0;
     Json objectTextFrame=nullptr;
     int resizeHandle=0;
@@ -554,7 +555,7 @@ struct MenuToolsPanel {
     bool layoutLocalDraft(float width,float height,float em,bool processed=false,ImU32 bodyInk=0);
     using DraftRows=std::vector<FontSampleRaster::DraftLayout>;
     bool shapeDraftRange(std::string_view text,int start,const TextStyleDraft& styles,bool processed,
-                         float width,float height,float em,ImU32 bodyInk,bool wrap,ID2D1RenderTarget& painter,DraftRows& rows);
+                         float width,float height,float em,ImU32 bodyInk,bool wrap,ID2D1RenderTarget& painter,DraftRows& rows,float pxPerPt=0.f);
     static int layoutByteAt(const DraftRows& rows,ImVec2 point,std::string_view text,int fallback,bool caret=true);
     int canvasByteAt(ImVec2 point,std::string_view text,bool caret=true)const;
     int canvasByteAt(ImVec2 point)const;
@@ -771,6 +772,7 @@ struct MenuToolsPanel {
             const auto boxSize=result.value("box_size",Json(nullptr));
             sourceBoxSize=draftBoxSize=boxSize.is_array()?boxSize.get<std::array<float,2>>():std::array<float,2>{};draftBoxOffset=0;
             boxFontPixels=result.value("box_font_pixels",0.f);
+            docPxPerPt=result.value("doc_px_per_pt",0.f);
             boxShiftSupported=result.value("box_shift_supported",false);
             objectTextFrame=result.value("object_text_frame",Json(nullptr));resizeHandle=0;
             const bool savedTable=result.contains("table");

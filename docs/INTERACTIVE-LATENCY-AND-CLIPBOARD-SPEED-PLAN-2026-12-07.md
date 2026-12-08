@@ -1,13 +1,13 @@
 # 全链路响应提速与 `Caps+C` / `Caps+V` 去卡顿专项实施计划
 
-- **基线版本**：`codex/w1-557-unified`（`0.4.557` / UXP `0.3.172`）与 `codex/wave2-unified`（`0.4.556`）合流基线
-- **制定日期**：2026-12-07
+- **基线版本**：`codex/wave3-validation-600`（`b1727c8`，`0.4.600` / UXP `0.3.201`；已包含 Wave 1/2、`plugin_data_watcher.py`、`GlyphOutlineHost.exe`、`ManagerPanel.h`、模块化 `native/tools/*` 与 `uxp/offline-probe/src/*`、`GrFl`/`GRADIENTMAP` 等）
+- **更新日期**：2026-12-08（已剔除 `0.4.600` 中已落地的项，精确聚焦剩余增量与用户最新键位/DPI/自动装图决定）
 - **问题背景**：Phase 1–3 解决了表格 `app.refresh()` 1.15s、HKCR 全扫和 WARP 静止 CPU 等单点大头，但**高频日常交互底座**（普通 Caps 唤出、`Caps+C` / `Caps+V` 复制粘贴、各类单步命令）仍普遍存在 **150–700 ms** 体感卡顿。
-- **核心目标**：在不破坏一次撤销、`PendingUxp` 未知保护、目标校验和 `AGENTS.md` 剪贴板/读层规则的前提下，将：
-  - `Caps+C` 直接复制压至 **`< 45–95 ms`**（接入环回 IPC 后 **`< 15–35 ms`**）；
-  - `Caps+C` 形状选择圆环唤出压至 **`< 35–75 ms`**，悬停后完成压至 **`< 25–60 ms`**；
-  - `Caps+V` 粘贴压至 **`< 55–130 ms`**（接入环回 IPC 后 **`< 25–65 ms`**）；
-  - 普通 Caps 菜单读层 `basic` 就绪压至 **`< 35–65 ms`**（接入环回 IPC 后 **`< 15–35 ms`**）。
+- **核心目标**：在不破坏一次撤销、`PendingUxp` 未知保护、目标校验与旧配置兼容的前提下，结合 2026-12-07 用户最新产品决定，一次性解决四大高频痛点：
+  1. **键位彻底解耦与零弹窗剪贴板**：默认改用 **`Tab`** 唤出主菜单，解放 `CapsLock` 为纯组合前缀；`Caps+D`（D = 底色/填充）直接复制形状填充、`Caps+C` 直接复制图层样式、`Caps+D+C` 一起复制填充+样式、`Caps+V` 零弹窗持续粘贴最近复制项、`Caps+X` 保持为剪切移动图层（`Caps+D/C` 压至 `< 20–50 ms`，`Caps+V` 压至 `< 30–80 ms`；接环回 WebSocket 后再降半）。
+  2. **全链路轮询与 `fsync` 瘦身**：用 Win32 目录变更通知替代 `15.6/46.9 ms` 盲睡，异步化 `TaskStore` UI 历史，后置 UXP 清理，并规划本机环回 WebSocket 主通道。
+  3. **跨 DPI 文本预览精确对齐**：修复 `MenuToolsPanel.h` 坐标系混用与 `transform`/分辨率换算，确保 72/150/300 ppi 与 Windows 100%–200% DPI 下预览比例、宽度与 PS 画布严丝合缝。
+  4. **跨 PS 版本画布背景稳定加载与全自动安装**：PS 24.2+ 优先免装直走 `ps.imaging.getPixels`，PS 23.3–24.1 将 Generator 接入全自动安装/健康自检与兜底轮询。
 
 ---
 
@@ -25,23 +25,39 @@
 
 ---
 
-## 1. 实施批次（`SPD-1` → `SPD-3`，由快到深逐批闭环）
+## 1. 实施批次（`SPD-1` → `SPD-5`，由快到深逐批闭环）
 
-### SPD-1：`Caps+C` / `Caps+V` 架构瘦身（不改通信协议，立降 60%–75% 延迟）
+### SPD-1：键位解耦（`Tab` 唤菜单 + `Caps+D / C / D+C / V` 零弹窗直出剪贴板）与架构瘦身
 
-#### S1-1 合并 `Caps+C` / `Caps+V` 为单往返智能路由（消除第 1 次 `inspect` 往返）
-- **涉及文件**：[backend/main.py](../backend/main.py#L378-L445)、[backend/uxp_bridge.py](../backend/uxp_bridge.py)、[uxp/offline-probe/labels.js](../uxp/offline-probe/labels.js#L17-L91)、[uxp/offline-probe/main.js](../uxp/offline-probe/main.js)
+#### S1-1 零弹窗直出剪贴板快捷键（`Caps+D` / `Caps+C` / `Caps+D+C` / `Caps+V`）
+- **用户 2026-12-08 最终确认键位约定**：
+  - **`Caps+D`**（D = 底色/填充）→ 直接复制**形状填充**（`shape.copyFill`）；之后按 `Caps+V` 一直粘贴形状填充；
+  - **`Caps+C`** → 直接复制**图层样式**（`copyStyle`）；之后按 `Caps+V` 一直粘贴图层样式；
+  - **`Caps+D+C`**（按住 `CapsLock` 期间同时或依次按下 `D` 与 `C`，支持 `D→C` 与 `C→D`）→ 直接一起复制**形状填充 + 图层样式**（`shape.copyFillStyle`）；之后按 `Caps+V` 一直同时粘贴形状填充与图层样式；
+  - **`Caps+V`** → 直接按最近一次有效复制模式**零弹窗持续粘贴**（粘贴后不清空剪贴板，可连续贴到任意多个目标图层，不再先跑 `inspect(clipboard_options)`，也不弹出 `ClipboardChoicePanel`）。
+  - **剪切移动图层键位保留**：`CapsLock+X` 继续保留给「剪切标记图层移动（`cutMove`）」不变；描边复制/粘贴等其他既有入口在菜单或快捷键设置中保留，不误删。
+- **涉及文件**：[native/HotkeyHost.cpp](../native/HotkeyHost.cpp)、[backend/settings.py](../backend/settings.py)、[backend/main.py](../backend/main.py#L378-L445)、[backend/uxp_bridge.py](../backend/uxp_bridge.py)、[uxp/offline-probe/labels.js](../uxp/offline-probe/labels.js#L17-L91)、[uxp/offline-probe/main.js](../uxp/offline-probe/main.js)
 - **实施要点**：
-  1. **单往返 `clipboard.smartCopy`**：
-     - 后台直接发 1 次请求到 UXP；UXP 在单次调用内检查当前选层可用项：
-       - 若 `commands.length === 0`：立即返回空原因；
-       - 若 `commands.length === 1`：在**同一次调用内直接完成复制**并返回 `{executed: true, command, ...}`，彻底消灭 Roundtrip #2！
-       - 若 `commands.length > 1`（如矢量形状同时有填充/描边/样式）：UXP 将刚刚读到的 `(fill, stroke, effects, target)` 按 `(session, docId, layerId, historyId)` 短暂缓存在内存中（TTL 10 秒），返回 `{chooser: true, commands, target, cache_token}`；当用户悬停选择某项发 `clipboard.choice` 时，若目标/历史未变，纯形状复制（`shape.copyFill/Stroke/StrokeColor/Paint`）直接消费该内存缓存写入 UXP 剪贴板（**0 次重复 `batchPlay` 读取**！）。
-  2. **单往返 `clipboard.smartPaste`**：
-     - 绝大多数 `Caps+V` 粘贴唯一最近复制项（`lastPasteCommand`）。当后台/UXP 已知唯一可粘贴类型时，直接走单次目标校验 + 粘贴执行，不再先跑一次无意义的 `inspect(clipboard_options='paste')`；仅在确实存在歧义或多选圆环需求时才返回 `chooser`。
-  3. **严守 `AGENTS.md` 剪贴板让行规则**：仅在实际切入剪贴板圆环时取消原 Caps 菜单读取；保留普通 Caps 菜单读层与所有前台/会话/目标校验。
+  1. **零等待延迟实现 `Caps+D+C` 自动升级（无消歧卡顿）**：
+     - 在 `HotkeyHost.cpp` 跟踪单次按住 `CapsLock` 会话内按过的 `D` 与 `C` 状态（松开 `CapsLock` 即清零）：
+     - 首次按下 `D` → **0 ms 立即派发** `copyShapeFill`（`shape.copyFill`，纯只读无副作用）；
+     - 首次按下 `C` → **0 ms 立即派发** `copyStyle`（纯只读无副作用）；
+     - 若在同一轮按住 `CapsLock` 期间又按下另一个键（`D` 后按 `C`、或 `C` 后按 `D`、或近乎同时按下）→ 立即升级派发 `copyFillStyle`（`shape.copyFillStyle`），覆盖剪贴板最近模式为 `shape.pasteFillStyle` 并弹出统一提示「已复制形状填充与图层样式」。
+  2. **彻底消除 Roundtrip #1（`inspect`）**：
+     - `copyShapeFill` / `copyStyle` / `copyFillStyle` 全部直接单次往返执行，不再调用 `inspect(clipboard_options='copy')`；
+     - 后台和 UXP 同步记录最近一次有效复制类型 `last_paste_command`（`shape.pasteFill` / `pasteStyle` / `shape.pasteFillStyle` / 其他已复制项），`Caps+V` 直接按该命令单次往返直贴（若目标不兼容如对普通像素层贴形状填充，在单次调用内快速返回明确中文提示）。
+  3. **配置与旧版兼容**：[backend/settings.py](../backend/settings.py) 扩展快捷键项（`copyShapeFill: "capslock+d"`、`copyStyle: "capslock+c"`、`pasteStyle: "capslock+v"`、`cutMove: "capslock+x"`），旧配置文件加载时自动迁移且遇自定义冲突安全回退不报错。
 
-#### S1-2 将纯只读 `Caps+C` 脱离重型写事务管线 + 修复 `readOrder()` 分组 PSD 性能 Bug
+#### S1-2 默认唤出主菜单改为 `Tab` + `CapsLock` 纯组合前缀解耦
+- **涉及文件**：[backend/settings.py](../backend/settings.py#L15-L21)、[native/HotkeyHost.cpp](../native/HotkeyHost.cpp#L159-L391)、[backend/desktop.py](../backend/desktop.py#L1454-L1468)
+- **实施要点**：
+  1. **默认键位解耦**：新默认 `shortcuts["toggle"] = "tab"`，使 `Tab` 专注 0 ms 瞬开主菜单，`CapsLock` 彻底解放为纯组合前缀（按 `CapsLock` 永不触发 `HoldBegin` 弹菜单或抢跑 `observeShape`，根除 `Caps+C/X/V/F/W/S/A/D` 与主菜单的冲突和闪烁）。
+  2. **严格放行 `Tab` 的全部系统与输入场景（绝不误抢）**：
+     - `Alt+Tab`（切 Windows 窗口）、`Ctrl+Tab` / `Ctrl+Shift+Tab`（切 PS 文档标签页）、`Shift+Tab`（PS 隐藏/显示右侧面板）100% 原样放行；
+     - 任意文字编辑、图层重命名、数值输入框、表格/排版编辑器及对话框内的 `Tab` 100% 放行（走既有非输入保护与焦点校验）。
+  3. **保留双向自由切换**：设置页支持用户一键将唤菜单键切回 `CapsLock`；当用户手动切回 `CapsLock` 时，将 `HoldBegin` 的重量级 `request_menu_context`（`observeShape`）自动延迟 **35–45 ms** 派发（不延迟菜单视觉弹出），兼容老习惯的同时防撞车。
+
+#### S1-3 将纯只读复制脱离重型写事务管线 + 修复 `readOrder()` 分组 PSD 性能 Bug
 - **涉及文件**：[backend/photoshop_bridge.py](../backend/photoshop_bridge.py)、[backend/uxp_bridge.py](../backend/uxp_bridge.py)、[uxp/offline-probe/labels.js](../uxp/offline-probe/labels.js#L1079-L1194)、[uxp/offline-probe/labels.js](../uxp/offline-probe/labels.js#L2176-L2268)
 - **实施要点**：
   1. **只读复制轻量化**：`shape.copyFill`、`shape.copyStroke`、`shape.copyStrokeColor`、`shape.copyPaint` 完全不修改 Photoshop 文档，标记为只读操作——**跳过 `PendingUxp.begin()` (`uxp-pending.json` `fsync`)、跳过 `TaskStore` 同步 `fsync`、跳过 `result-<id>.json` accepted 写盘、跳过 `updateLayerContext()`，且无需进 `executeAsModal`**（保持当前会话、文档、目标和锁定校验）。
@@ -50,18 +66,21 @@
      - `pasteStyle` 同样只写 `layerEffects` 不改层序，改用 `numberOfLayers` + 目标 `layerID`/`itemIndex` 核验替代 2 次全树遍历；
      - 对真正改层序的操作（`moveUp/Down`、`moveDocumentTop/Bottom`、`layer.moveToTarget`），将 `doc.layers.length >= 64` 修正为通过轻量 `batchPlay get numberOfLayers` 判断总层数（含分组内层）`>= 32` 即走快速原生 `capsTree`，彻底消除分组大 PSD 跌回慢速 DOM 递归的问题。
 
-#### S1-3 精简 `shape.paste*` 单层快照开销
+#### S1-4 精简 `shape.paste*` 单层快照开销
 - **涉及文件**：[uxp/offline-probe/labels.js](../uxp/offline-probe/labels.js#L1079-L1256)
 - **实施要点**：
-  1. 对于单层 `shape.pasteFill / Stroke / StrokeColor / Paint`：用靶向 `multiGet`（仅读取该层 `layerID / layerKind / itemIndex / layerLocking / adjustment / AGMStrokeStyleInfo / vectorMaskFeather / vectorMaskDensity / hasVectorMask` 与文档 `numberOfLayers`）替代全文档 2 次 `creationTree(doc)` + 2 次完整 `pathContents` 贝塞尔矢量全量导出 + 4 次递归排序 `JSON.stringify`！
+  1. 对于单层 `shape.pasteFill / Stroke / StrokeColor / Paint / FillStyle`：用靶向 `multiGet`（仅读取该层 `layerID / layerKind / itemIndex / layerLocking / adjustment / AGMStrokeStyleInfo / vectorMaskFeather / vectorMaskDensity / hasVectorMask` 与文档 `numberOfLayers`）替代全文档 2 次 `creationTree(doc)` + 2 次完整 `pathContents` 贝塞尔矢量全量导出 + 4 次递归排序 `JSON.stringify`！
   2. 仅在多图层粘贴或确实涉及矢量路径变更的路径上保留完整结构核验；写后依然精确核对目标填充/描边/蒙版参数与单次 `suspendHistory` 一次撤销及失败回滚。
+  3. 若其他路径仍保留使用 `ClipboardChoicePanel.h`，顺手移除第 158 行首帧 `drawn` 硬锁（已有 `initialOption` + `moved` 守卫防误触发）。
 
-#### S1-4 消除 `HoldBegin` 抢跑冲突与 `ClipboardChoicePanel` 首帧锁定
-- **涉及文件**：[backend/desktop.py](../backend/desktop.py#L1454-L1468)、[native/HotkeyHost.cpp](../native/HotkeyHost.cpp#L374-L383)、[native/ClipboardChoicePanel.h](../native/ClipboardChoicePanel.h#L158-L163)
-- **实施要点**：
-  1. **不延迟普通 Caps 视觉弹出**，但将 `HoldBegin` 触发的重量级 `request_menu_context`（尤其是会进 `executeAsModal` 的 `observeShape`）延迟 **35–45 ms**（或直接先用新鲜的 `< 400 ms` `layer-context.json` 展示基础操作）：当用户在 40 ms 内按下 `C`/`V`/`X`/`F`/`W`/`S` 组合键时，根本不会启动竞态的 `refreshMenuContext`，彻底消灭 `Caps+C/V` 被菜单读层阻塞 15–150 ms 的卡顿！
-  2. 当 `Caps+C/V` 组合键命中直接执行（无需弹出选择圆环）时，避免先发 `HoldPin` 做多余的同步 `SendMessageTimeout`。
-  3. 解除 `ClipboardChoicePanel.h:158` 的 `drawn` 首帧硬锁（已有的 `initialOption` + `moved` 鼠标移动守卫已完全防止开窗误触发，去掉首帧白等立省 `16.7 ms`）。
+#### S1-5 角落无遮挡快捷键小 Tip（`CapsLock` 速查 + 当前剪贴板状态）
+- **交互设计**：
+  - 在 Photoshop 画布不影响操作的角落（默认文档画布右下角，自动避开图层面板、底部渐变停靠栏与左上角图层隔离提示）增加一个极紧凑的**非激活、鼠标点击穿透**（`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW`）快捷键速查小 Tip（复用既有黄色 `menuTipBackground` / `MenuTextRole::Shortcut` 或 `Secondary` 视觉契约）。
+  - **触发时机**：
+    - 按住 `CapsLock` 时轻量浮现（松开 `CapsLock` 立即淡出/隐藏），**零延迟、零 PS 查询、不抢焦点、不阻挡鼠标**；
+    - 展示当前生效的组合键速查及当前剪贴板模式（实时反映用户自定义快捷键），例如：`D 复制填充 · C 复制样式 · D+C 一起复制 · V 粘贴[填充] · X 移动 · F 样式窗 · W/S 选层`（剪贴板为空时显示 `V 粘贴`）；
+    - 同时在「设置 → 常用/快捷键」提供开关（默认开启，熟手可随时关闭），并在 `MenuHost` 静止/隐藏态下保持 0 CPU 占用。
+- **涉及文件**：`native/HotkeyHost.cpp`（按住/松开 `CapsLock` 前缀状态通知）、`native/MenuHost.cpp`（新增轻量角落 Tip 窗口/渲染，仿 `IsolationHintPanel.h` 定位逻辑避让渐变栏与隔离提示）、`backend/settings.py`（可选开关 `shortcut_corner_tip: true`，旧配置默认兼容为 `true`）。
 
 ---
 
@@ -98,6 +117,30 @@
 
 ---
 
+### SPD-4：修复不同 DPI 下文本预览比例与宽度偏差（文档像素统一坐标）
+
+- **实锤根因**（已在 `0.4.600` [native/tools/TypesetCanvas.h](../native/tools/TypesetCanvas.h) 复核确认仍存在）：
+  1. `native/tools/TypesetCanvas.h` 渲染排版画布时，`layoutHeight = canvasSourceHeight`、`draftEm = canvasEm * layoutHeight`、`boxHeight = (draftFrame[3] - draftFrame[1]) * layoutHeight` 均在**PS 文档原始像素坐标系**，但 **`boxWidth = (draftFrame[2] - draftFrame[0]) * visibleSize.x`** 误用了**屏幕缩放与 Windows DPI 下的显示宽度**，导致传给 DirectWrite 的折行宽度错乱，且 `factor = {(textEnd.x - textAt.x)/localDraftWidth, (textEnd.y - textAt.y)/localDraftHeight}` 产生 `factor.x != factor.y` 非等比拉伸！
+  2. [backend/text_tools.py](../backend/text_tools.py) 计算 `box_font_pixels` 未乘入 `textKey.transform`（`Ctrl+T` 自由变换倍率），且 `TypesetCanvas.h` 用首字字号反推 `pt → px` 在混排或继承字号下会产生漂移。
+- **实施要点**：
+  1. 将 `boxWidth` 修正为 `(textBox[2] - textBox[0]) * layoutWidth`（`layoutWidth = canvasSourceWidth > 0 ? canvasSourceWidth : thumbnailSize.x`），确保 DirectWrite 排版全程使用**文档原始像素**；
+  2. 渲染到屏幕时统一乘以**单一等比视图缩放** `uniformScale = visibleSize.x / layoutWidth`（若智能对象存在非等比外部变换，明确使用对象置入矩阵），严禁 X/Y 各自除不同基准导致字形拉扁或挤瘦；
+  3. 后端直接下发权威 `doc_px_per_pt = (resolution / 72.0) * transform_scale`（按 `textShape.bounds` 真实 `_unit` `pointsUnit`/`pixelsUnit` 换算到文档像素），消除 72 / 150 / 300 ppi 与 Windows 100% / 125% / 150% / 200% DPI 下的预览宽度和字号偏差。
+
+---
+
+### SPD-5：跨 Photoshop 版本画布背景稳定加载与全自动安装
+
+- **实锤根因**：[tools/install_text_canvas.py](../tools/install_text_canvas.py) 未接入后台自动安装管线（多 PS 版本或换机漏装、路径/token 不匹配或未勾「启用生成器」）；[backend/text_canvas.py](../backend/text_canvas.py#L43) 强校验 `node.exe` 同目录；[generator/text-canvas/main.js](../generator/text-canvas/main.js#L143) 纯靠 `fs.watch` 丢事件直卡 13 秒超时；且 PS 24.2+ 未优先走免装的原生 `ps.imaging.getPixels`。
+- **实施要点**：
+  1. **PS 24.2+ / 25 / 26+（免装优先）**：检测到宿主具备 `ps.imaging.getPixels` 时，直接通过 UXP 原生接口获取排除目标文字层的画布背景像素，**零额外插件、不依赖 Generator 与“启用生成器”开关、无需管理员目录写入**。
+  2. **PS 23.3 ~ 24.1（如 24.0.1，全自动安装与健康自检）**：
+     - 新增 `backend/canvas_install.py`（复用 [backend/filter_install.py](../backend/filter_install.py) 架构与独立安装锁，**严禁占用 `operation_lock`**）：自动枚举本机所有已安装 Photoshop 目录，核对 `Plug-ins/Generator/151500px-menu-text-canvas` 文件哈希与 `connection.json`；
+     - 在 Photoshop 正常关闭后自动静默安装/升级，目录拒绝写入时统一走 Windows UAC 授权流程，并在后台「概览 / 插件管理」透明显示安装与连接状态；
+     - 给 [generator/text-canvas/main.js](../generator/text-canvas/main.js#L143) 增加 150 ms 目录兜底轮询彻底根治 13 秒丢事件超时，放宽对不同 PS 目录结构下 Generator Node 进程的合法性校验；检测到 PS 未开启「启用生成器」时，在排版窗清晰提示一步开启路径且保持正文随时可编辑。
+
+---
+
 ## 2. 门禁测试与实机性能验收标准
 
 ```powershell
@@ -119,10 +162,14 @@ node tools/test-receipt-retention.cjs
 ```
 
 ### Photoshop 24.0.1 前后对照实测（先双核 `Below Normal`，再正常配置，每项热态 n ≥ 5 取中位与 P95）
-1. **小平面 PSD（5 层）+ 分组大 PSD（≥12 个组、≥150 层）对照**：
-   - `Caps+C` 直接复制图层样式（普通层）端到端耗时（从键按下到提示显示）；
-   - `Caps+C` 形状触发剪贴板圆环出现耗时 + 悬停执行完成耗时；
-   - `Caps+V` 粘贴图层样式与粘贴形状填充（单层 + 5 层多选）端到端耗时与一次撤销；
-   - 实体节拍模拟（`CapsLock` 按下 50 ms 后紧接按 `C`/`V`），验证不再被 `refreshMenuContext` 阻塞卡顿；
-   - 普通 Caps 从图层面板唤出到 `basic` 与 `completed` 就绪耗时。
-2. 保留 `0.4.557` 改前基线与改后同样本原始 JSON 落盘于 `.runtime/speed-clipboard-20261207/`，如实记录中位数、P95、失败/未知数与一次撤销核验。
+1. **剪贴板与快捷键专项（小 PSD 5 层 + 分组大 PSD ≥12 组、≥150 层）**：
+   - **`Caps+D` 直接复制形状填充** → 连续 2 次 `Caps+V` 粘贴到不同形状层（零弹窗、一次撤销）；
+   - **`Caps+C` 直接复制图层样式** → 连续 2 次 `Caps+V` 粘贴到不同图层（验证分组大 PSD 不再走两遍 DOM 遍历）；
+   - **`Caps+D+C`（分别测试同时按、`D→C`、`C→D`）直接一起复制形状填充+图层样式** → 连续 `Caps+V` 同时粘贴两项并一次撤销；
+   - **`Tab` 唤出主菜单** 0 ms 瞬开，核对 `Alt+Tab`、`Ctrl+Tab`、`Shift+Tab` 及文字/重命名/数值/表格输入框内 `Tab` 100% 放行，核对 `CapsLock` 组合键永不误弹菜单，核对设置页切回 `CapsLock` 仍正常；
+   - 原剪切标记移动图层继续保留 **`Caps+X`** 正常触发并完成一次撤销。
+2. **跨 DPI 文本预览验收（`SPD-4`）**：
+   - 在 72 ppi 与 300 ppi 隔离文档（含未缩放与 `Ctrl+T` 放大 200% 点文字、段落框文字），分别于 Windows 100% / 150% / 200% DPI 或不同缩放倍率下比对排版预览与 Photoshop 实际画布宽度、换行和字号比例。
+3. **画布背景自动安装与加载验收（`SPD-5`）**：
+   - 验证独立安装锁不阻塞 `operation_lock`、PS 关闭后自动写入并核验哈希、Generator 连续 10 次取图零 13 秒超时；PS 24.2+ 能力分支用 Node 专项测试覆盖 `ps.imaging.getPixels` 路径。
+4. 保留 `0.4.557` 改前基线与改后同样本原始 JSON 落盘于 `.runtime/speed-clipboard-20261207/`，如实记录中位数、P95、失败/未知数与一次撤销核验。

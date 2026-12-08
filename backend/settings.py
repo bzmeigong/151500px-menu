@@ -10,14 +10,15 @@ from urllib.parse import urlparse
 DEFAULT_GRADIENT_TINT = '#58c778'
 DEFAULTS = {"enabled": True, "menu_width": 360, "menu_height": 300, "render_mode":"cpu", "remote_compatibility": False,
             "gradient_layer_tint": DEFAULT_GRADIENT_TINT, "gradient_direct_overlay": True,
+            "shortcut_corner_tip": True,
             "right_click_open": False, "ime_hook": True,
             "right_click_hide": False, "open_control_on_start": False, "update_url": "",
-            "shortcuts": {"toggle": "capslock", "hide": "esc", "select": "capslock+a",
+            "shortcuts": {"toggle": "tab", "hide": "esc", "select": "capslock+a",
                           "color": "", "moveToTop": "", "moveToBottom": "",
                           "selectAbove":"capslock+w", "selectBelow":"capslock+s",
                           "extendAbove":"shift+capslock+w", "extendBelow":"shift+capslock+s",
                           "moveUp":"", "moveDown":"",
-                          "copyStyle":"capslock+c", "pasteStyle":"capslock+v", "editStyle":"capslock+f",
+                          "copyShapeFill":"capslock+d", "copyStyle":"capslock+c", "pasteStyle":"capslock+v", "editStyle":"capslock+f",
                           "convertSmartObject":"f5", "cutMove":"capslock+x"}}
 KEYS = {"tab": 9, "esc": 27, "space": 32, "capslock": 20, "ctrl": 17, "shift": 16, "alt": 18,
         **{f"f{i}": 111+i for i in range(1, 13)},
@@ -73,7 +74,7 @@ def validate(data):
     if isinstance(data,dict):
         data={k:v for k,v in data.items() if k!='t_key_hook'}
         data={"render_mode":"cpu","remote_compatibility":False,"ime_hook":DEFAULTS['ime_hook'],"gradient_layer_tint":DEFAULT_GRADIENT_TINT,
-              "gradient_direct_overlay":DEFAULTS['gradient_direct_overlay'],**data}
+              "gradient_direct_overlay":DEFAULTS['gradient_direct_overlay'],"shortcut_corner_tip":DEFAULTS['shortcut_corner_tip'],**data}
     if not isinstance(data, dict) or set(data) != set(DEFAULTS):
         raise ValueError("设置字段不完整或包含未知字段")
     result = copy.deepcopy(data)
@@ -82,7 +83,7 @@ def validate(data):
         raise ValueError('渐变图层高亮颜色必须为六位十六进制 RGB')
     result['gradient_layer_tint'] = tint.lower()
     if result['render_mode'] not in ('auto','gpu','cpu'):raise ValueError('渲染模式必须为自动、GPU或CPU')
-    for key in ("enabled", "right_click_open", "right_click_hide", "open_control_on_start", "remote_compatibility", "gradient_direct_overlay", "ime_hook"):
+    for key in ("enabled", "right_click_open", "right_click_hide", "open_control_on_start", "remote_compatibility", "gradient_direct_overlay", "ime_hook", "shortcut_corner_tip"):
         if type(result[key]) is not bool:
             raise ValueError("开关必须为布尔值")
     # Retain the field for existing settings clients, but never take over PS's menu.
@@ -104,6 +105,9 @@ def validate(data):
     if isinstance(shortcuts,dict) and 'cutMove' not in shortcuts:
         occupied={value.strip().lower() for value in shortcuts.values() if isinstance(value,str)}
         shortcuts['cutMove']='' if 'capslock+x' in occupied else 'capslock+x'
+    if isinstance(shortcuts,dict) and 'copyShapeFill' not in shortcuts:
+        occupied={value.strip().lower() for value in shortcuts.values() if isinstance(value,str)}
+        shortcuts['copyShapeFill']='' if 'capslock+d' in occupied else 'capslock+d'
     if not isinstance(shortcuts, dict) or set(shortcuts) != set(DEFAULTS["shortcuts"]):
         raise ValueError("快捷键设置不完整")
     # User removed step movement shortcuts; these remain menu-only commands.

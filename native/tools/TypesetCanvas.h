@@ -235,11 +235,11 @@ inline bool MenuToolsPanel::layoutLocalDraft(float width,float height,float em,b
         styles=&resultStyles;
     }
     return localDraftReady=shapeDraftRange(text,0,*styles,processed,width,height,em,bodyInk,
-        hasParagraphMetrics() || canvasWrap,*painter,localLayout);
+        hasParagraphMetrics() || canvasWrap,*painter,localLayout,docPxPerPt);
 }
 
 inline bool MenuToolsPanel::shapeDraftRange(std::string_view text,int start,const TextStyleDraft& styles,bool processed,
-                     float width,float height,float em,ImU32 bodyInk,bool wrap,ID2D1RenderTarget& painter,DraftRows& rows){
+                     float width,float height,float em,ImU32 bodyInk,bool wrap,ID2D1RenderTarget& painter,DraftRows& rows,float pxPerPt){
     const auto positions=textUnitPositions(text);
     const auto unitsAt=[&](int byte){return int(std::lower_bound(positions.begin(),positions.end(),byte)-positions.begin());};
     const bool listed=processed && textTab==4?listMode!=2:listParagraphsManaged();
@@ -254,7 +254,7 @@ inline bool MenuToolsPanel::shapeDraftRange(std::string_view text,int start,cons
     };
     const auto referenceSize=sourceStyles.is_object() && sourceStyles.contains("size") && sourceStyles.at("size").is_string()?
         sourceStyles.at("size").get<std::string>():styleDraft.current("size",{0,0},displayStyle,false);
-    const float point=em/std::max(1.f,number(referenceSize,number(styleDraft.current("size",{0,0},displayStyle,false),12.f)));
+    const float point=pxPerPt>0?pxPerPt:em/std::max(1.f,number(referenceSize,number(styleDraft.current("size",{0,0},displayStyle,false),12.f)));
     auto hover=activeStyleRange(false);
     for(auto& pos:hover)pos=std::clamp(pos-start,0,length);
     std::vector<int> breaks{0,length};
@@ -1257,15 +1257,20 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
         }else if(editingOnCanvas() && (rotatedText.Overlaps(ImRect(p,end)) || wasTextActive || revealFindMatch)
            && textEnd.x>textAt.x && textEnd.y>textAt.y){
             ImGui::PushClipRect(p,end,true);
-            const float layoutHeight=canvasSourceHeight>0?canvasSourceHeight:thumbnailSize.y;
-            const float draftEm=canvasEm>0?canvasEm*layoutHeight:menuFont(MenuTextRole::Body)->LegacySize;
-            const float boxWidth=(draftFrame[2]-draftFrame[0])*visibleSize.x;
+            const float layoutWidth=canvasSourceWidth>0?canvasSourceWidth:(tableCanvas[0]>0?tableCanvas[0]:thumbnailSize.x);
+            const float layoutHeight=canvasSourceHeight>0?canvasSourceHeight:(tableCanvas[1]>0?tableCanvas[1]:thumbnailSize.y);
+            const float draftEm=canvasEm>0?canvasEm*layoutHeight:(docPxPerPt>0?12.f*docPxPerPt:menuFont(MenuTextRole::Body)->LegacySize);
+            const float boxWidth=(draftFrame[2]-draftFrame[0])*layoutWidth;
             const float boxHeight=(draftFrame[3]-draftFrame[1])*layoutHeight;
             const bool styled=paragraphBox && hasParagraphMetrics()
                 ?layoutLocalDraft(draftBoxSize[0],draftBoxSize[1],boxFontPixels,processedCanvas)
                 :layoutLocalDraft(paragraphBox?boxWidth*draftBoxSize[0]/sourceBoxSize[0]:boxWidth,
                     paragraphBox?boxHeight*draftBoxSize[1]/sourceBoxSize[1]:boxHeight,draftEm,processedCanvas);
-            const ImVec2 factor=styled?ImVec2{(textEnd.x-textAt.x)/localDraftWidth,(textEnd.y-textAt.y)/localDraftHeight}:ImVec2{1,1};
+            ImVec2 factor=styled?ImVec2{(textEnd.x-textAt.x)/localDraftWidth,(textEnd.y-textAt.y)/localDraftHeight}:ImVec2{1,1};
+            if(styled && factor.x>0 && factor.y>0 && std::abs(factor.x-factor.y)<=.01f*std::max(factor.x,factor.y)){
+                const float uniform=(factor.x+factor.y)*.5f;
+                factor={uniform,uniform};
+            }
             const auto ink=canvasEm>0?canvasInk:ImGui::GetColorU32(ImGuiCol_Text);
             if(processedCanvas){
                 canvasPicking=pickFromLayout=false;

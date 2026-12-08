@@ -14,9 +14,9 @@ from .settings import shortcut_issues
 MAX_REQUEST = 32 * 1024
 MAX_RESPONSE = 8 * 1024 * 1024
 SHORTCUTS = {'toggle', 'hide', 'select', 'color', 'moveToTop', 'moveToBottom', 'selectAbove',
-             'selectBelow', 'extendAbove', 'extendBelow', 'copyStyle', 'pasteStyle', 'editStyle',
+             'selectBelow', 'extendAbove', 'extendBelow', 'copyShapeFill', 'copyStyle', 'pasteStyle', 'editStyle',
              'convertSmartObject', 'cutMove'}
-SETTINGS = dict.fromkeys(('enabled', 'ime_hook', 'right_click_hide', 'remote_compatibility', 'open_control_on_start'), bool)
+SETTINGS = dict.fromkeys(('enabled', 'ime_hook', 'shortcut_corner_tip', 'right_click_hide', 'remote_compatibility', 'open_control_on_start'), bool)
 SETTINGS.update(dict.fromkeys(('render_mode', 'gradient_layer_tint', 'update_url'), str))
 SETTINGS.update(dict.fromkeys(('menu_width', 'menu_height'), int))
 SETTINGS.update({f'shortcuts.{key}': str for key in SHORTCUTS})
@@ -25,7 +25,7 @@ ACTIONS = {
     'status', 'photoshop.start', 'service.restart', 'service.quit', 'language.set',
     'uxp.install', 'uxp.enable', 'uxp.disable', 'uxp.repair-registration', 'uxp.apply-language',
     'uxp.rollback', 'plugin.rollback', 'uxp.uninstall', 'plugin.uninstall', 'uxp.auto', 'filter.auto',
-    'filter.authorize', 'input.service.remove', 'plugin.check', 'plugin.download', 'plugin.install',
+    'filter.authorize', 'canvas.auto', 'canvas.authorize', 'input.service.remove', 'plugin.check', 'plugin.download', 'plugin.install',
     'photoshop.com.status', 'photoshop.com.switch', 'photoshop.com.restore',
     'application.update.check', 'application.update.download', 'application.update.install',
     'application.update.auto', 'diagnostics.start', 'version.health.acknowledge', 'stability.start',

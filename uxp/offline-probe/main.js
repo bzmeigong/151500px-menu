@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.211';
+const probeVersion = '0.3.212';
 const smartPasteCommand = 'clipboard.smartPaste';
 const mapWriteCommand = 'gradient.mapDiagnostic';
 const clipboardPasteCommands = new Set(['pasteStyle','shape.pasteFill','shape.pasteFillStyle',
@@ -236,6 +236,7 @@ function validSmartCopy(request) {
       !value || typeof value!=='object' || Array.isArray(value))return false;
   const keys=Object.keys(value).sort().join(',');
   if(!keys)return true;
+  if(keys==='direct')return /^(copyStyle|shape\.copy(?:Fill|FillStyle))$/.test(value.direct);
   if(typeof value.command!=='string' || target?.session!==session ||
       !Number.isSafeInteger(target.document_id) || target.document_id<=0 ||
       !Number.isSafeInteger(target.active_layer_id) || target.active_layer_id<=0 ||

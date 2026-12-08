@@ -13,6 +13,8 @@ from . import gradient_map, gradient_map_diagnostic
 
 
 CLIPBOARD_ACTIONS = {
+    'copyShapeFill': frozenset(('shape.copyFill',)),
+    'copyFillStyle': frozenset(('shape.copyFillStyle',)),
     'copyStyle': frozenset(('copyStyle', 'shape.copyPaint', *(key for key in PAINT_CLIPBOARD if key.startswith('shape.copy')))),
     'pasteStyle': frozenset(('pasteStyle', 'shape.pastePaint', *(key for key in PAINT_CLIPBOARD if key.startswith('shape.paste')))),
 }
