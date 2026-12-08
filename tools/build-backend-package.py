@@ -1,4 +1,4 @@
-"""Distribute one main EXE with UXP resources and management in its backend."""
+"""Distribute the directory-mode (onedir) or onefile backend with UXP resources."""
 import hashlib
 import argparse
 from pathlib import Path
@@ -14,7 +14,7 @@ from PyInstaller.archive.readers import CArchiveReader
 import win32api
 
 parser=argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--exe',type=Path,default=ROOT/'dist/151500px-menu.exe')
+parser.add_argument('--exe',type=Path,default=ROOT/'dist/151500px-menu/151500px-menu.exe')
 parser.add_argument('--output-dir',type=Path,default=ROOT/'dist')
 args=parser.parse_args()
 exe=args.exe.resolve()
@@ -24,20 +24,39 @@ assert exe.name=='151500px-menu.exe', 'The unified package must contain 151500px
 parts=[int(p) for p in APP_VERSION.split('.')]
 info=win32api.GetFileVersionInfo(str(exe),'\\')
 assert (info['FileVersionMS'],info['FileVersionLS'])==((parts[0]<<16)|parts[1],parts[2]<<16)
-archive=CArchiveReader(str(exe));names={n.replace(chr(92),'/'):n for n in archive.toc}
-resources={n for n in names if n.startswith('uxp/offline-probe/')}
-assert resources=={'uxp/offline-probe/'+n for n in FILES},resources
-for n in resources:assert archive.extract(names[n])==(ROOT/n).read_bytes()
-for folder, files in [('bin', NATIVE), ('uxp', RECEIVER)]:
-    for filename in files:
-        path = f'tools/photoshop-filter-probe/{folder}/{filename}'
-        assert digest(filename, archive.extract(names[path])) == REVISIONS[filename][-1], path
-assert not any(Path(name).name.lower()=='inputservice.dll' for name in names), 'Retired machine-wide TIP in package'
-for n in ('native/MenuHost.exe','native/HotkeyHost.exe','native/InputContext.dll','native/GlyphOutlineHost.exe'):
-    assert archive.extract(names[n])==(ROOT/n).read_bytes(),n
-control = 'native/control/ControlHost.exe'
-assert archive.extract(names[control]) == (ROOT/control).read_bytes(), control
-assert not any('webview2' in name.lower() for name in names)
+internal_dir = exe.parent / '_internal'
+onedir = internal_dir.is_dir()
+if onedir:
+    all_files = {p.relative_to(internal_dir).as_posix(): p for p in internal_dir.rglob('*') if p.is_file()}
+    resources = {n for n in all_files if n.startswith('uxp/offline-probe/')}
+    assert resources == {'uxp/offline-probe/' + n for n in FILES}, resources
+    for n in resources:
+        assert all_files[n].read_bytes() == (ROOT / n).read_bytes(), n
+    for folder, files in [('bin', NATIVE), ('uxp', RECEIVER)]:
+        for filename in files:
+            path = f'tools/photoshop-filter-probe/{folder}/{filename}'
+            assert digest(filename, all_files[path].read_bytes()) == REVISIONS[filename][-1], path
+    assert not any(Path(name).name.lower() == 'inputservice.dll' for name in all_files), 'Retired machine-wide TIP in package'
+    for n in ('native/MenuHost.exe', 'native/HotkeyHost.exe', 'native/InputContext.dll', 'native/GlyphOutlineHost.exe'):
+        assert all_files[n].read_bytes() == (ROOT / n).read_bytes(), n
+    control = 'native/control/ControlHost.exe'
+    assert all_files[control].read_bytes() == (ROOT / control).read_bytes(), control
+    assert not any('webview2' in name.lower() for name in all_files)
+else:
+    archive=CArchiveReader(str(exe));names={n.replace(chr(92),'/'):n for n in archive.toc}
+    resources={n for n in names if n.startswith('uxp/offline-probe/')}
+    assert resources=={'uxp/offline-probe/'+n for n in FILES},resources
+    for n in resources:assert archive.extract(names[n])==(ROOT/n).read_bytes()
+    for folder, files in [('bin', NATIVE), ('uxp', RECEIVER)]:
+        for filename in files:
+            path = f'tools/photoshop-filter-probe/{folder}/{filename}'
+            assert digest(filename, archive.extract(names[path])) == REVISIONS[filename][-1], path
+    assert not any(Path(name).name.lower()=='inputservice.dll' for name in names), 'Retired machine-wide TIP in package'
+    for n in ('native/MenuHost.exe','native/HotkeyHost.exe','native/InputContext.dll','native/GlyphOutlineHost.exe'):
+        assert archive.extract(names[n])==(ROOT/n).read_bytes(),n
+    control = 'native/control/ControlHost.exe'
+    assert archive.extract(names[control]) == (ROOT/control).read_bytes(), control
+    assert not any('webview2' in name.lower() for name in names)
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 exe_checksum=output_dir/'151500px-menu.exe.sha256'
 exe_checksum.write_text(sha(exe)+'  151500px-menu.exe\n','ascii')
@@ -45,7 +64,14 @@ plugin=output_dir/('151500px-menu-UXP-'+APP_VERSION+'.zip')
 plugin.write_bytes(UxpManager(ROOT/'.runtime',ROOT/'uxp/offline-probe',ROOT/'.runtime/unused-package-root').export_builtin())
 output=output_dir/('151500px-menu-Backend-'+APP_VERSION+'.zip')
 with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as bundle:
-    for p in (exe,exe_checksum,ROOT/'OFFLINE-INSTALL.md',ROOT/'PERFORMANCE.md',ROOT/'RELEASES.md',ROOT/'LICENSE',ROOT/'THIRD_PARTY_NOTICES.md',plugin):bundle.write(p,p.name)
+    if onedir:
+        app_root = exe.parent
+        for item in sorted(app_root.rglob('*')):
+            if item.is_file():
+                bundle.write(item, '151500px-menu/' + item.relative_to(app_root).as_posix())
+        for p in (exe_checksum,ROOT/'OFFLINE-INSTALL.md',ROOT/'PERFORMANCE.md',ROOT/'RELEASES.md',ROOT/'LICENSE',ROOT/'THIRD_PARTY_NOTICES.md',plugin):bundle.write(p,p.name)
+    else:
+        for p in (exe,exe_checksum,ROOT/'OFFLINE-INSTALL.md',ROOT/'PERFORMANCE.md',ROOT/'RELEASES.md',ROOT/'LICENSE',ROOT/'THIRD_PARTY_NOTICES.md',plugin):bundle.write(p,p.name)
     bundle.write(ROOT/'docs/CONTEXT-COVERAGE.md','docs/CONTEXT-COVERAGE.md')
     bundle.write(ROOT/'docs/UPDATES.md','docs/UPDATES.md')
     bundle.write(ROOT/'docs/DIAGNOSTICS.md','docs/DIAGNOSTICS.md')

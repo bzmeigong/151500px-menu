@@ -1,4 +1,5 @@
-# Build one windowed executable, including its native-menu worker mode.
+# Build a fast-start directory distribution (onedir, zero %TEMP% extraction),
+# including its native-menu worker mode.
 import argparse
 from pathlib import Path
 import subprocess
@@ -45,9 +46,10 @@ a = Analysis(
     hookspath=[], runtime_hooks=[], excludes=['tkinter', 'matplotlib', 'dearpygui'], noarchive=False,
 )
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name='151500px-menu',
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name='151500px-menu',
           debug=False, bootloader_ignore_signals=False, strip=False, upx=False,
           console=False, disable_windowed_traceback=False,
           icon=str(native_assets / 'icon.ico'),
           version=str(root / 'tools/windows-version.txt'),
           uac_admin=False)
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name='151500px-menu')
