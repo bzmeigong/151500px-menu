@@ -16,6 +16,86 @@ inline void MenuToolsPanel::restoreList(const Json& value) {
     std::snprintf(listStart,sizeof(listStart),"%d",int(start));std::snprintf(listCustom,sizeof(listCustom),"%s",custom.c_str());textTab=4;
 }
 
+inline bool MenuToolsPanel::offersOriginalTextWrite()const{
+    return mode=="typeset" && !newText && !vectorObject && !tablePlaced && textTab!=3 && textTab!=6 &&
+        !draftListChanged && (localListRange[0]>=0 || scopedListSaved || !listParagraphsManaged());
+}
+inline bool MenuToolsPanel::offersPlainTextCreate()const{
+    return mode=="typeset" && newText && plainTextCreate && !tablePlaced && textTab!=3 && textTab!=6 && !draftListChanged;
+}
+inline bool MenuToolsPanel::textKindChanged()const{return !sourceTextKind.empty() && draftTextKind!=sourceTextKind;}
+inline const char* MenuToolsPanel::splitDraftBlockReason()const{
+    if(!fontCandidate.empty() || !fontPreview.empty())return "请先确认或移开字体试用";
+    if(!kerningEdits.empty())return "请先应用手动字偶间距，再拆分";
+    if(scopedListSaved)return "局部列表需要保留在同一文字层";
+    if(draftListChanged)return "请先应用列表改动，再拆分";
+    if(textKindChanged())return "请先应用文字形态，再拆分";
+    if(sourceBoxSize!=draftBoxSize || draftBoxOffset!=0)return "请先应用文字框尺寸或位置，再拆分";
+    if(!splitTypographySupported && hasStyles())return "当前执行插件不支持带样式拆分，请更新插件";
+    return nullptr;
+}
+inline void MenuToolsPanel::drawTypesetAction(float scale,bool available,bool alignRight){
+    if(revision.empty())return;
+    const bool table=textTab==6 || (mode=="typeset" && tablePlaced),split=textTab==3 && !table;
+    const bool splitWithTable=table && textTab==3 && !tableObject;
+    const bool combined=table && !tableObject && (draft!=sourceDisplay || hasStyles() || draftListChanged || (resultKind=="replace" && resultValue!=sourceDisplay));
+    const bool original=offersOriginalTextWrite();
+    const char* splitBlock=split?splitDraftBlockReason():nullptr;
+    const bool scoped=localListRange[0]>=0;
+    const char* label=scoped&&!table?(listMode==2?"移除选区列表":"应用选区列表"):
+        table?(combined?"应用文字和表格":tableObject?"更新表格":"创建独立表格"):
+        split?(vectorObject?"拆成多个智能对象":"拆成多个文字层"):original?"写回原文字层":vectorObject?"更新矢量智能对象":"生成矢量智能对象";
+    const bool toolPreviewReady=!table || !usesCanvasResult() || (!textDirty && !planId.empty());
+    const bool eligible=available && !pending && directTextTool<0 && toolPreviewReady && !splitWithTable && (table?(canWriteTable(available) && (!combined || (!vectorObject && !planId.empty() && resultKind=="replace"))):
+        split?(!vectorObject || objectSplitSupported) && !splitBlock && !planId.empty() && resultKind=="split":
+        fontCandidate.empty() && fontPreview.empty() && canWriteText() && !planId.empty() && resultKind=="replace" &&
+            (kerningEdits.empty() || textTab==0) && (!textKindChanged() || textTab==0));
+    const char* reason=!available?"当前 Photoshop 目标不可用":pending?"正在处理上一项请求":
+        splitWithTable?"请返回编辑文字模式，或撤下待创建的表格":!fontCandidate.empty() || !fontPreview.empty()?"请先确认或移开字体试用":
+        !table && !draft[0]?"正文不能为空":table && !tablePlaced?"请先将表格放入画布":
+        table && tableMode && std::none_of(cells.begin(),cells.end(),[](const auto& row){
+            return std::any_of(row.begin(),row.end(),tableCellHasInk);})?"请先输入至少一个标签":
+        table && tableWrap && !tableNativeTrial()?"当前画布无法核对自动换行表格的预览":
+        table && tableWrap && (!tableNativeCurrent() || !tableNativePresented)?"请先生成并查看当前自动换行预览":
+        table && !canWriteTable(available)?"请检查表格尺寸并输入有效内容":
+        split && vectorObject && !objectSplitSupported?"此文字对象需要核对可拆分的文字源":splitBlock?splitBlock:planId.empty()?"等待预览结果计算完成":
+        "请检查当前草稿和预览结果";
+    if(original&&!scoped&&!scopedListSaved){
+        ImGui::BeginDisabled(!eligible);
+        if(MenuControls::button("生成矢量智能对象",scale))submit("text.vector",Json{{"revision",revision},{"plan_id",planId}});
+        ImGui::EndDisabled();
+    }
+    if(offersPlainTextCreate()){
+        ImGui::BeginDisabled(!eligible || composingText());
+        if(MenuControls::button("新建普通文字层",scale))submit("text.apply",Json{{"revision",revision},
+            {"plan_id",planId},{"position",{textOrigin.x,textOrigin.y}}});
+        ImGui::EndDisabled();
+    }
+    if(alignRight){
+        const auto w=ImGui::CalcTextSize(label).x+2*ImGui::GetStyle().FramePadding.x;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX()+std::max(0.f,ImGui::GetContentRegionAvail().x-w));
+    }
+    const auto& io=ImGui::GetIO();
+    const bool keyboard=mode=="typeset" && eligible && !composingText() && !io.KeyAlt && !io.KeySuper &&
+        io.KeyCtrl && !io.KeyShift && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) &&
+        (ImGui::IsKeyPressed(ImGuiKey_Enter,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,false));
+    if(MenuControls::primaryButton(label,0,eligible,reason) || keyboard){
+        if(table){
+            auto args=tableArguments();
+            if(tableWrap){
+                args["layout_id"]=tableNativeLayoutId;
+                tableNativeLayoutId.clear();tableNativePresented=false;
+            }else if(combined)args["plan_id"]=planId;
+            submit("text.table",std::move(args));
+        }
+        else{
+            Json args={{"revision",revision},{"plan_id",planId}};
+            if(newText)args["position"]={textOrigin.x,textOrigin.y};
+            submit(split || original?"text.apply":"text.vector",std::move(args));
+        }
+    }
+}
+
 inline std::string MenuToolsPanel::textStatus()const {
     if(!error.empty())return textTab==3 && mode!="typeset"?error+"；仍可写回当前文字":error;
     if(!fontCandidate.empty() || !fontPreview.empty())return "字体预览 · 点击候选可选定";
