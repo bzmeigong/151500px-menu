@@ -117,6 +117,12 @@ def select_release(data, current):
     return result
 
 
+def current_message(current, stable):
+    if version(current) > version(stable):
+        return '当前版本高于最新正式版'
+    return '当前已是最新版本'
+
+
 def parse_checksum(body, name):
     match = re.fullmatch(rb'([0-9a-fA-F]{64}) [ *]'+re.escape(name.encode('ascii'))+rb'\r?\n?', body)
     if not match:raise ValueError('SHA256 校验文件内容无效')
@@ -191,10 +197,12 @@ class ApplicationUpdates:
         result.update(source=RELEASES,current=self.current,progress=self.progress,
                       supported=os.name=='nt' and bool(getattr(sys,'frozen',False)))
         release=result.get('release')
+        verified = None
         result['available_version'] = ''
         if release:
             try:
                 verified = select_release(self._release_document(release), self.current)
+                result['release'] = verified
                 if verified['available']:
                     result['available_version'] = verified['version']
             except (ValueError, KeyError, TypeError):
@@ -206,6 +214,10 @@ class ApplicationUpdates:
                 if not self.stage_folder(stage).is_dir():raise ValueError()
                 if version(stage['version'])<=version(self.current):result.pop('staged',None)
             except (ValueError,KeyError,TypeError):result.pop('staged',None)
+        if verified and not result['available']:
+            phase = result['phase']
+            if phase in ('current', 'available') or (phase == 'ready' and not result.get('staged')):
+                result.update(phase='current', message=current_message(self.current, verified['version']))
         job=result.get('job')
         if isinstance(job,str) and re.fullmatch(r'[0-9a-f]{32}',job):
             try:result['installation']=json.loads((self.root/job/'result.json').read_text('utf-8'))
@@ -263,8 +275,10 @@ class ApplicationUpdates:
                     detail=update_error(fallback)
                     raise RuntimeError('GitHub API请求受限，Release备用清单也未能读取：'+detail) from None
             else:raise
-        self.change(release=release,etag=etag,last_checked=time.time(),phase='available' if release['available'] else 'current',
-                    message='发现新版，可以下载更新' if release['available'] else '当前已是最新版本',error='')
+        available = release['available']
+        message = '发现新版，可以下载更新' if available else current_message(self.current, release['version'])
+        self.change(release=release,etag=etag,last_checked=time.time(),phase='available' if available else 'current',
+                    message=message,error='')
         if self.on_checked:
             self.on_checked(release['version'] if release['available'] else '')
 

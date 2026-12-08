@@ -41,6 +41,55 @@ class UpdateValidationTests(unittest.TestCase):
             updater.data['release']['asset']['url'] = 'invalid'
             self.assertEqual(updater.snapshot()['available_version'], '')
 
+    def test_stable_check_distinguishes_equal_installed_and_newer_installed(self):
+        for current, message in (
+            ('0.4.120', '当前已是最新版本'),
+            ('0.4.121', '当前版本高于最新正式版'),
+        ):
+            with self.subTest(current=current), tempfile.TemporaryDirectory() as directory:
+                updater = ApplicationUpdates(directory, current)
+                updater.on_checked = Mock()
+                stream = io.BytesIO(json.dumps(release()).encode())
+                stream.headers = {}
+                with patch('backend.application_updates.opener', return_value=SimpleNamespace(open=Mock(return_value=stream))):
+                    updater.check()
+                updater.on_checked.assert_called_once_with('')
+                state = updater.snapshot()
+                self.assertEqual(state['message'], message)
+                self.assertEqual(updater.data['message'], message)
+                self.assertEqual(state['phase'], 'current')
+                self.assertFalse(state['available'])
+                self.assertFalse(state['release']['available'])
+                self.assertEqual(state['available_version'], '')
+                self.assertEqual(state['release']['version'], '0.4.120')
+                with patch.object(updater, 'fetch') as fetch, self.assertRaisesRegex(ValueError, '没有更高版本的正式更新'):
+                    updater.download()
+                fetch.assert_not_called()
+
+    def test_cached_older_release_status_keeps_errors_and_filters_expired_stage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            previous = ApplicationUpdates(directory, '0.4.119')
+            folder = previous.root / uuid.uuid4().hex
+            folder.mkdir(parents=True)
+            latest = select_release(release(), previous.current)
+            staged = {'folder': str(folder), 'sha256': 'a' * 64, 'version': latest['version']}
+            for phase in ('current', 'available', 'ready', 'error'):
+                with self.subTest(phase=phase):
+                    previous.change(release=latest, phase=phase, message='旧缓存状态', staged=staged)
+                    updater = ApplicationUpdates(directory, '0.4.121')
+                    state = updater.snapshot()
+                    self.assertEqual(state['phase'], 'error' if phase == 'error' else 'current')
+                    self.assertEqual(
+                        state['message'],
+                        '旧缓存状态' if phase == 'error' else '当前版本高于最新正式版',
+                    )
+                    self.assertFalse(state['available'])
+                    self.assertFalse(state['release']['available'])
+                    self.assertEqual(state['release']['version'], '0.4.120')
+                    self.assertNotIn('staged', state)
+                    self.assertEqual(updater.data['phase'], phase)
+                    self.assertTrue(folder.is_dir())
+
     def test_rate_limit_uses_small_release_manifest_with_identical_asset_validation(self):
         from urllib.error import HTTPError
         from backend.application_updates import MANIFEST
@@ -226,13 +275,22 @@ class UpdateAsyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_conditionally_cached_release_is_revalidated_against_running_version(self):
         from urllib.error import HTTPError
-        with tempfile.TemporaryDirectory() as directory:
-            updater=ApplicationUpdates(directory,'0.4.120')
-            updater.change(release=select_release(release(),'0.4.119'),etag='cached')
-            client=SimpleNamespace(open=Mock(side_effect=HTTPError(API,304,'Not modified',{},None)))
-            with patch('backend.application_updates.opener',return_value=client):updater.check()
-            self.assertEqual(updater.snapshot()['phase'],'current');self.assertFalse(updater.snapshot()['available'])
-            self.assertEqual(client.open.call_args.args[0].get_header('If-none-match'),'cached')
+        for current, message in (
+            ('0.4.120', '当前已是最新版本'),
+            ('0.4.121', '当前版本高于最新正式版'),
+        ):
+            with self.subTest(current=current), tempfile.TemporaryDirectory() as directory:
+                updater = ApplicationUpdates(directory, current)
+                updater.change(release=select_release(release(), '0.4.119'), etag='cached')
+                client = SimpleNamespace(open=Mock(side_effect=HTTPError(API, 304, 'Not modified', {}, None)))
+                with patch('backend.application_updates.opener', return_value=client):
+                    updater.check()
+                state = updater.snapshot()
+                self.assertEqual(state['phase'], 'current')
+                self.assertEqual(state['message'], message)
+                self.assertEqual(state['release']['version'], '0.4.120')
+                self.assertFalse(state['available'])
+                self.assertEqual(client.open.call_args.args[0].get_header('If-none-match'), 'cached')
 
     async def test_download_job_returns_immediately_and_preserves_error_without_install(self):
         with tempfile.TemporaryDirectory() as directory:
