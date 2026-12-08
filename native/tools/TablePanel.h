@@ -222,6 +222,25 @@ inline void MenuToolsPanel::drawTableColorOption(const char* label,const char* i
     }
 }
 
+inline void applyTablePreset(MenuToolsPanel& panel,const std::string& name,bool canWrap){
+    const auto previous=panel.tableStyle();
+    auto appearance=panel.tablePresetLibrary.at(name).at("style");
+    appearance["weights"]=previous.at("weights");
+    appearance["alignments"]=previous.at("alignments");
+    if(previous.contains("row_weights")){
+        appearance["wrap"]=true;appearance["row_weights"]=previous.at("row_weights");
+    }
+    if(appearance.value("wrap",false) && !canWrap){
+        panel.tablePresetError="当前表格不支持此预设的自动换行。\nThis table does not support the preset's automatic wrapping.";
+        requireText(panel.tablePresetError);
+        return;
+    }
+    panel.loadTableStyle(appearance);
+    panel.selectedTablePreset=name;
+    panel.tablePresetError.clear();
+    panel.tableChanged();
+}
+
 inline void MenuToolsPanel::drawTablePresets(float scale){
     if(!MenuControls::section("表格预设",false))return;
     std::vector<std::pair<std::string,std::string>> rows;
@@ -229,17 +248,7 @@ inline void MenuToolsPanel::drawTablePresets(float scale){
     const char* label=selectedTablePreset.empty()?"应用表格样式":selectedTablePreset.c_str();
     ImGui::BeginDisabled(tablePresetPending);
     const int index=MenuControls::listChoice("##table-presets",label,rows,nullptr,nullptr,nullptr,{},scale,"暂无表格预设");
-    if(index>=0){
-        selectedTablePreset=rows[index].second;
-        const auto previous=tableStyle();
-        auto appearance=tablePresetLibrary.at(selectedTablePreset).at("style");
-        appearance["weights"]=previous.at("weights");
-        appearance["alignments"]=previous.at("alignments");
-        if(previous.contains("row_weights")){
-            appearance["wrap"]=true;appearance["row_weights"]=previous.at("row_weights");
-        }
-        loadTableStyle(appearance);tableChanged();
-    }
+    if(index>=0)applyTablePreset(*this,rows[index].second,tableNativeTrial());
     MenuControls::input("##table-preset-name","预设名称",tablePresetName,sizeof(tablePresetName));
     const auto submit=[&](Json command){
         tablePresetPending=true;tablePresetError.clear();

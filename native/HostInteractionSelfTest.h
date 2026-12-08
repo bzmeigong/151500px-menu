@@ -789,6 +789,35 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             editor.closeFontSamples();
             ImGui::ClearActiveID();std::cout<<"Font menu passed: background raster, visible row cache, hover hit, face and weight selection\n";
         }
+        {
+            MenuToolsPanel editor;editor.mode="typeset";
+            editor.cells={{"Header","Name"},{"Two\nlines","Value"}};
+            editor.tableCell=1;editor.tablePlaced=true;
+            editor.loadTableStyle({{"border_style","three-line"},{"weights",{3,5}},{"alignments",{"left","right"}}});
+            editor.captureTable();
+            editor.selectedTablePreset="Current";
+            editor.tablePresetLibrary={{"Wrapped",{{"style",{{"wrap",true},{"header",true}}}}},
+                {"Plain",{{"style",{{"border_style","outer"}}}}}};
+            const auto library=editor.tablePresetLibrary;
+            const auto current=editor.tableStyle();
+            const auto snapshot=editor.tableSnapshot;
+            applyTablePreset(editor,"Wrapped",false);
+            if(editor.tableStyle()!=current || editor.tableSnapshot!=snapshot || editor.tableCell!=1 ||
+               !editor.tablePlaced || editor.selectedTablePreset!="Current" || !editor.undoDrafts.empty() ||
+               editor.tablePresetError.find("自动换行")==std::string::npos ||
+               editor.tablePresetError.find("automatic wrapping")==std::string::npos)
+                throw std::runtime_error("Unsupported table preset changed the active draft or selection");
+            applyTablePreset(editor,"Plain",false);
+            if(editor.tableWrap || editor.selectedTablePreset!="Plain" || !editor.tablePresetError.empty() ||
+               editor.tableStyle().value("border_style",std::string())!="outer" || editor.undoDrafts.size()!=1)
+                throw std::runtime_error("A plain table preset was unavailable after a rejected wrapped preset");
+            applyTablePreset(editor,"Wrapped",true);
+            if(!editor.tableWrap || !editor.tableHeader || editor.selectedTablePreset!="Wrapped" ||
+               editor.tablePresetLibrary!=library || editor.cells!=snapshot->grid || editor.tableCell!=1 ||
+               editor.tableStyle().at("weights")!=current.at("weights") ||
+               editor.tableStyle().at("alignments")!=current.at("alignments") || editor.undoDrafts.size()!=2)
+                throw std::runtime_error("A supported wrapped preset lost the table contents or layout");
+        }
         for(bool navigationOnly:{true,false}){
             MenuToolsPanel editor;editor.active=editor.ready=true;editor.mode="typeset";editor.revision="box";
             editor.canvasTextFrame=editor.canvasWrap=true;
