@@ -44,11 +44,13 @@ static int runManagerWindow(DWORD parent,const std::function<void()>& loadFont){
         if(visible && frameDirty){
             const auto nextTheme=panel.currentTheme(),nextFont=panel.fontSize();
             const float dpi=ImGui_ImplWin32_GetDpiScaleForHwnd(window);
-            const bool reapply=(knownTheme(nextTheme) && uiTheme!=nextTheme) || std::abs(dpi-scale)>.01f;
-            if(knownTheme(nextTheme))uiTheme=nextTheme;
-            if(nextFont=="small" || nextFont=="medium" || nextFont=="large")uiFontSize=nextFont;
-            if(reapply){scale=dpi;theme();}
-            if(reapply || fontDirty){
+            const bool dpiChanged=std::abs(dpi-scale)>.01f;
+            const bool fontChanged=(nextFont=="small" || nextFont=="medium" || nextFont=="large") && uiFontSize!=nextFont;
+            const bool themeChanged=knownTheme(nextTheme) && uiTheme!=nextTheme;
+            if(themeChanged)uiTheme=nextTheme;
+            if(fontChanged)uiFontSize=nextFont;
+            if(dpiChanged || themeChanged){scale=dpi;theme();}
+            if(dpiChanged || fontChanged || fontDirty){
                 ImGui_ImplDX11_InvalidateDeviceObjects();
                 loadFont();
                 if(!prepareRendererResources() && !recoverRenderer())return 1;

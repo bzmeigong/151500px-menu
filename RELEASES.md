@@ -1,5 +1,12 @@
 # 发行记录
 
+## 0.4.624（UXP 0.3.212，目录版）
+
+大幅提速后台管理窗口打开速度，彻底消除约 3 秒的打开卡顿：
+- **默认切换至原生 C++ / DX11 后台管理窗口（`MenuHost.exe --manager-window`）**：实测旧版 C# WinForms `ControlHost.exe` 仅冷启动与建窗就耗时约 `2,914 ms`（.NET CLR 冷启动 + JIT + `WS_EX_COMPOSITED` 下一次建 130 个控件 + UI 线程反序列化 76 KB 状态 JSON）；切换为原生 C++ 后台管理窗后，冷启动直达首帧请求仅约 `177 ms`（提速约 **16.5 倍**），零 .NET 启动开销、零闪烁，并同步在「诊断」页展示 Hook 权限核查、最近失聪与键态自愈记录。设置环境变量 `PX_MENU_NATIVE_MANAGER_TRIAL=0` 仍可切回旧版 `ControlHost.exe`。
+- **消除原生管理窗首帧多余字体图集重建**：[HostManagerWindow.h](native/HostManagerWindow.h) 在首次同步 Photoshop 主题色但 DPI 与字号未变时仅刷新配色，不再重建 DX11 字体纹理。
+- **同步优化旧版 `ControlHost.exe` 回退路径**：[ControlClient.cs](native/ControlClient.cs) 将 76 KB 状态 JSON 反序列化移至后台线程；[ControlHost.cs](native/ControlHost.cs) 在 `Build()` 期间暂停重绘（`WM_SETREDRAW` + `SuspendLayout`）避免 130 次级联合成重绘。
+
 ## 0.4.623（UXP 0.3.212，目录版）
 
 全面加固原生按键 Hook 通道可靠性（落实 `H-1`–`H-6`）：

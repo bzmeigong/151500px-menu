@@ -41,7 +41,8 @@ sealed class ControlClient : IDisposable
     }
     public async Task<Map> Status()
     {
-        var value = Json.Deserialize<Map>(await http.GetStringAsync("api/status"));
+        var raw = await http.GetStringAsync("api/status").ConfigureAwait(false);
+        var value = await Task.Run(() => Json.Deserialize<Map>(raw)).ConfigureAwait(false);
         Verify(value);
         return value;
     }

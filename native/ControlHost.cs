@@ -20,6 +20,7 @@ sealed partial class ControlHost : Form
     readonly int backendPid;
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll",SetLastError=true)] static extern SafeWaitHandle OpenProcess(uint access,bool inherit,int pid);
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(SafeWaitHandle handle,uint milliseconds);
     readonly Timer timer = new Timer { Interval = 2500 };
@@ -185,6 +186,10 @@ sealed partial class ControlHost : Form
     {
         loading=true;
         string selected=currentPage;
+        bool redrawSuspended = IsHandleCreated && Visible;
+        if (redrawSuspended) SendMessage(Handle, 0x000B, IntPtr.Zero, IntPtr.Zero); // WM_SETREDRAW = FALSE
+        SuspendLayout();
+        pages.SuspendLayout();
         try {
             foreach(var page in sections.Values)page.Dispose();
             sections.Clear();
@@ -243,7 +248,15 @@ sealed partial class ControlHost : Form
             Export("导出任务诊断","tasks.list");
             Page("logs","日志");Button("刷新日志",async()=>SetReport("logs",Convert.ToString(ControlClient.Get(await client.Call("logs.read"),"text"))));
             BuildNavigation(); ShowSection(selected);
-        } finally {loading=false;}
+        } finally {
+            pages.ResumeLayout(true);
+            ResumeLayout(true);
+            if (redrawSuspended && !IsDisposed) {
+                SendMessage(Handle, 0x000B, new IntPtr(1), IntPtr.Zero); // WM_SETREDRAW = TRUE
+                Invalidate(true);
+            }
+            loading=false;
+        }
     }
     TableLayoutPanel SettingsTable(string key,string caption)
     {

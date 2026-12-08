@@ -90,7 +90,7 @@ class ControlWindow:
             return {"message": "后台管理已打开"}
 
     def _launch(self, loop):
-        native = os.environ.get("PX_MENU_NATIVE_MANAGER_TRIAL") == "1"
+        native = os.environ.get("PX_MENU_NATIVE_MANAGER_TRIAL", "1") != "0"
         host = ROOT / ("native/MenuHost.exe" if native else "native/control/ControlHost.exe")
         if not host.is_file():
             raise RuntimeError(f"后台窗口组件缺失，可手动访问 {self.url}")

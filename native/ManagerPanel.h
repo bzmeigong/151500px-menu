@@ -745,6 +745,20 @@ class Panel {
         const auto& findings=value({"diagnostics","findings"});
         if(findings.is_array())for(const auto& finding:findings)
             if(finding.is_string())line(t(diagnosticFinding(finding)),MenuTextRole::Secondary);
+        if(flag({"input_diagnostics","integrity","mismatch"})){
+            const auto msg=s({"input_diagnostics","integrity","message"});
+            if(!msg.empty())line(msg,MenuTextRole::Control);
+        } else if(flag({"input_diagnostics","hook_blocked"})){
+            line(t({"快捷键通道被系统阻止，请检查权限并通过桌面重启后台。","Shortcut hook is blocked by Windows; restart from desktop."}),MenuTextRole::Control);
+        }
+        const auto& lastDeaf=value({"input_diagnostics","last_deaf"});
+        if(lastDeaf.is_object())
+            fieldLine({"最近 Hook 失聪","Last hook deafness"},
+                "L"+text(valueAt(lastDeaf,{"level"}))+" · "+text(valueAt(lastDeaf,{"duration_ms"}))+" ms",MenuTextRole::Secondary);
+        const auto& lastRec=value({"input_diagnostics","last_reconciled"});
+        if(lastRec.is_object())
+            fieldLine({"最近键态自愈","Last key reconcile"},
+                text(valueAt(lastRec,{"reason"}))+" · "+text(valueAt(lastRec,{"count"})),MenuTextRole::Secondary);
 
         action({"开始只读诊断","Run read-only diagnostics"},"diagnostics.start",mayStart,{{"scope",scopeIds[diagnosticScope]}});
         exportReport({"导出统一报告","Export diagnostics report"},"diagnostics.export",flag({"diagnostics","ready"}));
