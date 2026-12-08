@@ -1,4 +1,7 @@
 import copy
+import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -161,6 +164,69 @@ class PointTextPdfTests(unittest.TestCase):
         raw['textStyleRange'] = [{**style,'to':2},{**style,'from':2,'to':5}]
         raw['paragraphStyleRange'][0]['to'] = 5
         self.assertIsNone(point_text_pdf.layout(model,extended=True))
+
+    @unittest.skipUnless(os.name == 'nt' and os.environ.get('PX_MENU_TEST_GLYPH_OUTLINE_EXE'),
+                         'set PX_MENU_TEST_GLYPH_OUTLINE_EXE to the private native build')
+    def test_native_manual_pairs_change_only_explicit_advances(self):
+        executable = os.environ['PX_MENU_TEST_GLYPH_OUTLINE_EXE']
+
+        def outline(dpi, text, pairs=(), tracking=0):
+            model = point_source()
+            model['canvas']['resolution'] = dpi
+            raw = model['layer']['text']
+            raw['textKey'] = text
+            raw['textStyleRange'][0]['to'] = raw['paragraphStyleRange'][0]['to'] = len(text)+1
+            raw['textStyleRange'][0]['textStyle'].update(
+                fontPostScriptName='ArialMT', textLanguage='englishLanguage', tracking=tracking)
+            if pairs:
+                raw['kerningRange'] = [
+                    {'_obj':'kerningRange', 'from':right, 'to':right+1, 'kerning':value}
+                    for right, value in pairs]
+            plan = point_text_pdf.layout(model, extended=True)
+            self.assertIsInstance(plan, point_text_pdf.PointPlan)
+            payload = {'directory':'', 'lines':[plan.lines[0].shape]}
+            result = subprocess.run(
+                [executable, '--glyph-outlines'], input=json.dumps(payload).encode('ascii')+b'\n',
+                capture_output=True, check=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+            return json.loads(result.stdout)
+
+        def accepted(dpi, text, pairs=(), tracking=0):
+            reply = outline(dpi, text, pairs, tracking)
+            self.assertEqual(reply['status'], 0, reply)
+            return reply['outlines'][0]
+
+        for dpi in (72, 300):
+            with self.subTest(dpi=dpi):
+                size = 12*dpi/72
+                a = accepted(dpi, 'A')['advance']
+                v = accepted(dpi, 'V')['advance']
+                auto = accepted(dpi, 'AVA')['advance']
+                pair_width = accepted(dpi, 'AV')['advance'] + accepted(dpi, 'VA')['advance'] - v
+                self.assertAlmostEqual(auto, pair_width, delta=.005)
+                self.assertLess(auto, 2*a+v)
+                self.assertAlmostEqual(
+                    accepted(dpi, 'AVA', tracking=35)['advance'], auto+3*size*.035, delta=.005)
+
+                no_kern = accepted(dpi, 'AVA', [(1, 0), (2, 0)], tracking=35)
+                self.assertAlmostEqual(no_kern['advance'], 2*a+v+3*size*.035, delta=.005)
+                adjusted = accepted(dpi, 'AVA', [(1, 0), (2, 100)], tracking=35)
+                self.assertAlmostEqual(adjusted['advance']-no_kern['advance'], size*.1, delta=.005)
+                self.assertAlmostEqual(adjusted['bounds'][2]-no_kern['bounds'][2], size*.1, delta=.005)
+                mixed = accepted(dpi, 'AVA', [(1, -120), (2, 100)])
+                self.assertAlmostEqual(mixed['advance'], 2*a+v-size*.02, delta=.005)
+
+                partial = outline(dpi, 'AVA', [(2, 0)])
+                self.assertEqual(partial['status'], 3, partial)
+                self.assertNotIn('outlines', partial)
+                clipped = outline(dpi, 'AVA', [(1, -900), (2, 0)])
+                self.assertEqual(clipped['status'], 3, clipped)
+                self.assertNotIn('outlines', clipped)
+
+    def test_trial_optical_kerning_keeps_host_composition(self):
+        model = point_source()
+        model['layer']['text']['textStyleRange'][0]['textStyle']['autoKern'] = 'opticalKern'
+        self.assertIsNone(point_text_pdf.layout(model, extended=True))
+        self.assertIsNone(point_text_pdf.layout(model, extended=False))
 
     def test_trial_cjk_private_face_with_tracking_and_manual_pair_at_both_resolutions(self):
         for dpi in (72,300):

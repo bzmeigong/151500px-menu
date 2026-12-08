@@ -432,20 +432,34 @@ class Outlines {
                 return s.range.startPosition <= left && left + 1 < s.range.startPosition + s.range.length;
             });
             if (style == styles.end()) throw Unsupported("Manual spacing crosses style boundaries");
-            check(spacing->SetPairKerning(FALSE, {left, 1}), "Manual pair mode unavailable");
             manual.push_back({left, style->size * style->tracking / 1000, style->size * value / 1000});
         }
         if (!manual.empty()) {
-            const auto before = advances(*shaped.Get(), UINT32(text.size()));
+            const auto length = UINT32(text.size());
+            // A DirectWrite kerning range can affect the pair on either side of its boundary.
+            // Only use a single unkerned baseline when every pair has an explicit override.
+            if (styles.size() != 1 || manual.size() != length - 1)
+                throw Unsupported("Manual spacing requires complete coverage of one text style");
+            check(spacing->SetPairKerning(FALSE, {0, length}), "Manual pair mode unavailable");
+            ComPtr<IDWriteTypography> typography;
+            check(write->CreateTypography(typography.GetAddressOf()), "Manual pair typography unavailable");
+            check(typography->AddFontFeature({DWRITE_FONT_FEATURE_TAG_KERNING, 0}),
+                "Cannot disable font kerning for manual pairs");
+            check(shaped->SetTypography(typography.Get(), {0, length}), "Cannot apply manual pair typography");
+            const auto before = advances(*shaped.Get(), length);
+            if (std::any_of(before.begin(), before.end(), [](float width) {
+                    return !std::isfinite(width) || width < 0;
+                }))
+                throw Unsupported("Manual spacing crosses a shaped text cluster");
             for (const auto& pair : manual) {
-                if (before[pair.left] < 0 || before[pair.left + 1] < 0)
-                    throw Unsupported("Manual spacing crosses a shaped text cluster");
                 check(spacing->SetCharacterSpacing(0, pair.tracking + pair.delta, 0, {pair.left, 1}),
                     "Manual pair spacing unavailable");
             }
-            const auto after = advances(*shaped.Get(), UINT32(text.size()));
-            for (const auto& pair : manual) {
-                if (after[pair.left] < 0 || std::abs(after[pair.left] - before[pair.left] - pair.delta) > .01f)
+            const auto after = advances(*shaped.Get(), length);
+            for (UINT32 index = 0; index < length; ++index) {
+                const float delta = index < manual.size() ? manual[index].delta : 0;
+                if (!std::isfinite(after[index]) || after[index] < 0 ||
+                    std::abs(after[index] - before[index] - delta) > .01f)
                     throw Unsupported("The requested manual pair advance could not be reproduced");
             }
         }
