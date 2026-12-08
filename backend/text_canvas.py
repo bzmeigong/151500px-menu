@@ -107,9 +107,12 @@ async def read(runtime, hwnd, target, *, background=False, trace=None, legacy_br
     identity = secrets.token_hex(16)
     request = folder/('read-'+identity+'.json')
     result = folder/(identity+'.json')
-    pixels = folder/(identity+'.rgba')
+    rgba = folder/(identity+'.rgba')
+    bgra = folder/(identity+'.bgra')
+    request_bgra = ready['version'] >= 4
     atomic_json(request,{'session':ready['session'],'token':ready['token'],'id':identity,
-                         'doc':target['document_id'],'layer':target['active_layer_id'],'background':background,'expires':int(time.time()*1000)+12000})
+                         'doc':target['document_id'],'layer':target['active_layer_id'],'background':background,'expires':int(time.time()*1000)+12000,
+                         **({'pixel_format':'bgra'} if request_bgra else {})})
     if trace:logging.info('Typeset epoch=%s request=%s generator request=%s stage=published',*trace,identity)
     started=time.monotonic()
     deadline=started+13
@@ -128,7 +131,7 @@ async def read(runtime, hwnd, target, *, background=False, trace=None, legacy_br
         trace=data.get('trace')
         if isinstance(trace,dict):
             metrics={key:value for key,value in trace.items() if key in
-                     ('source_width','source_height','layers','identity_ms','tree_ms','geometry_ms','pixels_ms','publish_ms','total_ms')
+                     ('source_width','source_height','layers','identity_ms','tree_ms','geometry_ms','pixels_ms','pack_ms','publish_ms','total_ms')
                      and type(value) in (int,float) and 0<=value<=1000000}
         else:metrics={}
         logging.info('Typeset generator request=%s stage=receipt elapsed_ms=%d metrics=%s',identity,(time.monotonic()-started)*1000,metrics)
@@ -145,6 +148,10 @@ async def read(runtime, hwnd, target, *, background=False, trace=None, legacy_br
                     return transparent
             history=data.get('history') if data.get('doc')==target['document_id'] and data.get('layer')==target['active_layer_id'] else None
             raise CanvasUnavailable(data['error'],state='limited' if data.get('error_code')=='limited' or type(history) is int else 'failed',history=history)
+        pixel_format=data.get('pixel_format','rgba')
+        if pixel_format not in ('rgba','bgra') or (pixel_format=='bgra' and not request_bgra):
+            raise RuntimeError('画布像素格式无效')
+        pixels=bgra if pixel_format=='bgra' else rgba
         w,h=data.get('width'),data.get('height')
         limit=2048 if background else 640
         if (data.get('doc')!=target['document_id'] or data.get('layer')!=target['active_layer_id']
@@ -163,10 +170,11 @@ async def read(runtime, hwnd, target, *, background=False, trace=None, legacy_br
         box=data.get('box') if background else None
         frame=data.get('text_frame') if background else None
         return memory,{'mapping':identity,'width':w,'height':h,'history':data['history'],'background':background,
+                       **({'pixel_format':'bgra'} if pixel_format=='bgra' else {}),
                        **{key:metrics[key] for key in ('source_width','source_height') if key in metrics},
                        'box':box if valid_box(box) else None,'text_frame':frame if valid_text_frame(frame) else None}
     finally:
-        for path in (pixels,request,result):path.unlink(missing_ok=True)
+        for path in (rgba,bgra,request,result):path.unlink(missing_ok=True)
 
 
 def read_reference(bridge,saved):

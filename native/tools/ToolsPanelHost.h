@@ -528,7 +528,8 @@ struct MenuToolsPanel {
         for(const auto& item:result.at("pixels")){if(!item.is_number_integer() || item.get<int64_t>()<0 || item.get<int64_t>()>255)return false;pixels.push_back(item.get<unsigned char>());}
         return loadPixels(w,h,pixels.data());
     }
-    bool loadPixels(int w,int h,const void* pixels,ID3D11ShaderResourceView** proof=nullptr);
+    bool loadPixels(int w,int h,const void* pixels,ID3D11ShaderResourceView** proof=nullptr,
+                    DXGI_FORMAT format=DXGI_FORMAT_R8G8B8A8_UNORM);
     static std::wstring wideText(std::string_view text);
     bool layoutLocalDraft(float width,float height,float em,bool processed=false,ImU32 bodyInk=0);
     using DraftRows=std::vector<FontSampleRaster::DraftLayout>;

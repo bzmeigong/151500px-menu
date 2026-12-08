@@ -36,6 +36,8 @@ exports.init = function (generator) {
             for(const [key,expires] of seen)if(expires<now)seen.delete(key);
             if(seen.has(id))return;
             seen.set(id,req.expires);accepted=true;
+            if(req.pixel_format!==undefined && req.pixel_format!=="bgra" && req.pixel_format!=="rgba")
+                throw Error("画布像素格式无效");
             if(active)throw Error("上一项背景读取仍在执行，请稍后重试背景");
             active=ownsRead=true;
             const before = String(await generator.evaluateJSXString(identityScript,true));
@@ -103,7 +105,8 @@ exports.init = function (generator) {
             }
             if(Date.now()>req.expires)throw Error("背景读取已过期，请重试背景");
             const publishStarted=elapsed();
-            const rgba=Buffer.alloc(outW*outH*4);
+            const pixels=Buffer.alloc(outW*outH*4);
+            let format="rgba";
             // Photoshop returns a zero-size pixmap with no usable sample
             // format when the visible composite is fully transparent.
             if(pix && !(pix.width===0 && pix.height===0)){
@@ -117,21 +120,41 @@ exports.init = function (generator) {
                 const packed=Buffer.isBuffer(pix.pixels) && pix.channelCount===4 && pix.bytesPerPixel===4 &&
                     pix.rowBytes===pix.width*4 && pix.pixels.length===pix.width*pix.height*4 &&
                     typeof pix.getPixel4==="function" && pix.getPixel===pix.getPixel4;
-                for(let y=0;y<pix.height;y++){
-                    let dest=((originY+y)*outW+originX)*4;
-                    for(let x=0,index=y*pix.width;x<pix.width;x++,index++,dest+=4){
-                        if(packed){
-                            const src=index*4;
-                            rgba[dest]=pix.pixels[src+1];rgba[dest+1]=pix.pixels[src+2];
-                            rgba[dest+2]=pix.pixels[src+3];rgba[dest+3]=pix.pixels[src];
-                        }else{
-                            const pixel=pix.getPixel(index);
-                            rgba[dest]=pixel.r;rgba[dest+1]=pixel.g;rgba[dest+2]=pixel.b;rgba[dest+3]=pixel.a===undefined?255:pixel.a;
+                if(packed && pix.width>0 && pix.height>0 && req.pixel_format==="bgra"){
+                    // Reversing four packed ARGB bytes produces BGRA without modifying Photoshop's buffer.
+                    const rowBytes=pix.width*4;
+                    if(pix.width===outW){
+                        const start=originY*rowBytes;
+                        pix.pixels.copy(pixels,start);
+                        pixels.subarray(start,start+pix.pixels.length).swap32();
+                    }else{
+                        for(let y=0;y<pix.height;y++){
+                            const dest=((originY+y)*outW+originX)*4,src=y*rowBytes;
+                            pix.pixels.copy(pixels,dest,src,src+rowBytes);
+                            pixels.subarray(dest,dest+rowBytes).swap32();
+                        }
+                    }
+                    format="bgra";
+                }else{
+                    for(let y=0;y<pix.height;y++){
+                        let dest=((originY+y)*outW+originX)*4;
+                        for(let x=0,index=y*pix.width;x<pix.width;x++,index++,dest+=4){
+                            if(packed){
+                                const src=index*4;
+                                pixels[dest]=pix.pixels[src+1];pixels[dest+1]=pix.pixels[src+2];
+                                pixels[dest+2]=pix.pixels[src+3];pixels[dest+3]=pix.pixels[src];
+                            }else{
+                                const pixel=pix.getPixel(index);
+                                pixels[dest]=pixel.r;pixels[dest+1]=pixel.g;
+                                pixels[dest+2]=pixel.b;pixels[dest+3]=pixel.a===undefined?255:pixel.a;
+                            }
                         }
                     }
                 }
             }
-            publish(id+".rgba",rgba);
+            trace.pack_ms=elapsed()-publishStarted;
+            publish(id+"."+format,pixels);
+            if(format==="bgra")result.pixel_format=format;
             trace.publish_ms=elapsed()-publishStarted;
             Object.assign(result,{width:outW,height:outH,background,box,text_frame:textFrame});
         } catch(e) { result.error=String(e); }

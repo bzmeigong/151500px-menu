@@ -195,8 +195,8 @@ inline void MenuToolsPanel::clearProof(){
     proofCurrent=false;sharpProofScale=sharpAttempt=1;
 }
 
-inline bool MenuToolsPanel::loadPixels(int w,int h,const void* pixels,ID3D11ShaderResourceView** proof){
-    D3D11_TEXTURE2D_DESC desc{};desc.Width=w;desc.Height=h;desc.MipLevels=desc.ArraySize=1;desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_IMMUTABLE;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+inline bool MenuToolsPanel::loadPixels(int w,int h,const void* pixels,ID3D11ShaderResourceView** proof,DXGI_FORMAT format){
+    D3D11_TEXTURE2D_DESC desc{};desc.Width=w;desc.Height=h;desc.MipLevels=desc.ArraySize=1;desc.Format=format;desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_IMMUTABLE;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
     D3D11_SUBRESOURCE_DATA data{pixels,UINT(w*4),0};ID3D11Texture2D* texture=nullptr;
     if(!device || FAILED(device->CreateTexture2D(&desc,&data,&texture)))return false;
     ID3D11ShaderResourceView* view=nullptr;
@@ -617,6 +617,13 @@ inline bool MenuToolsPanel::loadProofPixels(BYTE* bytes,DWORD length,int width,i
 inline bool MenuToolsPanel::loadCanvas(const Json& value){
     const bool proof=value.value("encoding",std::string())=="png";
     const bool reference=value.value("reference",false);
+    DXGI_FORMAT format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    const auto order=value.find("pixel_format");
+    if(order!=value.end()){
+        if(reference || value.contains("encoding") || !order->is_string())return false;
+        if(*order=="bgra")format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        else if(*order!="rgba")return false;
+    }
     if(!proof || reference)clearPreview();
     const auto key=value.value("mapping",std::string());
     const int w=value.value("width",0),h=value.value("height",0);
@@ -628,7 +635,7 @@ inline bool MenuToolsPanel::loadCanvas(const Json& value){
     if(!file)return false;
     void* view=MapViewOfFile(file,FILE_MAP_READ,0,0,bytes);
     const bool loaded=view && (proof?loadProofPixels(static_cast<BYTE*>(view),DWORD(bytes),w,h,
-        reference?&thumbnail:value.value("scale",1)>1?&sharpProofImage:&proofImage):loadPixels(w,h,view));
+        reference?&thumbnail:value.value("scale",1)>1?&sharpProofImage:&proofImage):loadPixels(w,h,view,nullptr,format));
     if(loaded && proof && reference)thumbnailSize={float(w),float(h)};
     if(view)UnmapViewOfFile(view);
     CloseHandle(file);return loaded;

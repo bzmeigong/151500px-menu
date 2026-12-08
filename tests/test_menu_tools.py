@@ -14,7 +14,7 @@ from backend.menu_tools import MenuTools
 from backend.text_tools import TextTools
 from backend.layer_search import LayerSearch
 from backend.desktop import Desktop, typeset_bounds
-from backend.text_canvas import CanvasUnavailable, connection, valid_text_frame
+from backend.text_canvas import CanvasUnavailable, connection, read as read_canvas, valid_text_frame
 from backend.paths import ROOT
 
 
@@ -47,6 +47,44 @@ class CanvasGeometryTests(unittest.TestCase):
         self.assertFalse(valid_text_frame({**frame,'em':float('inf')}))
         self.assertFalse(valid_text_frame({**frame,'box':[.9,0,.25,1]}))
         self.assertFalse(valid_text_frame({**frame,'color':[255,0,-1]}))
+
+
+class GeneratorPixelFormatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_generator_only_reads_the_negotiated_pixel_file(self):
+        target={'document_id':7,'active_layer_id':9}
+        raw=b'\x13\x2a\x17\xcf'
+        cases=((3,{},'.rgba',False), (4,{},'.rgba',False), (4,{'pixel_format':'bgra'},'.bgra',False),
+               (3,{'pixel_format':'bgra'},'.bgra',True), (4,{'pixel_format':'argb'},'.rgba',True),
+               (4,{'pixel_format':None},'.rgba',True), (4,{'pixel_format':['bgra']},'.bgra',True))
+        for version, fields, suffix, rejected in cases:
+            with self.subTest(version=version,fields=fields), TemporaryDirectory() as runtime:
+                folder=Path(runtime)/'text-canvas'
+                folder.mkdir()
+                ready={'version':version,'session':'test','token':'a'*32}
+
+                def produce(path, request):
+                    self.assertEqual(request.get('pixel_format'),'bgra' if version==4 else None)
+                    self.assertEqual((request['doc'],request['layer']),(7,9))
+                    path.write_text(json.dumps(request),'utf-8')
+                    identity=request['id']
+                    (folder/(identity+suffix)).write_bytes(raw)
+                    reply={'id':identity,'session':'test','doc':7,'layer':9,'width':1,'height':1,
+                           'history':34,'background':True,**fields}
+                    (folder/(identity+'.json')).write_text(json.dumps(reply),'utf-8')
+
+                with patch('backend.text_canvas.connection',return_value=ready), \
+                     patch('backend.text_canvas.atomic_json',side_effect=produce):
+                    if rejected:
+                        with self.assertRaisesRegex(RuntimeError,'画布像素格式无效'):
+                            await read_canvas(runtime,51,target,background=True)
+                    else:
+                        memory,result=await read_canvas(runtime,51,target,background=True)
+                        try:
+                            self.assertEqual(memory[:],raw)
+                            self.assertEqual(result.get('pixel_format'),fields.get('pixel_format'))
+                        finally:
+                            memory.close()
+                self.assertFalse(list(folder.iterdir()))
 
 
 class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
