@@ -377,6 +377,23 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 }
                 labelCapability["capabilities"]=Json::object();
                 if(supportedLabelCount(labelCapability)!=8)throw std::runtime_error("Missing matrix extended-label capability enabled");
+                Json previewCapability={{"uxp_ready",true},{"uxp_version","0.3.69"},{"layer_preview_available",true}};
+                if(layerPixelPreviewReady(previewCapability))throw std::runtime_error("Old executor enabled search preview");
+                previewCapability["uxp_version"]="0.3.70";
+                if(!layerPixelPreviewReady(previewCapability))throw std::runtime_error("Legacy search preview status lost its capability");
+                previewCapability["layer_preview_available"]=false;
+                if(layerPixelPreviewReady(previewCapability))throw std::runtime_error("Host without imaging enabled search preview");
+                previewCapability["capabilities"]={{"layer_pixel_preview",true}};
+                if(!layerPixelPreviewReady(previewCapability))throw std::runtime_error("Matrix-confirmed search preview hidden");
+                previewCapability["uxp_ready"]=false;
+                if(layerPixelPreviewReady(previewCapability))throw std::runtime_error("Disabled executor enabled search preview");
+                previewCapability.update(Json{{"uxp_ready",true},{"layer_preview_available",true}});
+                for(const auto& disabled: {Json(false),Json("true"),Json()}) {
+                    previewCapability["capabilities"]["layer_pixel_preview"]=disabled;
+                    if(layerPixelPreviewReady(previewCapability))throw std::runtime_error("Unconfirmed matrix enabled search preview");
+                }
+                previewCapability["capabilities"]=Json::object();
+                if(layerPixelPreviewReady(previewCapability))throw std::runtime_error("Missing matrix field enabled search preview");
                 {
                     const bool oldCaps=capsReady,oldAware=layerAware;capsReady=layerAware=true;
                     labelCount=8;redrawPresets();const auto legacy=holdRows[1],bar=capsRows[0];

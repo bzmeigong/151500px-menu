@@ -282,7 +282,7 @@ static void accept(const Json& event) {
         recentReady=ps.value("uxp_ready",false) && ps.value("uxp_version",std::string())!="0.3.1";
         {int major=0,minor=0,patch=0;std::sscanf(ps.value("uxp_version",std::string()).c_str(),"%d.%d.%d",&major,&minor,&patch);
             gradientClipboardAvailable=data.value("gradient_clipboard",false) && ps.value("uxp_ready",false) && (major>0 || minor>3 || minor==3 && patch>=144);}
-        layerPreviewReady=ps.value("layer_preview_available",false);
+        layerPreviewReady=layerPixelPreviewReady(ps);
         if (data.contains("recent_documents")) {
             recentPresets.clear();const auto& recent=data["recent_documents"];
             recentMessage=recent.value("message","");

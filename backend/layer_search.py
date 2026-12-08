@@ -37,6 +37,14 @@ def preview_result(data):
     return data
 
 
+def require_preview_capability(capabilities, *, ready):
+    if capabilities.public_status(ready=ready)['layer_pixel_preview']:
+        return
+    if ready and capabilities.imaging_get_pixels and not capabilities.layer_pixel_preview_protocol:
+        raise RuntimeError('请更新执行插件以读取图层预览')
+    raise RuntimeError('当前PS版本不支持静默图层预览')
+
+
 class LayerSearch:
     def __init__(self, app):
         self.app=app
@@ -66,7 +74,9 @@ class LayerSearch:
         transport=self.app.bridge.transport
         folder,heartbeat=transport._discover()
         if version(heartbeat.get('probe_version'))<(0,3,57):raise RuntimeError('请更新并正常重启PS加载UXP0.3.57')
-        if preview is not None and not UxpCapabilities.from_heartbeat(heartbeat).layer_pixel_preview_protocol:raise RuntimeError('请更新执行插件以读取图层预览')
+        if preview is not None:
+            require_preview_capability(UxpCapabilities.from_heartbeat(heartbeat), ready=True)
+            self.app.require_uxp_enabled()
         token=json.loads(transport.config.read_text('utf-8-sig'))['token']
         identity=secrets.token_hex(16)
         lifetime=15000 if preview is not None else 30000
@@ -105,12 +115,11 @@ class LayerSearch:
     async def preview(self,args,menu_guard=None):
         result,row=self.destination(args)
         self.available()
-        key=args['index']
-        if key in self.previews:return self.previews[key]
         status=await self.app.bridge.status()
         self.available()
-        if not UxpCapabilities.from_status(status).imaging_get_pixels:
-            raise RuntimeError('当前PS版本不支持静默图层预览')
+        require_preview_capability(UxpCapabilities.from_status(status), ready=status.get('uxp_ready') is True)
+        key=args['index']
+        if key in self.previews:return self.previews[key]
         if row.get('type') in ('group','adjustment'):
             return {'available':False,'reason':'此图层类型不支持静默像素预览'}
         value=await asyncio.to_thread(self._read,{},row)

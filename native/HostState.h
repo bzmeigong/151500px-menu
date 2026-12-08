@@ -1,5 +1,7 @@
 #pragma once
 
+#include <charconv>
+
 // State shared by the host frame loop, protocol, and Caps views.
 static HWND window;
 static void (*platformShowWindow)(ImGuiViewport*)=nullptr;
@@ -214,6 +216,27 @@ static int supportedLabelCount(const Json& ps) {
     std::sscanf(ps.value("photoshop_version",std::string()).c_str(),"%d.%d",&host,&hostMinor);
     std::sscanf(ps.value("uxp_version",std::string()).c_str(),"%d.%d.%d",&major,&minor,&patch);
     return (host>25 || host==25 && hostMinor>=2) && ps.value("uxp_ready",false) && ps.value("extended_label_colors",false) && (major>0 || minor>3 || minor==3 && patch>=79)?12:8;
+}
+static bool layerPixelPreviewReady(const Json& ps) {
+    const auto ready=ps.find("uxp_ready");
+    if(ready==ps.end() || !ready->is_boolean() || !ready->get<bool>())return false;
+    if(const auto capabilities=ps.find("capabilities");capabilities!=ps.end()){
+        if(!capabilities->is_object())return false;
+        const auto available=capabilities->find("layer_pixel_preview");
+        return available!=capabilities->end() && available->is_boolean() && available->get<bool>();
+    }
+    // Old status streams only publish the observed API. Require their proven transport floor.
+    const auto available=ps.find("layer_preview_available"),version=ps.find("uxp_version");
+    if(available==ps.end() || !available->is_boolean() || !available->get<bool>() ||
+       version==ps.end() || !version->is_string())return false;
+    const std::string_view text=version->get_ref<const std::string&>();
+    constexpr std::string_view protocol="0.3.";
+    if(text.substr(0,protocol.size())!=protocol)return false;
+    const auto patchText=text.substr(protocol.size());
+    unsigned patch=0;
+    const auto end=patchText.data()+patchText.size();
+    const auto parsed=std::from_chars(patchText.data(),end,patch);
+    return parsed.ec==std::errc{} && parsed.ptr==end && patch>=70;
 }
 static constexpr int recentActionBase=16;
 struct RecentPreset {std::string id,name,size,detail;bool available=true;};
