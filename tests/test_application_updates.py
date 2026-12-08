@@ -12,8 +12,8 @@ import uuid
 import zipfile
 
 from backend.application_updates import (ApplicationUpdates, API, ReleaseRedirects,
-    release_url, select_release, parse_checksum, unpack_package, sha256)
-from backend.update_helper import validate_job, replace, update_receipt, health_matches, wait_processes
+    directory_sha256, release_url, select_release, parse_checksum, unpack_package, sha256)
+from backend.update_helper import validate_job, replace, replace_directory, update_receipt, health_matches, wait_processes
 from backend.settings import atomic_json
 from urllib.request import Request
 
@@ -248,6 +248,73 @@ class UpdateValidationTests(unittest.TestCase):
             self.assertEqual((runtime/'settings.json').read_bytes(),b'keep user settings')
             self.assertEqual(json.loads((folder/'result.json').read_text('utf-8'))['phase'],'rolled-back')
             self.assertEqual(launch_mock.call_count,2)
+
+    def test_onedir_package_unpack_validate_replace_and_rollback(self):
+        from backend.update_helper import apply
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            exe = b'MZ onedir exe'
+            pkg = folder / 'onedir.zip'
+            with zipfile.ZipFile(pkg, 'w') as bundle:
+                bundle.writestr('151500px-menu/151500px-menu.exe', exe)
+                bundle.writestr('151500px-menu/_internal/python311.dll', b'dll-new')
+                bundle.writestr('151500px-menu/_internal/native/MenuHost.exe', b'menu-new')
+                bundle.writestr('151500px-menu.exe.sha256', hashlib.sha256(exe).hexdigest() + '  151500px-menu.exe\n')
+                bundle.writestr('151500px-menu-UXP-0.4.120.zip', b'plugin')
+            stage = folder / 'stage'
+            stage.mkdir()
+            with patch('backend.application_updates.executable_version', return_value='0.4.120'):
+                staged = unpack_package(pkg, stage, '0.4.120', sha256(pkg))
+            self.assertEqual(staged['layout'], 'onedir')
+            self.assertEqual(staged['internal_sha256'], directory_sha256(stage / '_internal'))
+            self.assertEqual((stage / '_internal/native/MenuHost.exe').read_bytes(), b'menu-new')
+
+            # Reject tampered _internal in validate_job and verify rollback restores old _internal + exe
+            runtime = folder / 'runtime'
+            job_dir = runtime / 'application-updates' / uuid.uuid4().hex
+            job_dir.mkdir(parents=True)
+            app_dir = runtime / 'app'
+            app_dir.mkdir()
+            target = app_dir / '151500px-menu.exe'
+            target.write_bytes(b'old exe')
+            (app_dir / '_internal/native').mkdir(parents=True)
+            (app_dir / '_internal/native/MenuHost.exe').write_bytes(b'menu-old')
+            source = job_dir / '151500px-menu.exe'
+            source.write_bytes(exe)
+            helper = job_dir / 'update-host.exe'
+            helper.write_bytes(exe)
+            (job_dir / '_internal/native').mkdir(parents=True)
+            (job_dir / '_internal/python311.dll').write_bytes(b'dll-new')
+            (job_dir / '_internal/native/MenuHost.exe').write_bytes(b'menu-new')
+            job = {
+                'schema': 1, 'id': job_dir.name, 'runtime': str(runtime), 'target': str(target),
+                'old_version': '0.4.119', 'new_version': '0.4.120',
+                'old_sha256': sha256(target), 'new_sha256': sha256(source),
+                'layout': 'onedir', 'internal_sha256': directory_sha256(job_dir / '_internal'),
+                'pids': [123], 'port': 15163, 'headless': True, 'no_desktop': True,
+            }
+            atomic_json(job_dir / 'job.json', job)
+            def metadata(p): return '0.4.120' if Path(p) == source else '0.4.119'
+            with patch('backend.update_helper.executable_version', side_effect=metadata):
+                self.assertEqual(validate_job(job_dir / 'job.json', helper)[2], target)
+                (job_dir / '_internal/python311.dll').write_bytes(b'tampered')
+                with self.assertRaises(ValueError):
+                    validate_job(job_dir / 'job.json', helper)
+                (job_dir / '_internal/python311.dll').write_bytes(b'dll-new')
+
+            process = SimpleNamespace(poll=lambda: 1)
+            with patch('backend.update_helper.validate_job', return_value=(job, job_dir, target, source)),\
+                 patch('backend.update_helper.open_processes', return_value=(SimpleNamespace(), [])),\
+                 patch('backend.update_helper.wait_processes'),\
+                 patch('backend.update_helper.executable_version', return_value='0.4.120'),\
+                 patch('backend.update_helper.launch', return_value=process) as launch_mock,\
+                 patch('backend.update_helper.build_opener', return_value=SimpleNamespace(open=Mock(side_effect=OSError('fail')))):
+                apply(job_dir / 'job.json')
+            self.assertEqual(target.read_bytes(), b'old exe')
+            self.assertEqual((app_dir / '_internal/native/MenuHost.exe').read_bytes(), b'menu-old')
+            self.assertFalse((app_dir / '_internal/python311.dll').exists())
+            self.assertEqual(json.loads((job_dir / 'result.json').read_text('utf-8'))['phase'], 'rolled-back')
+            self.assertEqual(launch_mock.call_count, 2)
 
     def test_interrupted_download_does_not_clear_previously_verified_stage(self):
         with tempfile.TemporaryDirectory() as directory:

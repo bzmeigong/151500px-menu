@@ -194,6 +194,8 @@ sealed partial class ControlHost : Form
             Toggle("切换 UXP 自动更新","uxp.auto","uxp_auto_update","enabled");
             Toggle("切换滤镜自动安装","filter.auto","filter_install","enabled");
             Command("授权安装滤镜","filter.authorize",()=>Idle);
+            Toggle("切换画布组件自动安装","canvas.auto","canvas_install","enabled");
+            Command("授权安装画布组件","canvas.authorize",()=>Idle && S("canvas_install","phase")=="permission");
             Command("卸载输入法服务（管理员）","input.service.remove",()=>Idle && Flag("input_service","registered"));
             Page("packages","离线安装包");
             Button("导入离线包",ImportPackage); Button("安装已核验的包",InstallPackage,()=>Idle && packageToken!=null);
@@ -398,7 +400,7 @@ sealed partial class ControlHost : Form
         case "overview":
             RefreshOverview();break;
         case "settings":case "behavior":case "advanced":LoadFields();break;
-        case "plugins":SetReport(page,T("UXP 执行插件")+"     v"+S("uxp","version")+"     "+T(Flag("uxp","enabled")?"已启用":"已暂停")+Environment.NewLine+S("uxp","plugin_dir")+Environment.NewLine+Environment.NewLine+T("诊断滤镜")+"     "+S("filter_install","message"));break;
+        case "plugins":SetReport(page,T("UXP 执行插件")+"     v"+S("uxp","version")+"     "+T(Flag("uxp","enabled")?"已启用":"已暂停")+Environment.NewLine+S("uxp","plugin_dir")+Environment.NewLine+Environment.NewLine+T("诊断滤镜")+"     "+S("filter_install","message")+Environment.NewLine+T("画布背景组件")+"     "+S("canvas_install","message"));break;
         case "packages":SetReport(page,T("内置版本")+"   "+S("uxp","bundled_version")+Environment.NewLine+T("已安装版本")+"   "+S("uxp","version"));break;
         case "updates":RefreshApplicationUpdate();break;
         case "diagnostics":SetReport(page,Details(Section("diagnostics","input_diagnostics","version_health")));break;

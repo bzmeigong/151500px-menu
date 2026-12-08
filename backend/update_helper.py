@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from urllib.request import build_opener, ProxyHandler
-from .application_updates import HASH, executable_version, sha256, version
+from .application_updates import HASH, directory_sha256, executable_version, sha256, version
 from .settings import atomic_json
 
 
@@ -38,6 +38,14 @@ def validate_job(path, executable):
     if sha256(target)!=data['old_sha256'] or executable_version(target)!=data['old_version']:
         raise ValueError('实际运行入口已改变')
     if sha256(executable)!=data['new_sha256']:raise ValueError('更新助手文件校验失败')
+    layout=data.get('layout','onefile')
+    if layout not in ('onefile','onedir'):raise ValueError('更新布局类型无效')
+    if layout=='onedir':
+        internal_sha=data.get('internal_sha256')
+        if not isinstance(internal_sha,str) or not HASH.fullmatch(internal_sha):
+            raise ValueError('内部运行目录摘要无效')
+        if directory_sha256(folder/'_internal')!=internal_sha:
+            raise ValueError('新应用内部运行目录校验失败')
     return data,folder,target,source
 
 
@@ -87,6 +95,38 @@ def replace(source, target):
     finally:temporary.unlink(missing_ok=True)
 
 
+def replace_directory(source_dir, target_dir):
+    source_dir=Path(source_dir);target_dir=Path(target_dir)
+    temp_new=target_dir.with_name(target_dir.name+'.update-new')
+    temp_old=target_dir.with_name(target_dir.name+'.update-old')
+    if temp_new.exists() or temp_old.exists():
+        raise RuntimeError('已有待处理的目录更新临时文件，请检查后再更新')
+    expected_sha=directory_sha256(source_dir)
+    shutil.copytree(source_dir,temp_new)
+    moved_old=False
+    try:
+        if directory_sha256(temp_new)!=expected_sha:raise ValueError('复制运行目录校验失败')
+        deadline=time.monotonic()+5
+        while True:
+            try:
+                if target_dir.exists() and not moved_old:
+                    os.rename(target_dir,temp_old);moved_old=True
+                os.rename(temp_new,target_dir)
+                break
+            except PermissionError:
+                if time.monotonic()>=deadline:raise
+                time.sleep(.1)
+        if moved_old and temp_old.exists():
+            shutil.rmtree(temp_old,ignore_errors=True)
+    except Exception:
+        if moved_old and temp_old.exists() and not target_dir.exists():
+            try:os.rename(temp_old,target_dir)
+            except OSError:pass
+        raise
+    finally:
+        if temp_new.exists():shutil.rmtree(temp_new,ignore_errors=True)
+
+
 def update_receipt(runtime, target, old_hash, new_hash, new_version):
     path=runtime/'offline-install.json'
     if not path.exists():return
@@ -121,11 +161,24 @@ def apply(path):
         if sha256(target)!=data['old_sha256']:raise ValueError('运行入口在等待期间已改变，未安装更新')
         if sha256(source)!=data['new_sha256'] or executable_version(source)!=data['new_version']:
             raise ValueError('暂存应用在等待期间已改变，未安装更新')
+        is_onedir=data.get('layout')=='onedir'
+        if is_onedir and directory_sha256(folder/'_internal')!=data['internal_sha256']:
+            raise ValueError('暂存运行目录在等待期间已改变，未安装更新')
         backup=folder/'previous-151500px-menu.exe';shutil.copy2(target,backup)
+        target_internal=target.parent/'_internal'
+        backup_internal=folder/'previous-_internal'
+        had_old_internal=target_internal.is_dir()
+        if is_onedir and had_old_internal:
+            shutil.copytree(target_internal,backup_internal)
         receipt=Path(data['runtime'])/'offline-install.json'
         if receipt.exists():shutil.copy2(receipt,folder/'previous-offline-install.json')
         report('replacing','安装已校验的应用；保留旧版本以便恢复')
-        replace(source,target);changed=True
+        if is_onedir:
+            changed=True
+            replace_directory(folder/'_internal',target_internal)
+            replace(source,target)
+        else:
+            replace(source,target);changed=True
         update_receipt(Path(data['runtime']),target,data['old_sha256'],data['new_sha256'],data['new_version'])
         process=launch(target,data)
         client=build_opener(ProxyHandler({}));deadline=time.monotonic()+60
@@ -147,6 +200,13 @@ def apply(path):
         if changed:
             try:
                 replace(folder/'previous-151500px-menu.exe',target)
+                if data.get('layout')=='onedir':
+                    target_internal=target.parent/'_internal'
+                    backup_internal=folder/'previous-_internal'
+                    if backup_internal.is_dir():
+                        replace_directory(backup_internal,target_internal)
+                    elif target_internal.exists():
+                        shutil.rmtree(target_internal)
                 saved=folder/'previous-offline-install.json'
                 if saved.exists():shutil.copy2(saved,Path(data['runtime'])/'offline-install.json')
                 launch(target,data)

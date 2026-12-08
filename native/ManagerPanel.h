@@ -417,6 +417,28 @@ class Panel {
             if(!name.empty())line(path,MenuTextRole::Secondary);
         }
     }
+    void canvasStatus(bool showHosts){
+        const auto installation=s({"canvas_install","installation"});
+        fieldLine({"画布背景组件","Canvas background"},t(installationStatus(installation)),MenuTextRole::Control);
+        const auto phase=s({"canvas_install","phase"});
+        if(phase=="waiting")line(t({"保存并关闭 Photoshop 以继续安装画布组件。","Save and close Photoshop to install the canvas component."}),MenuTextRole::Secondary);
+        else if(phase=="permission")line(t({"画布组件安装需要管理员授权。","Canvas installation requires administrator approval."}),MenuTextRole::Secondary);
+        else if(phase=="authorizing")line(t({"请在 Windows 授权窗口确认。","Confirm in the Windows approval dialog."}),MenuTextRole::Secondary);
+        else if(phase=="error")line(t({"画布组件安装未完成。","Canvas installation did not complete."}),MenuTextRole::Secondary);
+        else if(phase=="disabled")line(t({"已关闭画布组件自动安装。","Canvas auto-install is off."}),MenuTextRole::Secondary);
+        if(!showHosts)return;
+        line(s({"canvas_install","detail"}),MenuTextRole::Secondary);
+        const auto& hosts=value({"canvas_install","hosts"});
+        if(!hosts.is_array())return;
+        for(const auto& host:hosts){
+            const auto path=text(valueAt(host,{"path"}));
+            const auto name=text(valueAt(host,{"name"}));
+            if(name.empty() && path.empty())continue;
+            const auto status=installationStatus(text(valueAt(host,{"installation"})));
+            line((name.empty()?path:name)+"  "+t(status),MenuTextRole::Control);
+            if(!name.empty())line(path,MenuTextRole::Secondary);
+        }
+    }
     void uxpRecovery(){
         if(!uxp())return;
         if(!flag({"photoshop","uxp_recovery","active"})){
@@ -459,6 +481,7 @@ class Panel {
             flag({"menu","ready"})?Label{"已启用","Enabled"}:Label{"准备中","Starting"}));
         uxpStatus(false);
         filterStatus(false);
+        canvasStatus(false);
         uxpRecovery();
         navigation(groups[2],2,0);ImGui::SameLine();navigation({"设置快捷键","Set shortcuts"},1,0);
         navigation({"切换 Photoshop 版本","Switch Photoshop version"},2,2);ImGui::SameLine();
@@ -548,6 +571,7 @@ class Panel {
             action({"授权安装滤镜","Authorize filter installation"},"filter.authorize",idle());
         action({"卸载输入法服务（管理员）","Remove input service (administrator)"},"input.service.remove",idle() && flag({"input_service","registered"}));
         filterStatus(true);
+        canvasStatus(true);
     }
     void packages(){
         if(button({"导入离线包","Import offline package"},canAct())){

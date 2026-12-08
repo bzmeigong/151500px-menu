@@ -52,6 +52,23 @@ def sha256(path):
     return result.hexdigest()
 
 
+def directory_sha256(root):
+    root = Path(root)
+    if not root.is_dir():
+        raise ValueError('内部运行目录缺失')
+    entries = sorted(item for item in root.rglob('*') if item.is_file())
+    if not entries:
+        raise ValueError('内部运行目录为空')
+    digest = hashlib.sha256()
+    for item in entries:
+        rel = item.relative_to(root).as_posix()
+        digest.update(rel.encode('utf-8'))
+        digest.update(b'\0')
+        digest.update(sha256(item).encode('ascii'))
+        digest.update(b'\n')
+    return digest.hexdigest()
+
+
 def release_url(tag, name):
     return f'https://github.com/{REPO}/releases/download/{tag}/{name}'
 
@@ -143,29 +160,66 @@ def executable_version(path):
 
 
 def unpack_package(package, folder, expected_version, expected_sha):
-    """Validate all entries, but extract only the EXE; no ZIP-supplied installer."""
+    """Validate all entries, extracting the verified app binary (and _internal for onedir); no ZIP-supplied installer."""
     if sha256(package)!=expected_sha:raise ValueError('统一安装包 SHA256 不匹配')
-    destination=Path(folder)/'151500px-menu.exe'
+    folder_path=Path(folder).resolve()
+    destination=folder_path/'151500px-menu.exe'
+    internal_root=folder_path/'_internal'
     with zipfile.ZipFile(package) as bundle:
         entries=bundle.infolist();names=[item.filename for item in entries]
-        if len(entries)>150 or len(names)!=len({n.casefold() for n in names}) or sum(i.file_size for i in entries)>256*1024*1024:
+        if len(entries)>2000 or len(names)!=len({n.casefold() for n in names}) or sum(i.file_size for i in entries)>512*1024*1024:
             raise ValueError('安装包结构或解压大小无效')
         for item in entries:
             p=PurePosixPath(item.filename)
             if (not item.filename or chr(0) in item.orig_filename or chr(92) in item.orig_filename or ':' in item.filename or p.is_absolute() or
                 '..' in p.parts or item.flag_bits&1 or (item.external_attr>>16)&0o170000==0o120000):
                 raise ValueError('安装包包含不安全路径或文件')
-        if not {'151500px-menu.exe','151500px-menu.exe.sha256','151500px-menu-UXP-'+expected_version+'.zip'}.issubset(names):
+        required={'151500px-menu.exe.sha256','151500px-menu-UXP-'+expected_version+'.zip'}
+        if not required.issubset(names):
             raise ValueError('需要统一后台安装包，不能使用独立 UXP 或源码 ZIP')
-        if not 0<bundle.getinfo('151500px-menu.exe').file_size<=MAX_DOWNLOAD:
+        onedir='151500px-menu/151500px-menu.exe' in names and '151500px-menu.exe' not in names
+        if onedir:
+            exe_entry='151500px-menu/151500px-menu.exe'
+            internal_entries=[item for item in entries if not item.is_dir() and item.filename.startswith('151500px-menu/_internal/')]
+            if not internal_entries:
+                raise ValueError('目录版安装包缺少 _internal 运行目录')
+        elif '151500px-menu.exe' in names:
+            exe_entry='151500px-menu.exe'
+            internal_entries=[]
+        else:
+            raise ValueError('需要统一后台安装包，不能使用独立 UXP 或源码 ZIP')
+        if not 0<bundle.getinfo(exe_entry).file_size<=MAX_DOWNLOAD:
             raise ValueError('应用大小无效')
         if bundle.getinfo('151500px-menu.exe.sha256').file_size>4096:raise ValueError('应用摘要文件过大')
         exe_sha=parse_checksum(bundle.read('151500px-menu.exe.sha256'),'151500px-menu.exe')
-        with bundle.open('151500px-menu.exe') as source, destination.open('xb') as target:
-            shutil.copyfileobj(source,target,1024*1024)
+        try:
+            with bundle.open(exe_entry) as source, destination.open('xb') as target:
+                shutil.copyfileobj(source,target,1024*1024)
+            if onedir:
+                internal_root.mkdir(parents=True,exist_ok=False)
+                for item in internal_entries:
+                    rel=PurePosixPath(item.filename).relative_to('151500px-menu/_internal')
+                    if not rel.parts or any(part in ('', '.', '..') for part in rel.parts):
+                        raise ValueError('安装包包含不安全路径或文件')
+                    dest=(internal_root.joinpath(*rel.parts)).resolve()
+                    if not dest.is_relative_to(internal_root):
+                        raise ValueError('安装包包含不安全路径或文件')
+                    dest.parent.mkdir(parents=True,exist_ok=True)
+                    with bundle.open(item) as source, dest.open('xb') as target:
+                        shutil.copyfileobj(source,target,1024*1024)
+        except Exception:
+            destination.unlink(missing_ok=True)
+            if internal_root.exists():shutil.rmtree(internal_root,ignore_errors=True)
+            raise
     if sha256(destination)!=exe_sha or executable_version(destination)!=expected_version:
+        destination.unlink(missing_ok=True)
+        if internal_root.exists():shutil.rmtree(internal_root,ignore_errors=True)
         raise ValueError('应用文件校验或版本不匹配')
-    return {'version':expected_version,'sha256':exe_sha,'folder':str(Path(folder).resolve())}
+    result={'version':expected_version,'sha256':exe_sha,'folder':str(folder_path)}
+    if onedir:
+        result['layout']='onedir'
+        result['internal_sha256']=directory_sha256(internal_root)
+    return result
 
 
 class ApplicationUpdates:
@@ -237,6 +291,10 @@ class ApplicationUpdates:
         if folder.parent!=self.root or not re.fullmatch(r'[0-9a-f]{32}',folder.name):
             raise ValueError('更新暂存目录无效')
         if not HASH.fullmatch(stage['sha256']):raise ValueError('暂存摘要无效')
+        if stage.get('layout')=='onedir':
+            if not isinstance(stage.get('internal_sha256'),str) or not HASH.fullmatch(stage['internal_sha256']):
+                raise ValueError('暂存内部目录摘要无效')
+            if not (folder/'_internal').is_dir():raise ValueError('暂存内部目录缺失')
         return folder
 
     def start(self, operation):
@@ -319,6 +377,7 @@ class ApplicationUpdates:
         except Exception:
             # Only files created in this unique stage; retain other stages/backups.
             for name in ('package.zip','151500px-menu.exe'):(folder/name).unlink(missing_ok=True)
+            if (folder/'_internal').exists():shutil.rmtree(folder/'_internal',ignore_errors=True)
             raise
 
     def set_auto(self, enabled):
@@ -345,8 +404,11 @@ class ApplicationUpdates:
         staged=self.snapshot().get('staged')
         if not staged:raise ValueError('请先下载并校验更高版本更新')
         stage_folder=self.stage_folder(staged);source=stage_folder/'151500px-menu.exe'
+        is_onedir=staged.get('layout')=='onedir'
         if sha256(source)!=staged['sha256'] or executable_version(source)!=staged['version']:
             raise ValueError('暂存应用已改变，请重新下载')
+        if is_onedir and await asyncio.to_thread(directory_sha256,stage_folder/'_internal')!=staged['internal_sha256']:
+            raise ValueError('暂存运行目录已改变，请重新下载')
         target=Path(sys.executable).resolve()
         if target.name not in ('151500px-menu.exe', 'PhotoshopMenu.exe') or target.is_relative_to(self.root):raise ValueError('实际运行入口不适合自动更新')
         import win32com.client
@@ -370,9 +432,14 @@ class ApplicationUpdates:
         # The verified new release supplies the helper as well. Keep the
         # --apply-update schema backward-compatible in subsequent releases.
         await asyncio.to_thread(shutil.copy2,source,helper)
+        if is_onedir:
+            await asyncio.to_thread(shutil.copytree,stage_folder/'_internal',folder/'_internal')
         job={'schema':1,'id':folder.name,'runtime':str(self.runtime),'target':str(target),
              'old_sha256':sha256(target),'old_version':self.current,'new_sha256':staged['sha256'],
              'new_version':staged['version'],'pids':ids,'port':port,'headless':headless,'no_desktop':no_desktop}
+        if is_onedir:
+            job['layout']='onedir'
+            job['internal_sha256']=staged['internal_sha256']
         atomic_json(folder/'job.json',job)
         process=subprocess.Popen([str(helper),'--apply-update',str(folder/'job.json')],cwd=str(folder),
                                  stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,

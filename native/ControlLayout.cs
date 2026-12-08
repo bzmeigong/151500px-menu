@@ -156,7 +156,7 @@ sealed partial class ControlHost
         shortcut.Text=T("唤出菜单")+"   "+S("settings","shortcuts","toggle");
         photoshopVersion.Text=S("photoshop","photoshop_version");pluginVersion.Text=S("photoshop","uxp_version");
         renderer.Text=T(!Flag("settings","enabled")?"已暂停":Flag("menu","ready")?"已启用":"准备中");
-        component.Text=T("UXP 执行插件")+"   v"+S("uxp","version")+"     "+T("诊断滤镜")+"   "+S("filter_install","message");
+        component.Text=T("UXP 执行插件")+"   v"+S("uxp","version")+"     "+T("诊断滤镜")+"   "+S("filter_install","message")+"     "+T("画布背景")+"   "+S("canvas_install","message");
     }
     bool UpdateInProgress()
     {
