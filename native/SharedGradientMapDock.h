@@ -1,5 +1,6 @@
 #pragma once
 
+#include <string_view>
 #include <utility>
 
 // A Map renderer can be attached to any HWND whose Photoshop/session identity
@@ -11,6 +12,7 @@ public:
         DWORD ownerPid=0;
         LPARAM epoch=0;
         std::uint64_t generation=0;
+        std::string session;
     };
     using Events=std::function<void(const Binding&,const Json&)>;
 
@@ -90,10 +92,15 @@ private:
 public:
     ~SharedGradientMapDock(){close();}
 
-    bool open(HWND owner,LPARAM epoch,const Json& initial,RECT frame,
+    static bool validSession(std::string_view session) {
+        return session.size()==32 && std::all_of(session.begin(),session.end(),
+            [](char c){return (c>='0' && c<='9') || (c>='a' && c<='f');});
+    }
+
+    bool open(HWND owner,LPARAM epoch,std::string_view session,const Json& initial,RECT frame,
               const HostWindowSurface& primary,ID3D11DeviceContext* context,Events dispatch) {
         const auto generation=GradientMapDraft::generation(initial);
-        if(binding.hwnd || !dispatch || epoch<=0 || !generation || !IsWindowEnabled(owner) ||
+        if(binding.hwnd || !dispatch || epoch<=0 || !generation || !validSession(session) || !IsWindowEnabled(owner) ||
            !initial.contains("type") || initial["type"]!="gradient.open" ||
            !initial.contains("phase") || initial["phase"]!="editing" ||
            !GradientMapDraft::valid(initial.value("draft",Json())) ||
@@ -112,7 +119,7 @@ public:
         const auto hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOREDIRECTIONBITMAP,
             className,L"",WS_POPUP,frame.left,frame.top,frame.right-frame.left,frame.bottom-frame.top,
             owner,nullptr,instance,this);
-        binding={hwnd,owner,ownerPid,epoch,generation};
+        binding={hwnd,owner,ownerPid,epoch,generation,std::string(session)};
         if(!current() || !clipToPanels() ||
            !graphics.open(hwnd,primary,context,ImGuiConfigFlags_NavEnableKeyboard|ImGuiConfigFlags_NoMouseCursorChange)){
             close();return false;
@@ -142,8 +149,20 @@ public:
         return result;
     }
 
-    bool receive(HWND hwnd,HWND owner,LPARAM epoch,const Json& state) {
-        if(!current() || !ready || hwnd!=binding.hwnd || owner!=binding.owner || epoch!=binding.epoch ||
+    bool matches(const Binding& expected) const {
+        return ready && current() && expected.hwnd==binding.hwnd && expected.owner==binding.owner &&
+            expected.ownerPid==binding.ownerPid && expected.epoch==binding.epoch &&
+            expected.generation==binding.generation && expected.session==binding.session;
+    }
+
+    bool requestClose(const Binding& expected) {
+        if(!matches(expected) || panel.terminal || closeRequested)return false;
+        closeRequested=true;
+        return true;
+    }
+
+    bool receive(const Binding& expected,const Json& state) {
+        if(!matches(expected) ||
            !state.is_object() || !state.contains("type") || state["type"]!="gradient.state" ||
            !panel.acceptsState(state) || !state.contains("phase") || !state["phase"].is_string() ||
            (state.contains("ack") && !state["ack"].is_boolean()) ||

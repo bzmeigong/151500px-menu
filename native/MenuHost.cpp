@@ -276,6 +276,7 @@ static bool editorColorSelfTest() {
 #include "HostInteractionSelfTest.h"
 #include "HostFrames.h"
 #include "HostSurfaceTrial.h"
+#include "HostMapPipeTrial.h"
 
 int main() {
     // Report CRT assertions to overlay.log rather than a blocking OS dialog.
@@ -293,11 +294,20 @@ int main() {
         CoUninitialize();return code;
     }
     std::wstring iconPath;DWORD parent=0;POINT testOrigin{100,100};bool managerWindow=false,sharedSurfaceTrial=false;
+    std::string sharedMapPipeSession;
     for (int i=1;i<argc;++i) {
         std::wstring arg=argv[i];
         if (arg==L"--gradient-window") gradientWindow=true;
         else if (arg==L"--manager-window") managerWindow=true;
         else if (arg==L"--self-test-shared-surfaces") sharedSurfaceTrial=true;
+        else if (arg==L"--shared-map-pipe"){
+            if(i+1>=argc || !sharedMapPipeSession.empty()){LocalFree(argv);return 2;}
+            const std::wstring token=argv[++i];
+            if(token.find_first_not_of(L"0123456789abcdef")!=std::wstring::npos || token.size()!=32){
+                LocalFree(argv);return 2;
+            }
+            sharedMapPipeSession.assign(token.begin(),token.end());
+        }
         else if(i+1<argc && arg==L"--paint-history")PaintHistory::path=argv[++i];
         else if (i+1<argc && arg==L"--gradient-anchor") gradientAnchor=reinterpret_cast<HWND>(std::stoull(argv[++i]));
         else if (i+1<argc && arg==L"--gradient-owner") gradientOwner.hwnd=reinterpret_cast<HWND>(std::stoull(argv[++i]));
@@ -377,6 +387,7 @@ int main() {
         else if (i+1<argc && arg==L"--parent") parent=std::stoul(argv[++i]);
     }
     LocalFree(argv);
+    if(!sharedMapPipeSession.empty() && !sharedSurfaceTrial)return 2;
     if(sharedSurfaceTrial && (parent || managerWindow || gradientWindow || gradientAnchor || gradientOwner.hwnd || selfTest || !preview.empty()))return 2;
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     backendParent=parent;
@@ -454,7 +465,7 @@ int main() {
         std::cerr<<"Unable to initialize menu renderer resources\n";return 1;
     }
     if(sharedSurfaceTrial){
-        const bool passed=runSharedSurfaceTrial();
+        const bool passed=sharedMapPipeSession.empty()?runSharedSurfaceTrial():runSharedMapPipeTrial(sharedMapPipeSession);
         ImGui_ImplDX11_Shutdown();ImGui_ImplWin32_Shutdown();ImGui::DestroyContext();
         releaseDevice();
         if(IsWindow(window))DestroyWindow(window);
