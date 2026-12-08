@@ -59,6 +59,9 @@ function fixture(historyIds=[88,89,90]) {
     if(Object.hasOwn(originalEffects,'_obj'))native.layerEffects._obj=originalEffects._obj;
     else delete native.layerEffects._obj;
     if(flags.styleChanged)native.layerEffects.gradientFill.mode._value='normal';
+    if(flags.paintChanged)native.layerEffects.gradientFill.gradient.colors[1].color.red=57;
+    if(flags.guardChanged)native.layerFXVisible=false;
+    if(flags.privateChanged)native.layerEffects['private-arbitrary-field.psd']='PRIVATE_UNRELATED_TEXT';
     if(flags.fillChanged)native.adjustment[0].color.red+=1;
     if(flags.reject)return [{_obj:'error',message:'native error'}];
     return [{}];
@@ -84,7 +87,9 @@ function fixture(historyIds=[88,89,90]) {
       }
       suspended=null;
     }};
-    try {return await fn({hostControl,isCancelled:false});}catch(error) {throw Error(error.message);}
+    try {
+      return await fn({hostControl,get isCancelled(){return flags.cancelAfterWrite && events.includes('set');}});
+    } catch(error) {throw Error(error.message);}
   }}};
   const labels=createLabels(ps,'test'),target={session:'test',document_id:7,active_layer_id:9,layer_ids:[9]};
   return {flags,app,doc,anchor,sibling,parent,events,propertyReads,target,labels,native:()=>native,
@@ -259,11 +264,52 @@ async function main() {
   const expired=fixture(),old=await expired.read();
   await assert.rejects(expired.write(old,edit(old),{expires_at_ms:Date.now()-1}),/过期/);
   assert.deepEqual(expired.events,[]);
-  for(const flag of ['styleChanged','fillChanged','reject']) {
+  const mismatchCases=[
+    ['styleChanged',{protected_effect_matches:false},trace=>
+      assert.deepEqual(trace.protected_effect.gradient_fill,[{field:'mode',change:'changed'}])],
+    ['fillChanged',{layer_fields_match:false},trace=>
+      assert.deepEqual(trace.layer_fields,{identity_changed:false,fields:[{field:'adjustment',change:'changed'}]})],
+    ['paintChanged',{paint_matches:false},trace=>
+      assert.deepEqual(trace.paint.colors,{count_changed:false,items:[{index:1,fields:[{field:'rgb',change:'changed'}]}]})],
+    ['guardChanged',{paint_matches:false,layer_fields_match:false,protected_effect_matches:null},trace=>
+      assert.deepEqual(trace.paint,{guard:'layer_fx_hidden'})],
+    ['privateChanged',{protected_effect_matches:false},trace=>
+      assert.deepEqual(trace.protected_effect.layer_effects,[{field:'other',change:'changed'}])],
+    ['cancelAfterWrite',{cancelled:true}],
+    ['expireAfterWrite',{expired:true}]
+  ];
+  for(const [flag,changes,check] of mismatchCases) {
     const f=fixture(),v=await f.read(),initial=clone(f.native());f.flags[flag]=true;
-    await assert.rejects(f.write(v,edit(v)),error=>!error.resultUnknown && /读回不符|native error/.test(error.message));
+    const request=flag!=='expireAfterWrite'?f.write(v,edit(v)):
+      f.labels.setLabel({command:'gradient.effect',target:f.target,
+        get expires_at_ms(){return Date.now()+(f.events.includes('set')?-1:5000);},
+        effect_gradient:{revision:v.revision,gradient:edit(v)}});
+    await assert.rejects(request,error=>{
+      assert.equal(!!error.resultUnknown,false);
+      assert.match(error.message,/读回不符/);
+      const trace=error.effectWriteDiagnostic;
+      for(const [key,value] of Object.entries({schema:1,route:'multiGet',expired:false,cancelled:false,
+        paint_matches:true,layer_fields_match:true,protected_effect_matches:true,...changes}))
+        assert.equal(trace[key],value);
+      check?.(trace);
+      assert.doesNotMatch(JSON.stringify(trace),/private-arbitrary-field|PRIVATE_UNRELATED_TEXT|Fixture\.psd/);
+      return true;
+    });
     assert.deepEqual(f.events,['suspend','set','rollback']);assert.deepEqual(f.native(),initial);
+    assert.deepEqual(f.propertyReads,[]);
   }
+  const rejection=fixture(),rejected=await rejection.read(),beforeRejection=clone(rejection.native());
+  rejection.flags.reject=true;
+  await assert.rejects(rejection.write(rejected,edit(rejected)),error=>
+    !error.resultUnknown && !error.effectWriteDiagnostic && /native error/.test(error.message));
+  assert.deepEqual(rejection.events,['suspend','set','rollback']);
+  assert.deepEqual(rejection.native(),beforeRejection);
+
+  const unverified=fixture(),prior=await unverified.read();
+  unverified.flags.styleChanged=true;unverified.flags.rollbackLost=true;
+  await assert.rejects(unverified.write(prior,edit(prior)),error=>
+    error.resultUnknown===true && error.effectWriteDiagnostic?.protected_effect_matches===false);
+  assert.deepEqual(unverified.events,['suspend','set','rollback']);
   for(const flag of ['commitLost','rollbackLost','rollbackIncomplete']) {
     const f=fixture(),v=await f.read();f.flags[flag]=true;f.flags.reject=flag!=='commitLost';
     await assert.rejects(f.write(v,edit(v)),error=>error.resultUnknown===true);

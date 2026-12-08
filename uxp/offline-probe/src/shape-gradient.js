@@ -385,7 +385,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     }
     return {status:'returned',properties:status,...effectRowDiagnostic(result)};
   }
-  async function readEffect(expected,diagnostic=null) {
+  async function readEffect(expected,diagnostic=null,{compareProperties=true}={}) {
     const {doc,anchor,identity}=effectTarget(expected),history=effectHistory(doc);
     const [row]=await readLayerEffects(ps,doc,[anchor.id],true,false,false,['adjustment','layerFXVisible','layerLocking','layerKind'],
       diagnostic?route=>{diagnostic.route=route;}:null);
@@ -404,8 +404,10 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     const gradient=hidden?null:overlayPaint(effects,diagnostic);
     if(diagnostic && !gradient){
       if(hidden)diagnostic.guard='layer_fx_hidden';
-      diagnostic.row=effectRowDiagnostic(row);
-      diagnostic.property_get=await compareEffectProperties(doc,anchor,guard);
+      if(compareProperties) {
+        diagnostic.row=effectRowDiagnostic(row);
+        diagnostic.property_get=await compareEffectProperties(doc,anchor,guard);
+      }
     }
     return {doc,anchor,effects,fields,identity,history,signature:valueKey([fields,effects]),gradient};
   }
@@ -453,11 +455,71 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     }
     return valueKey(unowned);
   }
+  // Report fixed field names and structural difference kinds only. The
+  // descriptors themselves can contain user data and stay inside the modal.
+  function effectDifferences(expected,actual,keys,reportOther=false) {
+    const differences=[];
+    for(const field of keys) {
+      const before=expected?.[field],after=actual?.[field];
+      if(valueKey(before)!==valueKey(after))
+        differences.push({field,change:before===undefined?'added':after===undefined?'removed':'changed'});
+    }
+    if(reportOther) {
+      const other=row=>Object.fromEntries(Object.entries(row || {}).filter(([key])=>!keys.includes(key)));
+      if(valueKey(other(expected))!==valueKey(other(actual)))differences.push({field:'other',change:'changed'});
+    }
+    return differences;
+  }
+  function effectStopDifferences(expected=[],actual=[],keys) {
+    const items=[];
+    for(let index=0;index<Math.min(expected.length,actual.length) && items.length<8;index++) {
+      const fields=effectDifferences(expected[index],actual[index],keys);
+      if(fields.length)items.push({index,fields});
+    }
+    return {count_changed:expected.length!==actual.length,items};
+  }
+  function writeEffectDiagnostic(read,before,after,expectedPaint,expectedStyle,actualStyle,checks) {
+    const diagnostic={schema:1,route:read.route,...checks};
+    if(!checks.paint_matches) {
+      const actual=after.gradient;
+      diagnostic.paint=actual?{
+        fields:effectDifferences(expectedPaint,actual,['kind','enabled','method']),
+        options:effectDifferences(expectedPaint.options,actual.options,[...Object.keys(effectOptionKeys),'smoothness']),
+        colors:effectStopDifferences(expectedPaint.stops,actual.stops,['rgb','native','location','midpoint','source']),
+        opacity:effectStopDifferences(expectedPaint.opacity_stops,actual.opacity_stops,['opacity','location','midpoint'])
+      }:{guard:read.guard};
+    }
+    if(!checks.layer_fields_match) {
+      const expected=JSON.parse(before.fields),actual=JSON.parse(after.fields);
+      diagnostic.layer_fields={
+        identity_changed:expected.identity!==actual.identity,
+        fields:effectDifferences(expected.layer,actual.layer,['adjustment','layerFXVisible','layerLocking',
+          'layerKind','hasVectorMask','AGMStrokeStyleInfo'])
+      };
+    }
+    if(checks.protected_effect_matches===false) {
+      const expected=JSON.parse(expectedStyle),actual=JSON.parse(actualStyle);
+      const {gradientFill:expectedFill,...expectedEffects}=expected;
+      const {gradientFill:actualFill,...actualEffects}=actual;
+      const {gradient:expectedGradient,...expectedOverlay}=expectedFill;
+      const {gradient:actualGradient,...actualOverlay}=actualFill;
+      diagnostic.protected_effect={
+        layer_effects:effectDifferences(expectedEffects,actualEffects,['_obj','masterFXSwitch','scale',
+          'bevelEmboss','chromeFX','dropShadow','dropShadowMulti','frameFX','frameFXMulti','innerGlow',
+          'innerShadow','innerShadowMulti','outerGlow','patternFill','solidFill','solidFillMulti'],true),
+        gradient_fill:effectDifferences(expectedOverlay,actualOverlay,['_obj','enabled','present','showInDialog',
+          'mode','opacity','offset'],true),
+        gradient_definition:effectDifferences(expectedGradient,actualGradient,['_obj','name','gradientForm',
+          'colors','transparency'],true)
+      };
+    }
+    return diagnostic;
+  }
   async function applyEffect(request) {
     const value=request.effect_gradient,expected=request.target;
     if(value?.gradient?.kind!=='gradient' || value.gradient.enabled!==true)throw Error('无效叠加渐变参数');
     validatePaint(value.gradient);
-    let uncertain=false;
+    let uncertain=false,writeDiagnostic=null;
     try {return await ps.core.executeAsModal(async context=>{
       const current=()=>!context.isCancelled && Date.now()<=request.expires_at_ms;
       if(!current())throw Error('叠加渐变请求已取消或过期');
@@ -467,8 +529,8 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       if(!current())throw Error('叠加渐变请求已取消或过期');
       const next=patchEffect(before.effects,value.gradient,before.gradient);
       if(valueKey(next)===valueKey(before.effects))return {verified:true,count:0,placement_moves:0,target:expected};
-      const verified=overlayPaint(next);
-      if(!samePaint(verified,value.gradient) || protectedEffect(before.effects)!==protectedEffect(next))
+      const verified=overlayPaint(next),expectedStyle=protectedEffect(next);
+      if(!samePaint(verified,value.gradient) || protectedEffect(before.effects)!==expectedStyle)
         throw Error('叠加渐变含有无法保留的样式数据');
       const beforePath=effectHistoryPath(before.doc);
       if(beforePath.active!==before.history)throw Error('叠加渐变历史已改变，请重新打开编辑器');
@@ -482,9 +544,20 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           {_ref:'layer',_id:expected.active_layer_id},{_ref:'document',_id:expected.document_id}],
           to:{...next,_obj:'layerEffects'},_options:{dialogOptions:'dontDisplay'}}],{});
         if(!reply || reply._obj==='error')throw Error(reply?.message || 'Photoshop 未确认叠加渐变写入');
-        const after=await readEffect(expected);
-        if(!current() || !samePaint(after.gradient,verified) || after.fields!==before.fields ||
-          protectedEffect(after.effects)!==protectedEffect(next))throw Error('叠加渐变或保留样式读回不符');
+        const read={};
+        const after=await readEffect(expected,read,{compareProperties:false});
+        const cancelled=!!context.isCancelled,expired=!(Date.now()<=request.expires_at_ms);
+        const paintMatches=samePaint(after.gradient,verified),fieldsMatch=after.fields===before.fields;
+        const actualStyle=after.gradient?protectedEffect(after.effects):null;
+        const styleMatches=actualStyle===null?null:actualStyle===expectedStyle;
+        if(cancelled || expired || !paintMatches || !fieldsMatch || !styleMatches) {
+          const checks={cancelled,expired,paint_matches:paintMatches,layer_fields_match:fieldsMatch,
+            protected_effect_matches:styleMatches};
+          writeDiagnostic={schema:1,route:read.route,...checks};
+          try {writeDiagnostic=writeEffectDiagnostic(read,before,after,verified,expectedStyle,actualStyle,checks);}
+          catch(_) {} // A diagnostic formatting error cannot replace the primary failure.
+          throw Error('叠加渐变或保留样式读回不符');
+        }
         uncertain=true;historyOpen=false;effectObservation=null;
         await context.hostControl.resumeHistory(history,true);
         const committed=effectTarget(expected);
@@ -506,7 +579,12 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       }
     },{commandName:'Gradient Overlay',timeOut:0});}
     catch(error) {
-      if(uncertain){const result=Error(String(error));result.resultUnknown=true;throw result;}
+      if(uncertain || writeDiagnostic) {
+        const result=uncertain?Error(String(error)):error;
+        if(uncertain)result.resultUnknown=true;
+        if(writeDiagnostic)result.effectWriteDiagnostic=writeDiagnostic;
+        throw result;
+      }
       throw error;
     }
   }

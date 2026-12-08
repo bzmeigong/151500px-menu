@@ -984,6 +984,8 @@ async function probe(reason) {
       if(request.stability_run && request.command!=='stability.internal' && request.operation==='set_label')labels.stability.accept(request.stability_run);
     } catch (error) {
       response.phase='failed';response.error=String(error);response.result_unknown=!!error.resultUnknown;
+      if(request.command==='gradient.effect' && error.effectWriteDiagnostic)
+        response.effect_write_diagnostic=error.effectWriteDiagnostic;
       if((request.command===mapWriteCommand || request.command==='gradient.map') && error.notExecuted===true && !response.result_unknown)
         response.not_executed=true;
       if(smartPaste && (!smartPasteStarted || error.notExecuted===true && !response.result_unknown))response.not_executed=true;

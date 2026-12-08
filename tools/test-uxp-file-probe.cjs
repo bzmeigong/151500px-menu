@@ -20,7 +20,10 @@ async function main() {
   let redrawCalls=0,refreshTokens=0,redrawResult='PSMENU_REDRAW_OK';
   let pasteCommands=['shape.pasteFill'], pasteFault='', copies=0, pastes=0, pasteOptions=0, captures=0, knownStyle=false;
   let clipboardTarget,knownFill=false,beforeFreshContext;
-  let splits=0,effectInspects=0;
+  let splits=0,effectInspects=0,effectWrites=0,effectUnknown=false;
+  const effectWriteDiagnostic={schema:1,route:'multiGet',paint_matches:true,
+    layer_fields_match:true,protected_effect_matches:false,
+    protected_effect:{gradient_fill:[{field:'mode',change:'changed'}]}};
   const scheduled=[];
   function clipboardLabels(session) {
     clipboardTarget={session,document_id:1,active_layer_id:2,layer_ids:[2]};
@@ -60,6 +63,14 @@ async function main() {
       setLabel:async (request,_unused,deferFillFeedback)=>{
         const accepted=JSON.parse(files.get('result-'+request.id+'.json'));
         assert.equal(accepted.phase,'accepted');
+        if(request.command==='gradient.effect'){
+          effectWrites++;
+          assert.deepEqual(JSON.parse(JSON.stringify(request.target)),clipboardTarget);
+          const failure=Error('叠加渐变或保留样式读回不符');
+          failure.effectWriteDiagnostic=effectWriteDiagnostic;
+          failure.resultUnknown=effectUnknown;
+          throw failure;
+        }
         if(request.command==='text.split'){
           splits++;
           assert.deepEqual(JSON.parse(JSON.stringify(request.target)),clipboardTarget);
@@ -299,6 +310,21 @@ async function main() {
   assert.equal(effect.response.token,undefined);
   assert.equal(effect.durable,undefined);
   assert.equal(effectInspects,1);
+  const effectWriteRequest={operation:'set_label',command:'gradient.effect',target:clipboardTarget,
+    effect_gradient:{revision:'effect-1',gradient:{kind:'gradient',enabled:true}}};
+  for(const unknown of [false,true]) {
+    effectUnknown=unknown;
+    const failed=await smart(effectWriteRequest);
+    assert.equal(failed.response.phase,'failed');
+    assert.equal(failed.response.result_unknown,unknown);
+    assert.deepEqual(failed.response.effect_write_diagnostic,effectWriteDiagnostic);
+    assert.deepEqual(JSON.parse(failed.durable).effect_write_diagnostic,effectWriteDiagnostic);
+    assert.equal(JSON.parse(failed.durable).result_unknown,unknown);
+    assert.equal(failed.response.token,undefined);
+    await submit({...effectWriteRequest,id:failed.id,session:heartbeat.session,expires_at_ms:now+5000});
+    assert.equal(files.get('result-'+failed.id+'.json'),failed.durable);
+  }
+  assert.equal(effectWrites,2);
   const splitRequest={operation:'set_label',command:'text.split',target:clipboardTarget,text:{revision:'r',breaks:[2,3]}};
   const split=await smart(splitRequest);
   assert.equal(split.response.phase,'failed');
