@@ -117,6 +117,7 @@ class Panel {
     Json state=Json::object(),draft=Json::object();
     int group=0,tab=0,diagnosticScope=0,testProfile=0;
     std::string pending,notice,photoshopPath,logText,packageToken,packageKind,packageDescription,taskId,comId,comDetails;
+    std::string releaseNotesVersion;
     Rows comVersions;
     Clock::time_point refresh{},sent{};
     bool isEnglish=false,taskSelectionInitialized=false,reportedTransportFailure=false,slow=false;
@@ -192,7 +193,7 @@ class Panel {
         if(action=="status"){
             if(!data.is_object())return;
             state=data;
-            if(draft.empty())isEnglish=s({"language"}).rfind("en",0)==0;
+            if(draft.empty())isEnglish=value({"language"})=="en";
             return;
         }
         notice=text(valueAt(data,{"message"}));
@@ -472,17 +473,22 @@ class Panel {
         const auto phase=s({"application_update","phase"});
         const bool updating=phase=="checking" || phase=="downloading" || phase=="installing";
         const bool supported=flag({"application_update","supported"});
-        const bool staged=value({"application_update","staged"}).is_object();
+        const auto available=s({"application_update","available_version"});
+        const auto release=s({"application_update","release","version"});
+        const auto stagedVersion=s({"application_update","staged","version"});
+        const bool staged=value({"application_update","staged","version"}).is_string() && !stagedVersion.empty();
         action({"检查应用更新","Check for app updates"},"application.update.check",!updating);
-        action({"下载更新","Download update"},"application.update.download",!updating && flag({"application_update","available"}));
-        action({"安装更新","Install update"},"application.update.install",
+        action({"下载并校验","Download and verify"},"application.update.download",!updating && flag({"application_update","available"}));
+        action({"安装并重启后台","Install and restart service"},"application.update.install",
             !updating && supported && staged && draft.empty() && idle() && !flag({"menu","visible"})
             && !flag({"photoshop","uxp_recovery","active"}));
         const bool daily=flag({"application_update","auto_check"});
         action(daily?Label{"关闭每日检查","Turn off daily checks"}:Label{"开启每日检查","Turn on daily checks"},
             "application.update.auto",phase!="installing",{{"enabled",!daily}});
         fieldLine({"当前版本","Current version"},s({"version"}));
-        fieldLine({"可用版本","Available version"},s({"application_update","available_version"}));
+        if(!available.empty())fieldLine({"可用版本","Available version"},available);
+        else if(!release.empty())fieldLine({"上次查到的正式版","Last checked stable release"},release);
+        if(staged)fieldLine({"待安装版本","Downloaded version"},stagedVersion,MenuTextRole::Control);
         std::string status=t(phase=="ready" && !staged?Label{"需要重新下载","Download needed"}:updateStatus(phase));
         const auto& progress=value({"application_update","progress"});
         if(phase=="downloading" && progress.is_number_integer() && progress>=0 && progress<=100)
@@ -492,6 +498,15 @@ class Panel {
         if(staged && !draft.empty())line(t({"安装前请保存或取消设置改动。","Save or cancel settings changes before installing."}),MenuTextRole::Secondary);
         if(phase=="error" || phase=="rolled-back")line(s({"application_update","message"}),MenuTextRole::Secondary);
         line(s({"application_update","error"}),MenuTextRole::Secondary);
+        const auto& notes=value({"application_update","release","notes"});
+        if(release.empty() || !notes.is_string() || notes.get_ref<const std::string&>().empty()){
+            releaseNotesVersion.clear();
+            return;
+        }
+        const bool expanded=releaseNotesVersion==release;
+        if(button(expanded?Label{"收起发行说明","Hide release notes"}:Label{"发行说明","Release notes"}))
+            releaseNotesVersion=expanded?std::string{}:release;
+        if(releaseNotesVersion==release)line(notes.get_ref<const std::string&>(),MenuTextRole::Secondary);
     }
     void diagnostics(){
         const Label scopes[]={{"综合检测","Full check"},{"菜单与快捷键","Menu and shortcuts"},{"UXP安装与加载","UXP installation and loading"},
@@ -568,7 +583,7 @@ public:
         if(tabs("##manager-groups",groups,group))tab=0;
         const char* languageButton=isEnglish?"简体中文":"English";
         continueRow(languageButton);
-        action({languageButton,languageButton},"language.set",draft.empty(),{{"language",isEnglish?"zh-CN":"en-US"}});
+        action({languageButton,languageButton},"language.set",draft.empty(),{{"language",isEnglish?"zh-CN":"en"}});
         const std::string version=s({"version"});
         if(!version.empty()){
             const std::string label="v"+version;
