@@ -127,3 +127,41 @@ UXP 0.3.6: blank-layer creation uses the native make command without an explicit
 0.3.24新增矢量蒙版实时预览：一个持久化请求／一个历史事务，合并最新滑条值，确认单次撤销，取消读回原值；4秒租约与最终结果核对保护。0.3.25扩展到填充／描边及渐变色标，旧插件拒绝新预览命令。操作与验证范围见[实时预览](../../docs/MASK-PREVIEW.md)。
 
 0.3.26修复带矢量蒙版目标实时填充颜色触发“Set不可用”：统一使用shapeStyle，仅普通无矢量蒙版填充层使用自身原生类型setter。旧请求等待匹配终态，不重发或清busy；UI颜色／羽化面板拆分不增加UXP事务。
+# WF6 Gradient Map diagnostic
+
+The installed plugin can inspect the `legacyContentData` representation on one synthetic 96 × 32 RGB/8 ramp in Photoshop 24.0.1. Its normal startup and menus do not enable the diagnostic. The existing authenticated file transport carries the request and reply. Only a `get` with both document and layer IDs is issued. The diagnostic does not enter `executeAsModal` or write to either Photoshop document.
+
+Use a fresh `wf6-rgb-ramp-<fixture_id>.png` from the project Gradient Map probe and its single selected `gradientMapClass` adjustment on top of the source layer. The original must be the only other open Photoshop document. Capture the exact original document, history and selected layer from the verified handoff, plus the isolated document, history, source layer and adjusted layer from a scoped COM read. Capture the reference `legacyContentData` bytes from the same fixture with COM `getData` while those IDs and history still match.
+
+With a verified installed candidate and an exclusive Photoshop testing slot, use the existing Python transport, rooted in the actual `uxp-config.json` from the verified application runtime. `transport.observe()` identifies the current PluginData and session. Pause if the normal PendingUxp check, transport lock, version, session, source/seed snapshot or original verification fails. The caller adds only `gradient_map_probe` to the authenticated `inspect` envelope.
+
+```python
+import secrets
+import time
+
+from backend.settings import atomic_json
+from backend.uxp_bridge import UxpTransport
+
+transport = UxpTransport(runtime / 'uxp-config.json')
+folder, heartbeat = transport.observe()
+session = heartbeat['session']  # compare to the current live proof before preparing the grant
+binding = {
+    'fixture_id': fixture_id,  # 32 lowercase hex characters from the synthetic filename
+    'grant_id': secrets.token_hex(16),
+    'document_id': fixture_document,
+    'history_id': fixture_history,
+    'source_layer_id': fixture_source_layer,
+    'layer_id': fixture_adjustment_layer,
+    'original_document_id': original_document,
+    'original_history_id': original_history,
+    'original_layer_id': original_selected_layer,
+}
+arm = folder / 'gradient-map-inspect-arm.json'
+atomic_json(arm, {'schema': 1, 'session': session, 'binding': binding,
+                  'expires_at_ms': int(time.time() * 1000) + 20000})
+reply = transport.call('inspect', expected_session=session, timeout=7,
+                       gradient_map_probe=binding)
+probe = reply['gradient_map_probe']
+```
+
+The marker must have the same session and exact binding as the authenticated request, expire within 30 seconds, and cover the whole request lifetime. A grant is usable once in the current loaded plugin session. Retain failed or unknown evidence and never resubmit its grant. `legacy_content.state == 'bytes'` reports the observed binary type, length and complete hex for comparison with COM. A missing or unsupported host representation reports bounded type/key metadata. It does not count as a binary readback. This diagnostic does not advertise a product capability or provide a Gradient Map editing command.

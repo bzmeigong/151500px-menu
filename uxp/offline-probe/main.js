@@ -113,6 +113,11 @@ async function inputToolEvent(event,descriptor) {
 const legacyPreview=/^24\.0(?:\.\d+)*$/.test(String(uxp.host?.version || ''));
 const nativeSelection=/^24\.2(?:\.\d+)*$/.test(String(uxp.host?.version || ''));
 const hostVersion=uxp.host.version;
+let gradientMapProbe;
+function mapProbe() {
+  if(!gradientMapProbe)gradientMapProbe=require('./src/gradient-map-probe.js').createGradientMapProbe(require('photoshop'),hostVersion,session,token);
+  return gradientMapProbe;
+}
 // Add a host only after its silent PNG, rollback and pixel-equivalence checks pass.
 const verifiedDraftHosts=new Set(['24.0.1']);
 const labels = require('./labels.js')(require('photoshop'), session, {legacyPreview,nativeSelection,hostVersion,saveProof:verifiedDraftHosts.has(hostVersion)?saveProof:undefined});
@@ -249,6 +254,7 @@ async function readCommand(folder) {
        typeof command.id!=='string' || command.id.length>128 || seen.has(command.id) ||
        !Number.isFinite(command.expires_at_ms) || command.expires_at_ms>Date.now()+30000)return null;
     if(['set_label','new_document'].includes(command.operation) && !/^[0-9a-f]{32}$/.test(command.id))return null;
+    if(command.gradient_map_probe!==undefined && !mapProbe().accepts(command))return null;
     if(command.clipboard_smart_copy!==undefined && !validSmartCopy(command))return null;
     if(command.command===smartPasteCommand &&
         (Object.keys(command).sort().join(',')!=='capture_current,capture_session,command,expires_at_ms,id,operation,session,token' ||
@@ -836,6 +842,8 @@ async function probe(reason) {
         response.gradient_view=await labels.inspectGradientView(request.gradient_view_target);
       else if(request.operation==='inspect'&&request.effect_gradient_target!==undefined)
         response.effect_gradient=await labels.observeEffectGradient(request.effect_gradient_target);
+      else if(request.operation==='inspect'&&request.gradient_map_probe!==undefined)
+        response.gradient_map_probe=await mapProbe().read(folder,request);
       else if(request.operation==='inspect'&&request.text_canvas){
         response.result=await labels.readTextCanvas(request,async pixels=>{
           const entry=await folder.createFile('text-canvas-'+request.id+'.rgba',{overwrite:false});
