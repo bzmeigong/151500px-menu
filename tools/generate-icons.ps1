@@ -3,7 +3,9 @@ param([ValidateSet('icon','tray','tray-update')][string]$Variant='icon')
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Drawing
 $menuRoot=Split-Path -Parent $PSScriptRoot
+$menuAssets=Join-Path $menuRoot 'native/assets'
 $menuIconDirectory=Join-Path $menuRoot 'frontend/public'
+[System.IO.Directory]::CreateDirectory($menuAssets) | Out-Null
 $menuDesign=Get-Content -LiteralPath (Join-Path $menuRoot 'native/app-icon-design.json') -Raw -Encoding utf8 | ConvertFrom-Json
 $menuSizes=@(16,20,24,32,40,48,64,128,256)
 $menuPngEntries=@()
@@ -72,6 +74,9 @@ try {
   $menuWriter.Write([uint16]1);$menuWriter.Write([uint16]32);$menuWriter.Write([uint32]$menuPngEntries[$i].Length);$menuWriter.Write([uint32]$offset);$offset+=$menuPngEntries[$i].Length
  }
  foreach($png in $menuPngEntries){$menuWriter.Write([byte[]]$png)};$menuWriter.Flush()
- [System.IO.File]::WriteAllBytes((Join-Path $menuIconDirectory ($Variant+'.ico')),$menuStream.ToArray())
+ $ico=$Variant+'.ico';$bytes=$menuStream.ToArray()
+ [System.IO.File]::WriteAllBytes((Join-Path $menuAssets $ico),$bytes)
+ # Keep the current Web and development resource path until compatibility retires.
+ [System.IO.File]::WriteAllBytes((Join-Path $menuIconDirectory $ico),$bytes)
 }finally{$menuWriter.Dispose();$menuStream.Dispose()}
 Write-Output "Generated $Variant.ico (9 sizes)."

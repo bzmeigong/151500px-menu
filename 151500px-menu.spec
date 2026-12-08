@@ -13,15 +13,16 @@ sys.path.insert(0, str(root))
 from backend.uxp_files import MODULES
 from tools.frontend_build import check
 frontend_dist = check(fallback) if fallback else root / 'frontend/dist'
+native_assets = root / 'native/assets'
 GetModule('UIAutomationCore.dll')
 subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', str(root/'tests'),
                 '-p', 'test_menu_ui_contract.py'], cwd=root, check=True)
 a = Analysis(
     [str(root / 'main.py')], pathex=[str(root)], binaries=[],
     datas=[(str(root / 'tools/inspect-panels.ps1'), 'tools'),(str(root / 'tools/inspect-uxp.ps1'), 'tools'),(str(frontend_dist), 'frontend/dist'),
-                      (str(root / 'frontend/public/icon.ico'), 'frontend/public'),
-                      (str(root / 'frontend/public/tray.ico'), 'frontend/public'),
-                      (str(root / 'frontend/public/tray-update.ico'), 'frontend/public'),
+                      (str(native_assets / 'icon.ico'), 'frontend/public'),
+                      (str(native_assets / 'tray.ico'), 'frontend/public'),
+                      (str(native_assets / 'tray-update.ico'), 'frontend/public'),
                       (str(root / 'native/HotkeyHost.exe'), 'native'),
                       (str(root / 'native/MenuHost.exe'), 'native'),
                       (str(root / 'native/GlyphOutlineHost.exe'), 'native'),
@@ -47,6 +48,6 @@ pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name='151500px-menu',
           debug=False, bootloader_ignore_signals=False, strip=False, upx=False,
           console=False, disable_windowed_traceback=False,
-          icon=str(root / 'frontend/public/icon.ico'),
+          icon=str(native_assets / 'icon.ico'),
           version=str(root / 'tools/windows-version.txt'),
           uac_admin=False)

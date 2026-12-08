@@ -56,6 +56,7 @@ class PackagingTests(unittest.TestCase):
             data = {}
             installer = SimpleNamespace(GetModule=Mock())
             analysis = Mock(return_value=SimpleNamespace(pure=[], scripts=[], binaries=[], datas=[]))
+            exe = Mock()
 
             def frozen(*args):
                 with patch.object(sys, 'argv', ['151500px-menu.spec', *args]), \
@@ -63,7 +64,7 @@ class PackagingTests(unittest.TestCase):
                      patch.dict(sys.modules, {'comtypes.client': installer}), \
                      patch('subprocess.run') as gate:
                     runpy.run_path(str(ROOT/'151500px-menu.spec'), init_globals={
-                        'SPECPATH': str(ROOT), 'Analysis': analysis, 'PYZ': Mock(), 'EXE': Mock(),
+                        'SPECPATH': str(ROOT), 'Analysis': analysis, 'PYZ': Mock(), 'EXE': exe,
                     })
                     data.update(analysis.call_args.kwargs)
                     self.assertIn('test_menu_ui_contract.py', gate.call_args.args[0])
@@ -73,7 +74,10 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(prebuilt[str(bundle)], 'frontend/dist')
             self.assertNotIn(str(ROOT/'frontend/dist'), prebuilt)
             for name in ('icon.ico', 'tray.ico', 'tray-update.ico'):
-                self.assertIn((name, 'frontend/public'), [(Path(key).name, value) for key, value in prebuilt.items()])
+                source = ROOT/'native/assets'/name
+                self.assertEqual(prebuilt[str(source)], 'frontend/public')
+                self.assertEqual(source.read_bytes(), (ROOT/'frontend/public'/name).read_bytes())
+            self.assertEqual(exe.call_args.kwargs['icon'], str(ROOT/'native/assets/icon.ico'))
             self.assertEqual(frozen()[str(ROOT/'frontend/dist')], 'frontend/dist')
 
     def test_prebuilt_frontend_rejects_incomplete_or_unbuilt_inputs(self):
