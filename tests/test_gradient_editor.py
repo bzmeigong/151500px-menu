@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from backend.gradient_acceptance import MAKE_GRADIENT
 from backend.gradient_css import export_gradient, import_gradient
-from backend.gradient_editor import GradientEditor, GradientWindow, VIEW_SCRIPT, checked_draft, checked_view, draft_path, load_draft
+from backend.gradient_editor import GradientEditor, GradientWindow, VIEW_SCRIPT, checked_draft, checked_view, draft_path, load_draft, map_window_ready
 from backend.settings import DEFAULTS, DEFAULT_GRADIENT_TINT, validate
 from backend.uxp_recovery import PendingUxp
 
@@ -167,6 +167,84 @@ class GradientInputRegistrationTests(unittest.TestCase):
         desktop._native_config.return_value=0
         with self.assertRaisesRegex(RuntimeError,'输入保护未就绪'):
             Desktop.register_gradient_window(desktop,303,202)
+
+
+class GradientMapHandoffTests(unittest.IsolatedAsyncioTestCase):
+    def test_ready_marker_binds_owner_and_exact_map_generation(self):
+        marker = 'PhotoshopMenu.GradientMap.ReadyGeneration.v1'
+        owner_prop = 'PhotoshopMenu.GradientNavigation.Owner.v1'
+        props = {owner_prop: 75}
+        get_prop = Mock(side_effect=lambda hwnd, key: props.get(key) if hwnd == 99 else None)
+        with patch('ctypes.windll', SimpleNamespace(user32=SimpleNamespace(GetPropW=get_prop)), create=True):
+            self.assertFalse(map_window_ready(99, 75, 71))
+            props[marker] = 70
+            self.assertFalse(map_window_ready(99, 75, 71))
+            props[marker] = 71
+            self.assertFalse(map_window_ready(99, 76, 71))
+            self.assertFalse(map_window_ready(100, 75, 71))
+            self.assertTrue(map_window_ready(99, 75, 71))
+
+    def opening(self, *, map_edit):
+        desktop = SimpleNamespace(visible=True, menu_epoch=6, target=75, gradient_window=(99, 75),
+                                  gui=SimpleNamespace(IsWindow=Mock(return_value=True),
+                                                      IsWindowVisible=Mock(return_value=True)),
+                                  sync_native=Mock())
+        process = SimpleNamespace(returncode=None, stdin=Mock())
+        editor = GradientEditor(SimpleNamespace(desktop=desktop))
+        editor.owner, editor.hwnd, editor.target = 75, 99, {'layer_ids': [9]}
+        editor.draft, editor.base = deepcopy(BASE), deepcopy(BASE)
+        editor.phase, editor.title, editor.channel = 'editing', 'gradient fixture', 'fill'
+        editor.theme, editor.font, editor.vector = 'dark-gray', 'small', False
+        editor.map_context = {'revision': 'map-test'} if map_edit else None
+        editor.map_generation = 71 if map_edit else None
+        editor.send, editor.read_window = AsyncMock(), AsyncMock()
+        warmup = asyncio.get_running_loop().create_future()
+        warmup.set_result((process, 99))
+        return editor, desktop, process, warmup
+
+    async def test_visible_loading_window_does_not_complete_map_handoff(self):
+        editor, desktop, _, warmup = self.opening(map_edit=True)
+        marker_checked = asyncio.Event()
+        acknowledged = False
+
+        def ready(hwnd, owner, generation):
+            self.assertEqual((hwnd, owner, generation), (99, 75, 71))
+            marker_checked.set()
+            return acknowledged
+
+        with patch('backend.gradient_editor.map_window_ready', side_effect=ready):
+            opening = asyncio.create_task(editor.start_window(desktop, 6, warmup))
+            await asyncio.wait_for(marker_checked.wait(), 1)
+            self.assertFalse(opening.done())
+            self.assertIsNone(editor.window)
+            self.assertIsNone(editor.reader)
+            acknowledged = True
+            await asyncio.wait_for(opening, 1)
+            await editor.reader
+        self.assertEqual(editor.window.hwnd, 99)
+        self.assertEqual(editor.send.await_args.args[0]['map_generation'], 71)
+
+    async def test_map_handoff_rejects_changed_menu_before_ready(self):
+        editor, desktop, process, warmup = self.opening(map_edit=True)
+
+        def change_epoch(*_):
+            desktop.menu_epoch = 7
+            return False
+
+        with patch('backend.gradient_editor.map_window_ready', side_effect=change_epoch):
+            with self.assertRaisesRegex(RuntimeError, '菜单或 Photoshop 工作区已改变'):
+                await editor.start_window(desktop, 6, warmup)
+        self.assertIsNone(editor.window)
+        process.stdin.close.assert_called_once()
+        self.assertEqual(desktop.gradient_window, (0, 0))
+
+    async def test_ordinary_editor_keeps_existing_visible_window_handoff(self):
+        editor, desktop, _, warmup = self.opening(map_edit=False)
+        with patch('backend.gradient_editor.map_window_ready') as ready:
+            await editor.start_window(desktop, 6, warmup)
+            await editor.reader
+        ready.assert_not_called()
+        self.assertEqual(editor.window.hwnd, 99)
 
 
 class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):

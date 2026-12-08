@@ -153,6 +153,19 @@ def write_draft(path, value):
                 old.unlink(missing_ok=True)
 
 
+def map_window_ready(hwnd, owner, generation):
+    import ctypes
+    from ctypes import wintypes
+
+    if type(generation) is not int or not 0 < generation < 2**53:
+        return False
+    get_prop = ctypes.windll.user32.GetPropW
+    get_prop.argtypes = (wintypes.HWND, wintypes.LPCWSTR)
+    get_prop.restype = wintypes.HANDLE
+    return (get_prop(hwnd, 'PhotoshopMenu.GradientNavigation.Owner.v1') == owner and
+            get_prop(hwnd, 'PhotoshopMenu.GradientMap.ReadyGeneration.v1') == generation)
+
+
 @dataclass(frozen=True, eq=False)
 class GradientWindow:
     """Identity captured once for an opened native editor."""
@@ -518,10 +531,19 @@ class GradientEditor:
                              'vector':self.vector,'layer_tint':self.tint if len(self.target['layer_ids'])==1 else '',
                              **self.map_tags()})
             for _ in range(200):
-                if desktop.gui.IsWindowVisible(hwnd):break
+                if self.map_context:
+                    if not desktop.visible or desktop.menu_epoch != epoch or desktop.target != self.owner:
+                        raise RuntimeError('菜单或 Photoshop 工作区已改变')
+                    if not desktop.gui.IsWindow(hwnd):
+                        raise RuntimeError('原生渐变映射窗口在就绪前退出')
+                    if desktop.gui.IsWindowVisible(hwnd) and map_window_ready(hwnd, self.owner, self.map_generation):
+                        break
+                elif desktop.gui.IsWindowVisible(hwnd):
+                    break
                 if process.returncode is not None:raise RuntimeError('原生渐变窗口已退出')
                 await asyncio.sleep(.01)
-            else:raise RuntimeError('原生渐变窗口未显示')
+            else:
+                raise RuntimeError('原生渐变映射窗口未完成就绪确认' if self.map_context else '原生渐变窗口未显示')
             self.window = GradientWindow(process, hwnd, self.owner, epoch)
             self.reader = asyncio.create_task(self.read_window(self.window))
         except Exception:

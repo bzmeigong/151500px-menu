@@ -55,23 +55,29 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         gradientPointerWasOutside=WindowFromPoint(cursor)!=window;
     }else if(type=="gradient.open"){
         const bool map=event.value("map_mode",false);
+        const auto mapOpenFailed=[](const char* stage){
+            std::cerr<<"Gradient Map open rejected: "<<stage<<'\n';
+            DestroyWindow(window);
+        };
         if(map && (gradientPanel.ready() || !gradientOwner.hwnd || !IsWindowEnabled(gradientOwner.hwnd) ||
                 !GradientMapDraft::generation(event) || !event.contains("draft") || !GradientMapDraft::valid(event.at("draft")) ||
                 (event.contains("base") && !GradientMapDraft::valid(event.at("base"))))){
-            DestroyWindow(window);return;
+            mapOpenFailed("owner, generation or draft");return;
         }
         if(gradientOwner.hwnd){
             const HWND foreground=GetForegroundWindow();
             if(!gradientOwner.alive() || !gradientOwner.usable() ||
                 (foreground!=gradientAnchor && !(map?gradientOwner.mapForeground(foreground,window):gradientOwner.foreground(foreground))) ||
                !SetTimer(window,gradientOwnerTimer,80,nullptr)){
-                DestroyWindow(window);return;
+                if(map)mapOpenFailed("workspace foreground or timer");
+                else DestroyWindow(window);
+                return;
             }
         }
         gradientPanel.open(event);
         gradientFocusRecovery={};
         if(gradientOwner.hwnd && !SetPropW(window,GradientNavigation::ownerProperty,gradientOwner.hwnd)){
-            if(map)DestroyWindow(window);
+            if(map)mapOpenFailed("owner property");
             else failGradientOverlay("画布输入保护未能启动");
             return;
         }
@@ -87,8 +93,15 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         if(nextFont=="small" || nextFont=="medium" || nextFont=="large")uiFontSize=nextFont;
         theme();
         if(map){
-            if(!prepareGradientMapDock(gradientOwner.hwnd)){DestroyWindow(window);return;}
+            if(!gradientPanel.ready() || !prepareGradientMapDock(gradientOwner.hwnd)){
+                mapOpenFailed("dock layout");return;
+            }
             ShowWindow(window,SW_SHOWNOACTIVATE);
+            // The loading placeholder is already visible. Publish this exact
+            // editor generation only after native Map setup has completed.
+            const auto generation=reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(gradientPanel.mapGeneration));
+            if(!IsWindowVisible(window) || !SetPropW(window,gradientMapReadyProperty,generation))
+                mapOpenFailed("ready property");
             return;
         }
         if(!gradientLoadingEpoch && !updateGradientDockRegion(true)){failGradientOverlay("渐变叠加窗口无法显示");return;}
