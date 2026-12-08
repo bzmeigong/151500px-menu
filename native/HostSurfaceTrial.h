@@ -8,11 +8,18 @@ static bool surfaceUsesDevice(const HostWindowSurface& surface,ID3D11Device* exp
     return matched;
 }
 
-static bool drawSharedSurfaceFrame(HostWindowSurface& surface,const char* label) {
+static void drawSharedSurfaceLabel(const char* label) {
+    // The primary host enables ImGui viewports, so its draw coordinates
+    // follow the HWND origin even when the trial keeps the window hidden.
+    auto* viewport=ImGui::GetMainViewport();
+    ImGui::GetBackgroundDrawList(viewport)->AddText({viewport->Pos.x+8,viewport->Pos.y+8},IM_COL32_WHITE,label);
+}
+
+static HostWindowRenderer::Frame drawSharedSurfaceFrame(HostWindowSurface& surface,const char* label) {
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
-    ImGui::GetBackgroundDrawList()->AddText({8,8},IM_COL32_WHITE,label);
+    drawSharedSurfaceLabel(label);
     ImGui::Render();
     auto* drawData=ImGui::GetDrawData();
     const float clear[]={0,0,0,0};
@@ -21,14 +28,22 @@ static bool drawSharedSurfaceFrame(HostWindowSurface& surface,const char* label)
     ImGui_ImplDX11_RenderDrawData(drawData);
     const HRESULT presented=surface.swapChain->Present(0,0);
     context->OMSetRenderTargets(0,nullptr,nullptr);
-    return SUCCEEDED(presented) && drawData->TotalVtxCount>0;
+    const auto vertices=drawData->TotalVtxCount;
+    finishPlatformFrame();
+    return {presented,vertices};
 }
 
 static bool runSharedSurfaceTrial() {
     auto* primary=ImGui::GetCurrentContext();
     auto* atlas=ImGui::GetIO().Fonts;
-    const bool primaryBefore=drawSharedSurfaceFrame(hostSurface,"Primary surface / Secondary surface");
-    if(!primaryBefore)return false;
+    const auto primaryBefore=drawSharedSurfaceFrame(hostSurface,"Primary surface / Secondary surface");
+    const ImVec2 primaryOrigin=ImGui::GetMainViewport()->Pos;
+    if(FAILED(primaryBefore.presented) || primaryBefore.vertices<=0){
+        std::cout<<Json{{"type","shared-surfaces.self-test"},{"passed",false},{"stage","primary_frame_before_peer"},
+            {"graphics",graphicsInfo()},{"hresult",static_cast<long>(primaryBefore.presented)},
+            {"vertices",primaryBefore.vertices},{"origin",{primaryOrigin.x,primaryOrigin.y}}}.dump()<<std::endl;
+        return false;
+    }
     const auto texture=atlas->TexRef.GetTexID();
     const int atlasRefs=atlas->RefCount;
     const unsigned atlasBuilds=fontBuilds;
@@ -60,7 +75,7 @@ static bool runSharedSurfaceTrial() {
     if(sharedDevice){
         const auto frame=peerRenderer.render([&]{
             sharedAtlas=ImGui::GetCurrentContext()!=primary && ImGui::GetIO().Fonts==atlas && atlas->RefCount==atlasRefs+1;
-            ImGui::GetBackgroundDrawList()->AddText({8,8},IM_COL32_WHITE,"Secondary surface");
+            drawSharedSurfaceLabel("Secondary surface");
         });
         peerFrame=SUCCEEDED(frame.presented) && frame.vertices>0 && ImGui::GetCurrentContext()==primary;
     }
@@ -73,7 +88,7 @@ static bool runSharedSurfaceTrial() {
         bool keyboard=false;
         const auto frame=peerRenderer.render([&]{
             keyboard=(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard)!=0;
-            ImGui::GetBackgroundDrawList()->AddText({8,8},IM_COL32_WHITE,"Secondary surface");
+            drawSharedSurfaceLabel("Secondary surface");
         });
         reusedFrame=keyboard && SUCCEEDED(frame.presented) && frame.vertices>0 && ImGui::GetCurrentContext()==primary;
     }
@@ -85,12 +100,16 @@ static bool runSharedSurfaceTrial() {
         ImGui::GetIO().Fonts==atlas && atlas->RefCount==atlasRefs && fontBuilds==atlasBuilds;
     MSG quit{};
     const bool noQuit=!PeekMessageW(&quit,nullptr,WM_QUIT,WM_QUIT,PM_NOREMOVE);
-    const bool primaryFrame=primaryIntact && noQuit && drawSharedSurfaceFrame(hostSurface,"Primary surface");
+    const auto primaryAfter=primaryIntact && noQuit?
+        drawSharedSurfaceFrame(hostSurface,"Primary surface"):HostWindowRenderer::Frame{};
+    const bool primaryFrame=SUCCEEDED(primaryAfter.presented) && primaryAfter.vertices>0;
     const bool passed=sharedDevice && sharedAtlas && peerFrame && released && reusedFrame && peerClosed && primaryFrame;
     std::cout<<Json{{"type","shared-surfaces.self-test"},{"passed",passed},{"graphics",graphicsInfo()},
         {"same_owner",sameOwner},{"distinct_surfaces",distinct},{"shared_device",sharedDevice},
         {"shared_atlas",sharedAtlas},{"secondary_frame",peerFrame},{"secondary_released",released},
         {"secondary_reopened",reusedFrame},{"secondary_closed",peerClosed},
+        {"primary_vertices_before_peer",primaryBefore.vertices},
+        {"primary_origin",{primaryOrigin.x,primaryOrigin.y}},
         {"primary_frame_after_close",primaryFrame}}.dump()<<std::endl;
     return passed;
 }
