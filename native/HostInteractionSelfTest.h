@@ -932,12 +932,13 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             const auto before=editor.cells;
             const ImRect bounds({100,100},{340,280});
             const float rowEdges[]={0,60,120,180},columnEdges[]={0,80,160,240};
-            const auto frame=[&](ImVec2 at,int button=-1,bool available=true,bool divider=false){
+            const auto frame=[&](ImVec2 at,int button=-1,bool available=true,bool divider=false,bool cell=false){
                 io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);io.AddMousePosEvent(at.x,at.y);
                 if(button>=0)io.AddMouseButtonEvent(ImGuiMouseButton_Left,button!=0);
                 io.DeltaTime=1.f/60.f;ImGui::NewFrame();
                 ImGui::Begin("##table-header-reorder-test",nullptr,ImGuiWindowFlags_NoSavedSettings);
-                const bool moved=editor.trackTableHeaderDrag(bounds,1.f,1.f,rowEdges,columnEdges,available,true,divider);
+                const bool moved=cell?editor.trackTableCellDrag(bounds,1.f,rowEdges,columnEdges,at,available && !divider,true,false):
+                    editor.trackTableHeaderDrag(bounds,1.f,1.f,rowEdges,columnEdges,available,true,divider);
                 ImGui::End();ImGui::Render();finishPlatformFrame();
                 return moved;
             };
@@ -945,6 +946,11 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             frame(row1);frame(row1,1);
             if(frame({90,132}) || frame({90,132},0) || editor.cells!=before || !editor.undoDrafts.empty())
                 throw std::runtime_error("A row header click created a reorder checkpoint");
+            if(editor.tableSelectionTsv()!="a\tb\tc")
+                throw std::runtime_error("A row header click did not select the entire row");
+            frame(column1);frame(column1,1);frame(column1,0);
+            if(editor.tableSelectionTsv()!="a\r\nd\r\ng" || !editor.undoDrafts.empty())
+                throw std::runtime_error("A column click did not select the entire column without a draft change");
             frame(row1);frame(row1,1);frame(row3);
             if(editor.cells!=before || !editor.tableHeaderDrag.guide || *editor.tableHeaderDrag.guide!=180.f)
                 throw std::runtime_error("A held row drag moved content early or lost its insertion guide");
@@ -964,8 +970,31 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             frame(row1);frame(row1,1);frame(row3);frame(row3,-1,false);
             if(frame(row3,0) || editor.tableHeaderDrag.snapshot || editor.cells!=before || !editor.undoDrafts.empty())
                 throw std::runtime_error("A header drop survived focus or availability loss");
+            const ImVec2 corner={310,245},opposite={215,130};
+            frame(corner,-1,true,false,true);frame(corner,1,true,false,true);
+            frame(opposite,-1,true,false,true);
+            if(!editor.visibleTableRange().multiple() || editor.cells!=before || !editor.undoDrafts.empty())
+                throw std::runtime_error("Held rectangle was not visible or mutated the draft");
+            frame(opposite,0,true,false,true);
+            if(editor.tableSelectionTsv()!="b\tc\r\ne\tf\r\nh\ti" || !editor.clearTableSelection() ||
+               editor.clearTableSelection() || editor.undoDrafts.size()!=1 ||
+               editor.cells!=TableGrid::Grid{{"a","",""},{"d","",""},{"g","",""}})
+                throw std::runtime_error("The rectangle copied incorrectly or did not clear in one draft change");
+            editor.restoreDraft(false);
+            if(editor.cells!=before || editor.tableSelectionTsv()!="b\tc\r\ne\tf\r\nh\ti")
+                throw std::runtime_error("One table range Undo did not restore the cells and range");
+            editor.restoreDraft(true);
+            if(editor.cells!=TableGrid::Grid{{"a","",""},{"d","",""},{"g","",""}} ||
+               !editor.selectedTableRange().multiple())
+                throw std::runtime_error("Table range redo did not restore the cleared cells and selection");
+            editor.restoreDraft(false);
+            frame(corner,-1,true,false,true);frame(corner,1,true,false,true);
+            frame(opposite,-1,true,false,true);frame(opposite,-1,false,false,true);
+            frame(opposite,0,true,false,true);
+            if(editor.tableCellDrag.snapshot || editor.tableRange.multiple() || editor.cells!=before || !editor.undoDrafts.empty())
+                throw std::runtime_error("The rectangle survived focus loss or changed the draft");
             ImGui::ClearActiveID();
-            std::cout<<"Table headers passed: matching rows and columns, one Undo, insertion, and cancelled drop\n";
+            std::cout<<"Table headers and cell ranges passed: axis click, reorder, rectangle TSV, one Undo, and cancellation\n";
         }
         for(bool navigationOnly:{true,false}){
             MenuToolsPanel editor;editor.active=editor.ready=true;editor.mode="typeset";editor.revision="box";

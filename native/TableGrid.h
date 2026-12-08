@@ -17,6 +17,27 @@ constexpr int index(int row,int column){return row*maxColumns+column;}
 constexpr int row(int cell){return cell/maxColumns;}
 constexpr int column(int cell){return cell%maxColumns;}
 
+struct Range {
+    int top=0,left=0,bottom=0,right=0; // Bottom and right are exclusive.
+
+    constexpr bool valid(int rows,int columns)const{
+        return top>=0 && left>=0 && top<bottom && left<right && bottom<=rows && right<=columns;
+    }
+    constexpr bool containsRow(int row)const{return row>=top && row<bottom;}
+    constexpr bool containsColumn(int column)const{return column>=left && column<right;}
+    constexpr bool multiple()const{return bottom-top>1 || right-left>1;}
+};
+
+constexpr Range between(int anchor,int focus){
+    if(anchor<0 || focus<0 || anchor>=maxCells || focus>=maxCells)return {};
+    return {std::min(row(anchor),row(focus)),std::min(column(anchor),column(focus)),
+            std::max(row(anchor),row(focus))+1,std::max(column(anchor),column(focus))+1};
+}
+
+constexpr Range railRange(bool rowAxis,int item,int rows,int columns){
+    return rowAxis?Range{item,0,item+1,columns}:Range{0,item,rows,item+1};
+}
+
 constexpr ColumnWeights defaultColumnWeights(){
     ColumnWeights weights{};
     for(auto& weight:weights)weight=1024;
@@ -60,5 +81,24 @@ inline bool valid(const Grid& grid){
     return columns>0 && columns<=maxColumns && std::all_of(grid.begin(),grid.end(),[columns](const auto& row){
         return row.size()==columns;
     });
+}
+
+inline Grid copyRange(const Grid& grid,Range range){
+    if(!valid(grid) || !range.valid(int(grid.size()),int(grid.front().size())))return {};
+    Grid result;
+    result.reserve(range.bottom-range.top);
+    for(int row=range.top;row<range.bottom;++row)
+        result.emplace_back(grid[row].begin()+range.left,grid[row].begin()+range.right);
+    return result;
+}
+
+inline bool clearRange(Grid& grid,Range range){
+    if(!valid(grid) || !range.valid(int(grid.size()),int(grid.front().size())))return false;
+    bool changed=false;
+    for(int row=range.top;row<range.bottom;++row)for(int column=range.left;column<range.right;++column){
+        auto& cell=grid[row][column];
+        if(!cell.empty()){cell.clear();changed=true;}
+    }
+    return changed;
 }
 }

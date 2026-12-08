@@ -232,9 +232,18 @@ struct MenuToolsPanel {
         ImRect bounds{};
         float fit=0.f;
         int source=-1;
-        bool rowAxis=false,moving=false;
+        bool rowAxis=false,moving=false,selectionOnly=false;
         std::optional<float> guide;
     } tableHeaderDrag;
+    struct TableCellDrag {
+        std::shared_ptr<const TableDraft> snapshot;
+        ImRect bounds{};
+        float fit=0.f;
+        int anchor=-1;
+        bool editOnClick=false;
+        TableGrid::Range preview;
+    } tableCellDrag;
+    TableGrid::Range tableRange;
     int lastTableEdit=-1;
     std::string tableEditOriginal,tablePasteStatus;
 
@@ -246,7 +255,15 @@ struct MenuToolsPanel {
     void tableChanged(std::optional<int> priorSelection={});
     bool reorderTable(bool rowAxis,int source,int destination);
     bool trackTableHeaderDrag(const ImRect& bounds,float fit,float scale,const float* rows,const float* columns,
-                              bool available,bool over,bool resizeHit);
+                              bool available,bool over,bool resizeHit,bool reorderColumns=true);
+    bool trackTableCellDrag(const ImRect& bounds,float fit,const float* rows,const float* columns,
+                            ImVec2 pointer,bool available,bool over,bool editOnClick);
+    TableGrid::Range selectedTableRange()const;
+    TableGrid::Range visibleTableRange()const;
+    std::string tableSelectionTsv()const;
+    bool clearTableSelection();
+    bool tableSelectionKeyboard(bool available)const;
+    void copySelectedTableCells();
     void drawTableReorderGuide(ImDrawList& draw,const ImRect& bounds,float scale)const;
     bool tableNativeTrial()const;
     bool tableNativeCurrent()const;
@@ -257,7 +274,7 @@ struct MenuToolsPanel {
     static int tableDividerOffset(double displacement,double span,int total,int before,int after);
     static void drawTableHeaderLabel(ImDrawList& draw,const ImRect& bounds,const char* value,bool selected,float scale);
     bool drawWrappedRowHandles(ImDrawList& draw,const ImRect& bounds,float fit,float scale,bool available,bool& dividerHit);
-    void drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 document,float fit,float scale,bool available);
+    void drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 document,float fit,float scale,bool available,bool over);
     void drawWrappedTableControls(float scale);
     void finishTableColumnDrag();
     void tableCellChanged(size_t row,size_t column);
@@ -280,6 +297,7 @@ struct MenuToolsPanel {
         std::vector<int> sourceOrigins;
         std::optional<std::array<int,3>> textSelection;
         std::optional<int> tableSelection;
+        std::optional<TableGrid::Range> tableRangeSelection;
     };
     std::vector<DraftState> undoDrafts,redoDrafts;
     ImGuiID typingWidget=0;
@@ -335,11 +353,12 @@ struct MenuToolsPanel {
         auto& source=redo?redoDrafts:undoDrafts;
         auto& target=redo?undoDrafts:redoDrafts;
         if(source.empty())return;
-        lastTableEdit=-1;tableHeaderDrag={};
+        lastTableEdit=-1;tableHeaderDrag={};tableCellDrag={};
         target.push_back(draftState(draft));
         auto state=std::move(source.back());source.pop_back();
         target.back().tableOnly=state.tableOnly;
         if(state.tableSelection)target.back().tableSelection=tableCell;
+        if(state.tableRangeSelection)target.back().tableRangeSelection=tableRange;
         if(state.textSelection)target.back().textSelection=std::array<int,3>{selectionStart,selectionEnd,cursorPos};
         if(state.table && tableSnapshot!=state.table){
             tableSnapshot=state.table;
@@ -348,6 +367,7 @@ struct MenuToolsPanel {
             std::snprintf(tableWidth,sizeof(tableWidth),"%s",t.width.c_str());
             std::snprintf(tableHeight,sizeof(tableHeight),"%s",t.height.c_str());
             loadTableStyle(t.style);tableCell=state.tableSelection.value_or(-1);
+            tableRange=state.tableRangeSelection.value_or(TableGrid::Range{});
             tableEditing=tableFocus=tableMoving=false;tableLayoutDirty=true;
         }
         if(state.tableOnly)return;
@@ -765,7 +785,7 @@ struct MenuToolsPanel {
             for(int index=1;index<IM_ARRAYSIZE(tableAlignKeys);++index)if(align==tableAlignKeys[index])tableAlign=index;
             tableWidth[0]=tableHeight[0]=0;
             tableNativeLayoutId.clear();tableNativeArgs=Json();tableNativePresented=false;
-            tablePosition={.5f,.5f};tablePlaced=tableObject;tableGrip=0;tablePasteStatus.clear();tableFocus=tableEditing=false;tableCell=-1;tableLayoutDirty=true;
+            tablePosition={.5f,.5f};tablePlaced=tableObject;tableGrip=0;tablePasteStatus.clear();tableFocus=tableEditing=false;tableCell=-1;tableRange={};tableLayoutDirty=true;
             if(tableObject){
                 cells=std::move(savedCells);
                 for(const auto& row:cells)for(const auto& cell:row)requireText(cell);
@@ -1057,10 +1077,13 @@ struct MenuToolsPanel {
             }
             if(keyboard && !io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Escape,false)){
                 if(tableHeaderDrag.snapshot){tableHeaderDrag={};ImGui::ClearActiveID();}
+                else if(tableCellDrag.snapshot){tableCellDrag={};ImGui::ClearActiveID();}
                 else if(tableRowDrag.edge>0){tableRowDrag={};ImGui::ClearActiveID();}
                 else if(canvasTextActive || fallbackDraftActive || sideTextActive || groupFieldActive || findInputActive || tableEditing){
                     if(tableEditing)cancelTableCellEdit();
                     ImGui::ClearActiveID();restoreDraftFocus=focusFind=tableEditing=false;
+                }else if(tablePlaced && tableRange.multiple()){
+                    tableRange={};ImGui::ClearActiveID();
                 }else if(pickTextOrigin || canvasZoomMode || canvasZoomDragging){
                     placingText=pickTextOrigin=canvasZoomMode=canvasZoomDragging=false;
                     ImGui::ClearActiveID();
@@ -1081,7 +1104,7 @@ struct MenuToolsPanel {
                 ImGui::EndPopup();
                 if(close){saveViewSettings();send("hide");ImGui::EndChild();reset();return;}
             }
-            if(available && hostForeground && !tableHeaderDrag.snapshot && !composingText() && (canvasTextActive || sideTextActive || tableEditing || fallbackDraftActive || (textTab==3 && groupFieldActive) || !ImGui::IsAnyItemActive()) &&
+            if(available && hostForeground && !tableHeaderDrag.snapshot && !tableCellDrag.snapshot && !composingText() && (canvasTextActive || sideTextActive || tableEditing || fallbackDraftActive || (textTab==3 && groupFieldActive) || !ImGui::IsAnyItemActive()) &&
                io.KeyCtrl && !io.KeyAlt && !io.KeySuper){
                 if(ImGui::IsKeyPressed(ImGuiKey_Z,false))restoreDraft(io.KeyShift);
                 else if(!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Y,false))restoreDraft(true);

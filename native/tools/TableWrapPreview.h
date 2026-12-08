@@ -70,7 +70,7 @@ inline void MenuToolsPanel::drawWrappedTableControls(float scale){
         const auto original=cells[row][col];
         const bool enter=editTableCell(row,col,{width,3*menuControlHeight*scale},menuControlPadding*scale,
             menuFont(MenuTextRole::Control)->LegacySize,ImGui::GetColorU32(ImGuiCol_Text));
-        if(ImGui::IsItemActivated()){tableEditing=true;tableEditOriginal=original;}
+        if(ImGui::IsItemActivated()){tableRange={};tableEditing=true;tableEditOriginal=original;}
         if(ImGui::IsItemDeactivated()){tableEditing=false;lastTableEdit=-1;}
         if(enter && !composingText()){
             const int next=std::min(row+1,int(cells.size())-1);
@@ -103,14 +103,10 @@ inline bool MenuToolsPanel::drawWrappedRowHandles(ImDrawList& draw,const ImRect&
     const int rows=int(cells.size());
     const float railLeft=bounds.Min.x-menuControlHeight*scale;
     const auto y=[&](int edge){return bounds.Min.y+tableNativeRows[edge]*fit;};
-    for(int row=0;row<rows;++row){
-        const auto name=std::to_string(row+1);
-        drawTableHeaderLabel(draw,{{railLeft,y(row)},{bounds.Min.x,y(row+1)}},name.c_str(),
-            tableCell>=0 && TableGrid::row(tableCell)==row,scale);
-    }
     const double spare=tableNativeRowExtra*fit;
     const auto mouse=ImGui::GetIO().MousePos;
-    const bool canDrag=available && tableNativePresented && !tableHeaderDrag.snapshot && !pending && !tableEditing && !composingText() &&
+    const bool canDrag=available && tableNativePresented && !tableHeaderDrag.snapshot && !tableCellDrag.snapshot &&
+        !pending && !tableEditing && !composingText() &&
         spare>=1 && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup);
     if(!canDrag || ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
        (tableRowDrag.edge>0 && (tableRowDrag.fit!=fit || tableRowDrag.origin.x!=bounds.Min.x ||
@@ -155,8 +151,8 @@ inline bool MenuToolsPanel::drawWrappedRowHandles(ImDrawList& draw,const ImRect&
     return true;
 }
 
-inline void MenuToolsPanel::drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 document,float fit,float scale,bool available){
-    if(!tableNativeCurrent()){tableHeaderDrag={};tableRowDrag={};return;}
+inline void MenuToolsPanel::drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 document,float fit,float scale,bool available,bool over){
+    if(!tableNativeCurrent()){tableHeaderDrag={};tableCellDrag={};tableRowDrag={};return;}
     const auto bounds=tableControlBounds(top,document,fit,0.f);
     const auto screen=[&](float x,float y){return ImVec2{bounds.Min.x+x*fit,bounds.Min.y+y*fit};};
     struct Job {MenuToolsPanel* panel;LPARAM epoch;uint64_t serial;ImVec2 origin;float fit;};
@@ -192,27 +188,39 @@ inline void MenuToolsPanel::drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 d
     },&job,sizeof(job));
     draw.AddCallback(ImDrawCallback_ResetRenderState,nullptr);
     bool divider=false;
-    const bool rowGesture=drawWrappedRowHandles(draw,bounds,fit,scale,available,divider);
-    if(tableNativeLayoutId.empty()){tableHeaderDrag={};return;}
-    if(trackTableHeaderDrag(bounds,fit,scale,tableNativeRows.data(),nullptr,
-                            available && tableNativePresented && !rowGesture,available,divider)){
+    const bool rowGesture=drawWrappedRowHandles(draw,bounds,fit,scale,available && over,divider);
+    if(tableNativeLayoutId.empty()){tableHeaderDrag={};tableCellDrag={};return;}
+    const bool selectable=available && tableNativePresented && !rowGesture;
+    if(trackTableHeaderDrag(bounds,fit,scale,tableNativeRows.data(),tableNativeColumns.data(),
+                            selectable,over,divider,false)){
         requestTableNativeLayout();return;
     }
-    drawTableReorderGuide(draw,bounds,scale);
-    if(!rowGesture && !tableHeaderDrag.snapshot && available && ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
-        const auto mouse=ImGui::GetIO().MousePos;
-        if(bounds.Contains(mouse)){
-            const auto coordinate=[](const auto& edges,float value){
-                return std::clamp(int(std::upper_bound(edges.begin(),edges.end(),value)-edges.begin())-1,0,int(edges.size())-2);
-            };
-            const int row=coordinate(tableNativeRows,(mouse.y-bounds.Min.y)/fit);
-            const int col=coordinate(tableNativeColumns,(mouse.x-bounds.Min.x)/fit);
-            selectTableCell(TableGrid::index(row,col),true);
-        }
+    trackTableCellDrag(bounds,fit,tableNativeRows.data(),tableNativeColumns.data(),ImGui::GetIO().MousePos,
+        selectable && !tableHeaderDrag.snapshot,over,true);
+    if(tableSelectionKeyboard(selectable)){
+        copySelectedTableCells();
+        const auto& io=ImGui::GetIO();
+        if(!tableEditing && !io.KeyCtrl && !io.KeyAlt && !io.KeySuper &&
+           (ImGui::IsKeyPressed(ImGuiKey_Delete,false) || ImGui::IsKeyPressed(ImGuiKey_Backspace,false)))
+            clearTableSelection();
     }
-    const int row=TableGrid::row(tableCell),col=TableGrid::column(tableCell);
-    if(tableCell>=0 && row+1<int(tableNativeRows.size()) && col+1<int(tableNativeColumns.size())){
-        draw.AddRect(screen(tableNativeColumns[col],tableNativeRows[row]),
-            screen(tableNativeColumns[col+1],tableNativeRows[row+1]),ImGui::GetColorU32(ImGuiCol_NavCursor));
+    const auto selection=visibleTableRange();
+    const int rows=int(cells.size()),columns=int(cells.front().size());
+    const float rail=menuControlHeight*scale;
+    for(int row=0;row<rows;++row){
+        const auto name=std::to_string(row+1);
+        const auto first=screen(0,tableNativeRows[row]),last=screen(0,tableNativeRows[row+1]);
+        drawTableHeaderLabel(draw,{{first.x-rail,first.y},last},name.c_str(),selection.containsRow(row),scale);
+    }
+    for(int column=0;column<columns;++column){
+        const char name[]={char('A'+column),0};
+        const auto first=screen(tableNativeColumns[column],0),last=screen(tableNativeColumns[column+1],0);
+        drawTableHeaderLabel(draw,{{first.x,first.y-rail},last},name,selection.containsColumn(column),scale);
+    }
+    drawTableReorderGuide(draw,bounds,scale);
+    if(selection.valid(rows,columns)){
+        const auto a=screen(tableNativeColumns[selection.left],tableNativeRows[selection.top]);
+        const auto b=screen(tableNativeColumns[selection.right],tableNativeRows[selection.bottom]);
+        draw.AddRect(a,b,ImGui::GetColorU32(ImGuiCol_NavCursor));
     }
 }
