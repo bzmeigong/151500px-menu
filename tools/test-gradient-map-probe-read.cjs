@@ -38,6 +38,74 @@ function fixture() {
     setupArm:value=>arm=value,batchCalls:()=>calls,markerReads:()=>read,beforeReply:callback=>onRead=callback};
 }
 
+const originalHex='0003000047636c73000000180057004600360020005200470042002000730079006e007400680065007400690063002000700072006f00620065000000020000000000000032000016162c2c60600000000000001000000000320000f4f3d8d78a89000000000002000000000000003200ff000010000000003200ff0002100000200000050f828400000000000008000003000000000000000080008000800080000000';
+const changedHex=originalHex.slice(0,144)+'dcdb'+originalHex.slice(148);
+const bytes=hex=>Uint8Array.from(Buffer.from(hex,'hex')).buffer;
+
+async function writeCases() {
+  for(const scenario of ['commit','wrong-before','no-permit','seed-shift','rollback-unconfirmed','commit-unconfirmed','modal-exit-unconfirmed']) {
+    const f=fixture();
+    const {gradient_map_probe:binding,...envelope}=f.request;
+    const request={...envelope,operation:'set_label',command:'gradient.mapDiagnostic',gradient_map_write:{binding,before_hex:originalHex},
+      target:{session:envelope.session,document_id:55,active_layer_id:7,layer_ids:[7]}};
+    const previous=f.ps.action.batchPlay;
+    f.document.historyStates=[{id:27},{id:28}];
+    f.alteration.legacyContentData=bytes(scenario==='wrong-before'?changedHex:originalHex);
+    let setCount=0,modalCount=0,stops=[];
+    f.ps.core.executeAsModal=async run=>{
+      modalCount++;
+      const value=await run({isCancelled:false,hostControl:{
+        suspendHistory:async args=>{assert.equal(args.documentID,55);return 19;},
+        resumeHistory:async (id,commit)=>{
+          assert.equal(id,19);stops.push(commit);
+          if(commit){
+            f.document.activeHistoryState={id:29};
+            f.document.historyStates.push({id:29});
+            if(scenario==='commit-unconfirmed')throw Error('lost commit');
+          }else if(scenario!=='rollback-unconfirmed')f.alteration.legacyContentData=bytes(originalHex);
+        },
+      }});
+      if(scenario==='modal-exit-unconfirmed')throw Error('host exited ambiguously');
+      return value;
+    };
+    f.ps.action.batchPlay=async (commands,options)=>{
+      const [command]=commands;
+      if(command._obj==='get')return previous(commands,options);
+      assert.equal(command._obj,'set');setCount++;
+      assert.deepEqual(command._target,[{_ref:'adjustmentLayer',_id:7},{_ref:'document',_id:55}]);
+      assert.equal(command.to.gradient.randomSeed,84902532);
+      assert.equal(command.to.gradient.colors[0].color.red,220);
+      assert.deepEqual(command.to.gradient.transparency.map(entry=>entry.opacity._value),[100,100]);
+      const wrong=changedHex.slice(0,270)+'b9'+changedHex.slice(272);
+      f.alteration.legacyContentData=bytes(['seed-shift','rollback-unconfirmed'].includes(scenario)?wrong:changedHex);
+      return [{}];
+    };
+    const folder={getEntry:async filename=>({read:async()=>{
+      if(filename==='gradient-map-write-arm.json')return JSON.stringify({...f.marker,before_hex:originalHex});
+      assert.equal(filename,'gradient-map-write-'+request.id+'-permit.json');
+      if(scenario==='no-permit')throw Error('missing');
+      return JSON.stringify({schema:1,id:request.id,session:request.session,operation:'set_label',command:'gradient.mapDiagnostic',
+        expires_at_ms:request.expires_at_ms,before_hex:originalHex,grant_id:binding.grant_id});
+    }})};
+    const probe=createGradientMapProbe(f.ps,'24.0.1',request.session,request.token);
+    assert.equal(probe.acceptsWrite(request),true);
+    assert.equal(probe.acceptsWrite({...request,operation:'inspect'}),false);
+    assert.equal(probe.acceptsWrite({...request,gradient_map_write:{binding,before_hex:changedHex}}),false);
+    if(scenario==='commit' || scenario==='seed-shift'){
+      const outcome=await probe.write(folder,request);
+      assert.equal(outcome.mode,scenario==='commit'?'committed':'rolled-back');
+      assert.equal(outcome.after_hex,scenario==='commit'?changedHex:originalHex);
+      assert.equal(outcome.after_history,scenario==='commit'?29:28);
+    }else {
+      const noWrite=['wrong-before','no-permit'].includes(scenario);
+      await assert.rejects(probe.write(folder,request),error=>noWrite?error.notExecuted===true:error.resultUnknown===true);
+    }
+    assert.equal(modalCount,scenario==='no-permit'?0:1);
+    assert.equal(setCount,['wrong-before','no-permit'].includes(scenario)?0:1);
+    assert.deepEqual(stops,['wrong-before','no-permit'].includes(scenario)?[]:[!['seed-shift','rollback-unconfirmed'].includes(scenario)]);
+  }
+}
+
 async function main() {
   let f=fixture();
   assert.equal(f.probe.accepts(f.request),true);
@@ -92,7 +160,10 @@ async function main() {
   const main=fs.readFileSync(require.resolve('../uxp/offline-probe/main.js'),'utf8');
   assert.match(main,/if\(command\.gradient_map_probe!==undefined && !mapProbe\(\)\.accepts\(command\)\)return null/);
   assert.match(main,/else if\(request\.operation==='inspect'&&request\.gradient_map_probe!==undefined\)\s*response\.gradient_map_probe=await mapProbe\(\)\.read\(folder,request\)/);
+  await writeCases();
+  assert.match(main,/request\.operation==='set_label' && request\.command===mapWriteCommand\)\{\s*response\.result=await mapProbe\(\)\.write\(folder,request\)/);
   console.log('Gradient Map read-only envelope, opt-in grant, isolated identity, native get and RAWTYPE telemetry verified offline');
+  console.log('Gradient Map seeded Set, exact readback, single history, and uncertain modal/rollback fencing verified offline');
 }
 
 main().catch(error=>{console.error(error);process.exitCode=1;});

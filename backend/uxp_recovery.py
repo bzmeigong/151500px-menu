@@ -9,6 +9,7 @@ import threading
 from .commands import PAINT_CLIPBOARD, validate_command
 from .operation_target import validate_target
 from .tasks import STATES
+from . import gradient_map_diagnostic
 
 
 CLIPBOARD_ACTIONS = {
@@ -134,6 +135,10 @@ class PendingUxp:
             if (value['operation']!='set_label' or len(validate_target(target)['layer_ids'])!=1 or
                     target.get('session')!=value['session']):
                 raise ValueError('Invalid gradient overlay target')
+        if 'gradient_map_write' in value:
+            if value['operation'] != 'set_label' or 'task_record' in value:
+                raise ValueError('Invalid private map diagnostic journal')
+            gradient_map_diagnostic.validated_record(value['gradient_map_write'],value['session'])
 
     def _validate_task_record(self, value):
         record=value['task_record']
@@ -199,7 +204,7 @@ class PendingUxp:
         except (KeyError,ValueError):return False
 
     def begin(self, request, folder, task_id, *, task=None):
-        if self.value or self.error:
+        if self.value or self.error or self.path.exists():
             raise RuntimeError('上一项 UXP 操作结果待核对，未提交新任务')
         value = {key: request[key] for key in ('id', 'session', 'operation')}
         if request.get('capture_current') is True:value['capture_current']=True
@@ -207,6 +212,8 @@ class PendingUxp:
         if request.get('command')=='layer.thumbnail':value['thumbnail']=True
         if request.get('command')=='layer.moveToTarget':value['layer_move_count']=len(request['move']['source_ids'])
         if request.get('command')=='gradient.effect':value['effect_gradient_target']=request['target']
+        if request.get('command')==gradient_map_diagnostic.COMMAND:
+            value['gradient_map_write']=gradient_map_diagnostic.request_record(request)
         if request.get('command') in ('shape.preview','shape.legacy.preview','layer.frame','text.proof'):value['preview_command']=request['command']
         value.update(schema=1, folder=str(Path(folder).resolve()), task_id=task_id,
                      submitted_at_ms=int(time.time()*1000))
@@ -236,6 +243,9 @@ class PendingUxp:
                 except OSError:
                     import logging
                     logging.warning('Could not remove completed execution receipt %s',value['id'],exc_info=True)
+                if value.get('gradient_map_write'):
+                    try:(Path(value['folder'])/('gradient-map-write-'+value['id']+'-permit.json')).unlink(missing_ok=True)
+                    except OSError:pass  # An expired request-bound permit cannot authorize a new write.
 
     def read_result(self, allow_unknown=False):
         value = self.value
@@ -282,6 +292,9 @@ class PendingUxp:
                         proof.get('target')!=value['effect_gradient_target']):
                     uncertain=True
                     result={**result,'error':'叠加渐变缺少固定目标读回收据，保留原请求'}
+            if value.get('gradient_map_write') and not gradient_map_diagnostic.validated_terminal(result,value['gradient_map_write']):
+                uncertain=True
+                result={**result,'error':'渐变映射缺少完整的固定目标写入或回滚收据，保留原请求'}
             if uncertain:
                 if not allow_unknown: return None
                 result = {**result, 'result_unknown':True}

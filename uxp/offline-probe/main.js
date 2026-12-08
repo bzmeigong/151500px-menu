@@ -4,6 +4,7 @@ const uxp = require('uxp');
 const token = require('./probe-config.js');
 const probeVersion = '0.3.196';
 const smartPasteCommand = 'clipboard.smartPaste';
+const mapWriteCommand = 'gradient.mapDiagnostic';
 const clipboardPasteCommands = new Set(['pasteStyle','shape.pasteFill','shape.pasteFillStyle',
   'shape.pastePaint','shape.pasteStroke','shape.pasteStrokeColor']);
 const session = String(Date.now()) + '-' + Math.random().toString(16).slice(2);
@@ -255,6 +256,7 @@ async function readCommand(folder) {
        !Number.isFinite(command.expires_at_ms) || command.expires_at_ms>Date.now()+30000)return null;
     if(['set_label','new_document'].includes(command.operation) && !/^[0-9a-f]{32}$/.test(command.id))return null;
     if(command.gradient_map_probe!==undefined && !mapProbe().accepts(command))return null;
+    if((command.command===mapWriteCommand || command.gradient_map_write!==undefined) && !mapProbe().acceptsWrite(command))return null;
     if(command.clipboard_smart_copy!==undefined && !validSmartCopy(command))return null;
     if(command.command===smartPasteCommand &&
         (Object.keys(command).sort().join(',')!=='capture_current,capture_session,command,expires_at_ms,id,operation,session,token' ||
@@ -933,6 +935,11 @@ async function probe(reason) {
             response.result={...outcome,command,executed:true};
           }
         }else response.result={verified:true,commands,executed:false,not_executed:true};
+      }else if(request.operation==='set_label' && request.command===mapWriteCommand){
+        response.result=await mapProbe().write(folder,request);
+        if(response.result.mode==='rolled-back'){
+          response.phase='failed';response.error='Gradient Map diagnostic Set rejected; rollback verified';response.result_unknown=false;
+        }
       }else if (request.operation === 'set_label' && !['shape.legacy.preview','text.object'].includes(request.command)) response.result = await labels.setLabel(request,
         (request.command==='shape.preview'||request.command==='layer.frame'&&request.frame_preview===true)?{
           stage:async(name,seq)=>{await executionStage(name,seq);const stage=progressStage(name);if(stage)await previewProgress(stage,0,0,seq);},
@@ -956,6 +963,7 @@ async function probe(reason) {
       if(request.stability_run && request.command!=='stability.internal' && request.operation==='set_label')labels.stability.accept(request.stability_run);
     } catch (error) {
       response.phase='failed';response.error=String(error);response.result_unknown=!!error.resultUnknown;
+      if(request.command===mapWriteCommand && error.notExecuted===true && !response.result_unknown)response.not_executed=true;
       if(smartPaste && (!smartPasteStarted || error.notExecuted===true && !response.result_unknown))response.not_executed=true;
       if(request.command==='text.object' && error.legacyListRoute==='legacy-list-v1-not-executed' &&
          error.notExecuted===true && !response.result_unknown){
@@ -965,7 +973,7 @@ async function probe(reason) {
     }
     // This executes after the awaited modal function (including its finally)
     // returned or rejected. Content rollback can still be unknown independently.
-    if(request.operation==='set_label' && ['shape.preview','layer.frame','text.proof'].includes(request.command))
+    if(request.operation==='set_label' && ['shape.preview','layer.frame','text.proof',mapWriteCommand].includes(request.command))
       response.execution_exit={schema:1,engine:'uxp-modal',exited:true};
     response.completed_at_ms = Date.now();
     timings.operation_ms=Date.now()-operationStarted;

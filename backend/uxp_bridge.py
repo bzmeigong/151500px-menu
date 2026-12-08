@@ -20,6 +20,7 @@ from .paths import file_stamp
 from .plugin_data_watcher import PluginDataWatcher
 from .layer_context import unavailable,validate,fresh
 from .uxp_recovery import CLIPBOARD_ACTIONS,PendingUxp,captured_target,checked_clipboard_reply
+from . import gradient_map_diagnostic
 
 SMART_CLIPBOARD_VERSION = (0, 3, 179)
 SMART_PASTE = 'clipboard.smartPaste'
@@ -194,6 +195,9 @@ class UxpTransport:
             try:msvcrt.locking(lease.fileno(),msvcrt.LK_NBLCK,1)
             except OSError:raise RuntimeError('UXP 正在执行其他请求，未排队') from None
             try:
+                # Another local transport may have armed a diagnostic after this
+                # application's in-memory PendingUxp instance was initialized.
+                if self.pending.path.exists():raise RuntimeError('上一项 UXP 结果待核对，未提交新请求')
                 # Read the cached session under the lease. A cold write also
                 # rechecks the session after the initial discovery.
                 if cached_session is not None or operation in ('set_label','new_document'):
@@ -322,6 +326,12 @@ class UxpTransport:
                     raise RuntimeError('实时预览需要更新并加载UXP0.3.43，以核验脚本退出并恢复PS原生操作；未提交操作')
                 if preview is not None and getattr(preview,'trace',False):payload['preview_trace']=True
                 request={**payload,'id':identity,'token':token,'session':heartbeat.get('session'),'operation':operation,'expires_at_ms':int(time.time()*1000)+5000}
+                map_diagnostic=payload.get('command')==gradient_map_diagnostic.COMMAND or 'gradient_map_write' in payload
+                if map_diagnostic:
+                    gradient_map_diagnostic.request_record(request)
+                    if (self.task_history is not None or not expected_session or
+                            version(heartbeat.get('probe_version'))<gradient_map_diagnostic.MIN_UXP):
+                        raise ValueError('Gradient Map diagnostic needs an isolated .196 transport and explicit session')
                 text_read=(operation=='inspect' and payload.get('text_inspect') is True and payload.get('text_fast') is True
                            and version(heartbeat.get('probe_version'))>=(0,3,138))
                 response_path=folder/('text-read-'+identity+'-response.json' if text_read else 'probe-response.json')
@@ -364,6 +374,12 @@ class UxpTransport:
                 changes=resources.enter_context(PluginDataWatcher(folder))
                 try:
                     if modifying and before_publish:before_publish()
+                    if map_diagnostic:
+                        from .settings import atomic_json
+                        # Publish only after PendingUxp.begin has fsynced and
+                        # installed this request's original recovered identity.
+                        permit=gradient_map_diagnostic.permit(request,self.pending.value)
+                        atomic_json(folder/('gradient-map-write-'+identity+'-permit.json'),permit)
                     if input_path is not None:atomic_json(input_path,data)
                     if preview is not None:preview.bind(folder,request)
                     if text_request is not None:
