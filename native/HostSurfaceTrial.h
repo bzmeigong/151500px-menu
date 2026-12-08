@@ -27,8 +27,9 @@ static bool drawSharedSurfaceFrame(HostWindowSurface& surface,const char* label)
 static bool runSharedSurfaceTrial() {
     auto* primary=ImGui::GetCurrentContext();
     auto* atlas=ImGui::GetIO().Fonts;
-    auto* font=ImGui::GetIO().FontDefault;
-    const auto style=ImGui::GetStyle();
+    const bool primaryBefore=drawSharedSurfaceFrame(hostSurface,"Primary surface / Secondary surface");
+    if(!primaryBefore)return false;
+    const auto texture=atlas->TexRef.GetTexID();
     const int atlasRefs=atlas->RefCount;
     const unsigned atlasBuilds=fontBuilds;
     const auto primaryTarget=hostSurface.target;
@@ -46,34 +47,37 @@ static bool runSharedSurfaceTrial() {
     // so destroying it cannot post WM_QUIT for the shared UI thread.
     const HWND peer=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_NOREDIRECTIONBITMAP,
         className,L"",WS_POPUP,100,100,320,200,nullptr,nullptr,trialClass.hInstance,nullptr);
-    HostWindowSurface peerSurface;
+    HostWindowRenderer peerRenderer;
     DWORD peerPid=0;
     const DWORD peerThread=peer?GetWindowThreadProcessId(peer,&peerPid):0;
     const bool sameOwner=peer && peer!=window && peerPid==GetCurrentProcessId() && peerThread==GetCurrentThreadId();
-    const bool opened=sameOwner && peerSurface.open(peer,device);
+    const bool opened=sameOwner && peerRenderer.open(peer,hostSurface,context,ImGuiConfigFlags_NoMouse);
+    const auto& peerSurface=peerRenderer.surface();
     const bool distinct=opened && peerSurface.target!=primaryTarget && peerSurface.swapChain!=primaryChain &&
         peerSurface.frameLatency!=hostSurface.frameLatency;
     const bool sharedDevice=distinct && surfaceUsesDevice(hostSurface,device) && surfaceUsesDevice(peerSurface,device);
     bool sharedAtlas=false,peerFrame=false;
     if(sharedDevice){
-        auto* secondary=ImGui::CreateContext(atlas);
-        ImGui::SetCurrentContext(secondary);
-        auto& secondaryIo=ImGui::GetIO();
-        secondaryIo.IniFilename=nullptr;
-        secondaryIo.LogFilename=nullptr;
-        secondaryIo.FontDefault=font;
-        ImGui::GetStyle()=style;
-        sharedAtlas=secondaryIo.Fonts==atlas && atlas->RefCount==atlasRefs+1;
-        const bool platform=ImGui_ImplWin32_Init(peer);
-        const bool renderer=platform && ImGui_ImplDX11_Init(device,context);
-        if(renderer && sharedAtlas && prepareRendererResources())
-            peerFrame=drawSharedSurfaceFrame(peerSurface,"Secondary surface");
-        if(renderer)ImGui_ImplDX11_Shutdown();
-        if(platform)ImGui_ImplWin32_Shutdown();
-        ImGui::DestroyContext(secondary);
-        ImGui::SetCurrentContext(primary);
+        const auto frame=peerRenderer.render([&]{
+            sharedAtlas=ImGui::GetCurrentContext()!=primary && ImGui::GetIO().Fonts==atlas && atlas->RefCount==atlasRefs+1;
+            ImGui::GetBackgroundDrawList()->AddText({8,8},IM_COL32_WHITE,"Secondary surface");
+        });
+        peerFrame=SUCCEEDED(frame.presented) && frame.vertices>0 && ImGui::GetCurrentContext()==primary;
     }
-    peerSurface.close();
+    peerRenderer.close();
+    const bool released=!peerSurface.swapChain && !peerSurface.target && !peerSurface.frameLatency &&
+        atlas->TexRef.GetTexID()==texture && atlas->RefCount==atlasRefs;
+    const bool reopened=released && peerRenderer.open(peer,hostSurface,context,ImGuiConfigFlags_NavEnableKeyboard);
+    bool reusedFrame=false;
+    if(reopened){
+        bool keyboard=false;
+        const auto frame=peerRenderer.render([&]{
+            keyboard=(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard)!=0;
+            ImGui::GetBackgroundDrawList()->AddText({8,8},IM_COL32_WHITE,"Secondary surface");
+        });
+        reusedFrame=keyboard && SUCCEEDED(frame.presented) && frame.vertices>0 && ImGui::GetCurrentContext()==primary;
+    }
+    peerRenderer.close();
     const bool peerClosed=peer && DestroyWindow(peer) && !IsWindow(peer);
     UnregisterClassW(className,trialClass.hInstance);
     const bool primaryIntact=IsWindow(window) && ImGui::GetCurrentContext()==primary &&
@@ -82,10 +86,11 @@ static bool runSharedSurfaceTrial() {
     MSG quit{};
     const bool noQuit=!PeekMessageW(&quit,nullptr,WM_QUIT,WM_QUIT,PM_NOREMOVE);
     const bool primaryFrame=primaryIntact && noQuit && drawSharedSurfaceFrame(hostSurface,"Primary surface");
-    const bool passed=sharedDevice && sharedAtlas && peerFrame && peerClosed && primaryFrame;
+    const bool passed=sharedDevice && sharedAtlas && peerFrame && released && reusedFrame && peerClosed && primaryFrame;
     std::cout<<Json{{"type","shared-surfaces.self-test"},{"passed",passed},{"graphics",graphicsInfo()},
         {"same_owner",sameOwner},{"distinct_surfaces",distinct},{"shared_device",sharedDevice},
-        {"shared_atlas",sharedAtlas},{"secondary_frame",peerFrame},{"secondary_closed",peerClosed},
+        {"shared_atlas",sharedAtlas},{"secondary_frame",peerFrame},{"secondary_released",released},
+        {"secondary_reopened",reusedFrame},{"secondary_closed",peerClosed},
         {"primary_frame_after_close",primaryFrame}}.dump()<<std::endl;
     return passed;
 }

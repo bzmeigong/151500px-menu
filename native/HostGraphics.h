@@ -1,7 +1,7 @@
 #pragma once
 
 // DX11 device, render target, and renderer recovery.
-#include "HostWindowSurface.h"
+#include "HostWindowRenderer.h"
 
 static HostWindowSurface hostSurface;
 
@@ -56,23 +56,6 @@ static void releaseDevice() {
     if (context) {context->Release();context=nullptr;}
     menuTools.clearPreview();
     if (device) {device->Release();device=nullptr;}
-}
-static bool prepareRendererResources() {
-    if(!ImGui_ImplDX11_CreateDeviceObjects())return false;
-    // Register early uploads so backend shutdown releases them before device changes.
-    auto* atlas=ImGui::GetIO().Fonts;
-    auto& textures=ImGui::GetPlatformIO().Textures;
-    for(auto* texture:atlas->TexList) {
-        texture->RefCount=static_cast<unsigned short>(atlas->RefCount);
-        if(!textures.contains(texture))textures.push_back(texture);
-        if(texture->Status==ImTextureStatus_Destroyed && texture->Pixels && !texture->WantDestroyNextFrame)
-            texture->SetStatus(ImTextureStatus_WantCreate);
-        if(texture->Status==ImTextureStatus_WantCreate || texture->Status==ImTextureStatus_WantUpdates) {
-            ImGui_ImplDX11_UpdateTexture(texture);
-            if(texture->Status!=ImTextureStatus_OK)return false;
-        }
-    }
-    return true;
 }
 static bool recoverRenderer() {
     // A Photoshop/GPU restart can invalidate this process's D3D device too.

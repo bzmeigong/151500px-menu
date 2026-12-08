@@ -13,9 +13,7 @@ class SharedGradientOffer {
     LPARAM epoch=0;
     std::string channel;
     Json pending;
-    HostWindowSurface surface;
-    ImGuiContext* imgui=nullptr;
-    bool platform=false,renderer=false;
+    HostWindowRenderer graphics;
     bool pointerOutside=false,dismissed=false,dpiChanged=false;
     GradientPanel panel;
 
@@ -68,25 +66,6 @@ class SharedGradientOffer {
             workspaceForeground() && SendMessageW(window,WM_APP+36,0,epoch);
     }
 
-    bool paint() {
-        struct RestoreContext {
-            ImGuiContext* primary=ImGui::GetCurrentContext();
-            ~RestoreContext(){ImGui::SetCurrentContext(primary);}
-        } restore;
-        ImGui::SetCurrentContext(imgui);
-        ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-        panel.draw(false,true,true,true);
-        ImGui::Render();
-        const float clear[]={0,0,0,0};
-        context->OMSetRenderTargets(1,&surface.target,nullptr);
-        context->ClearRenderTargetView(surface.target,clear);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        const HRESULT present=surface.swapChain->Present(0,DXGI_PRESENT_DO_NOT_WAIT);
-        context->OMSetRenderTargets(0,nullptr,nullptr);
-        return present==S_OK;
-    }
-
     void fallback() {
         if(current())send("gradient.offer.fallback",{{"channel",channel}});
         close();
@@ -94,16 +73,7 @@ class SharedGradientOffer {
 
 public:
     void close() {
-        if(imgui){
-            auto* primary=ImGui::GetCurrentContext();
-            ImGui::SetCurrentContext(imgui);
-            if(renderer)ImGui_ImplDX11_Shutdown();
-            if(platform)ImGui_ImplWin32_Shutdown();
-            ImGui::DestroyContext(imgui);
-            ImGui::SetCurrentContext(primary);
-        }
-        platform=renderer=false;imgui=nullptr;
-        surface.close();
+        graphics.close();
         if(hwnd){
             KillTimer(hwnd,ownerTimer);
             DestroyWindow(hwnd);
@@ -147,8 +117,7 @@ private:
             window,nullptr,instance,this);
         if(!hwnd){UnregisterClassW(className,instance);fallback();return;}
         RECT client{};
-        if(fabsf(ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd)-scale)>.01f || !GetClientRect(hwnd,&client) ||
-           !surface.open(hwnd,device)){
+        if(fabsf(ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd)-scale)>.01f || !GetClientRect(hwnd,&client)){
             fallback();return;
         }
         const RECT rail=GradientPanel::dockTimeline(client,dpi,true);
@@ -157,27 +126,18 @@ private:
             if(region)DeleteObject(region);
             fallback();return;
         }
-        auto* primary=ImGui::GetCurrentContext();
-        auto* atlas=ImGui::GetIO().Fonts;
-        auto* font=ImGui::GetIO().FontDefault;
-        const auto style=ImGui::GetStyle();
-        imgui=ImGui::CreateContext(atlas);
-        ImGui::SetCurrentContext(imgui);
-        auto& io=ImGui::GetIO();
-        io.IniFilename=nullptr;io.LogFilename=nullptr;io.FontDefault=font;
-        io.ConfigFlags|=ImGuiConfigFlags_NoMouse|ImGuiConfigFlags_NoMouseCursorChange;
-        ImGui::GetStyle()=style;
-        platform=ImGui_ImplWin32_Init(hwnd);
-        renderer=platform && ImGui_ImplDX11_Init(device,context);
-        const bool prepared=renderer && prepareRendererResources();
-        ImGui::SetCurrentContext(primary);
+        const auto flags=ImGuiConfigFlags_NoMouse|ImGuiConfigFlags_NoMouseCursorChange;
+        if(!graphics.open(hwnd,hostSurface,context,flags)){
+            fallback();return;
+        }
         panel.offeredPaint=event.value("paint",Json());
         if(panel.offeredPaint.is_object() && !panel.offeredPaint.contains("opacity_stops"))
             panel.offeredPaint["opacity_stops"]=Json::array();
-        if(!prepared || !paint() || !current() || !SetTimer(hwnd,ownerTimer,80,nullptr)){
+        const auto frameResult=graphics.render([this]{panel.draw(false,true,true,true);},DXGI_PRESENT_DO_NOT_WAIT);
+        if(frameResult.presented!=S_OK || !current() || !SetTimer(hwnd,ownerTimer,80,nullptr)){
             fallback();return;
         }
-        surface.setOpacity(1.f);
+        graphics.setOpacity(1.f);
         if(!SetWindowPos(hwnd,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)){
             fallback();return;
         }
