@@ -335,7 +335,7 @@ class InputFocus(InputLanguage):
                 self.report['uia_error_type']=type(error).__name__
                 import logging
                 logging.exception('Shortcut input observer initialization failed')
-            client_refresh=-1;next_uia_check=time.monotonic()+1
+            client_refresh=-1;next_uia_check=time.monotonic()+1;tool_backoff_until=0.0
             delay=.05
             while not self.desktop.stop.is_set():
                 self.wake.wait(delay);self.wake.clear()
@@ -382,15 +382,18 @@ class InputFocus(InputLanguage):
                     reconcile=getattr(self.desktop,'input_focus_reconcile',None)
                     if tool and 'created_at_ms' in tool and time.time()*1000-tool['created_at_ms']>2500:examined=None
                     if need_tool and key==examined and tool is None and not self.busy() and not sample.get('blocked') and reconcile and reconcile():examined=None
-                    if need_tool and (key!=examined or refresh!=refreshed) and not self.busy() and not sample.get('blocked'):
+                    if need_tool and (key!=examined or refresh!=refreshed) and not self.busy() and not sample.get('blocked') and time.monotonic()>=tool_backoff_until:
                         examined=key;refreshed=refresh
                         self.report['tool_reads']+=1
                         try:
                             tool=self.read_tool(sample['identity'])
                             tool_observed_at=time.monotonic()
+                            tool_backoff_until=0.0
                             self.report.pop('tool_error_type',None)
                         except (RuntimeError,OSError,ValueError) as error:
                             tool=None;self.report['tool_error_type']=type(error).__name__
+                            if isinstance(error,FileNotFoundError):
+                                tool_backoff_until=time.monotonic()+2.0
                         sample=self.sample()
                         if (tuple(sample.get('identity',[])),sample.get('focus'),sample.get('layout'),self.snapshot()[0])!=key:
                             with self.lock:self.layer_move_origin=self.mouse_focus=None

@@ -142,21 +142,34 @@ sealed partial class ControlHost
         var message=Convert.ToString(ControlClient.Get(result,"message"));
         notice.Text=startup!=null && message==S("photoshop_start","message")?"":T(message);
     }
+    string ShortInstallStatus(string section)
+    {
+        var inst=S(section,"installation");
+        if(inst=="installed")return T("已安装");
+        if(inst=="partial")return T("待更新");
+        if(inst=="missing")return T("未安装");
+        var phase=S(section,"phase");
+        if(phase=="current" || phase=="installed")return T("已安装");
+        if(phase=="waiting")return T("待关闭 PS");
+        if(phase=="permission" || phase=="authorizing")return T("待授权");
+        return T("待检查");
+    }
     void RefreshOverview()
     {
         bool connected=Flag("photoshop","connected");
         var phase=S("photoshop_start","phase");
         bool starting=Flag("photoshop_start","active") && (phase=="starting" || phase=="waiting-uxp");
-        startButton.Text=T(connected?"打开 Photoshop":starting?"正在启动…":"启动 Photoshop");
+        SetText(startButton,T(connected?"打开 Photoshop":starting?"正在启动…":"启动 Photoshop"));
         var previousStartupNotice=startupNotice;
         startupNotice=T(PhotoshopStartMessage());
-        if(notice.Text=="" || notice.Text==previousStartupNotice)notice.Text=startupNotice;
-        connection.Text=T(!connected?"未连接":Flag("photoshop","busy")?"操作进行中":Flag("photoshop","uxp_ready")?"已就绪":"等待插件加载");
-        document.Text=S("photoshop","document");if(document.Text=="")document.Text=T("Photoshop 首页");
-        shortcut.Text=T("唤出菜单")+"   "+S("settings","shortcuts","toggle");
-        photoshopVersion.Text=S("photoshop","photoshop_version");pluginVersion.Text=S("photoshop","uxp_version");
-        renderer.Text=T(!Flag("settings","enabled")?"已暂停":Flag("menu","ready")?"已启用":"准备中");
-        component.Text=T("UXP 执行插件")+"   v"+S("uxp","version")+"     "+T("诊断滤镜")+"   "+S("filter_install","message")+"     "+T("画布背景")+"   "+S("canvas_install","message");
+        if(notice.Text=="" || notice.Text==previousStartupNotice)SetText(notice,startupNotice);
+        SetText(connection,T(!connected?"未连接":Flag("photoshop","busy")?"操作进行中":Flag("photoshop","uxp_ready")?"已就绪":"等待插件加载"));
+        var doc=S("photoshop","document");if(doc=="")doc=T("Photoshop 首页");
+        SetText(document,doc);
+        SetText(shortcut,T("唤出菜单")+"   "+S("settings","shortcuts","toggle"));
+        SetText(photoshopVersion,S("photoshop","photoshop_version"));SetText(pluginVersion,S("photoshop","uxp_version"));
+        SetText(renderer,T(!Flag("settings","enabled")?"已暂停":Flag("menu","ready")?"已启用":"准备中"));
+        SetText(component,T("UXP 执行插件")+"   v"+S("uxp","version")+"     "+T("诊断滤镜")+"   "+ShortInstallStatus("filter_install")+"     "+T("画布背景")+"   "+ShortInstallStatus("canvas_install"));
     }
     bool UpdateInProgress()
     {

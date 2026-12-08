@@ -52,7 +52,8 @@ def github(token, endpoint, *, method=None, payload=None, binary=None):
         headers['Content-Type'] = 'application/json'
     elif binary is not None:
         headers['Content-Type'] = 'application/octet-stream'
-    with urlopen(Request(endpoint, data=binary, headers=headers, method=method), timeout=30) as response:
+    req_timeout = 180 if binary is not None and payload is None else 30
+    with urlopen(Request(endpoint, data=binary, headers=headers, method=method), timeout=req_timeout) as response:
         raw = response.read()
     return json.loads(raw) if raw else None
 

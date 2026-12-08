@@ -342,7 +342,7 @@ class Desktop:
                                callable(reader) and (search.get('state')=='input' or not self.visible and search.get('state')!='non-input')),
             "color_editor": bool(self.visible and (getattr(self,'color_editor_active',False) or getattr(self,'menu_tools_active',False))),
             "search_non_input":search.get('state')=='non-input',
-            "editor_input":search.get('state')=='input',
+            "editor_input":bool(search.get('state')=='input' or (self.panel_context and (self.panel_context.current['kind'] == 'text' or self.panel_context.current.get('input_focused')))),
             "search_root":search.get('root',0),"search_focus":search.get('focus',0),"search_epoch":search.get('epoch',0),
             "diagnostic_trace": bool(getattr(self,"diagnostic_trace",False)),
             "remote_compatibility": self.settings.get("remote_compatibility",False),

@@ -62,11 +62,17 @@ class UxpAutoUpdate:
             'UXP 待更新；保存并关闭 PS 后自动安装')
 
     def plan(self,s):
+        registration=s.get('registration',{})
+        if s.get('config_missing'):
+            if not s['enabled']:
+                self.phase='inactive';self.message='UXP 已禁用，保留当前选择';return
+            if registration.get('state') in ('invalid','disabled'):
+                self.phase='blocked';self.message='加载登记需要检查，请在插件管理中修复';return
+            return 'update'
         if s['error']:
             self.phase='blocked';self.message='安装异常，请在插件管理中检查';return
         if not s['enabled']:
             self.phase='inactive';self.message='UXP 已禁用，保留当前选择';return
-        registration=s.get('registration',{})
         if registration.get('state') in ('invalid','disabled'):
             self.phase='blocked';self.message='加载登记需要检查，请在插件管理中修复';return
         if not s['installed']:return 'install'

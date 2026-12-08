@@ -138,15 +138,19 @@ class UxpManager:
                 result['matches_builtin']=(localized_manifest(data,language)==localized_manifest(builtin,language)
                                           and installed_scripts==script_files(self.builtin)
                                           and all(observed_digest(self.plugin/n)==observed_digest(self.builtin/n) for n in installed_scripts))
-                token=json.loads(self.config.read_text('utf-8-sig'))['token']
-                if (self.plugin/'probe-config.js').read_text('utf-8-sig').strip() != 'module.exports = '+json.dumps(token)+';':
-                    result['error']='插件凭据与当前后台不一致，请关闭 PS 后重新安装内置插件'
+                if not self.config.exists():
+                    result['config_missing']=True
+                    result['error']='当前后台目录缺少插件凭据，关闭 Photoshop 后将自动重新安装内置插件'
                 else:
-                    tracked=state.get('owned',{})
-                    changed=[n for n,wanted in tracked.items() if n in OWNED and observed_digest(self.plugin/n)!=wanted]
-                    if changed and not (result['matches_builtin'] and self.matches_installer_receipt(data,observed_digest)):
-                        result['error']='插件文件被外部修改：'+', '.join(changed)
-                    else:result['installation']='installed'
+                    token=json.loads(self.config.read_text('utf-8-sig'))['token']
+                    if (self.plugin/'probe-config.js').read_text('utf-8-sig').strip() != 'module.exports = '+json.dumps(token)+';':
+                        result['error']='插件凭据与当前后台不一致，请关闭 PS 后重新安装内置插件'
+                    else:
+                        tracked=state.get('owned',{})
+                        changed=[n for n,wanted in tracked.items() if n in OWNED and observed_digest(self.plugin/n)!=wanted]
+                        if changed and not (result['matches_builtin'] and self.matches_installer_receipt(data,observed_digest)):
+                            result['error']='插件文件被外部修改：'+', '.join(changed)
+                        else:result['installation']='installed'
         except (OSError,ValueError,KeyError) as error:result['error']=str(error)
         result['registration']=self.registration.status(data if result['installed'] else None)
         return result

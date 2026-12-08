@@ -82,8 +82,17 @@ sealed partial class ControlHost : Form
             return 1;
         }
     }
+    protected override CreateParams CreateParams {
+        get {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x02000000; // WS_EX_COMPOSITED to prevent WinForms flicker on periodic refresh
+            return cp;
+        }
+    }
+    static void SetText(Control control, string text) { if (control != null && control.Text != text) control.Text = text; }
     ControlHost(Uri address,int pid,SafeWaitHandle owner)
     {
+        DoubleBuffered = true;
         client = new ControlClient(address,pid); parent = owner; backendPid = pid;
         using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("management.en.json"))
         using (var reader = new StreamReader(resource,Encoding.UTF8))
@@ -171,7 +180,7 @@ sealed partial class ControlHost : Form
         box.Items.AddRange(items.Select(T).ToArray()); if (items.Length>0) box.SelectedIndex=0;
         actions.Controls.Add(box); return box;
     }
-    void UpdateButtons() { foreach (var row in conditions) row.Key.Enabled=!busy && row.Value(); }
+    void UpdateButtons() { foreach (var row in conditions) { bool next=!busy && row.Value(); if (row.Key.Enabled!=next) row.Key.Enabled=next; } }
     void Build()
     {
         loading=true;

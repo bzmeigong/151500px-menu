@@ -145,8 +145,10 @@ struct KeyMachine {
         bool tabPrefix=false;
         for (const auto& b:cfg.bindings) {
             if (b.action==Toggle && b.count==1 && b.keys[0]==VK_TAB &&
-                (cfg.textInput || cfg.editorInput || (cfg.colorEditor && visible))) continue;
-            if (!menuKeys && (cfg.textInput || (cfg.colorEditor && visible)) &&
+                (cfg.editorInput || (cfg.colorEditor && visible))) continue;
+            bool hasCapsPrefix=false;
+            for (int i=0;i<b.count;++i) if (b.keys[i]==VK_CAPITAL) hasCapsPrefix=true;
+            if (!menuKeys && ((hasCapsPrefix ? cfg.editorInput : cfg.textInput) || (cfg.colorEditor && visible)) &&
                 ((b.action>=Select && b.action<=Bottom) || b.action>=SelectAbove)) continue;
             if (b.action==CutMove && !menuKeys && (!cfg.searchAllowed || !cfg.evidenceFresh || cfg.textInput || cfg.editorInput))continue;
             if (!b.count || (!visible && b.action==Hide)) continue;
@@ -210,7 +212,7 @@ struct KeyMachine {
             for (const auto& b:cfg.bindings) for (int i=0;i<b.count;++i)
                 if (b.keys[i]==VK_CAPITAL) {
                     consumed[key]=true;
-                    if(cfg.enabled && cfg.shortcutCornerTip && !visible && !cfg.textInput && !cfg.editorInput && !modified()){
+                    if(cfg.enabled && cfg.shortcutCornerTip && !visible && !cfg.editorInput && !modified()){
                         capsTipActive=true;action=CapsTipShow;
                     }
                     return true;
@@ -739,6 +741,18 @@ static bool searchContextMatches(const Config& cfg,HWND root,HWND focus,ULONGLON
     return cfg.searchAllowed && root && focus && root==cfg.searchRoot && focus==cfg.searchFocus &&
         cfg.searchEpoch==epoch;
 }
+static bool tabInputBlocked(const Config& cfg,HWND foreground) {
+    if(cfg.editorInput || cfg.colorEditor)return true;
+    const auto thread=GetWindowThreadProcessId(foreground,nullptr);
+    GUITHREADINFO info{};info.cbSize=sizeof(info);
+    if(!thread || !GetGUIThreadInfo(thread,&info))return false;
+    if(info.hwndCapture || info.hwndMenuOwner || info.hwndMoveSize || info.hwndCaret)return true;
+    if(info.hwndFocus) {
+        wchar_t name[32]{};GetClassNameW(info.hwndFocus,name,32);
+        if(wcscmp(name,L"Edit")==0 || wcscmp(name,L"RichEdit20W")==0 || wcscmp(name,L"RichEdit50W")==0 || wcscmp(name,L"ComboBox")==0)return true;
+    }
+    return false;
+}
 static bool searchInputAllowed(const Config& cfg,HWND foreground) {
     if(cfg.textInput || cfg.colorEditor)return false;
     const auto thread=GetWindowThreadProcessId(foreground,nullptr);
@@ -1016,9 +1030,10 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
             std::any_of(localConfig.bindings.begin(),localConfig.bindings.end(),[](const Binding& b){
                 return b.action==Toggle && b.count==1 && b.keys[0]==VK_TAB;
             })){
-            // Verify the live Photoshop focus directly so Tab always passes
-            // through to rename boxes, numeric inputs, dialogs, and text edits.
-            if(!searchInputAllowed(localConfig,foreground))localConfig.textInput=true;
+            // Verify live Win32 text/edit/caret controls so Tab passes through
+            // to rename boxes, numeric inputs, and text edits, without failing
+            // closed when background UXP focus observation is still pending.
+            if(tabInputBlocked(localConfig,foreground))localConfig.editorInput=true;
         }
         bool unusedPrefix=keys.pending!=-1 && !keys.used;
         bool blocked=routeKey(keys,input.vkCode,message==WM_KEYDOWN || message==WM_SYSKEYDOWN,
@@ -1721,11 +1736,16 @@ static int selfTest() {
             KeyMachine modState;modState.seed(mod);
             check(!modState.event(VK_TAB,true,true,tabCfg,false,a,300) && a==None);
         }
-        tabCfg.textInput=true;
-        check(!m.event(VK_TAB,true,true,tabCfg,false,a,310) && a==None);
-        tabCfg.textInput=false;tabCfg.editorInput=true;
+        // Unknown background focus (textInput=true, editorInput=false) must NOT kill Tab or Caps chords.
+        tabCfg.textInput=true;tabCfg.editorInput=false;
+        check(m.event(VK_TAB,true,true,tabCfg,false,a,305) && a==HoldBegin);
+        check(m.event(VK_TAB,false,true,tabCfg,true,a,310) && a==HoldPin);
+        check(m.event(VK_TAB,true,true,tabCfg,true,a,312) && a==Hide);
+        check(m.event(VK_TAB,false,true,tabCfg,false,a,314) && a==None);
+        // Confirmed text/editor input (editorInput=true) always passes Tab through.
+        tabCfg.editorInput=true;
         check(!m.event(VK_TAB,true,true,tabCfg,false,a,320) && a==None);
-        tabCfg.editorInput=false;
+        tabCfg.textInput=false;tabCfg.editorInput=false;
         // CapsLock is a pure prefix: holding shows corner tip, never fires HoldBegin.
         check(m.event(VK_CAPITAL,true,true,tabCfg,false,a,400) && a==CapsTipShow);
         check(m.event('D',true,true,tabCfg,false,a,410) && a==CopyShapeFill);
