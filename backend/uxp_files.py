@@ -7,7 +7,8 @@ import stat
 
 LEGACY_FILES = ('manifest.json', 'main.js', 'labels.js')
 MODULES = ('src/layer-context.js', 'src/search.js', 'src/core.js', 'src/labels-sort.js',
-           'src/shape-gradient.js', 'src/clipboard.js', 'src/layer-view.js', 'src/text.js', 'src/table.js')
+           'src/shape-gradient.js', 'src/clipboard.js', 'src/layer-view.js', 'src/text.js', 'src/table.js',
+           'src/gradient-map-probe.js')
 MODULE_DEPENDENCIES = {
     'src/search.js': ('src/layer-context.js',),
     'src/labels-sort.js': ('src/core.js',),

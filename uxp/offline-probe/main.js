@@ -115,7 +115,7 @@ const nativeSelection=/^24\.2(?:\.\d+)*$/.test(String(uxp.host?.version || ''));
 const hostVersion=uxp.host.version;
 let gradientMapProbe;
 function mapProbe() {
-  if(!gradientMapProbe)gradientMapProbe=require('./src/gradient-map-probe.js').createGradientMapProbe(require('photoshop'),hostVersion,session,token);
+  if(!gradientMapProbe)gradientMapProbe=labels.createGradientMapProbe(token);
   return gradientMapProbe;
 }
 // Add a host only after its silent PNG, rollback and pixel-equivalence checks pass.
