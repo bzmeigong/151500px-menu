@@ -22,7 +22,7 @@ SETTINGS.update(dict.fromkeys(('menu_width', 'menu_height'), int))
 SETTINGS.update({f'shortcuts.{key}': str for key in SHORTCUTS})
 
 ACTIONS = {
-    'status', 'photoshop.start', 'service.restart', 'service.quit', 'language.set',
+    'status', 'photoshop.start', 'service.restart', 'service.restart.desktop', 'service.quit', 'language.set',
     'uxp.install', 'uxp.enable', 'uxp.disable', 'uxp.repair-registration', 'uxp.apply-language',
     'uxp.rollback', 'plugin.rollback', 'uxp.uninstall', 'plugin.uninstall', 'uxp.auto', 'filter.auto',
     'filter.authorize', 'canvas.auto', 'canvas.authorize', 'input.service.remove', 'plugin.check', 'plugin.download', 'plugin.install',

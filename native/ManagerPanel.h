@@ -748,8 +748,11 @@ class Panel {
         if(flag({"input_diagnostics","integrity","mismatch"})){
             const auto msg=s({"input_diagnostics","integrity","message"});
             if(!msg.empty())line(msg,MenuTextRole::Control);
+            if(!flag({"input_diagnostics","integrity","elevated_photoshop"}))
+                action({"通过桌面重新启动后台","Restart via Desktop"},"service.restart.desktop");
         } else if(flag({"input_diagnostics","hook_blocked"})){
             line(t({"快捷键通道被系统阻止，请检查权限并通过桌面重启后台。","Shortcut hook is blocked by Windows; restart from desktop."}),MenuTextRole::Control);
+            action({"通过桌面重新启动后台","Restart via Desktop"},"service.restart.desktop");
         }
         const auto& lastDeaf=value({"input_diagnostics","last_deaf"});
         if(lastDeaf.is_object())

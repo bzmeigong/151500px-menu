@@ -113,7 +113,7 @@ inline Json MenuToolsPanel::textParams()const {
     Json args={{"revision",revision},{"draft",draft},{"operation","edit"}};
     if(!findSourceOrigins.empty() && localListRange[0]<0)args["source_origins"]=findSourceOrigins;
     if(textTab==1 && !editingCanvasResult){args["operation"]="replace";args["find"]=find;args["replacement"]=replacement;args["regex"]=replaceMode==1;args["ignore_case"]=caseMode==1;}
-    if(textTab==2 && !editingCanvasResult){const char* operations[]={"trim","remove-empty","space","join","upper","lower"};args["operation"]=operations[tidyMode];if(tidyMode==3)args["separator"]=joiner;}
+    if(textTab==2 && !editingCanvasResult){const char* operations[]={"trim","remove-empty","space","join","upper","lower","cjk-space","punct-half","dedupe-lines"};args["operation"]=operations[tidyMode];if(tidyMode==3)args["separator"]=joiner;}
     if(textTab==3){const char* modes[]={"lines","literal","regex"};args["operation"]="split";args["mode"]=modes[splitMode];args["groups"]=grouping[0]?std::string(grouping):menuDefaultGroups(draft);args["separator"]=separator;args["layout"]=splitLayout==0?"original":"lines";}
     if(textTab==4){args["operation"]="list";args["kind"]=listKinds[listMode];args["marker"]=listMarkers[listMarker];args["custom_marker"]=listMarker==6?listCustom:"";args["numbering"]=listStyles[listNumbering];args["start"]=listMode==1?listStart:"1";}
     else if(textTab!=3 && draftListChanged)args["list_options"]=draftList;
@@ -515,7 +515,7 @@ inline void MenuToolsPanel::drawText(float scale,bool available,bool pinnedActio
         if(replaceMode==1){MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("Python 正则；替换可用 \\1 或 \\g<名称> 引用分组");}
     }
     if(section(2,"整理")) {
-        const char* tidy[]={"去首尾空白","删空行","合并空格","合并行","大写","小写"};
+        const char* tidy[]={"去首尾空白","删空行","合并空格","合并行","大写","小写","中英加空格","标点转半角","行去重"};
         if(MenuControls::segments("##tidy",tidy,tidyMode,scale))updateTool();
         if(tidyMode==3){MenuControls::input("##joiner","合并行的连接符（可留空）",joiner,sizeof(joiner));if(ImGui::IsItemEdited())updateTool();}
         if(unified){ImGui::Spacing();textFrameAction(2,"整理文本框",scale);}

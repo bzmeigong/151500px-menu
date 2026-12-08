@@ -425,6 +425,21 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                     midTest.resetMidpoints();
                     if(midTest.hasCustomMidpoint() || midPaint["opacity_stops"][0]["midpoint"]!=50)
                         throw std::runtime_error("resetMidpoints did not reset remaining midpoints to 50");
+                    midTest.add(1,1000);
+                    midTest.selection={};
+                    midTest.distributeStops();
+                    if(midPaint["stops"].size()!=3 || midPaint["stops"][1]["location"]!=2048)
+                        throw std::runtime_error("distributeStops did not evenly space 3 stops");
+                    midPaint["stops"][0]["midpoint"]=30;
+                    midTest.reverseStops();
+                    if(midPaint["stops"][1]["midpoint"]!=70 || midPaint["stops"][0]["location"]!=0)
+                        throw std::runtime_error("reverseStops did not invert stop locations and midpoints");
+                    midTest.fadeOpacity();
+                    if(midPaint["opacity_stops"].size()!=2 || midPaint["opacity_stops"][1]["opacity"]!=0)
+                        throw std::runtime_error("fadeOpacity did not apply transparent fade-out");
+                    midTest.fadeOpacity();
+                    if(midPaint["opacity_stops"][1]["opacity"]!=100)
+                        throw std::runtime_error("fadeOpacity did not toggle back to 100% opaque");
                     midTest.embeddedPaint=nullptr;
                 }
                 PaintHistory::path=previous;PaintHistory::items=nullptr;PaintHistory::loadedOnce=false;

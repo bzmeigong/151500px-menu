@@ -20,6 +20,7 @@ def units(text):
 def parameters(value):
     common={'revision','draft','operation'}
     extras={'edit':set(),'trim':set(),'remove-empty':set(),'space':set(),'upper':set(),'lower':set(),
+            'cjk-space':set(),'punct-half':set(),'dedupe-lines':set(),
             'bullet':set(),'numbered':set(),'unlist':set(),'list':{'kind','marker','custom_marker','numbering','start'},
             'join':{'separator'},'find':{'find','regex','ignore_case'},'replace':{'find','replacement','regex','ignore_case'},
             'find-change':{'find','replacement','regex','ignore_case','replace_in','only_current'},
@@ -267,6 +268,30 @@ def compute(source,params, *, selected_list=None, owned_list=None, list_updates=
         if units(transformed)!=units(text):raise ValueError('此文字的大小写映射暂不支持')
         text=transformed
     elif operation=='join':substitute(re.compile('\n'),lambda _:normalize(params['separator']))
+    elif operation=='cjk-space':
+        pattern=re.compile(r'([\u4e00-\u9fff])([A-Za-z0-9])|([A-Za-z0-9])([\u4e00-\u9fff])')
+        substitute(pattern,lambda m:(m.group(1)+' '+m.group(2)) if m.group(1) else (m.group(3)+' '+m.group(4)))
+    elif operation=='punct-half':
+        table={'，':',','。':'.','！':'!','？':'?','；':';','：':':','（':'(','）':')','【':'[','】':']','“':'"','”':'"','‘':"'",'’':"'",'、':','}
+        substitute(re.compile('['+re.escape(''.join(table))+']'),lambda m:table[m.group(0)])
+    elif operation=='dedupe-lines':
+        seen=set();edits=[];last_kept=None
+        matches=list(re.finditer(r'[^\n]*',text))
+        line_spans=[]
+        pos=0
+        for part in text.split('\n'):
+            line_spans.append((pos,pos+len(part),part))
+            pos+=len(part)+1
+        kept=[]
+        for start,end,part in line_spans:
+            if part in seen:continue
+            seen.add(part);kept.append((start,end))
+        if not kept:raise ValueError('整理后的结果为空')
+        if kept[0][0]>0:edits.append((0,kept[0][0],''))
+        for (a_s,a_e),(b_s,b_e) in zip(kept,kept[1:]):
+            if b_s>a_e+1:edits.append((a_e+1,b_s,''))
+        if kept[-1][1]<len(text):edits.append((kept[-1][1],len(text),''))
+        edit(edits)
     elif operation=='list':
         edits,count=list_edits(text,params,selected=selected_list,owned=owned_list,updates=list_updates);edit(edits)
     elif operation in ('bullet','numbered','unlist'):

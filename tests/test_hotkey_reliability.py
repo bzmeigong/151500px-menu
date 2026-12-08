@@ -3,11 +3,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from backend import text_plan
 from backend.process_integrity import (
     HookEventLog,
     collect_integrity_report,
     compare_integrity,
     integrity_name,
+    parent_process_info,
 )
 
 
@@ -54,6 +56,23 @@ class HookReliabilityTests(unittest.TestCase):
         self.assertTrue(report['mismatch'])
         self.assertEqual(report['hotkey']['level'], 'low')
         self.assertEqual(report['photoshop'][0]['pid'], 40)
+        self.assertIn('backend_parent', report)
+
+    def test_parent_process_info_returns_dict(self):
+        info = parent_process_info()
+        self.assertIn('pid', info)
+        self.assertIn('name', info)
+
+    def test_text_plan_wf5_tidy_operations(self):
+        cjk = text_plan.compute('你好World123测试', {'revision': 'r1', 'draft': '你好World123测试', 'operation': 'cjk-space'})
+        self.assertEqual(cjk['value'], '你好 World123 测试')
+
+        punct = text_plan.compute('标题：测试（一），完成！', {'revision': 'r1', 'draft': '标题：测试（一），完成！', 'operation': 'punct-half'})
+        self.assertEqual(punct['value'], '标题:测试(一),完成!')
+
+        src = '第一行\n第二行\n第一行\n第三行\n第二行'
+        dedupe = text_plan.compute(src, {'revision': 'r1', 'draft': src, 'operation': 'dedupe-lines'})
+        self.assertEqual(dedupe['value'], '第一行\r第二行\r第三行')
 
     def test_hook_event_log_persists_and_bounds_ring(self):
         with tempfile.TemporaryDirectory() as tmp:

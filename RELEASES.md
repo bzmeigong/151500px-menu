@@ -1,5 +1,12 @@
 # 发行记录
 
+## 0.4.626（UXP 0.3.212，目录版）
+
+收口按键 Hook 计划 H-3 桌面重启与 WF-5/WF-6 渐变、文本高频工具：
+- **H-3 经桌面普通权限重启后台与父进程诊断**：[process_integrity.py](backend/process_integrity.py)、[main.py](backend/main.py)、[manager_protocol.py](backend/manager_protocol.py) 与 [ManagerPanel.h](native/ManagerPanel.h) 新增 `service.restart.desktop`（经桌面 Explorer `ShellExecute` 以普通 Medium 权限重启已核验后台，不提权），在检测到权限级别低于 Photoshop 或 Hook 被系统阻止时于后台「诊断」页提供「通过桌面重新启动后台」按钮，并在完整性报告中补充启动父进程（`backend_parent`）。
+- **渐变叠加补齐 WF-5/WF-6 高频工具**：[GradientPanel.h](native/GradientPanel.h) 新增「等距分布」「反转色标」「透明淡出」与「互换填充/描边」（双渐变形状），在「参数」页与时间轴右键菜单均可一键触发，计入本地撤销栈并即时刷新预览。
+- **文本面板「整理」补齐 WF-5 高频规则**：[text_plan.py](backend/text_plan.py) 与 [TypesetSidebar.h](native/tools/TypesetSidebar.h) 新增「中英加空格（`cjk-space`）」「标点转半角（`punct-half`）」与「行去重（`dedupe-lines`）」。
+
 ## 0.4.625（UXP 0.3.212，目录版）
 
 优化渐变叠加、颜色历史、图标与文本面板体验：

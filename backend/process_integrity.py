@@ -4,6 +4,7 @@ from ctypes import wintypes as W
 import json
 import os
 from pathlib import Path
+import subprocess
 import threading
 import time
 
@@ -102,6 +103,84 @@ def compare_integrity(hotkey_info, photoshop_infos):
     }
 
 
+def parent_process_info(pid=None):
+    """Return {'pid', 'name'} for the parent of pid (default current process), read-only."""
+    target_pid = os.getpid() if pid is None else pid
+    if os.name != 'nt' or not isinstance(target_pid, int) or target_pid <= 0:
+        return {'pid': None, 'name': ''}
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ('dwSize', W.DWORD),
+            ('cntUsage', W.DWORD),
+            ('th32ProcessID', W.DWORD),
+            ('th32DefaultHeapID', ctypes.c_size_t),
+            ('th32ModuleID', W.DWORD),
+            ('cntThreads', W.DWORD),
+            ('th32ParentProcessID', W.DWORD),
+            ('pcPriClassBase', ctypes.c_long),
+            ('dwFlags', W.DWORD),
+            ('szExeFile', W.WCHAR * 260),
+        ]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = (W.DWORD, W.DWORD)
+    kernel.CreateToolhelp32Snapshot.restype = W.HANDLE
+    kernel.Process32FirstW.argtypes = (W.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+    kernel.Process32FirstW.restype = W.BOOL
+    kernel.Process32NextW.argtypes = (W.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
+    kernel.Process32NextW.restype = W.BOOL
+    kernel.CloseHandle.argtypes = (W.HANDLE,)
+
+    snap = kernel.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == W.HANDLE(-1).value:
+        return {'pid': None, 'name': ''}
+    try:
+        names = {}
+        parent_pid = None
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            names[int(entry.th32ProcessID)] = str(entry.szExeFile)
+            if int(entry.th32ProcessID) == target_pid:
+                parent_pid = int(entry.th32ParentProcessID)
+            ok = kernel.Process32NextW(snap, ctypes.byref(entry))
+        return {'pid': parent_pid, 'name': names.get(parent_pid, '') if parent_pid else ''}
+    finally:
+        kernel.CloseHandle(snap)
+
+
+def launch_via_desktop_explorer(exe_path, arguments='', workdir=None):
+    """Launch a verified executable through Desktop Explorer's ShellExecute (non-elevated Medium IL)."""
+    if os.name != 'nt':
+        return False
+    exe = Path(exe_path).resolve()
+    if not exe.is_file():
+        return False
+    cwd = Path(workdir).resolve() if workdir else exe.parent
+    def ps_quote(value):
+        return "'" + str(value).replace("'", "''") + "'"
+    script = (
+        "$shell = New-Object -ComObject Shell.Application; "
+        "$desktop = $shell.Windows().FindWindowSW(0, 0, 8, 0, 1); "
+        "if (-not $desktop) { exit 2 }; "
+        f"$desktop.Document.Application.ShellExecute({ps_quote(exe)}, {ps_quote(arguments)}, {ps_quote(cwd)}, 'open', 1)"
+    )
+    try:
+        res = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-STA', '-NonInteractive', '-Command', script],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def collect_integrity_report(backend_pid=None, hotkey_pid=None, menu_pid=None, photoshop_pids=(), reader=process_integrity):
     """Collect integrity levels for backend, HotkeyHost, MenuHost, and Photoshop."""
     backend_info = reader(backend_pid) if backend_pid else None
@@ -112,6 +191,7 @@ def collect_integrity_report(backend_pid=None, hotkey_pid=None, menu_pid=None, p
     return {
         **verdict,
         'backend': backend_info,
+        'backend_parent': parent_process_info(backend_pid) if backend_pid else None,
         'hotkey': hotkey_info,
         'menu': menu_info,
         'photoshop': ps_infos,

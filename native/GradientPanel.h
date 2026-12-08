@@ -81,6 +81,82 @@ struct GradientPanel {
             if(!embeddedPaint){checkpoint();flush(true);showNotice("已重置中点为 50%");}
         }
     }
+    bool canDistributeStops() const {
+        const auto& current=embeddedPaint?*embeddedPaint:draft.at(channel==0?"fill":"stroke");
+        const int lane=selection[activeLane]?activeLane:1;
+        return track(current,lane).size()>=3;
+    }
+    void distributeStops(){
+        const int lane=selection[activeLane]?activeLane:1;
+        auto& nodes=track(lane);
+        if(nodes.size()<3)return;
+        std::vector<int> indices;
+        for(int i=0;i<int(nodes.size());++i)if(selected(lane,i))indices.push_back(i);
+        if(indices.size()<3){
+            indices.clear();
+            for(int i=0;i<int(nodes.size());++i)indices.push_back(i);
+        }
+        const int firstLoc=nodes[indices.front()].at("location").get<int>();
+        const int lastLoc=nodes[indices.back()].at("location").get<int>();
+        const int steps=int(indices.size())-1;
+        bool changed=false;
+        for(int k=1;k<steps;++k){
+            const int next=int(std::lround(firstLoc+double(lastLoc-firstLoc)*k/steps));
+            if(nodes[indices[k]]["location"]!=next){nodes[indices[k]]["location"]=next;changed=true;}
+        }
+        if(changed){
+            paintChanged();
+            if(!embeddedPaint){checkpoint();flush(true);showNotice("已等距分布节点");}
+        }
+    }
+    void reverseStops(){
+        bool changed=false;
+        for(int lane=0;lane<2;++lane){
+            auto& nodes=track(lane);
+            const size_t n=nodes.size();
+            if(n<2)continue;
+            Json reversed=Json::array();
+            for(size_t i=0;i<n;++i){
+                Json item=nodes[n-1-i];
+                item["location"]=end-item.at("location").get<int>();
+                if(i+1<n)item["midpoint"]=100-nodes[n-2-i].value("midpoint",50);
+                else item["midpoint"]=50;
+                reversed.push_back(std::move(item));
+            }
+            if(reversed!=nodes){nodes=std::move(reversed);changed=true;}
+        }
+        if(changed){
+            selection={};primaryColor=anchorLane=anchorIndex=-1;picker.key.clear();
+            paintChanged();
+            if(!embeddedPaint){checkpoint();flush(true);showNotice("已反转色标");}
+        }
+    }
+    void fadeOpacity(){
+        auto& alpha=track(0);
+        const bool alreadyFaded=alpha.size()==2 && alpha[0].at("location")==0 && alpha[1].at("location")==end &&
+            alpha[0].at("opacity").get<double>()>=99.5 && alpha[1].at("opacity").get<double>()<=.5;
+        alpha=Json::array({
+            Json{{"location",0},{"midpoint",50},{"opacity",100}},
+            Json{{"location",end},{"midpoint",50},{"opacity",alreadyFaded?100:0}},
+        });
+        selection[0]=0;
+        paintChanged();
+        if(!embeddedPaint){checkpoint();flush(true);showNotice(alreadyFaded?"已恢复 100% 不透明":"已应用透明淡出");}
+    }
+    bool canSwapChannels() const {
+        return !embeddedPaint && !mapMode() && draft.is_object() &&
+            draft.value("fill",Json::object()).value("kind","")=="gradient" &&
+            draft.value("stroke",Json::object()).value("kind","")=="gradient";
+    }
+    void swapChannels(){
+        if(!canSwapChannels())return;
+        const double strokeW=draft["stroke"].value("width",1.);
+        Json fill=draft["fill"],stroke=draft["stroke"];
+        stroke.erase("width");fill["width"]=strokeW;
+        draft["fill"]=std::move(stroke);draft["stroke"]=std::move(fill);
+        selection={};primaryColor=anchorLane=anchorIndex=-1;gesture=none;picker.key.clear();
+        paintChanged();checkpoint();flush(true);showNotice("已互换填充与描边渐变");
+    }
     void compare(bool active){
         if(mapMode())return;
         if(comparing==active || (active && (!live || !editable())))return;
@@ -503,6 +579,19 @@ struct GradientPanel {
         if(interactive){
             ImGui::InvisibleButton("##gradient-timeline",{width,height*4},ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonMiddle);
             ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
+            if(ImGui::BeginPopupContextItem("##gradient-timeline-actions")){
+                MenuControls::PanelStyle popup(scale,true);
+                ImGui::BeginDisabled(!canDistributeStops());
+                if(MenuControls::button("等距分布",scale,true)){distributeStops();ImGui::CloseCurrentPopup();}
+                ImGui::EndDisabled();
+                if(MenuControls::button("反转色标",scale,true)){reverseStops();ImGui::CloseCurrentPopup();}
+                if(MenuControls::button("透明淡出",scale,true)){fadeOpacity();ImGui::CloseCurrentPopup();}
+                ImGui::BeginDisabled(!hasCustomMidpoint());
+                if(MenuControls::button("重置中点",scale,true)){resetMidpoints();ImGui::CloseCurrentPopup();}
+                ImGui::EndDisabled();
+                if(canSwapChannels() && MenuControls::button("互换填充与描边",scale,true)){swapChannels();ImGui::CloseCurrentPopup();}
+                ImGui::EndPopup();
+            }
         }else ImGui::Dummy({width,height*4});
         const bool hovered=interactive && ImGui::IsItemHovered();
         const auto mouse=io.MousePos;
@@ -806,6 +895,17 @@ struct GradientPanel {
         if(MenuControls::toggles("##gradient-options",names,flags,scale,true)){
             for(size_t i=0;i<flags.size();++i)options[keys[i]]=flags[i];
             paintChanged();
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!canDistributeStops());
+        if(MenuControls::button("等距分布",scale,true))distributeStops();
+        ImGui::EndDisabled();ImGui::SameLine();
+        if(MenuControls::button("反转色标",scale,true))reverseStops();
+        ImGui::SameLine();
+        if(MenuControls::button("透明淡出",scale,true))fadeOpacity();
+        if(canSwapChannels()){
+            ImGui::SameLine();
+            if(MenuControls::button("互换填/描",scale,true))swapChannels();
         }
     }
     struct ToneDrag {

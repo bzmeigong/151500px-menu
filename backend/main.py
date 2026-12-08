@@ -1064,7 +1064,7 @@ class Application(web.Application):
                 self.bridge.replace_scripts(scripts)
             await self.broadcast({"type": "status", "data": await self.dispatch("status", {})})
             return {"message": "脚本包已切换并生效", "plugin": result}
-        if action == "service.restart":
+        if action in ("service.restart", "service.restart.desktop"):
             editor = getattr(self, 'gradient_editor', None)
             if editor and (editor.hwnd or editor.preview or editor.task and not editor.task.done()):
                 raise RuntimeError('请先退出渐变编辑并等待预览结束，再重启后台')
@@ -1074,8 +1074,11 @@ class Application(web.Application):
                 raise RuntimeError('请先等待应用更新检查或下载完成')
             resume = isinstance(self.bridge, UxpBridge) and self.bridge.can_resume_reconciliation()
             self.require_update_idle('重启后台', resume_recovery=resume)
+            self.restart_via_desktop = (action == "service.restart.desktop")
             self.restart_requested = self.closing = True
             asyncio.get_running_loop().call_later(.2, self.stop_event.set)
+            if self.restart_via_desktop:
+                return {'message': '正在通过桌面重新启动后台'}
             return {'message': '后台正在重启，原任务将继续核对' if resume else '后台正在重启'}
         if action == "service.quit":
             if self.filter_installing:raise RuntimeError('请先完成或取消滤镜安装，再退出后台')
@@ -1353,7 +1356,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
         await app.photoshop_launcher.close()
         await app.bridge.close()
     if app.restart_requested:
-        return {'open_control': reopen_control}
+        return {'open_control': reopen_control, 'via_desktop': bool(getattr(app, 'restart_via_desktop', False))}
 
 
 def input_service_helper(argv):
@@ -1392,9 +1395,14 @@ def cli():
             if args.headless:command.append('--headless')
             if args.no_desktop:command.append('--no-desktop')
             if restart['open_control']:command.append('--open-control')
-            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT':'1'},
-                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            launched = False
+            if restart.get('via_desktop') and os.name == 'nt':
+                from .process_integrity import launch_via_desktop_explorer
+                launched = launch_via_desktop_explorer(command[0], subprocess.list2cmdline(command[1:]), Path(command[0]).parent)
+            if not launched:
+                subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 env={**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT':'1'},
+                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except KeyboardInterrupt:
         pass
     except Exception as exc:
