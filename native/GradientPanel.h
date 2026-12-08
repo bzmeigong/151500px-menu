@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include "GradientCssClipboard.h"
 #include "GradientMapDraft.h"
 
@@ -18,6 +19,7 @@ struct GradientPanel {
     size_t historyIndex=0;
     bool historyDirty=false,comparing=false,fitArmed=false;
     std::uint64_t mapGeneration=0;
+    std::function<void(const Json&)> mapEventSink;
     int mapEndpoint=0;
     bool mapMode() const { return mapGeneration!=0; }
     bool docked() const { return overlay || mapMode(); }
@@ -270,7 +272,10 @@ struct GradientPanel {
         unflushed=!mapMode() && !terminal && !released;
         pending=true;dirty=released=false;lastSent=GetTickCount64();
         Json event{{"type",action},{"draft",draft},{"pointerReleased",finalSample}};
-        if(mapMode())event["map_generation"]=mapGeneration;
+        if(mapMode()){
+            event["map_generation"]=mapGeneration;
+            if(mapEventSink){mapEventSink(event);return;}
+        }
         if(!legacyCssToken.empty())event["legacy_css_token"]=legacyCssToken;
         std::cout<<event.dump()<<std::endl;
     }
@@ -924,7 +929,7 @@ struct GradientPanel {
             ImGui::EndTable();
         }
     }
-    void drawMapControls(bool canEdit) {
+    void drawMapControls(bool canEdit,HWND editor) {
         const auto header=ImGui::GetCursorScreenPos();
         const float closeX=header.x+ImGui::GetContentRegionAvail().x-menuShortcutHeight*scale;
         MenuControls::detailLine("渐变映射",scale);
@@ -933,7 +938,7 @@ struct GradientPanel {
         ImGui::SetCursorScreenPos({closeX-2*menuPanelGap*scale-ImGui::CalcTextSize("应用").x-2*ImGui::GetStyle().FramePadding.x,header.y});
         ImGui::BeginDisabled(!canEdit);
         const auto& io=ImGui::GetIO();
-        const bool idle=GetForegroundWindow()==window && !ImGui::IsAnyItemActive() && !io.WantTextInput &&
+        const bool idle=GetForegroundWindow()==editor && !ImGui::IsAnyItemActive() && !io.WantTextInput &&
             !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId);
         if(MenuControls::primaryButton("应用") || (idle && !io.KeyMods &&
                 (ImGui::IsKeyPressed(ImGuiKey_Enter,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,false))))finish(true);
@@ -974,7 +979,7 @@ struct GradientPanel {
         ImGui::EndDisabled();
         MenuControls::detailLine(phase=="error"?message.c_str():"应用后更新 Photoshop",scale,0,phase=="error");
     }
-    void draw(bool checkLayout=false,bool viewBlocked=false,bool loading=false,bool awaitingPointer=false){
+    void draw(bool checkLayout=false,bool viewBlocked=false,bool loading=false,bool awaitingPointer=false,HWND editor=window){
         moveGrip={};
         const bool canEdit=editable() && !viewBlocked;
         auto* viewport=ImGui::GetMainViewport();
@@ -1019,7 +1024,7 @@ struct GradientPanel {
         }
         if(!ready()){ImGui::End();return;}
         MenuControls::panelFrame(ImGui::GetBackgroundDrawList(viewport),at,{at.x+size.x,at.y+size.y},scale);
-        if(mapMode())drawMapControls(canEdit);
+        if(mapMode())drawMapControls(canEdit,editor);
         else {
             const auto header=ImGui::GetCursorScreenPos();
             const float side=menuShortcutHeight*scale,closeX=header.x+ImGui::GetContentRegionAvail().x-side;

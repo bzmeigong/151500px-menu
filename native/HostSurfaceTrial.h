@@ -1,5 +1,7 @@
 #pragma once
 
+#include "HostMapSurfaceTrial.h"
+
 static bool surfaceUsesDevice(const HostWindowSurface& surface,ID3D11Device* expected) {
     ID3D11Device* actual=nullptr;
     const HRESULT result=surface.swapChain->GetDevice(IID_PPV_ARGS(&actual));
@@ -83,18 +85,25 @@ static bool runSharedSurfaceTrial() {
     const bool released=!peerSurface.swapChain && !peerSurface.target && !peerSurface.frameLatency &&
         atlas->TexRef.GetTexID()==texture && atlas->RefCount==atlasRefs;
     const bool reopened=released && peerRenderer.open(peer,hostSurface,context,ImGuiConfigFlags_NavEnableKeyboard);
-    bool reusedFrame=false;
+    bool reusedFrame=false,isolatedInput=false;
     if(reopened){
         bool keyboard=false;
+        const int primaryEvents=GImGui->InputEventsQueue.Size;
+        peerRenderer.windowMessage(window,WM_CHAR,L'z',0);
+        peerRenderer.windowMessage(peer,WM_CHAR,L'x',0);
         const auto frame=peerRenderer.render([&]{
-            keyboard=(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard)!=0;
+            auto& io=ImGui::GetIO();
+            keyboard=(io.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard)!=0;
+            isolatedInput=io.InputQueueCharacters.Size==1 && io.InputQueueCharacters[0]==L'x';
             drawSharedSurfaceLabel("Secondary surface");
         });
+        isolatedInput=isolatedInput && GImGui->InputEventsQueue.Size==primaryEvents;
         reusedFrame=keyboard && SUCCEEDED(frame.presented) && frame.vertices>0 && ImGui::GetCurrentContext()==primary;
     }
     peerRenderer.close();
     const bool peerClosed=peer && DestroyWindow(peer) && !IsWindow(peer);
     UnregisterClassW(className,trialClass.hInstance);
+    const Json mapDock=SharedGradientMapDockTrial::run();
     const bool primaryIntact=IsWindow(window) && ImGui::GetCurrentContext()==primary &&
         hostSurface.target==primaryTarget && hostSurface.swapChain==primaryChain &&
         ImGui::GetIO().Fonts==atlas && atlas->RefCount==atlasRefs && fontBuilds==atlasBuilds;
@@ -103,13 +112,15 @@ static bool runSharedSurfaceTrial() {
     const auto primaryAfter=primaryIntact && noQuit?
         drawSharedSurfaceFrame(hostSurface,"Primary surface"):HostWindowRenderer::Frame{};
     const bool primaryFrame=SUCCEEDED(primaryAfter.presented) && primaryAfter.vertices>0;
-    const bool passed=sharedDevice && sharedAtlas && peerFrame && released && reusedFrame && peerClosed && primaryFrame;
+    const bool passed=sharedDevice && sharedAtlas && peerFrame && released && reusedFrame && isolatedInput &&
+        peerClosed && primaryFrame && mapDock.value("passed",false);
     std::cout<<Json{{"type","shared-surfaces.self-test"},{"passed",passed},{"graphics",graphicsInfo()},
         {"same_owner",sameOwner},{"distinct_surfaces",distinct},{"shared_device",sharedDevice},
         {"shared_atlas",sharedAtlas},{"secondary_frame",peerFrame},{"secondary_released",released},
         {"secondary_reopened",reusedFrame},{"secondary_closed",peerClosed},
         {"primary_vertices_before_peer",primaryBefore.vertices},
         {"primary_origin",{primaryOrigin.x,primaryOrigin.y}},
+        {"isolated_input",isolatedInput},{"map_dock",mapDock},
         {"primary_frame_after_close",primaryFrame}}.dump()<<std::endl;
     return passed;
 }

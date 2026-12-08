@@ -2,6 +2,8 @@
 
 #include "HostWindowSurface.h"
 
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND,UINT,WPARAM,LPARAM);
+
 static bool prepareRendererResources() {
     if(!ImGui_ImplDX11_CreateDeviceObjects())return false;
     // Register early uploads so backend shutdown releases them before device changes.
@@ -33,6 +35,7 @@ class HostWindowRenderer {
     };
 
     HostWindowSurface presentation;
+    HWND targetWindow=nullptr;
     ImGuiContext* imgui=nullptr;
     ID3D11DeviceContext* immediate=nullptr;
     bool platform=false;
@@ -81,7 +84,14 @@ public:
         }
         if(!prepared){close();return false;}
         immediate=context;
+        targetWindow=hwnd;
         return true;
+    }
+
+    LRESULT windowMessage(HWND candidate,UINT message,WPARAM key,LPARAM value) {
+        if(!imgui || candidate!=targetWindow)return 0;
+        const ContextScope active(imgui);
+        return ImGui_ImplWin32_WndProcHandler(candidate,message,key,value);
     }
 
     template<typename Draw>
@@ -113,6 +123,7 @@ public:
         }
         renderer=platform=false;
         imgui=nullptr;
+        targetWindow=nullptr;
         immediate=nullptr;
         presentation.close();
     }
