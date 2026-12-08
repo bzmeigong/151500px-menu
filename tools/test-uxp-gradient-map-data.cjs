@@ -142,7 +142,7 @@ function host() {
   let raw=sample(),history={id:30},states=[{id:29},history],writes=0,modal=0,rollback=0;
   const layer={id:8,kind:'map',name:'Map'},doc={id:5,mode:'RGB',bitsPerChannel:8,colorProfileName:'sRGB',
     name:'Fixture',layers:[layer],activeLayers:[layer],get historyStates(){return states;},get activeHistoryState(){return history;}};
-  const scenario={badColor:false,badNative:false,badRollback:false,modalExitLost:false};
+  const scenario={badColor:false,badNative:false,badRollback:false,modalExitLost:false,afterRead:null};
   const ps={app:{activeDocument:doc},constants:{LayerKind:{GRADIENTMAP:'map'},DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8}},
     action:{batchPlay:async commands=>{
       if(commands[0]._obj==='set'){
@@ -154,6 +154,7 @@ function host() {
       }
       if(commands.length===3)return [{documentID:5},{targetLayersIDs:[{_ref:'layer',_id:scenario.badNative?7:8}]},{layerID:8}];
       assert.deepEqual(commands[0]._target,[{_ref:'layer',_id:8},{_ref:'document',_id:5}]);
+      scenario.afterRead?.();
       return [{layerID:8,adjustment:[{_obj:'gradientMapClass',legacyContentData:raw.buffer}]}];
     }},core:{executeAsModal:async run=>{
       modal++;
@@ -165,7 +166,7 @@ function host() {
       if(scenario.modalExitLost)throw Error('unconfirmed modal exit');
       return result;
     }}};
-  return {app:map.create(ps,target.session,'24.0.1'),scenario,counts:()=>({writes,modal,rollback}),raw:()=>raw};
+  return {app:map.create(ps,target.session,'24.0.1'),doc,layer,scenario,counts:()=>({writes,modal,rollback}),raw:()=>raw};
 }
 function request(before,red=220) {
   return {command:'gradient.map',expires_at_ms:Date.now()+5000,id:'a'.repeat(32),operation:'set_label',session:target.session,
@@ -188,6 +189,24 @@ test('production draft consumes one real cached baseline and verifies ordinal Se
     gradient:withRed(before,0xdcdb/257),after_history:31,after_count:3,previous_history:30});
   await assert.rejects(app.apply(command),error=>error.notExecuted===true);
   assert.deepEqual(counts(),{writes:1,modal:1,rollback:0});
+});
+
+test('the read used before opening refuses changed or locked selections without entering a write scope',async()=>{
+  const changes=[
+    ({doc})=>{doc.id=6;},
+    ({doc})=>{doc.activeLayers=[{id:7,kind:'map'}];},
+    ({doc,layer})=>{doc.activeLayers=[layer,{id:7,kind:'map'}];},
+    ({layer})=>{layer.kind='pixel';},
+    ({layer})=>{layer.locked=true;},
+    ({layer})=>{layer.parent={id:4,allLocked:true};},
+    ({layer,scenario})=>{scenario.afterRead=()=>{layer.parent={id:4,locked:true};};},
+  ];
+  for(const change of changes){
+    const fixture=host();
+    change(fixture);
+    assert.deepEqual(await fixture.app.observe(target),{available:false});
+    assert.deepEqual(fixture.counts(),{writes:0,modal:0,rollback:0});
+  }
 });
 
 test('missing drafts, inaccurate baseline and changed RAW state never submit Set',async()=>{

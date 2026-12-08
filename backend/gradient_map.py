@@ -59,6 +59,17 @@ def _target(value, session):
     return {**result, 'session': session}
 
 
+def menu_target(value):
+    ids, active = value.get('layer_ids'), value.get('active_layer_id')
+    if (value.get('gradient_map') is not True or value.get('kind') != 'adjustment' or
+            value.get('locked') or value.get('background') or not isinstance(ids, list) or len(ids) != 1 or
+            active is not None and (type(active) is not int or active != ids[0])):
+        raise ValueError('当前菜单没有单选的未锁定渐变映射图层')
+    session = value.get('session')
+    return _target({'session': session, 'document_id': value.get('document_id'),
+                    'active_layer_id': ids[0], 'layer_ids': list(ids)}, session)
+
+
 def snapshot(value, target):
     if (not isinstance(value, dict) or value.get('available') is not True or
             value.get('target') != target or not _positive(value.get('history_id'))):

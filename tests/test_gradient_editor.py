@@ -247,6 +247,109 @@ class GradientMapHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(editor.window.hwnd, 99)
 
 
+class GradientMapMenuTargetTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        trial = patch.dict('os.environ', {'PX_MENU_GRADIENT_MAP_TRIAL': '1'})
+        available = patch('backend.gradient_editor.require_available')
+        trial.start(); self.addCleanup(trial.stop)
+        available.start(); self.addCleanup(available.stop)
+
+    def opening(self):
+        target = {'session': 'map-host', 'document_id': 7, 'layer_ids': [9], 'active_layer_id': 9}
+        # The menu froze a real single selection; its general status timestamp
+        # expired while the user moved to the Map tool.
+        snapshot = {**target, 'kind': 'adjustment', 'gradient_map': True,
+                    'plugin_time_ms': time.time()*1000-4500}
+        desktop = SimpleNamespace(visible=True, menu_epoch=6, target=75, hwnd=87, menu_layer_context=snapshot,
+                                  panel_context=SimpleNamespace(current={'kind': 'layers'}),
+                                  preview_input_guard=False, require_action_focus=Mock(), hide_if_epoch=Mock())
+        transport = SimpleNamespace(call=Mock())
+        bridge = SimpleNamespace(transport=transport, execute_gradient_map=AsyncMock(),
+                                 _status_snapshot=lambda: {'photoshop_version': '24.0.1', 'uxp_version': '0.3.199',
+                                                           'gradient_map_commit_available': True})
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        editor = GradientEditor(SimpleNamespace(desktop=desktop, bridge=bridge, operation_lock=asyncio.Lock(), runtime=root))
+        editor.prepare_window = AsyncMock(return_value=(SimpleNamespace(returncode=None, stdin=Mock()), 98))
+        editor.show_loading = AsyncMock()
+        editor.start_window = AsyncMock()
+        gradient = {'kind': 'gradient', 'enabled': True, 'method': 'classic',
+                    'stops': [{'rgb': rgb, 'location': loc, 'midpoint': 50, 'source': 'userStop'}
+                              for rgb, loc in [([22, 44, 96], 0), ([244, 216, 138], 4096)]],
+                    'opacity_stops': [{'location': loc, 'midpoint': 50, 'opacity': 100} for loc in (0, 4096)],
+                    'options': {'reverse': False, 'dither': False, 'smoothness': 4096}}
+        response = {'available': True, 'target': target, 'revision': 'map-'+'a'*32, 'history_id': 17, 'gradient': gradient}
+        return editor, desktop, transport, target, response
+
+    async def test_stale_map_grant_rechecks_the_original_selection_before_opening(self):
+        editor, desktop, transport, target, response = self.opening()
+        desktop.menu_layer_context['active_layer_id'] = None
+
+        def inspect_target(operation, *, gradient_map_target, expected_session, before_publish):
+            before_publish()
+            self.assertEqual((operation, gradient_map_target, expected_session), ('inspect', target, target['session']))
+            self.assertTrue(editor.app.operation_lock.locked())
+            editor.prepare_window.assert_not_awaited()
+            editor.show_loading.assert_not_awaited()
+            return {'gradient_map': response}
+
+        transport.call.side_effect = inspect_target
+        await editor.open({'menu_epoch': 6}, map_edit=True)
+        transport.call.assert_called_once()
+        self.assertEqual(editor.target, target)
+        self.assertEqual(editor.map_context['history_id'], 17)
+        editor.start_window.assert_awaited_once()
+        desktop.hide_if_epoch.assert_called_once_with(6, False)
+        editor.app.bridge.execute_gradient_map.assert_not_awaited()
+
+    async def test_unavailable_or_different_map_readback_does_not_open_a_window(self):
+        for result in ({'available': False}, {'available': True, 'target': {'document_id': 99}}):
+            with self.subTest(result=result):
+                editor, desktop, transport, _, _ = self.opening()
+                transport.call.return_value = {'gradient_map': result}
+                with self.assertRaisesRegex(ValueError, '无法安全编辑'):
+                    await editor.open({'menu_epoch': 6}, map_edit=True)
+                transport.call.assert_called_once()
+                editor.prepare_window.assert_not_awaited()
+                desktop.hide_if_epoch.assert_not_called()
+
+    async def test_original_map_menu_and_foreground_must_survive_the_read(self):
+        changes = {
+            'epoch': lambda desktop: setattr(desktop, 'menu_epoch', 7),
+            'menu hwnd': lambda desktop: setattr(desktop, 'hwnd', 88),
+            'owner': lambda desktop: setattr(desktop, 'target', 76),
+            'session': lambda desktop: desktop.menu_layer_context.update(session='different-session'),
+            'layer': lambda desktop: desktop.menu_layer_context.update(layer_ids=[10], active_layer_id=10),
+            'foreground': lambda desktop: setattr(desktop.require_action_focus, 'side_effect', RuntimeError('focus changed')),
+        }
+        for label, change in changes.items():
+            with self.subTest(change=label):
+                editor, desktop, transport, _, response = self.opening()
+
+                def inspect_target(*_, before_publish, **__):
+                    before_publish()
+                    change(desktop)
+                    return {'gradient_map': response}
+
+                transport.call.side_effect = inspect_target
+                with self.assertRaisesRegex(RuntimeError, '工作区已改变|focus changed'):
+                    await editor.open({'menu_epoch': 6}, map_edit=True)
+                transport.call.assert_called_once()
+                editor.prepare_window.assert_not_awaited()
+                desktop.hide_if_epoch.assert_not_called()
+
+    async def test_original_locked_map_and_stale_effect_do_not_get_the_map_read(self):
+        editor, _, transport, _, _ = self.opening()
+        editor.app.desktop.menu_layer_context['locked'] = True
+        with self.assertRaisesRegex(ValueError, '未锁定渐变映射图层'):
+            await editor.open({'menu_epoch': 6}, map_edit=True)
+        transport.call.assert_not_called()
+
+        editor, _, transport, _, _ = self.opening()
+        with self.assertRaisesRegex(RuntimeError, '请选择一个未锁定的 Photoshop 图层'):
+            await editor.open({'menu_epoch': 6}, effect=True)
+        transport.call.assert_not_called()
+
+
 class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def bind_window(self, editor, process, hwnd=11, owner=12, epoch=4):
         editor.process, editor.hwnd, editor.owner = process, hwnd, owner
