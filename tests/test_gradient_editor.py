@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from backend.gradient_acceptance import MAKE_GRADIENT
 from backend.gradient_css import export_gradient, import_gradient
-from backend.gradient_editor import GradientEditor, VIEW_SCRIPT, checked_draft, checked_view, draft_path, load_draft
+from backend.gradient_editor import GradientEditor, GradientWindow, VIEW_SCRIPT, checked_draft, checked_view, draft_path, load_draft
 from backend.settings import DEFAULTS, DEFAULT_GRADIENT_TINT, validate
 from backend.uxp_recovery import PendingUxp
 
@@ -170,6 +170,11 @@ class GradientInputRegistrationTests(unittest.TestCase):
 
 
 class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    def bind_window(self, editor, process, hwnd=11, owner=12, epoch=4):
+        editor.process, editor.hwnd, editor.owner = process, hwnd, owner
+        editor.window = GradientWindow(process, hwnd, owner, epoch)
+        return editor.window
+
     async def test_overlay_opens_fixed_target_and_only_applies_through_the_effect_transaction(self):
         with tempfile.TemporaryDirectory() as root:
             target={'session':'s','document_id':7,'active_layer_id':9,'layer_ids':[9]}
@@ -377,17 +382,106 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_window_exit_preserves_pending_close_and_apply(self):
         for phase in ('closing', 'applying'):
             with self.subTest(phase=phase):
-                editor = GradientEditor(SimpleNamespace(desktop=SimpleNamespace(sync_native=Mock(), input_focus=Mock())))
+                desktop = SimpleNamespace(sync_native=Mock(), input_focus=Mock(), gradient_window=(11, 12))
+                editor = GradientEditor(SimpleNamespace(desktop=desktop))
                 editor.phase = phase
-                editor.hwnd = 11
                 editor.preview = Mock()
                 process = SimpleNamespace(stdout=SimpleNamespace(readline=AsyncMock(return_value=b'')), stdin=Mock())
-                editor.process = process
-                await editor.read_window(process)
+                window = self.bind_window(editor, process)
+                await editor.read_window(window)
+                process.stdin.close.assert_called_once()
+                self.assertEqual(desktop.gradient_window, (0, 0))
+                desktop.sync_native.assert_called_once()
+                self.assertIsNone(editor.window)
                 editor.preview.cancel.assert_not_called()
                 editor.app.desktop.input_focus.refresh.assert_called_once()
                 self.assertEqual(editor.phase, phase)
                 self.assertIsNone(editor.hwnd)
+
+    async def test_late_window_event_and_eof_leave_reused_hwnd_with_current_editor(self):
+        desktop = SimpleNamespace(sync_native=Mock(), input_focus=Mock(), gradient_window=(11, 12))
+        editor = GradientEditor(SimpleNamespace(desktop=desktop))
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def read_old_event():
+            started.set()
+            await release.wait()
+            return b'{"type":"gradient.apply"}'
+
+        old_process = SimpleNamespace(stdout=SimpleNamespace(readline=read_old_event), stdin=Mock())
+        old_window = self.bind_window(editor, old_process)
+        editor.request = AsyncMock()
+        editor.flush_draft = AsyncMock()
+        reader = asyncio.create_task(editor.read_window(old_window))
+        await asyncio.wait_for(started.wait(), 1)
+        new_process = SimpleNamespace(stdin=Mock())
+        new_window = self.bind_window(editor, new_process, epoch=5)
+        editor.view_generation = 10
+        editor.phase = 'preview'
+        editor.preview = Mock()
+        release.set()
+        await asyncio.wait_for(reader, 1)
+
+        old_process.stdin.close.assert_called_once()
+        new_process.stdin.close.assert_not_called()
+        editor.request.assert_not_awaited()
+        editor.flush_draft.assert_not_awaited()
+        editor.preview.cancel.assert_not_called()
+        desktop.sync_native.assert_not_called()
+        desktop.input_focus.refresh.assert_not_called()
+        self.assertEqual(desktop.gradient_window, (11, 12))
+        self.assertIs(editor.window, new_window)
+        self.assertEqual(editor.hwnd, 11)
+        self.assertEqual(editor.phase, 'preview')
+        self.assertEqual(editor.view_generation, 10)
+
+    async def test_window_eof_leaves_inflight_local_apply_awaiting_terminal(self):
+        desktop = SimpleNamespace(sync_native=Mock(), input_focus=None, gradient_window=(11, 12))
+        editor = GradientEditor(SimpleNamespace(desktop=desktop))
+        process = SimpleNamespace(stdout=SimpleNamespace(readline=AsyncMock(return_value=b'')), stdin=Mock())
+        window = self.bind_window(editor, process)
+        editor.phase = 'applying'
+        terminal = asyncio.Event()
+
+        async def confirm_apply():
+            await terminal.wait()
+            editor.phase = 'closed'
+
+        editor.task = asyncio.create_task(confirm_apply())
+        try:
+            await editor.read_window(window)
+            self.assertEqual(editor.phase, 'applying')
+            self.assertFalse(editor.task.done())
+            self.assertEqual(desktop.gradient_window, (0, 0))
+            self.assertIsNone(editor.hwnd)
+        finally:
+            terminal.set()
+            await asyncio.wait_for(editor.task, 1)
+        self.assertEqual(editor.phase, 'closed')
+
+    async def test_late_pipe_error_closes_only_the_original_transport(self):
+        editor = GradientEditor(None)
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def fail_old_drain():
+            started.set()
+            await release.wait()
+            raise BrokenPipeError
+
+        old_process = SimpleNamespace(stdin=Mock(drain=fail_old_drain), returncode=None)
+        self.bind_window(editor, old_process)
+        send = asyncio.create_task(editor.send({'type':'gradient.state'}))
+        await asyncio.wait_for(started.wait(), 1)
+        new_process = SimpleNamespace(stdin=Mock(), returncode=None)
+        new_window = self.bind_window(editor, new_process, epoch=5)
+        editor.preview = Mock()
+        release.set()
+        await asyncio.wait_for(send, 1)
+
+        old_process.stdin.close.assert_called_once()
+        new_process.stdin.close.assert_not_called()
+        editor.preview.cancel.assert_not_called()
+        self.assertIs(editor.window, new_window)
 
     async def test_tint_follows_only_the_verified_target(self):
         target = {'session':'s','document_id':2,'layer_ids':[4]}
@@ -395,7 +489,7 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         editor = GradientEditor(SimpleNamespace(desktop=desktop))
         editor.target = target
         editor.phase = 'editing'
-        editor.process = SimpleNamespace(returncode=None)
+        window = self.bind_window(editor, SimpleNamespace(returncode=None))
         editor.send = AsyncMock()
         contexts = iter(({}, {}, {**desktop.layer_context,'document_id':3}))
         async def step(_):
@@ -407,36 +501,39 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 editor.preview = object()
         with (patch('backend.gradient_editor.fresh',side_effect=bool),
               patch('backend.gradient_editor.asyncio.sleep',side_effect=step)):
-            await editor.watch_tint_target(editor.process)
+            await editor.watch_tint_target(window)
         self.assertEqual([c.args[0]['verified'] for c in editor.send.await_args_list],[True,False,True,False])
 
     async def test_opening_view_waits_for_editor_setup(self):
-        editor = GradientEditor(None)
+        desktop = SimpleNamespace(sync_native=Mock(), input_focus=None, gradient_window=(11, 12))
+        editor = GradientEditor(SimpleNamespace(desktop=desktop))
         event = {'type':'gradient.view','serial':1,'refresh':False,'entering':True}
         process = SimpleNamespace(stdout=SimpleNamespace(readline=AsyncMock(side_effect=[json.dumps(event).encode(), b''])), stdin=Mock())
+        window = self.bind_window(editor, process)
         editor.request_view = AsyncMock()
         async with editor.lock:
-            reader = asyncio.create_task(editor.read_window(process))
+            reader = asyncio.create_task(editor.read_window(window))
             await asyncio.sleep(0)
             editor.request_view.assert_not_awaited()
         await reader
         editor.request_view.assert_awaited_once_with(event)
 
     async def test_unavailable_overlay_saves_draft_and_closes_without_mode_fallback(self):
-        app = SimpleNamespace(desktop=SimpleNamespace(sync_native=Mock(), input_focus=None, _send_menu_event=Mock(), menu_epoch=42))
+        app = SimpleNamespace(desktop=SimpleNamespace(sync_native=Mock(), input_focus=None, _send_menu_event=Mock(), menu_epoch=43, gradient_window=(11, 12)))
         event = {'type':'gradient.unavailable','message':'画布空间不足','draft':deepcopy(BASE)}
         stream = AsyncMock(side_effect=[json.dumps(event).encode(), b''])
         process = SimpleNamespace(stdout=SimpleNamespace(readline=stream), stdin=Mock())
         editor = GradientEditor(app)
-        editor.process = process
+        window = self.bind_window(editor, process, epoch=42)
         editor.send = AsyncMock()
         editor.request = AsyncMock()
-        await editor.read_window(process)
+        await editor.read_window(window)
         editor.request.assert_awaited_once_with('gradient.cancel', event)
+        self.assertEqual(app.desktop._send_menu_event.call_args.args[0]['epoch'], 42)
         self.assertEqual(editor.message, '画布空间不足')
 
     async def test_cancel_does_not_wait_for_view_read_or_resume_preview(self):
-        desktop = SimpleNamespace(sync_native=Mock(), input_focus=None)
+        desktop = SimpleNamespace(sync_native=Mock(), input_focus=None, gradient_window=(11, 12))
         editor = GradientEditor(SimpleNamespace(desktop=desktop, operation_lock=asyncio.Lock()))
         editor.phase = 'editing'
         editor.base, editor.draft = {}, {'edited': True}
@@ -463,9 +560,10 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         editor.send = AsyncMock(side_effect=send)
         editor.request = AsyncMock(wraps=editor.request)
         events = stream()
-        process = editor.process = SimpleNamespace(stdout=SimpleNamespace(readline=lambda:anext(events)), stdin=Mock())
+        process = SimpleNamespace(stdout=SimpleNamespace(readline=lambda:anext(events)), stdin=Mock())
+        window = self.bind_window(editor, process)
         with patch('backend.gradient_editor.require_available'):
-            task = asyncio.create_task(editor.read_window(process))
+            task = asyncio.create_task(editor.read_window(window))
             try:
                 await asyncio.wait_for(closed.wait(), 1)
                 self.assertFalse(release_read.is_set())

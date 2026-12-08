@@ -8,6 +8,7 @@ import ntpath
 import os
 import secrets
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from .capabilities import UxpCapabilities
@@ -146,6 +147,16 @@ def write_draft(path, value):
                 old.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True, eq=False)
+class GradientWindow:
+    """Identity captured once for an opened native editor."""
+
+    process: asyncio.subprocess.Process
+    hwnd: int
+    owner: int
+    epoch: int
+
+
 class GradientEditor:
     def __init__(self, app):
         self.app = app
@@ -153,6 +164,7 @@ class GradientEditor:
         self.standby = None
         self.hwnd = None
         self.reader = None
+        self.window = None
         self.owner = None
         self.target = None
         self.preview = None
@@ -192,14 +204,16 @@ class GradientEditor:
         return owner(ctypes.c_void_p(self.hwnd), 'PhotoshopMenu.GradientNavigation.Owner.v1') == root
 
     async def send(self, event):
-        if not self.process or self.process.returncode is not None:
+        process, window = self.process, self.window
+        if not process or process.returncode is not None:
             return
         try:
-            self.process.stdin.write((json.dumps(event, ensure_ascii=False)+'\n').encode('utf-8'))
-            await asyncio.wait_for(self.process.stdin.drain(), 2)
+            process.stdin.write((json.dumps(event, ensure_ascii=False)+'\n').encode('utf-8'))
+            await asyncio.wait_for(process.stdin.drain(), 2)
         except (OSError, asyncio.TimeoutError):
-            self.process.stdin.close()
-            if self.preview:self.preview.cancel()
+            process.stdin.close()
+            if self.process is process and self.window is window and self.preview:
+                self.preview.cancel()
 
     async def send_state(self, ack=False):
         await self.send({'type':'gradient.state','phase':self.phase,'message':self.message,'ack':ack, **self.map_tags()})
@@ -486,7 +500,8 @@ class GradientEditor:
                 if process.returncode is not None:raise RuntimeError('原生渐变窗口已退出')
                 await asyncio.sleep(.01)
             else:raise RuntimeError('原生渐变窗口未显示')
-            self.reader = asyncio.create_task(self.read_window(process))
+            self.window = GradientWindow(process, hwnd, self.owner, epoch)
+            self.reader = asyncio.create_task(self.read_window(self.window))
         except Exception:
             process.stdin.close()
             if desktop.gradient_window == (self.hwnd, self.owner):
@@ -494,9 +509,13 @@ class GradientEditor:
                 await asyncio.to_thread(desktop.sync_native)
             raise
 
-    async def watch_tint_target(self, process):
+    def owns_window(self, window):
+        return (self.window is window and self.process is window.process and
+                self.hwnd == window.hwnd and self.owner == window.owner)
+
+    async def watch_tint_target(self, window):
         confirmed = visible = False
-        while process is self.process and process.returncode is None:
+        while self.owns_window(window) and window.process.returncode is None:
             context = self.app.desktop.layer_context
             current = fresh(context)
             if current:
@@ -535,91 +554,113 @@ class GradientEditor:
                 self.compared_preview = preview if active else None
                 self.compare_release_pending = False
 
-    async def read_window(self, process):
-        tint_task = asyncio.create_task(self.watch_tint_target(process)) if self.tint and len(self.target['layer_ids'])==1 else None
-        view_task = None
+    async def read_window(self, window):
+        tint_task = view_task = None
         try:
+            if self.owns_window(window) and self.tint and len(self.target['layer_ids']) == 1:
+                tint_task = asyncio.create_task(self.watch_tint_target(window))
             # The saved overlay can request a view while open() still owns the Photoshop operation lock.
             async with self.lock:
                 pass
-            while line := await process.stdout.readline():
-                event = json.loads(line)
-                action = event.get('type')
-                if self.map_context and (
-                    action not in ('gradient.update','gradient.apply','gradient.cancel') or
-                    type(event.get('map_generation')) is not int or event['map_generation'] != self.map_generation
-                ):
-                    continue
-                if action == 'gradient.compare':
-                    await self.compare_original(event.get('active'))
-                    continue
-                if action == 'gradient.flush':
-                    await self.flush_draft()
-                    continue
-                if action in ('gradient.cancel', 'gradient.unavailable'):
-                    self.view_generation += 1
-                if view_task and action not in ('gradient.cancel', 'gradient.unavailable'):
-                    await view_task
-                    view_task = None
-                if action == 'gradient.view':
-                    view_task = asyncio.create_task(self.request_view(event))
-                    continue
-                if action == 'gradient.copy':
-                    try:
-                        await self.copy_gradient(event)
-                        message = '已复制渐变'
-                    except (RuntimeError, ValueError, OSError) as error:
-                        message = str(error)
-                    await self.send({'type':'gradient.clipboard','paint':self.clipboard_for_document(),'message':message})
-                    continue
-                if action in ('gradient.css.copy', 'gradient.css.paste'):
-                    try:
-                        response = self.css_clipboard(event, action)
-                    except (RuntimeError, ValueError, OSError) as error:
-                        response = {'message':str(error)}
-                    await self.send({'type':'gradient.css.clipboard', 'channel':event.get('channel'),
-                                     'generation':event.get('generation'), **response})
-                    continue
-                if action == 'gradient.unavailable':
-                    self.message = str(event.get('message', '画布叠加不可用'))[:1000]
-                    logging.warning('Gradient overlay unavailable: %s', self.message)
-                    self.app.desktop._send_menu_event({'type':'gradient.open.failed',
-                        'epoch':self.app.desktop.menu_epoch,'message':self.message})
-                    await self.request('gradient.cancel', event)
-                    await self.send_state(ack=True)
-                    continue
-                if action not in ('gradient.update','gradient.apply','gradient.cancel'):
-                    raise ValueError('无效渐变窗口事件')
-                try:
-                    await self.request(action, event)
-                except (RuntimeError, ValueError, OSError) as error:
-                    self.message = str(error)
-                    if action != 'gradient.update' and self.phase not in ('closing','applying','closed'):
-                        self.phase = 'error'
-                    logging.warning('Gradient window action %s refused: %s', action, error)
-                await self.send_state(ack=True)
+            while self.owns_window(window) and (line := await window.process.stdout.readline()):
+                if not self.owns_window(window):
+                    break
+                view_task = await self.dispatch_window_event(window, json.loads(line), view_task)
         except (OSError, ValueError):
             logging.exception('Native gradient window stream ended')
         finally:
-            self.view_generation += 1
-            if tint_task:
-                tint_task.cancel()
-                await asyncio.gather(tint_task,return_exceptions=True)
-            process.stdin.close()
-            if process is self.process:
-                self.app.desktop.gradient_window = (0, 0)
-                if self.app.desktop.input_focus:self.app.desktop.input_focus.refresh()
-                await asyncio.to_thread(self.app.desktop.sync_native)
-                self.hwnd = None
-                if self.preview:
-                    if self.phase not in ('applying','closing'):
-                        self.phase = 'closing'
-                        self.preview.cancel()
-                elif not self.task or self.task.done():
-                    self.phase = 'closed'
-            if view_task:
-                await asyncio.gather(view_task, return_exceptions=True)
+            await self.finish_window_transport(window, tint_task, view_task)
+
+    async def dispatch_window_event(self, window, event, view_task):
+        if not self.owns_window(window):
+            return view_task
+        action = event.get('type')
+        if self.map_context and (
+            action not in ('gradient.update','gradient.apply','gradient.cancel') or
+            type(event.get('map_generation')) is not int or event['map_generation'] != self.map_generation
+        ):
+            return view_task
+        if action == 'gradient.compare':
+            await self.compare_original(event.get('active'))
+            return view_task
+        if action == 'gradient.flush':
             await self.flush_draft()
+            return view_task
+        if action in ('gradient.cancel', 'gradient.unavailable'):
+            self.view_generation += 1
+        elif view_task:
+            await view_task
+            view_task = None
+            if not self.owns_window(window):
+                return None
+        if action == 'gradient.view':
+            return asyncio.create_task(self.request_view(event))
+        if action == 'gradient.copy':
+            try:
+                await self.copy_gradient(event)
+                message = '已复制渐变'
+            except (RuntimeError, ValueError, OSError) as error:
+                message = str(error)
+            await self.send({'type':'gradient.clipboard','paint':self.clipboard_for_document(),'message':message})
+            return view_task
+        if action in ('gradient.css.copy', 'gradient.css.paste'):
+            try:
+                response = self.css_clipboard(event, action)
+            except (RuntimeError, ValueError, OSError) as error:
+                response = {'message':str(error)}
+            await self.send({'type':'gradient.css.clipboard', 'channel':event.get('channel'),
+                             'generation':event.get('generation'), **response})
+            return view_task
+        if action == 'gradient.unavailable':
+            self.message = str(event.get('message', '画布叠加不可用'))[:1000]
+            logging.warning('Gradient overlay unavailable: %s', self.message)
+            self.app.desktop._send_menu_event({'type':'gradient.open.failed',
+                'epoch':window.epoch,'message':self.message})
+            await self.request('gradient.cancel', event)
+            await self.send_state(ack=True)
+            return view_task
+        if action not in ('gradient.update','gradient.apply','gradient.cancel'):
+            raise ValueError('无效渐变窗口事件')
+        try:
+            await self.request(action, event)
+        except (RuntimeError, ValueError, OSError) as error:
+            self.message = str(error)
+            if action != 'gradient.update' and self.phase not in ('closing','applying','closed'):
+                self.phase = 'error'
+            logging.warning('Gradient window action %s refused: %s', action, error)
+        await self.send_state(ack=True)
+        return view_task
+
+    async def finish_window_transport(self, window, tint_task, view_task):
+        if self.owns_window(window):
+            self.view_generation += 1
+        if tint_task:
+            tint_task.cancel()
+            await asyncio.gather(tint_task, return_exceptions=True)
+        window.process.stdin.close()
+        owns_close = self.owns_window(window)
+        if owns_close:
+            desktop = self.app.desktop
+            self.hwnd = None
+            if self.preview:
+                if self.phase not in ('applying', 'closing'):
+                    self.phase = 'closing'
+                    self.preview.cancel()
+            elif not self.task or self.task.done():
+                self.phase = 'closed'
+            if desktop.gradient_window == (window.hwnd, window.owner):
+                desktop.gradient_window = (0, 0)
+                if desktop.input_focus:
+                    desktop.input_focus.refresh()
+                await asyncio.to_thread(desktop.sync_native)
+        if view_task:
+            await asyncio.gather(view_task, return_exceptions=True)
+        if owns_close and self.window is window:
+            try:
+                await self.flush_draft()
+            finally:
+                if self.window is window:
+                    self.window = None
 
     async def suspend_for_frame(self, owner):
         async with self.lock:
