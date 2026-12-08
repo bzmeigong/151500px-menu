@@ -38,8 +38,10 @@ function fixture(historyIds=[88,89,90]) {
     assert.equal(d._obj,'set');
     assert.deepEqual(d._target,[{_ref:'property',_property:'layerEffects'},{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
     assert.deepEqual(d._options,{dialogOptions:'dontDisplay'});
+    assert.equal(d.to._obj,'layerEffects');
     assert.ok(suspended);
-    events.push('set');native.layerEffects=clone(d.to);
+    const rootClass=native.layerEffects._obj;
+    events.push('set');native.layerEffects={...clone(d.to),_obj:rootClass};
     if(flags.styleChanged)native.layerEffects.gradientFill.mode._value='normal';
     if(flags.fillChanged)native.adjustment[0].color.red+=1;
     if(flags.reject)return [{_obj:'error',message:'native error'}];
@@ -97,6 +99,26 @@ async function main() {
   assert.equal(newEffect.angle._value,-30);
   await assert.rejects(ready.write(observed,edit(observed)),/已改变/);
 
+  const fixed=fixture(),nativeEffects=fixed.native().layerEffects,gradientFill=nativeEffects.gradientFill;
+  // Photoshop 24.0.1 native observations from the isolated RGB text layer.
+  nativeEffects._obj='null';
+  nativeEffects.innerShadowMulti=[{_obj:'innerShadow',enabled:false}];
+  nativeEffects.frameFXMulti=[{_obj:'frameFX',enabled:false}];
+  gradientFill.gradient.colors[0].color=color(40.00000141561031);
+  gradientFill.gradient.colors[1].color=color(200.00000327825546);
+  gradientFill.gradient.transparency[1].opacity._value=74.11764705882354;
+  const fixedInitial=clone(nativeEffects),fixedRead=await fixed.read();
+  assert.equal(fixedRead.available,true);
+  assert.deepEqual(fixedRead.gradient.stops.map(stop=>stop.rgb[0]),[40,200]);
+  assert.deepEqual(fixed.events,[]);
+  const fixedPaint={...fixedRead.gradient,stops:fixedRead.gradient.stops.map((stop,index)=>
+    index===1?{...stop,rgb:[213,stop.rgb[1],stop.rgb[2]]}:stop)};
+  assert.equal((await fixed.write(fixedRead,fixedPaint)).verified,true);
+  const wanted=clone(fixedInitial);
+  wanted.gradientFill.gradient.colors[1].color.red=213;
+  assert.deepEqual(fixed.native().layerEffects,wanted);
+  assert.deepEqual(fixed.events,['suspend','set','commit']);
+
   const branched=fixture([88,89,90,91,92]),past=await branched.read();
   assert.equal((await branched.write(past,edit(past))).verified,true);
   assert.deepEqual(branched.doc.historyStates.map(state=>state.id),[88,89,90,93]);
@@ -140,6 +162,9 @@ async function main() {
   assert.deepEqual(historyLost.events,['suspend','set','rollback']);
 
   for(const mutate of [f=>{f.native().layerEffects.gradientFillMulti=[{}];},
+    f=>{f.native().layerEffects._obj='null';f.native().layerEffects.gradientFillMulti=[{}];},
+    f=>{delete f.native().layerEffects._obj;},
+    f=>{f.native().layerEffects._obj='other';},
     f=>{f.native().layerEffects.gradientFill.enabled=false;},f=>{f.native().layerFXVisible=false;},
     f=>{delete f.native().layerEffects.gradientFill;},
     f=>{f.native().layerEffects.gradientFill.scale._unit='pixelsUnit';},

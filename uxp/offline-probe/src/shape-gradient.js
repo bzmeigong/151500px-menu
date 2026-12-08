@@ -223,7 +223,9 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
   const hasUnit=(value,unit)=>value===undefined || value?._unit===unit && Number.isFinite(value._value);
   function overlayPaint(effects) {
     const effect=effects?.gradientFill;
-    if(effects?._obj!=='layerEffects' || effects.masterFXSwitch===false ||
+    // Photoshop 24.0.1 can label the fixed layerEffects property as a null
+    // descriptor on read, even when it contains a canonical Gradient Fill.
+    if(!['layerEffects','null'].includes(effects?._obj) || effects.masterFXSwitch===false ||
       Object.prototype.hasOwnProperty.call(effects,'gradientFillMulti') || effect?._obj!=='gradientFill' ||
       effect.enabled!==true || effect.present===false || effect.gradient?._obj!=='gradientClassEvent' ||
       effect.gradient.gradientForm?._value!=='customStops')return null;
@@ -364,7 +366,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           throw Error('叠加渐变目标已改变或请求已过期');
         const [reply]=await ps.action.batchPlay([{_obj:'set',_target:[{_ref:'property',_property:'layerEffects'},
           {_ref:'layer',_id:expected.active_layer_id},{_ref:'document',_id:expected.document_id}],
-          to:next,_options:{dialogOptions:'dontDisplay'}}],{});
+          to:{...next,_obj:'layerEffects'},_options:{dialogOptions:'dontDisplay'}}],{});
         if(!reply || reply._obj==='error')throw Error(reply?.message || 'Photoshop 未确认叠加渐变写入');
         const after=await readEffect(expected);
         if(!current() || !samePaint(after.gradient,verified) || after.fields!==before.fields ||
