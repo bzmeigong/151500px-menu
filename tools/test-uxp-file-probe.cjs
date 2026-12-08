@@ -60,14 +60,14 @@ async function main() {
         if(pasteFault==='expiry')now+=6000;
         return {commands:pasteCommands,target:clipboardTarget,...(knownFill?{route:'known-shape-fill'}:{})};
       },
-      setLabel:async (request,_unused,deferFillFeedback)=>{
+      setLabel:async (request,io,deferFillFeedback)=>{
         const accepted=JSON.parse(files.get('result-'+request.id+'.json'));
         assert.equal(accepted.phase,'accepted');
         if(request.command==='gradient.effect'){
           effectWrites++;
           assert.deepEqual(JSON.parse(JSON.stringify(request.target)),clipboardTarget);
           const failure=Error('叠加渐变或保留样式读回不符');
-          failure.effectWriteDiagnostic=effectWriteDiagnostic;
+          io.reportEffectWriteMismatch(effectWriteDiagnostic);
           failure.resultUnknown=effectUnknown;
           throw failure;
         }

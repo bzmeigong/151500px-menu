@@ -447,7 +447,7 @@ module.exports = function createLabels(ps, session, options={}) {
     }
     if(part || request.command==='gradient.pasteLayers')return paintClipboard.execute(request,deferFillFeedback);
     if(caps.commands.includes(request.command))return caps.execute(request);
-    if(request.command==='gradient.effect')return shapePaint.applyEffect(request);
+    if(request.command==='gradient.effect')return shapePaint.applyEffect(request,previewIO?.reportEffectWriteMismatch);
     if(request.command==='shape.paint' || request.command==='shape.preview')return shapePaint.apply(request,previewIO);
     return executeLayerCommand(request);
   }

@@ -515,7 +515,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     }
     return diagnostic;
   }
-  async function applyEffect(request) {
+  async function applyEffect(request,reportWriteMismatch) {
     const value=request.effect_gradient,expected=request.target;
     if(value?.gradient?.kind!=='gradient' || value.gradient.enabled!==true)throw Error('无效叠加渐变参数');
     validatePaint(value.gradient);
@@ -579,12 +579,12 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       }
     },{commandName:'Gradient Overlay',timeOut:0});}
     catch(error) {
-      if(uncertain || writeDiagnostic) {
-        const result=uncertain?Error(String(error)):error;
-        if(uncertain)result.resultUnknown=true;
-        if(writeDiagnostic)result.effectWriteDiagnostic=writeDiagnostic;
-        throw result;
+      // Photoshop may rethrow a non-extensible native Error across the modal
+      // boundary. Publish the request-scoped diagnostic independently of it.
+      if(writeDiagnostic) {
+        try {reportWriteMismatch?.(writeDiagnostic);} catch(_) {}
       }
+      if(uncertain){const result=Error(String(error));result.resultUnknown=true;throw result;}
       throw error;
     }
   }

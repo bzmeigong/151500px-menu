@@ -961,6 +961,10 @@ async function probe(reason) {
         if(response.result.mode==='rolled-back'){
           response.phase='failed';response.error='Gradient Map diagnostic Set rejected; rollback verified';response.result_unknown=false;
         }
+      }else if(request.operation==='set_label' && request.command==='gradient.effect'){
+        response.result=await labels.setLabel(request,{
+          reportEffectWriteMismatch:diagnostic=>{response.effect_write_diagnostic=diagnostic;}
+        });
       }else if (request.operation === 'set_label' && !['shape.legacy.preview','text.object'].includes(request.command)) response.result = await labels.setLabel(request,
         (request.command==='shape.preview'||request.command==='layer.frame'&&request.frame_preview===true)?{
           stage:async(name,seq)=>{await executionStage(name,seq);const stage=progressStage(name);if(stage)await previewProgress(stage,0,0,seq);},
@@ -984,8 +988,6 @@ async function probe(reason) {
       if(request.stability_run && request.command!=='stability.internal' && request.operation==='set_label')labels.stability.accept(request.stability_run);
     } catch (error) {
       response.phase='failed';response.error=String(error);response.result_unknown=!!error.resultUnknown;
-      if(request.command==='gradient.effect' && error.effectWriteDiagnostic)
-        response.effect_write_diagnostic=error.effectWriteDiagnostic;
       if((request.command===mapWriteCommand || request.command==='gradient.map') && error.notExecuted===true && !response.result_unknown)
         response.not_executed=true;
       if(smartPaste && (!smartPasteStarted || error.notExecuted===true && !response.result_unknown))response.not_executed=true;

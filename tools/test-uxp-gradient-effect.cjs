@@ -1,4 +1,6 @@
 const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const vm=require('node:vm');
 const createLabels=require('../uxp/offline-probe/labels.js');
 
 const unit=(name,value)=>({_unit:name,_value:value});
@@ -89,13 +91,78 @@ function fixture(historyIds=[88,89,90]) {
     }};
     try {
       return await fn({hostControl,get isCancelled(){return flags.cancelAfterWrite && events.includes('set');}});
-    } catch(error) {throw Error(error.message);}
+    } catch(error) {
+      const hostError=Error(error.message);
+      throw flags.frozenModalError?Object.freeze(hostError):hostError;
+    }
   }}};
   const labels=createLabels(ps,'test'),target={session:'test',document_id:7,active_layer_id:9,layer_ids:[9]};
-  return {flags,app,doc,anchor,sibling,parent,events,propertyReads,target,labels,native:()=>native,
+  return {ps,flags,app,doc,anchor,sibling,parent,events,propertyReads,target,labels,native:()=>native,
     read:()=>labels.observeEffectGradient(target),
-    write:(observed,gradient=observed.gradient,options={})=>labels.setLabel({command:'gradient.effect',
-      target,expires_at_ms:Date.now()+5000,effect_gradient:{revision:observed.revision,gradient},...options})};
+    write:(observed,gradient=observed.gradient,options={},io=null)=>labels.setLabel({command:'gradient.effect',
+      target,expires_at_ms:Date.now()+5000,effect_gradient:{revision:observed.revision,gradient},...options},io)};
+}
+
+async function verifyDurableReceipt(rollbackLost) {
+  const f=fixture(),files=new Map(),phases=[];
+  f.flags.styleChanged=true;
+  f.flags.frozenModalError=true;
+  f.flags.rollbackLost=rollbackLost;
+  f.ps.action.addNotificationListener=()=>{};
+  const manifest=JSON.stringify(require('../uxp/offline-probe/manifest.json'));
+  const token='mock-grfl-mailbox';
+  const folder={
+    createFile:async name=>({write:async text=>{
+      files.set(name,text);
+      if(name.startsWith('result-'))phases.push(JSON.parse(text).phase);
+    }}),
+    getEntry:async name=>{
+      if(!files.has(name))throw Error('Missing mock entry');
+      return {read:async()=>files.get(name)};
+    }
+  };
+  const uxp={host:{version:'24.0.1'},storage:{localFileSystem:{
+    getDataFolder:async()=>folder,
+    getPluginFolder:async()=>({getEntry:async()=>({read:async()=>manifest})})
+  }}};
+  const environment={module:{exports:{}},console,Date,setTimeout:()=>null,clearTimeout:()=>{},setInterval:()=>{},
+    require:name=>{
+      if(name==='photoshop')return f.ps;
+      if(name==='uxp')return uxp;
+      if(name==='./labels.js')return createLabels;
+      assert.equal(name,'./probe-config.js');
+      return token;
+    }};
+  const source=fs.readFileSync(require.resolve('../uxp/offline-probe/main.js'),'utf8');
+  vm.runInNewContext(source,environment);
+  await new Promise(resolve=>setImmediate(resolve));
+  const {session}=JSON.parse(files.get('probe-last.json'));
+  const target={...f.target,session},before=clone(f.native());
+  async function submit(request) {
+    files.set('probe-request.json',JSON.stringify({...request,token,session,expires_at_ms:Date.now()+5000}));
+    await environment.module.exports.commands.probe();
+    return JSON.parse(files.get('probe-response.json'));
+  }
+  const inspection=await submit({id:'grfl-observation',operation:'inspect',effect_gradient_target:target});
+  assert.equal(inspection.effect_gradient.available,true);
+  const {revision,gradient}=inspection.effect_gradient;
+  const id='1'.repeat(32),request={id,operation:'set_label',command:'gradient.effect',target,
+    effect_gradient:{revision,gradient:{...gradient,stops:gradient.stops.map((stop,i)=>
+      i===0?{...stop,rgb:[47,stop.rgb[1],stop.rgb[2]]}:stop)}}};
+  const result=await submit(request),durable=JSON.parse(files.get('result-'+id+'.json'));
+  assert.equal(result.phase,'failed');
+  assert.equal(result.result_unknown,rollbackLost);
+  assert.match(result.error,/叠加渐变或保留样式读回不符/);
+  assert.deepEqual(phases,['accepted','failed']);
+  assert.deepEqual(result,durable);
+  assert.equal(result.token,undefined);
+  assert.equal(result.effect_write_diagnostic?.protected_effect_matches,false);
+  assert.deepEqual(result.effect_write_diagnostic.protected_effect.gradient_fill,[{field:'mode',change:'changed'}]);
+  assert.deepEqual(f.events,['suspend','set','rollback']);
+  assert.deepEqual(f.propertyReads,[]);
+  if(!rollbackLost)assert.deepEqual(f.native(),before);
+  assert.deepEqual(await submit(request),durable);
+  assert.deepEqual(f.events,['suspend','set','rollback']);
 }
 
 async function main() {
@@ -280,14 +347,15 @@ async function main() {
   ];
   for(const [flag,changes,check] of mismatchCases) {
     const f=fixture(),v=await f.read(),initial=clone(f.native());f.flags[flag]=true;
-    const request=flag!=='expireAfterWrite'?f.write(v,edit(v)):
+    let trace;
+    const io={reportEffectWriteMismatch:diagnostic=>{trace=diagnostic;}};
+    const request=flag!=='expireAfterWrite'?f.write(v,edit(v),{},io):
       f.labels.setLabel({command:'gradient.effect',target:f.target,
         get expires_at_ms(){return Date.now()+(f.events.includes('set')?-1:5000);},
-        effect_gradient:{revision:v.revision,gradient:edit(v)}});
+        effect_gradient:{revision:v.revision,gradient:edit(v)}},io);
     await assert.rejects(request,error=>{
       assert.equal(!!error.resultUnknown,false);
       assert.match(error.message,/读回不符/);
-      const trace=error.effectWriteDiagnostic;
       for(const [key,value] of Object.entries({schema:1,route:'multiGet',expired:false,cancelled:false,
         paint_matches:true,layer_fields_match:true,protected_effect_matches:true,...changes}))
         assert.equal(trace[key],value);
@@ -300,15 +368,19 @@ async function main() {
   }
   const rejection=fixture(),rejected=await rejection.read(),beforeRejection=clone(rejection.native());
   rejection.flags.reject=true;
-  await assert.rejects(rejection.write(rejected,edit(rejected)),error=>
-    !error.resultUnknown && !error.effectWriteDiagnostic && /native error/.test(error.message));
+  let reported=0;
+  await assert.rejects(rejection.write(rejected,edit(rejected),{},
+    {reportEffectWriteMismatch:()=>{reported++;}}),error=>!error.resultUnknown && /native error/.test(error.message));
+  assert.equal(reported,0);
   assert.deepEqual(rejection.events,['suspend','set','rollback']);
   assert.deepEqual(rejection.native(),beforeRejection);
 
   const unverified=fixture(),prior=await unverified.read();
   unverified.flags.styleChanged=true;unverified.flags.rollbackLost=true;
-  await assert.rejects(unverified.write(prior,edit(prior)),error=>
-    error.resultUnknown===true && error.effectWriteDiagnostic?.protected_effect_matches===false);
+  let unknownTrace;
+  await assert.rejects(unverified.write(prior,edit(prior),{},
+    {reportEffectWriteMismatch:trace=>{unknownTrace=trace;}}),error=>error.resultUnknown===true);
+  assert.equal(unknownTrace.protected_effect_matches,false);
   assert.deepEqual(unverified.events,['suspend','set','rollback']);
   for(const flag of ['commitLost','rollbackLost','rollbackIncomplete']) {
     const f=fixture(),v=await f.read();f.flags[flag]=true;f.flags.reject=flag!=='commitLost';
@@ -319,4 +391,8 @@ async function main() {
   assert.equal((await legacy.write(v,edit(v))).verified,true);
   console.log('UXP gradient overlay fixed target, protected style, single history and rollback passed');
 }
-main().catch(error=>{console.error(error);process.exitCode=1;});
+main().then(async()=>{
+  await verifyDurableReceipt(false);
+  await verifyDurableReceipt(true);
+  console.log('UXP production overlay dispatcher preserves both durable failure diagnostics across a frozen host error');
+}).catch(error=>{console.error(error);process.exitCode=1;});
