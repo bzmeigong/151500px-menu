@@ -147,7 +147,9 @@ class Panel {
     }
     std::string startupMessage()const{
         const auto phase=s({"photoshop_start","phase"});
-        return phase.empty() || phase=="idle"?std::string{}:s({"photoshop_start","message"});
+        if(phase.empty() || phase=="idle" || phase=="ready" || phase=="already-running")return {};
+        if(phase=="started" && (!flag({"photoshop","connected"}) || flag({"photoshop","uxp_ready"})))return {};
+        return s({"photoshop_start","message"});
     }
     bool uxp()const{return value({"photoshop","execution_backend"})=="uxp-local-files";}
     Page page()const{
@@ -249,7 +251,7 @@ class Panel {
         if(action=="photoshop.start"){
             const auto& startup=valueAt(data,{"photoshop_start"});
             if(startup.is_object())state["photoshop_start"]=startup;
-            if(!startupMessage().empty() && notice==startupMessage()){
+            if(startup.is_object() && !notice.empty() && notice==s({"photoshop_start","message"})){
                 notice.clear();
                 return;
             }

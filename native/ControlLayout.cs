@@ -127,7 +127,9 @@ sealed partial class ControlHost
     string PhotoshopStartMessage()
     {
         string phase=S("photoshop_start","phase");
-        return phase=="" || phase=="idle"?"":S("photoshop_start","message");
+        if(phase=="" || phase=="idle" || phase=="ready" || phase=="already-running")return "";
+        if(phase=="started" && (!Flag("photoshop","connected") || Flag("photoshop","uxp_ready")))return "";
+        return S("photoshop_start","message");
     }
     async Task OpenOrStartPhotoshop()
     {
@@ -138,7 +140,7 @@ sealed partial class ControlHost
         var startup=ControlClient.Get(result,"photoshop_start");
         if(startup!=null)state["photoshop_start"]=startup;
         var message=Convert.ToString(ControlClient.Get(result,"message"));
-        notice.Text=message==PhotoshopStartMessage()?"":T(message);
+        notice.Text=startup!=null && message==S("photoshop_start","message")?"":T(message);
     }
     void RefreshOverview()
     {
@@ -200,6 +202,27 @@ sealed partial class ControlHost
         RefreshOverview();
         if(startButton.Text!="Open Photoshop")throw new InvalidOperationException("Open Photoshop translation is missing");
         english=false;
+        ps["connected"]=false;
+        ps["busy"]=false;
+        start["phase"]="ready";
+        start["active"]=false;
+        start["message"]="Photoshop 已启动，UXP 已就绪";
+        startupNotice=notice.Text=S("photoshop_start","message");
+        RefreshOverview();
+        if(connection.Text!="未连接" || notice.Text!="" || startButton.Text!="启动 Photoshop")
+            throw new InvalidOperationException("Disconnected Photoshop must not show an old successful startup");
+        ps["connected"]=true;
+        start["phase"]="started";
+        start["message"]="Photoshop 已启动，但 UXP 尚未就绪；请检查插件管理";
+        RefreshOverview();
+        if(notice.Text!=S("photoshop_start","message"))throw new InvalidOperationException("Live UXP wait guidance is missing");
+        ps["uxp_ready"]=true;
+        RefreshOverview();
+        if(connection.Text!="已就绪" || notice.Text!="")throw new InvalidOperationException("Ready Photoshop must not repeat startup status");
+        start["phase"]="failed";
+        start["message"]="Photoshop 启动失败";
+        RefreshOverview();
+        if(notice.Text!=S("photoshop_start","message"))throw new InvalidOperationException("Startup failure evidence was hidden");
         state["application_update"]=new Dictionary<string,object>{{"current","0.4.615"},{"available_version",""},
             {"release",new Dictionary<string,object>{{"version","0.4.611"}}},{"message","当前版本高于最新正式版"}};
         RefreshApplicationUpdate();

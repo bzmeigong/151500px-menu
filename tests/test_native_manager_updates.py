@@ -53,6 +53,13 @@ class NativeManagerUpdateContractTests(unittest.TestCase):
         self.assertIn('GetForegroundWindow()==owner)\n            AllowSetForegroundWindow(backendPid);',PANEL)
         self.assertIn('"photoshop.start",canOpenOrStartPhotoshop()',PANEL)
 
+    def test_overview_does_not_echo_persistent_success_from_an_older_session(self):
+        startup=PANEL.split('    std::string startupMessage()const{',1)[1].split('    }',1)[0]
+        self.assertIn('phase=="ready" || phase=="already-running")return {};',startup)
+        self.assertIn('phase=="started" && (!flag({"photoshop","connected"}) || flag({"photoshop","uxp_ready"}))',startup)
+        self.assertIn('return s({"photoshop_start","message"});',startup)
+        self.assertIn('notice==s({"photoshop_start","message"})',PANEL)
+
     def test_update_uses_backend_status_even_when_the_release_is_older(self):
         self.assertIn('s({"application_update","current"})',UPDATES)
         self.assertIn('message.empty()?t(updateStatus(phase))',UPDATES)

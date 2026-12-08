@@ -72,7 +72,7 @@ function App() {
       if(action==='diagnostics.start')setState(previous=>({...previous,diagnostics:receivedDiagnostic(result)}));
       if(result.photoshop_start)setState(previous=>({...previous,photoshop_start:result.photoshop_start}));
       if(!['application.update.check','application.update.download','status','logs.read','diagnostics.export','stability.export','version.health.export'].includes(action)){
-        const duplicate=action==='photoshop.start' && result.message && result.message===photoshopStartupMessage(result.photoshop_start);
+        const duplicate=action==='photoshop.start' && result.message && result.message===result.photoshop_start?.message;
         setNotice({ok:true,message:duplicate?'':result.message || t("操作完成")});
       }
       return result;
@@ -210,7 +210,7 @@ function App() {
     </>;
   }
   const photoshopButton=()=>photoshopAction(state().photoshop,state().photoshop_start);
-  function PhotoshopStartup(){return <Show when={photoshopStartupMessage(state().photoshop_start)}>{message=><p role="status">{t(message())}
+  function PhotoshopStartup(){return <Show when={photoshopStartupMessage(state().photoshop_start,state().photoshop)}>{message=><p role="status">{t(message())}
     <Show when={photoshopButton().starting}> · {state().photoshop_start?.elapsed_seconds || 0} {t("秒")}</Show></p>}</Show>;}
   const managedBusy=()=>disabled() || state().photoshop.busy || state().photoshop_start?.active;
   function InstallBadge(props){

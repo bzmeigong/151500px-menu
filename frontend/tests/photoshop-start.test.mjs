@@ -22,3 +22,20 @@ test('cold startup remains busy and status labels are translated', () => {
   assert.equal(translate(photoshopAction({connected:true}).label,'en'),'Open Photoshop');
   assert.equal(translate('当前版本高于最新正式版','en'),'The current version is newer than the latest stable release');
 });
+
+test('persistent launch notices follow the live connection and UXP status', () => {
+  const ready={phase:'ready',message:'Photoshop 已启动，UXP 已就绪'};
+  const started={phase:'started',message:'Photoshop 已启动，但 UXP 尚未就绪；请检查插件管理'};
+  const disconnected={connected:false,uxp_ready:false};
+  const waiting={connected:true,uxp_ready:false};
+  const connected={connected:true,uxp_ready:true};
+  for(const state of [disconnected,waiting,connected]){
+    assert.equal(photoshopStartupMessage(ready,state),'');
+    assert.equal(photoshopStartupMessage({phase:'already-running',message:'Photoshop 已运行，未重复启动'},state),'');
+    for(const phase of ['starting','waiting-uxp','unknown','failed'])
+      assert.equal(photoshopStartupMessage({phase,message:'backend message'},state),'backend message');
+  }
+  assert.equal(photoshopStartupMessage(started,disconnected),'');
+  assert.equal(photoshopStartupMessage(started,waiting),started.message);
+  assert.equal(photoshopStartupMessage(started,connected),'');
+});
