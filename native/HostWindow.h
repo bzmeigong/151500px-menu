@@ -521,7 +521,11 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         else {queuedTypesetResize={};resizeTargets(LOWORD(lp),HIWORD(lp));}
         return 0;
     case WM_DPICHANGED: {
-        if(gradientWindow){if(gradientPanel.overlay)invalidateGradientView();return 0;}
+        if(gradientWindow){
+            if(gradientPanel.mapMode())gradientDockRegion=-1;
+            else if(gradientPanel.overlay)invalidateGradientView();
+            return 0;
+        }
         const auto* rect=reinterpret_cast<const RECT*>(lp);
         const auto minimum=gradientWindow?gradientMinimum(LOWORD(wp)):SIZE{};
         SetWindowPos(hwnd,nullptr,rect->left,rect->top,std::max(rect->right-rect->left,minimum.cx),

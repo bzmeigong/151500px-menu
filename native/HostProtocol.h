@@ -16,6 +16,7 @@ static std::string shortcut(const std::string& raw) {
     return result;
 }
 static void acceptGradientWindowEvent(const Json& event,const std::string& type) {
+    if(gradientPanel.mapMode() && type!="gradient.state")return;
     if(type=="gradient.offer" || type=="gradient.loading"){
         if(!gradientOwner.alive() || !gradientOwner.usable() || !IsWindowVisible(gradientAnchor)){
             DestroyWindow(window);return;
@@ -53,10 +54,16 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         POINT cursor{};GetCursorPos(&cursor);
         gradientPointerWasOutside=WindowFromPoint(cursor)!=window;
     }else if(type=="gradient.open"){
+        const bool map=event.value("map_mode",false);
+        if(map && (gradientPanel.ready() || !gradientOwner.hwnd || !IsWindowEnabled(gradientOwner.hwnd) ||
+                !GradientMapDraft::generation(event) || !event.contains("draft") || !GradientMapDraft::valid(event.at("draft")) ||
+                (event.contains("base") && !GradientMapDraft::valid(event.at("base"))))){
+            DestroyWindow(window);return;
+        }
         if(gradientOwner.hwnd){
             const HWND foreground=GetForegroundWindow();
             if(!gradientOwner.alive() || !gradientOwner.usable() ||
-               (foreground!=gradientAnchor && !gradientOwner.foreground(foreground)) ||
+                (foreground!=gradientAnchor && !(map?gradientOwner.mapForeground(foreground,window):gradientOwner.foreground(foreground))) ||
                !SetTimer(window,gradientOwnerTimer,80,nullptr)){
                 DestroyWindow(window);return;
             }
@@ -64,7 +71,9 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         gradientPanel.open(event);
         gradientFocusRecovery={};
         if(gradientOwner.hwnd && !SetPropW(window,GradientNavigation::ownerProperty,gradientOwner.hwnd)){
-            failGradientOverlay("画布输入保护未能启动");return;
+            if(map)DestroyWindow(window);
+            else failGradientOverlay("画布输入保护未能启动");
+            return;
         }
         const auto tint=event.value("layer_tint",std::string());
         if(tint.size()==7 && tint[0]=='#' && std::all_of(tint.begin()+1,tint.end(),[](unsigned char c){return std::isxdigit(c);})){
@@ -77,6 +86,11 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         if(knownTheme(nextTheme))uiTheme=nextTheme;
         if(nextFont=="small" || nextFont=="medium" || nextFont=="large")uiFontSize=nextFont;
         theme();
+        if(map){
+            if(!prepareGradientMapDock(gradientOwner.hwnd)){DestroyWindow(window);return;}
+            ShowWindow(window,SW_SHOWNOACTIVATE);
+            return;
+        }
         if(!gradientLoadingEpoch && !updateGradientDockRegion(true)){failGradientOverlay("渐变叠加窗口无法显示");return;}
         ShowWindow(window,SW_SHOWNOACTIVATE);
         startGradientOverlay();
@@ -91,6 +105,7 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         gradientPanel.clipboardPending=false;
         gradientPanel.message=event.value("message","");
     }else if(type=="gradient.state"){
+        if(!gradientPanel.acceptsState(event))return;
         const bool dismissed=gradientPanel.dismissRequested;
         gradientPanel.receive(event);
         if(!gradientPanel.editable())gradientLayerTint.hide();

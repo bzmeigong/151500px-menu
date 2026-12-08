@@ -2,10 +2,15 @@
 
 static void drawGradientWindowFrame() {
     const bool moving=gradientPanel.overlay && (gradientFocusing || gradientRefreshAt || gradientPanel.viewWaiting);
-    if(gradientPanel.overlay && !updateGradientDockRegion(false)){
-        failGradientOverlay("画布叠加窗口无法显示");
+    const bool map=gradientPanel.mapMode();
+    if(gradientPanel.docked() && !updateGradientDockRegion(false)){
+        if(map)cancelGradientEditor();
+        else failGradientOverlay("画布叠加窗口无法显示");
     }
-    gradientPanel.draw(false,moving || gradientViewDirty,gradientLoadingEpoch!=0,gradientAwaitingPointer);
+    const bool blocked=map?gradientOwner.hidden || !gradientOwner.alive() || !gradientOwner.usable() ||
+        !IsWindowEnabled(gradientOwner.hwnd) || !gradientOwner.mapForeground(GetForegroundWindow(),window) ||
+        !IsWindowVisible(window):moving || gradientViewDirty;
+    gradientPanel.draw(false,blocked,gradientLoadingEpoch!=0,gradientAwaitingPointer);
     if(gradientPanel.overlay && !gradientPanel.terminal)gradientKeyboardFocus();
     if(gradientPanel.dismissRequested)hideGradientEditor();
     if(gradientPanel.editingOpacity())stopGradientSample();
@@ -499,7 +504,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 if(!gradientWindow && (holdMode || busyFeedback))
                     setOpacity(IsWindowVisible(window) && !holdFinished?pieFrameOpacity:0.f);
                 renderedHit=holdFinished?-1:pendingHit;
-                if(gradientWindow && (gradientPanel.overlay && gradientDockRegion==2 || gradientLoadingEpoch && gradientDockRegion==1)){
+                if(gradientWindow && (gradientPanel.docked() && gradientDockRegion==2 || gradientLoadingEpoch && gradientDockRegion==1)){
                     gradientFramePresented=true;
                     setOpacity(1.f);
                 }

@@ -45,7 +45,8 @@ static bool updateGradientDockRegion(bool hide){
     if(gradientDockRegion==visible)return true;
     RECT client{};
     if(!GetClientRect(window,&client))return false;
-    const UINT dpi=std::lround(96*(gradientLoadingEpoch?ImGui_ImplWin32_GetDpiScaleForHwnd(window):gradientCanvas.view.dpi));
+    const UINT dpi=std::lround(96*(gradientLoadingEpoch || gradientPanel.mapMode()?
+        ImGui_ImplWin32_GetDpiScaleForHwnd(window):gradientCanvas.view.dpi));
     const RECT bottom=hide?RECT{}:GradientPanel::dockTimeline(client,dpi,visible==1);
     HRGN region=CreateRectRgnIndirect(&bottom);
     if(!region)return false;
@@ -59,6 +60,25 @@ static bool updateGradientDockRegion(bool hide){
     if(!SetWindowRgn(window,region,TRUE)){DeleteObject(region);return false;}
     gradientDockRegion=visible;
     return true;
+}
+static bool positionGradientMapDock(HWND workspace){
+    RECT owner{},current{};
+    if(!GetWindowRect(workspace,&owner) || !GetWindowRect(window,&current))return false;
+    const auto work=gradientWorkArea(owner);
+    const UINT dpi=std::lround(96*ImGui_ImplWin32_GetDpiScaleForHwnd(workspace));
+    const auto frame=GradientPanel::dockBounds(owner,dpi,work);
+    if(frame.left<work.left || frame.top<work.top || frame.right>work.right || frame.bottom>work.bottom)return false;
+    if(EqualRect(&frame,&current))return true;
+    gradientDockRegion=-1;
+    return SetWindowPos(window,HWND_TOP,frame.left,frame.top,frame.right-frame.left,frame.bottom-frame.top,SWP_NOACTIVATE)!=FALSE;
+}
+static bool prepareGradientMapDock(HWND workspace){
+    const auto style=GetWindowLongPtrW(window,GWL_EXSTYLE);
+    SetLastError(NO_ERROR);
+    if(!SetWindowLongPtrW(window,GWL_EXSTYLE,style&~WS_EX_NOACTIVATE) && GetLastError()!=NO_ERROR)return false;
+    if(!SetWindowPos(window,nullptr,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE))return false;
+    gradientLoadingEpoch=0;gradientAwaitingPointer=false;gradientDockRegion=-1;
+    return positionGradientMapDock(workspace) && updateGradientDockRegion(false);
 }
 static int gradientViewSerial=0;
 static ULONGLONG gradientRefreshAt=0;
@@ -78,7 +98,7 @@ static void endGradientNavigation(){
     gradientFocusRecovery={};
 }
 static void requestGradientView(bool refresh,bool tracking=false){
-    if(gradientPanel.viewWaiting || gradientPanel.terminal)return;
+    if(gradientPanel.mapMode() || gradientPanel.viewWaiting || gradientPanel.terminal)return;
     gradientRefreshAt=0;
     gradientPanel.viewWaiting=true;
     gradientPassiveView=refresh && !tracking && gradientPanel.overlay && !gradientViewDirty;
@@ -111,7 +131,7 @@ static void startGradientOverlay(){
     requestGradientView(gradientViewDirty);
 }
 static void invalidateGradientView(bool geometryOnly=false){
-    if(gradientPanel.terminal || gradientPanel.phase=="error")return;
+    if(gradientPanel.mapMode() || gradientPanel.terminal || gradientPanel.phase=="error")return;
     stopGradientSample();
     gradientViewDirty=true;
     gradientGeometryCheck=geometryOnly;
@@ -192,7 +212,7 @@ static struct GradientOwner {
 
     ~GradientOwner(){if(foregroundHook)UnhookWinEvent(foregroundHook);if(process)CloseHandle(process);}
     static void CALLBACK foregroundChanged(HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD){
-        if(window && gradientPanel.overlay && !gradientPanel.terminal)
+        if(window && gradientPanel.docked() && !gradientPanel.terminal)
             PostMessageW(window,WM_TIMER,gradientOwnerTimer,0);
     }
     bool bind(){
@@ -221,6 +241,12 @@ static struct GradientOwner {
         const std::wstring_view kind(name);
         return (kind==L"OWL.DocumentWindow" || kind==L"OWL.Dock") && GetAncestor(top,GA_ROOTOWNER)==hwnd;
     }
+    bool mapForeground(HWND front,HWND editor) const{
+        if(!front)return false;
+        DWORD current=0;GetWindowThreadProcessId(front,&current);
+        if(current==pid)return foreground(front);
+        return current==GetCurrentProcessId() && (front==editor || GetAncestor(front,GA_ROOTOWNER)==editor);
+    }
     void update(HWND editor){
         const HWND front=GetForegroundWindow();
         const auto now=GetTickCount64();
@@ -239,14 +265,16 @@ static struct GradientOwner {
            usable() && foreground(front))
             gradientLayerTint.update(editor,hwnd,uiTheme,gradientLayerColor,gradientPanel.phase=="preview");
         else gradientLayerTint.hide();
-        const bool workspaceVisible=usable(),active=foreground(front);
+        const bool map=gradientPanel.mapMode();
+        const bool workspaceVisible=usable() && (!map || IsWindowEnabled(hwnd));
+        const bool active=map?mapForeground(front,editor):foreground(front);
         // Windows can briefly report no foreground during activation. Suspend
         // hit testing immediately but let one owner timer elapse before hiding.
         if(!front && workspaceVisible && !hidden && gradientPanel.overlay && foreground(previousForeground)){
             if(!noForegroundSince)noForegroundSince=now;
             if(now-noForegroundSince<80){gradientCanvas.suspendPointer();return;}
         }else noForegroundSince=0;
-        if(!workspaceVisible || gradientPanel.overlay && !active){
+        if(!workspaceVisible || gradientPanel.docked() && !active){
             if(!hidden){
                 hidden=true;
                 if(!workspaceVisible)invalidateGradientView();
@@ -278,13 +306,15 @@ static struct GradientOwner {
                 RECT workspaceBounds{},dock{};
                 GetWindowRect(workspace,&workspaceBounds);GetWindowRect(editor,&dock);
                 const RECT workArea=gradientWorkArea(workspaceBounds);
-                const bool stackActive=gradientPanel.overlay && active && IsWindowEnabled(hwnd);
+                const bool stackActive=gradientPanel.docked() && active && IsWindowEnabled(hwnd);
                 const unsigned visibility=unsigned(IsWindowVisible(gradientCanvas.visual)!=0) |
                     (unsigned(IsWindowVisible(gradientCanvas.hit)!=0)<<1) | (unsigned(IsWindowVisible(editor)!=0)<<2);
                 if(front!=previousForeground || stackedWorkspace!=workspace || stackedActive!=stackActive ||
                    stackedVisibility!=visibility || workspaceAbove!=GetWindow(workspace,GW_HWNDPREV) ||
                    !EqualRect(&stackedWorkArea,&workArea) || !EqualRect(&stackedWorkspaceBounds,&workspaceBounds) ||
                    !EqualRect(&stackedDock,&dock)){
+                    if(map && !positionGradientMapDock(workspace)){cancelGradientEditor();return;}
+                    if(map)GetWindowRect(editor,&dock);
                     stackGradientWindows(editor,workspace,gradientCanvas.visual,gradientCanvas.hit,stackActive);
                     stackedWorkspace=workspace;stackedActive=stackActive;stackedVisibility=visibility;
                     workspaceAbove=GetWindow(workspace,GW_HWNDPREV);

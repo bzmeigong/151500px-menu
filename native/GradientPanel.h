@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GradientCssClipboard.h"
+#include "GradientMapDraft.h"
 
 struct GradientPanel {
     static constexpr int end=4096;
@@ -16,6 +17,19 @@ struct GradientPanel {
     std::vector<Json> history;
     size_t historyIndex=0;
     bool historyDirty=false,comparing=false,fitArmed=false;
+    std::uint64_t mapGeneration=0;
+    int mapEndpoint=0;
+    bool mapMode() const { return mapGeneration!=0; }
+    bool docked() const { return overlay || mapMode(); }
+    bool acceptsState(const Json& state) const {
+        return mapMode()?GradientMapDraft::generation(state)==mapGeneration:
+            !state.contains("map_mode") || state["map_mode"]==false;
+    }
+    void selectMapEndpoint(int index) {
+        mapEndpoint=index;
+        selection={0,bit(index)};
+        activeLane=1;primaryColor=index;hexIndex=-1;
+    }
     int hexIndex=-1,hexChannel=-1;
     char hexBuffer[9]{};
     void checkpoint(){
@@ -28,6 +42,7 @@ struct GradientPanel {
     }
     void replaceDraft(const Json& next){
         draft=next;selection={};primaryColor=anchorLane=anchorIndex=-1;picker.key.clear();
+        if(mapMode())selectMapEndpoint(mapEndpoint);
         hexIndex=-1;gesture=none;released=true;paintChanged();
     }
     void undoDraft(int direction){
@@ -41,6 +56,7 @@ struct GradientPanel {
         if(baseDraft.is_object() && draft!=baseDraft){checkpoint();replaceDraft(baseDraft);checkpoint();flush(true);}
     }
     void compare(bool active){
+        if(mapMode())return;
         if(comparing==active || (active && (!live || !editable())))return;
         comparing=active;
         std::cout<<Json{{"type","gradient.compare"},{"active",active}}.dump()<<std::endl;
@@ -116,6 +132,10 @@ struct GradientPanel {
         return int(std::min_element(stops.begin(),stops.end(),[&](const Json& a,const Json& b){return distance(a)<distance(b);})-stops.begin());
     }
     void applyRgb(const Json& rgb){
+        if(mapMode()){
+            if(GradientMapDraft::setEndpointColor(draft,mapEndpoint,rgb))paintChanged();
+            return;
+        }
         const int index=colorTarget();
         if(index<0)return;
         auto& stops=track(1);
@@ -130,6 +150,10 @@ struct GradientPanel {
         clipboard=state.value("clipboard",Json());
         channel=state.value("channel",std::string())=="stroke" || draft.at("fill").at("kind")!="gradient"?1:0;
         openedDraft=draft;baseDraft=state.value("base",draft);history={draft};historyIndex=0;historyDirty=comparing=fitArmed=false;
+        mapGeneration=GradientMapDraft::generation(state);
+        if(mapMode()){
+            live=false;channel=0;clipboard=nullptr;selectMapEndpoint(0);
+        }
         receive(state);
     }
     void pasteGradient(){
@@ -159,6 +183,7 @@ struct GradientPanel {
         std::cout<<event.dump(-1,' ',false,Json::error_handler_t::replace)<<std::endl;
     }
     void receiveCssClipboard(const Json& event, bool owned, HWND clipboardOwner) {
+        if(mapMode())return;
         clipboardPending=false;
         if(!owned || !editable() || event.value("generation",uint64_t{})!=paintRevision ||
            event.value("channel",std::string())!=(channel?"stroke":"fill"))return;
@@ -236,16 +261,18 @@ struct GradientPanel {
     }
     void emit(const char* action){
         const bool finalSample=released;
-        unflushed=!terminal && !released;
+        unflushed=!mapMode() && !terminal && !released;
         pending=true;dirty=released=false;lastSent=GetTickCount64();
-        std::cout<<Json{{"type",action},{"draft",draft},{"pointerReleased",finalSample}}.dump()<<std::endl;
+        Json event{{"type",action},{"draft",draft},{"pointerReleased",finalSample}};
+        if(mapMode())event["map_generation"]=mapGeneration;
+        std::cout<<event.dump()<<std::endl;
     }
     void finish(bool apply){
         if(!ready())return;
         compare(false);
         if(!apply)dismissRequested=true;
         if(terminal || (apply && !editable()))return;
-        if(!PaintHistory::path.empty())for(const char* key:{"fill","stroke"}){
+        if(!mapMode() && !PaintHistory::path.empty())for(const char* key:{"fill","stroke"}){
             if(!draft.contains(key) || !draft.at(key).is_object() || draft.at(key).value("kind","")!="gradient")continue;
             if(draft.at(key)!=openedDraft.value(key,Json()) && !PaintHistory::save(draft.at(key),false))notice="渐变历史保存失败";
         }
@@ -799,7 +826,7 @@ struct GradientPanel {
         if(picker.hoverPart>=0 && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
             MenuControls::tip(perceptualPickerTips[picker.hoverPart],scale);
         ImGui::EndDisabled();
-        if(!overlay){
+        if(!docked()){
             if(index<0){MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextDisabled("选择色标后调色");}
             else ImGui::Dummy({0,0});
         }
@@ -885,10 +912,60 @@ struct GradientPanel {
                 const std::string format=std::string(names[i])+(native?" %.2f":" %.0f");
                 selectionValue(id.c_str(),1,model=="lab" && i>0?-128:0,!native?255:model=="lab" && i>0?127:100,.25f,format.c_str(),
                     [=](const Json& stop){return (native?stop.at("native").at("values"):stop.at("rgb"))[i].get<double>();},
-                    [=](Json& stop,double value){if(native)stop["native"]["values"][i]=value;else stop["rgb"][i]=int(std::lround(value));stop["source"]="userStop";});
+                    [this,native,i](Json& stop,double value){if(native)stop["native"]["values"][i]=value;else stop["rgb"][i]=int(std::lround(value));if(!mapMode())stop["source"]="userStop";});
             }
             ImGui::EndTable();
         }
+    }
+    void drawMapControls(bool canEdit) {
+        const auto header=ImGui::GetCursorScreenPos();
+        const float closeX=header.x+ImGui::GetContentRegionAvail().x-menuShortcutHeight*scale;
+        MenuControls::detailLine("渐变映射",scale);
+        ImGui::SetCursorScreenPos({closeX,header.y});
+        if(MenuControls::iconButton("关闭并保留草稿",41,scale,true))finish(false);
+        ImGui::SetCursorScreenPos({closeX-2*menuPanelGap*scale-ImGui::CalcTextSize("应用").x-2*ImGui::GetStyle().FramePadding.x,header.y});
+        ImGui::BeginDisabled(!canEdit);
+        const auto& io=ImGui::GetIO();
+        const bool idle=GetForegroundWindow()==window && !ImGui::IsAnyItemActive() && !io.WantTextInput &&
+            !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId);
+        if(MenuControls::primaryButton("应用") || (idle && !io.KeyMods &&
+                (ImGui::IsKeyPressed(ImGuiKey_Enter,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,false))))finish(true);
+        ImGui::EndDisabled();
+        ImGui::SetCursorScreenPos({header.x,header.y+ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.y});
+        MenuControls::detailLine("输入影调",scale);
+        const float width=ImGui::GetContentRegionAvail().x,height=ImGui::GetFrameHeight()*.55f;
+        auto* draw=ImGui::GetWindowDrawList();
+        const auto tone=ImGui::GetCursorScreenPos();
+        ImGui::Dummy({width,height});
+        draw->AddRectFilledMultiColor(tone,{tone.x+width,tone.y+height},IM_COL32_BLACK,IM_COL32_WHITE,IM_COL32_WHITE,IM_COL32_BLACK);
+        const auto border=ImGui::GetColorU32(ImGuiCol_Border);
+        draw->AddRect(tone,{tone.x+width,tone.y+height},border);
+        MenuControls::detailLine("映射颜色",scale);
+        const auto mapped=ImGui::GetCursorScreenPos();
+        ImGui::Dummy({width,height});
+        const bool reversed=paint().value("reverse",false);
+        const Json noOpacity=Json::array();
+        const auto& colors=track(1);
+        constexpr int segments=32;
+        const auto sampleMap=[&](int i){return rampColor(colors,noOpacity,float(reversed?segments-i:i)*end/segments);};
+        auto left=sampleMap(0);
+        for(int i=0;i<segments;++i){
+            const auto right=sampleMap(i+1);
+            draw->AddRectFilledMultiColor({mapped.x+width*i/segments,mapped.y},
+                {mapped.x+width*(i+1)/segments,mapped.y+height},left,right,right,left);
+            left=right;
+        }
+        draw->AddRect(mapped,{mapped.x+width,mapped.y+height},border);
+        ImGui::BeginDisabled(!canEdit);
+        const char* labels[]={"暗部色标","亮部色标"};
+        int endpoint=reversed?1-mapEndpoint:mapEndpoint;
+        if(MenuControls::segments("##map-endpoint",labels,endpoint,scale,true))selectMapEndpoint(reversed?1-endpoint:endpoint);
+        if(idle && io.KeyCtrl && !io.KeyAlt && !io.KeySuper){
+            if(ImGui::IsKeyPressed(ImGuiKey_Z,false))undoDraft(io.KeyShift?1:-1);
+            if(!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Y,false))undoDraft(1);
+        }
+        ImGui::EndDisabled();
+        MenuControls::detailLine(phase=="error"?message.c_str():"应用后更新 Photoshop",scale,0,phase=="error");
     }
     void draw(bool checkLayout=false,bool viewBlocked=false,bool loading=false,bool awaitingPointer=false){
         moveGrip={};
@@ -897,7 +974,7 @@ struct GradientPanel {
         const ImVec2 origin=viewport->Pos;
         const RECT frame{0,0,LONG(viewport->Size.x),LONG(viewport->Size.y)};
         const UINT dpi=std::lround(96*scale);
-        const auto timelineRect=overlay || loading?dockTimeline(frame,dpi,loading):frame;
+        const auto timelineRect=docked() || loading?dockTimeline(frame,dpi,loading):frame;
         const auto pickerRect=dockPicker(frame,dpi);
         constexpr ImGuiWindowFlags flags=ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings|
             ImGuiWindowFlags_NoBackground|ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse;
@@ -908,7 +985,7 @@ struct GradientPanel {
         ImGui::SetNextWindowPos(at);
         ImGui::SetNextWindowSize(size);
         ImGui::Begin("##gradient-dock",nullptr,flags);
-        if(loading || (ready() && !overlay)){
+        if(loading || (ready() && !docked())){
             MenuControls::panelFrame(ImGui::GetBackgroundDrawList(viewport),at,{at.x+size.x,at.y+size.y},scale);
             if(loading && !awaitingPointer){
                 const auto pos=ImGui::GetCursorScreenPos();const float radius=menuCompactGap*scale;
@@ -935,7 +1012,8 @@ struct GradientPanel {
         }
         if(!ready()){ImGui::End();return;}
         MenuControls::panelFrame(ImGui::GetBackgroundDrawList(viewport),at,{at.x+size.x,at.y+size.y},scale);
-        {
+        if(mapMode())drawMapControls(canEdit);
+        else {
             const auto header=ImGui::GetCursorScreenPos();
             const float side=menuShortcutHeight*scale,closeX=header.x+ImGui::GetContentRegionAvail().x-side;
             const auto actions=ImGui::GetCursorScreenPos();
@@ -1034,7 +1112,7 @@ struct GradientPanel {
                     ", height="+std::to_string(size.y)+", scroll="+std::to_string(ImGui::GetScrollMaxX())+","+std::to_string(ImGui::GetScrollMaxY()));
         }
         ImGui::End();
-        if(overlay){
+        if(docked()){
             const ImVec2 pickerAt{origin.x+pickerRect.left,origin.y+pickerRect.top};
             const ImVec2 pickerSize{float(pickerRect.right-pickerRect.left),float(pickerRect.bottom-pickerRect.top)};
             ImGui::SetNextWindowViewport(viewport->ID);
@@ -1044,10 +1122,14 @@ struct GradientPanel {
             MenuControls::panelFrame(ImGui::GetBackgroundDrawList(viewport),pickerAt,{pickerAt.x+pickerSize.x,pickerAt.y+pickerSize.y},scale);
             {
                 ImGui::BeginDisabled(!canEdit);
-                if(editingOpacity())opacityPicker(pickerBodyWidth*scale);
+                if(mapMode()){
+                    colorPicker(pickerBodyWidth*scale);
+                    colorValues();
+                }
+                else if(editingOpacity())opacityPicker(pickerBodyWidth*scale);
                 else if(hasRgbPicker() && batchTone())drawBatchTone(pickerBodyWidth*scale);
                 else if(hasRgbPicker())colorPicker(pickerBodyWidth*scale);
-                if(!editingOpacity()){colorValues();if(hasRgbPicker())hexField(pickerBodyWidth*scale);}
+                if(!mapMode() && !editingOpacity()){colorValues();if(hasRgbPicker())hexField(pickerBodyWidth*scale);}
                 ImGui::EndDisabled();
                 if(checkLayout && (ImGui::GetCursorPosY()-ImGui::GetStyle().ItemSpacing.y+ImGui::GetStyle().WindowPadding.y>pickerSize.y ||
                     ImGui::GetScrollMaxY()>0 || ImGui::GetScrollMaxX()>0))
