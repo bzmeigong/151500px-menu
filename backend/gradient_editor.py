@@ -491,25 +491,71 @@ class GradientEditor:
             await asyncio.wait_for(process.stdin.drain(),2)
 
     async def show_loading(self, desktop, epoch, warmup):
+        menu, owner = desktop.hwnd, self.owner
+        snapshot = desktop.menu_layer_context or {}
+        layer_ids = snapshot.get('layer_ids')
+        frozen = {key:snapshot.get(key) for key in ('session', 'document_id', 'active_layer_id')}
+        frozen['layer_ids'] = list(layer_ids) if isinstance(layer_ids, list) else []
+
+        def require_menu():
+            if (not desktop.visible or (desktop.hwnd, desktop.menu_epoch, desktop.target) != (menu, epoch, owner) or
+                    not desktop.gui.IsWindow(menu) or not desktop.gui.IsWindowVisible(menu) or
+                    desktop.gui.GetWindow(menu, 4) != owner):
+                raise RuntimeError('菜单或 Photoshop 工作区已改变')
+
+        def require_workspace_focus():
+            require_menu()
+            if desktop._workspace_root(desktop.gui.GetForegroundWindow()) != owner:
+                raise RuntimeError('Photoshop 工作区未取得焦点，渐变未打开')
+            desktop.require_action_focus()
+            require_menu()
+            if desktop._workspace_root(desktop.gui.GetForegroundWindow()) != owner:
+                raise RuntimeError('Photoshop 工作区未取得焦点，渐变未打开')
+
         process, hwnd = await asyncio.shield(warmup)
         self.process = process
         try:
-            if not desktop.visible or desktop.menu_epoch != epoch or desktop.target != self.owner:
-                raise RuntimeError('菜单或 Photoshop 工作区已改变')
+            require_menu()
             await asyncio.to_thread(desktop.require_action_focus)
             self.hwnd = hwnd
-            await asyncio.to_thread(desktop.register_gradient_window, hwnd, self.owner)
+            await asyncio.to_thread(desktop.register_gradient_window, hwnd, owner)
+            require_menu()
             foreground = desktop.gui.GetForegroundWindow()
+            timed_out = False
             if desktop._is_menu_window(foreground):
-                await asyncio.to_thread(desktop.gui.SendMessageTimeout, desktop.hwnd, 0x8019, self.owner, 0, 2, 500)
+                from pywintypes import error as win32_error
+
+                try:
+                    await asyncio.to_thread(desktop.gui.SendMessageTimeout, menu, 0x8019, owner, 0, 2, 500)
+                except win32_error as error:
+                    if error.winerror != 1460:
+                        raise
+                    # The receiver can finish a timed-out SendMessageTimeout
+                    # delivery. Observe the resulting focus without replaying it.
+                    timed_out = True
                 for _ in range(50):
-                    if desktop._workspace_root(desktop.gui.GetForegroundWindow()) == self.owner:
+                    require_menu()
+                    foreground = desktop.gui.GetForegroundWindow()
+                    if desktop._workspace_root(foreground) == owner:
                         break
-                    if not desktop._is_menu_window(desktop.gui.GetForegroundWindow()):
-                        break
+                    if not desktop._is_menu_window(foreground):
+                        raise RuntimeError('Photoshop 工作区未取得焦点，渐变未打开')
                     await asyncio.sleep(.01)
-            if desktop._workspace_root(desktop.gui.GetForegroundWindow()) != self.owner:
-                raise RuntimeError('Photoshop 工作区未取得焦点，渐变未打开')
+            await asyncio.to_thread(require_workspace_focus)
+            if timed_out:
+                if frozen['active_layer_id'] is None and len(frozen['layer_ids']) == 1:
+                    frozen['active_layer_id'] = frozen['layer_ids'][0]
+                expected = validate_target(frozen)
+                session = frozen['session']
+                if not isinstance(session, str) or not session:
+                    raise RuntimeError('渐变选择或 UXP 会话无法核对')
+                result = await asyncio.to_thread(self.app.bridge.transport.call, 'capture', expected_session=session,
+                                                 before_publish=require_workspace_focus, timeout=6)
+                await asyncio.to_thread(require_workspace_focus)
+                current = result.get('target') or {}
+                if current.get('session') != session or validate_target(current) != expected:
+                    raise RuntimeError('渐变目标已改变，本次未修改')
+                logging.info('Gradient focus handoff verified after Win32 timeout')
             if desktop.input_focus:
                 desktop.input_focus.refresh()
             if desktop.input_language:

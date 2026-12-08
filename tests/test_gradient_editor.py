@@ -247,6 +247,143 @@ class GradientMapHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(editor.window.hwnd, 99)
 
 
+class GradientLoadingFocusTests(unittest.IsolatedAsyncioTestCase):
+    def opening(self):
+        target = {'session': 'host', 'document_id': 7, 'layer_ids': [9], 'active_layer_id': 9}
+        gui = SimpleNamespace(GetForegroundWindow=Mock(return_value=87), GetWindow=Mock(return_value=75),
+                              IsWindow=Mock(return_value=True), IsWindowVisible=Mock(return_value=True),
+                              SendMessageTimeout=Mock())
+        desktop = SimpleNamespace(visible=True, hwnd=87, menu_epoch=6, target=75, menu_layer_context=target,
+                                  require_action_focus=Mock(), register_gradient_window=Mock(),
+                                  _workspace_root=lambda hwnd: 75 if hwnd == 751 else None,
+                                  _is_menu_window=lambda hwnd: hwnd == 87, input_focus=None, input_language=None, gui=gui)
+        transport = SimpleNamespace(call=Mock(return_value={'target': target}))
+        editor = GradientEditor(SimpleNamespace(desktop=desktop, bridge=SimpleNamespace(transport=transport)))
+        editor.owner, editor.theme, editor.font = 75, 'dark-gray', 'small'
+        editor.send = AsyncMock()
+        process = SimpleNamespace(stdin=Mock())
+        warmup = asyncio.get_running_loop().create_future()
+        warmup.set_result((process, 98))
+        return editor, desktop, transport, process, warmup
+
+    @staticmethod
+    def message_error(code=1460):
+        from pywintypes import error
+        return error(code, 'SendMessageTimeout', 'test Win32 result')
+
+    async def test_late_same_workspace_focus_after_timeout_is_verified_without_replay(self):
+        editor, desktop, transport, process, warmup = self.opening()
+        desktop.gui.SendMessageTimeout.side_effect = self.message_error()
+
+        async def late_focus(_seconds):
+            desktop.gui.GetForegroundWindow.return_value = 751
+
+        with patch('backend.gradient_editor.asyncio.sleep', side_effect=late_focus) as poll:
+            await editor.show_loading(desktop, 6, warmup)
+        poll.assert_awaited_once_with(.01)
+        desktop.gui.SendMessageTimeout.assert_called_once_with(87, 0x8019, 75, 0, 2, 500)
+        transport.call.assert_called_once()
+        call = transport.call.call_args
+        self.assertEqual(call.args, ('capture',))
+        self.assertEqual(call.kwargs['expected_session'], 'host')
+        self.assertEqual(call.kwargs['timeout'], 6)
+        call.kwargs['before_publish']()
+        editor.send.assert_awaited_once_with({'type': 'gradient.loading', 'epoch': 6, 'theme': 'dark-gray', 'font': 'small'})
+        process.stdin.close.assert_not_called()
+
+    async def test_timeout_with_no_focus_stops_at_existing_poll_bound(self):
+        editor, desktop, transport, process, warmup = self.opening()
+        desktop.gui.SendMessageTimeout.side_effect = self.message_error()
+        with patch('backend.gradient_editor.asyncio.sleep', new_callable=AsyncMock) as poll:
+            with self.assertRaisesRegex(RuntimeError, '工作区未取得焦点'):
+                await editor.show_loading(desktop, 6, warmup)
+        self.assertEqual(poll.await_count, 50)
+        desktop.gui.SendMessageTimeout.assert_called_once()
+        transport.call.assert_not_called()
+        editor.send.assert_not_awaited()
+        process.stdin.close.assert_called_once()
+
+    async def test_foreign_or_changed_menu_after_timeout_does_not_continue(self):
+        changes = {
+            'foreign': lambda desktop: setattr(desktop.gui.GetForegroundWindow, 'return_value', 332),
+            'epoch': lambda desktop: setattr(desktop, 'menu_epoch', 7),
+            'hwnd': lambda desktop: setattr(desktop, 'hwnd', 88),
+            'owner': lambda desktop: setattr(desktop.gui.GetWindow, 'return_value', 76),
+            'visibility': lambda desktop: setattr(desktop.gui.IsWindowVisible, 'return_value', False),
+        }
+        for label, change in changes.items():
+            with self.subTest(change=label):
+                editor, desktop, transport, process, warmup = self.opening()
+
+                def timed_out(*_):
+                    change(desktop)
+                    raise self.message_error()
+
+                desktop.gui.SendMessageTimeout.side_effect = timed_out
+                with self.assertRaisesRegex(RuntimeError, '工作区未取得焦点|工作区已改变'):
+                    await editor.show_loading(desktop, 6, warmup)
+                desktop.gui.SendMessageTimeout.assert_called_once()
+                transport.call.assert_not_called()
+                editor.send.assert_not_awaited()
+                process.stdin.close.assert_called_once()
+
+    async def test_late_focus_does_not_accept_a_different_selection(self):
+        editor, desktop, transport, process, warmup = self.opening()
+
+        def timed_out(*_):
+            desktop.gui.GetForegroundWindow.return_value = 751
+            raise self.message_error()
+
+        desktop.gui.SendMessageTimeout.side_effect = timed_out
+        transport.call.return_value = {'target': {**desktop.menu_layer_context, 'layer_ids': [10], 'active_layer_id': 10}}
+        with self.assertRaisesRegex(RuntimeError, '渐变目标已改变'):
+            await editor.show_loading(desktop, 6, warmup)
+        desktop.gui.SendMessageTimeout.assert_called_once()
+        transport.call.assert_called_once()
+        editor.send.assert_not_awaited()
+        process.stdin.close.assert_called_once()
+
+    async def test_late_focus_lost_during_selection_read_blocks_loading(self):
+        editor, desktop, transport, process, warmup = self.opening()
+
+        def timed_out(*_):
+            desktop.gui.GetForegroundWindow.return_value = 751
+            raise self.message_error()
+
+        def capture(*_, before_publish, **__):
+            before_publish()
+            desktop.gui.GetForegroundWindow.return_value = 332
+            return {'target': desktop.menu_layer_context}
+
+        desktop.gui.SendMessageTimeout.side_effect = timed_out
+        transport.call.side_effect = capture
+        with self.assertRaisesRegex(RuntimeError, '工作区未取得焦点'):
+            await editor.show_loading(desktop, 6, warmup)
+        desktop.gui.SendMessageTimeout.assert_called_once()
+        transport.call.assert_called_once()
+        editor.send.assert_not_awaited()
+        process.stdin.close.assert_called_once()
+
+    async def test_unrelated_win32_error_propagates_and_normal_handoff_needs_no_extra_read(self):
+        from pywintypes import error
+        editor, desktop, transport, process, warmup = self.opening()
+        desktop.gui.SendMessageTimeout.side_effect = self.message_error(5)
+        with self.assertRaises(error) as caught:
+            await editor.show_loading(desktop, 6, warmup)
+        self.assertEqual(caught.exception.winerror, 5)
+        desktop.gui.SendMessageTimeout.assert_called_once()
+        transport.call.assert_not_called()
+        editor.send.assert_not_awaited()
+        process.stdin.close.assert_called_once()
+
+        editor, desktop, transport, _, warmup = self.opening()
+        desktop.gui.SendMessageTimeout.side_effect = lambda *_: setattr(desktop.gui.GetForegroundWindow, 'return_value', 751)
+        await editor.show_loading(desktop, 6, warmup)
+        desktop.gui.SendMessageTimeout.assert_called_once()
+        transport.call.assert_not_called()
+        editor.send.assert_awaited_once()
+
+
 class GradientMapMenuTargetTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         trial = patch.dict('os.environ', {'PX_MENU_GRADIENT_MAP_TRIAL': '1'})
