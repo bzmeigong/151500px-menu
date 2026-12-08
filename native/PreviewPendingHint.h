@@ -38,7 +38,7 @@ class PreviewPendingHint {
         int total=state.value("total",0),done=state.value("done",0);
         if(total>0 && done>=0 && done<=total && total<=256)s+=" · "+std::to_string(done)+"/"+std::to_string(total);
         if(now()-changed>3000)s+=" · 等待 Photoshop";
-        if(now()-renewed>1800)s+=" · 状态连接中断";
+        if(state.value("phase","")!="feedback" && now()-renewed>1800)s+=" · 状态连接中断";
         return wide(s);
     }
     static void paint(HWND hwnd,HDC dc){
@@ -112,7 +112,7 @@ class PreviewPendingHint {
         if(previous.right-previous.left!=w || previous.bottom-previous.top!=h){int radius=MulDiv(int(figmaCornerRadius*2),dpi,96);SetWindowRgn(hint,CreateRoundRectRgn(0,0,w+1,h+1,radius,radius),FALSE);}
         // This is the only show path. It must never activate or expose the menu.
         SetWindowPos(hint,HWND_TOPMOST,x,y,w,h,SWP_NOACTIVATE|SWP_SHOWWINDOW);
-        trace(now()-renewed>1800?"producer-stale":"visible");
+        trace(!feedback && now()-renewed>1800?"producer-stale":"visible");
         InvalidateRect(hint,nullptr,FALSE);UpdateWindow(hint);
     }
 public:

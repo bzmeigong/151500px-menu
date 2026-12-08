@@ -169,6 +169,31 @@ class CanvasControlTests(unittest.TestCase):
         self.assertEqual(controller.ime.canvas_correct.call_args_list[-1].args,(20,True,222))
         self.assertTrue(controller.canvas_modal_state)
 
+    def test_failed_or_deferred_modal_exit_retries_until_native_clears(self):
+        controller=self.make()
+        controller.canvas_state=True;controller.canvas_modal_seen=True;controller.canvas_modal_state=True
+        controller.canvas_entry_at=time.monotonic()-1;controller.canvas_entry_wall_ms=100;controller.canvas_entry_tool_seq=1
+        sample={'canvas_text_editing':True,'canvas_entry_pending':False,'canvas_entry_wall_ms':100,'canvas_composition':False}
+        # Timeout during modal exit (e.g. PS busy committing text layer) must NOT clear retry eligibility.
+        controller.ime.canvas_correct.side_effect=RuntimeError('画布文字校正未确认')
+        controller.canvas_event({'session':'s','sequence':2,'state':'exit','created_at_ms':150}, sample)
+        self.assertTrue(controller.canvas_exit_retry_needed)
+        # First retry returns still-editing (bit 32 set, e.g. compositionBusy): stay armed for retry.
+        controller.canvas_exit_retry_after=0.0
+        controller.ime.canvas_correct.side_effect=None
+        controller.ime.canvas_correct.return_value=1|(1<<32)
+        move={'classID':'moveTool','isModal':False,'sequence':2,'created_at_ms':160}
+        controller.canvas_tick(sample,move)
+        self.assertTrue(controller.canvas_exit_retry_needed)
+        self.assertEqual(controller.canvas_timeouts,0)
+        # Once native clears (bit 32 == 0), canvas_tick completes recovery cleanly.
+        controller.canvas_exit_retry_after=0.0
+        controller.ime.canvas_correct.return_value=1
+        controller.canvas_tick(sample,move)
+        self.assertFalse(controller.canvas_exit_retry_needed)
+        self.assertEqual(controller.canvas_timeouts,1)
+        self.assertIsNone(controller.canvas_entry_at)
+
     def test_diagnostics_merge_native_trace_and_counts(self):
         controller=self.make()
         controller.ime.command.return_value=0x1_00000001

@@ -67,7 +67,7 @@ struct GradientLayerTint {
             EnumChildWindows(top,[](HWND hwnd,LPARAM state)->BOOL {
                 auto& m=*reinterpret_cast<Match*>(state);
                 if(!IsWindowVisible(hwnd) || !controls(hwnd))return TRUE;
-                const HWND bar=GetDlgItem(hwnd,6098)?GetDlgItem(hwnd,6098):GetDlgItem(hwnd,6094);
+                const HWND bar=GetDlgItem(hwnd,6098)?GetDlgItem(hwnd,6098):GetDlgItem(hwnd,6094)?GetDlgItem(hwnd,6094):GetDlgItem(hwnd,6039);
                 if(!GradientNavigation::windowClass(bar,L"ScrollBar"))return TRUE;
                 if(m.view){m.ambiguous=true;return FALSE;}
                 m.view=hwnd;m.bar=bar;return TRUE;

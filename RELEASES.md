@@ -1,5 +1,13 @@
 # 发行记录
 
+## 0.4.622（UXP 0.3.212，目录版）
+
+修复渐变形状面板闪烁、画布文字退出后 IME 保护永久失效，以及渐变叠加模式 `Z / F / R` 失效问题：
+- **消除渐变颜色面板滚动条尺寸振荡**：`ShapeColorEditor.h` 此前仅在纯色模式锁定滚动条标志与色板高度预算，渐变模式仍使用自动滚动条（`ImGuiWindowFlags_None`）并遗漏首行 RGB/HEX 预留高度，导致色板宽度随滚动条显隐每帧 ±14px 往返振荡闪烁；现统一为纯色与渐变共用确定性高度预算与固定滚动条策略。
+- **消除 2 秒剪贴板反馈提示尾帧误报**：`PreviewPendingHint.h` 不再在 2 秒 `feedback` 提示的最后 200 ms 闪出「状态连接中断」。
+- **修复文字编辑退出后 `canvas_text_editing` 永久卡死**：当 Photoshop 提交文字图层较慢导致 `modalStateChanged: exit` 校正超时，或瞬时命中 `compositionBusy` 时，`backend/input_method.py` 此前仍无条件清空 `canvas_entry_at`，导致 `canvas_text_editing` 永久停在 `True`（IME 保持开启拦截所有单键快捷键，`F` 聚焦与渐变画布焦点恢复同时失效）；现改为仅在原生状态确认清除后才收尾，否则以 250 ms 退避自动重试直至恢复。
+- **修复 Photoshop 24.0.1 重启后渐变叠加模式 `Z / F / R` 失效**：补全 `native/InputContextFrame.h` 与 `native/GradientLayerTint.h` 缺失的重启版图层面板控件签名（`Edit 6037`、`Edit 6038`、`ScrollBar 6039`），并放行 `OWL.Document` 画布父容器焦点回交，修复从图层面板打开渐变叠加时无法把键盘焦点交回画布（导致 `Z / R / Space / F` 不响应）的问题。
+
 ## 0.4.621（UXP 0.3.212，目录版）
 
 在 `0.4.620` 基础上补齐 `WF-6` 两项剩余核心功能：

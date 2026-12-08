@@ -948,16 +948,21 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
     if(open && !alignRight)
         at.y=std::max(windowPos.y+12*scale,std::min(at.y,bottom-placementHeight));
     const bool solidRgb=open && kind=="solid" && !nativeChannels && !browseOther;
+    const bool detailed=kind=="gradient" && shapeEditor.current().contains("options") && shapeEditor.current().contains("opacity_stops");
+    const bool simpleGradient=!shapeDirectGradient && detailed;
+    const bool gradientRgb=open && kind=="gradient" && !nativeChannels && !browseOther && !simpleGradient;
+    const bool fixedRgbPicker=solidRgb || gradientRgb;
     float pickerReduction=0.f;
-    bool solidScroll=false;
-    if(solidRgb){
-        // A narrower picker also gets shorter. Use the unscrolled width and
-        // the same budget for both channels, independent of the previous frame.
+    bool fixedScroll=false;
+    if(fixedRgbPicker){
+        // A narrower picker also gets shorter. Decide scrollbar visibility once
+        // from unscrolled width and the same budget, never from the prior frame,
+        // preventing 60 Hz scrollbar/picker-size oscillation in solid or gradient mode.
         const float room=std::max(0.f,bottom-at.y-actionHeight);
         const float sharedHeight=content+gap+(shapeEditor.vector && !shapeEditor.channel?row:0.f);
         pickerReduction=std::clamp(std::ceil(sharedHeight-room),0.f,std::max(0.f,colorSquare-40.f*scale));
         height=std::min(room,content+gap-pickerReduction);
-        solidScroll=sharedHeight-pickerReduction>room+.5f;
+        fixedScroll=sharedHeight-pickerReduction>room+.5f;
     }
     if(open && at.y+height+actionHeight>bottom){
         height=std::max(0.f,std::min(height,bottom-at.y-actionHeight));
@@ -981,10 +986,9 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,scale);
     float inner=width-2*menuControlPadding*scale;
     if(!showMask) {
-    const bool detailed=kind=="gradient" && shapeEditor.current().contains("options") && shapeEditor.current().contains("opacity_stops");
     const auto noScroll=ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse;
-    const auto scrollFlags=solidRgb?(solidScroll?ImGuiWindowFlags_AlwaysVerticalScrollbar:noScroll):
-        (detailed || height+actionHeight<content?ImGuiWindowFlags_None:noScroll);
+    const auto scrollFlags=fixedRgbPicker?(fixedScroll?ImGuiWindowFlags_AlwaysVerticalScrollbar:noScroll):
+        (simpleGradient || height+actionHeight<content?ImGuiWindowFlags_AlwaysVerticalScrollbar:noScroll);
     ImGui::BeginChild("shape-color",{width,height},ImGuiChildFlags_Borders,scrollFlags);
     ImGui::SetWindowFontScale(1.f);
     if(selfTest && std::abs(ImGui::GetFontSize()-controlTextSize)>.01f)
@@ -1083,8 +1087,8 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
             {MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("确认后更新PS；颜色以画布为准。");}
         } else {
         Json& c=paintKind=="solid"?p["rgb"]:p["stops"][shapeEditor.stop]["rgb"];
-        const float reserve=(wrapValues?ImGui::GetFrameHeightWithSpacing():0)+iconRow*(wrapActions?2:1);
-        const float pickerWidth=solidRgb?inner-pickerReduction:std::min(inner,std::max(120*scale,ImGui::GetContentRegionAvail().y-reserve+(2*menuPanelGap+menuHueBarWidth+menuHarmonyLaneWidth)*scale));
+        const float reserve=(wrapValues?2:1)*row+iconRow*(wrapActions?2:1)+(shapeEditor.channel?row:0.f);
+        const float pickerWidth=fixedRgbPicker?std::max(120*scale,inner-pickerReduction):std::min(inner,std::max(120*scale,ImGui::GetContentRegionAvail().y-reserve+(2*menuPanelGap+menuHueBarWidth+menuHarmonyLaneWidth)*scale));
         ImGui::SetNextItemWidth(pickerWidth);
         if(drawShapePicker(c,pickerWidth)){p["enabled"]=true;shapeEditor.changed();}
         const std::string hexKey=std::to_string(shapeEditor.channel)+paintKind+std::to_string(shapeEditor.stop);

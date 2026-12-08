@@ -121,7 +121,7 @@ class InputMethod(InputLanguage):
         self.focus_policy=False;self.policy_window=0;self.policy_identity=None;self.policy_failures=0
         self.canvas_tool=None;self.canvas_focus=0;self.canvas_state=False
         self.canvas_entry_at=None;self.canvas_entry_wall_ms=0;self.canvas_modal_seen=False;self.canvas_modal_state=False
-        self.canvas_modal_stamp=0
+        self.canvas_modal_stamp=0;self.canvas_exit_retry_needed=False;self.canvas_exit_retry_after=0.0
         self.canvas_entry_tool_seq=0;self.canvas_last_seq=None;self.canvas_last_correct_enter=None
         self.canvas_tool_history=()
         self.modal_events_seen=0;self.canvas_timeouts=0
@@ -295,6 +295,10 @@ class InputMethod(InputLanguage):
             self.report.pop('canvas_push_error',None)
         except Exception as error:self.report['canvas_push_error']=type(error).__name__
 
+    @staticmethod
+    def _canvas_exit_cleared(status):
+        return isinstance(status,int) and bool(status&1) and not (status&((1<<32)|(1<<36)))
+
     def canvas_event(self,detail,sample):
         """UXP modal enter/exit: one timestamped correction, ordered by sequence."""
         if not detail or not self.focus_policy or not self.policy_window:return
@@ -304,11 +308,25 @@ class InputMethod(InputLanguage):
         self.modal_events_seen+=1
         enter=detail['state']=='enter'
         self.canvas_modal_state=enter
-        self.canvas_modal_stamp=detail['created_at_ms']
-        if enter:self.canvas_modal_seen=True
-        try:self.ime.canvas_correct(self.policy_window,enter,detail['created_at_ms'])
-        except Exception as error:self.report['canvas_correction_error']=type(error).__name__
-        if not enter:self.canvas_entry_at=None
+        if enter:
+            self.canvas_modal_stamp=detail['created_at_ms']
+            self.canvas_modal_seen=True
+            self.canvas_exit_retry_needed=False
+        cleared=False
+        try:
+            status=self.ime.canvas_correct(self.policy_window,enter,detail['created_at_ms'])
+            if not enter:
+                cleared=self._canvas_exit_cleared(status)
+        except Exception as error:
+            self.report['canvas_correction_error']=type(error).__name__
+        if not enter:
+            if cleared:
+                self.canvas_modal_stamp=detail['created_at_ms']
+                self.canvas_entry_at=None
+                self.canvas_exit_retry_needed=False
+            else:
+                self.canvas_exit_retry_needed=True
+                self.canvas_exit_retry_after=time.monotonic()+.25
 
     def canvas_tick(self,sample,tool_state):
         """Restore shortcut protection from fresh tool evidence after editing."""
@@ -321,29 +339,45 @@ class InputMethod(InputLanguage):
                 self.canvas_state=True;self.canvas_entry_at=time.monotonic()
                 self.canvas_entry_wall_ms=native_entry or time.time()*1000
                 self.canvas_modal_seen=self.canvas_modal_state and self.canvas_modal_stamp>=self.canvas_entry_wall_ms
+                self.canvas_exit_retry_needed=False
                 # The first poll can already contain the post-edit tool change.
                 self.canvas_entry_tool_seq=(tool_state.get('sequence',0) if tool_state and
                     (not native_entry or tool_state.get('created_at_ms',0)<=native_entry) else 0)
+            now=time.monotonic()
+            if self.canvas_exit_retry_needed and self.canvas_entry_at is None:
+                self.canvas_entry_at=now
             stamp=tool_state.get('created_at_ms',0) if tool_state else 0
             newer=tool_state and tool_state.get('sequence',0)>self.canvas_entry_tool_seq
             expired=bool(pending and self.canvas_entry_at is not None and
-                         time.monotonic()-self.canvas_entry_at>=.8)
-            if (tool_state and (newer or expired and stamp>=self.canvas_entry_wall_ms+400) and
-                    stamp>max(self.canvas_entry_wall_ms,self.canvas_modal_stamp) and
+                         now-self.canvas_entry_at>=.8)
+            retry_due=bool(self.canvas_exit_retry_needed and now>=self.canvas_exit_retry_after and
+                           tool_state and stamp>self.canvas_entry_wall_ms)
+            if (tool_state and (newer or retry_due or expired and stamp>=self.canvas_entry_wall_ms+400) and
+                    (stamp>max(self.canvas_entry_wall_ms,self.canvas_modal_stamp) or retry_due) and
                     tool_state.get('isModal') is False and not sample.get('canvas_composition') and
                     self.canvas_entry_at is not None and
-                    (self.canvas_modal_seen or expired or isinstance(tool_state.get('classID'),str) and not type_tool(tool_state['classID']))):
-                self.canvas_modal_stamp=stamp;self.canvas_entry_at=None
+                    (self.canvas_modal_seen or retry_due or expired or isinstance(tool_state.get('classID'),str) and not type_tool(tool_state['classID']))):
+                cleared=False
                 try:
-                    self.ime.canvas_correct(self.policy_window,False,tool_state['created_at_ms'])
+                    status=self.ime.canvas_correct(self.policy_window,False,max(stamp,self.canvas_modal_stamp))
+                    cleared=self._canvas_exit_cleared(status)
+                except Exception as error:
+                    self.report['canvas_correction_error']=type(error).__name__
+                if cleared:
+                    self.canvas_modal_stamp=max(self.canvas_modal_stamp,stamp)
+                    self.canvas_entry_at=None
+                    self.canvas_exit_retry_needed=False
                     self.canvas_modal_state=False
                     self.canvas_timeouts+=1
-                except Exception as error:self.report['canvas_correction_error']=type(error).__name__
+                else:
+                    self.canvas_exit_retry_needed=True
+                    self.canvas_exit_retry_after=now+.25
             elif (tool_state and tool_state.get('sequence',0)>self.canvas_entry_tool_seq and
                   tool_state.get('isModal') and type_tool(tool_state.get('classID'))):
                 self.canvas_modal_seen=True
         else:
             self.canvas_state=False;self.canvas_entry_at=None;self.canvas_modal_seen=False
+            self.canvas_exit_retry_needed=False
         # A modal text edit with the canvas still disabled is a missed entry.
         if (tool_state and tool_state.get('isModal') is True and not editing and
                 (not pending or tool_state.get('created_at_ms',0)>=self.canvas_entry_wall_ms) and
@@ -389,7 +423,7 @@ class InputMethod(InputLanguage):
             return False
         self.focus_policy=False;self.policy_window=0;self.policy_identity=None
         self.canvas_tool=None;self.canvas_state=False;self.canvas_modal_state=False;self.canvas_modal_stamp=0
-        self.canvas_entry_at=None
+        self.canvas_entry_at=None;self.canvas_exit_retry_needed=False;self.canvas_exit_retry_after=0.0
         self.report.pop('policy_error',None)
         self.report.update(focus_policy=False,policy_windows=0,policy_residual=False,
                            **{key:fields[key] for key in ('policy_reason','policy_tick')})
@@ -425,6 +459,7 @@ class InputMethod(InputLanguage):
                 self.report.pop('policy_error',None)
                 self.canvas_tool=None;self.canvas_state=False;self.canvas_modal_state=False;self.canvas_modal_stamp=0
                 self.canvas_last_seq=None;self.modal_events_seen=0;self.canvas_entry_at=None
+                self.canvas_exit_retry_needed=False;self.canvas_exit_retry_after=0.0
                 self.canvas_tool_history=()
                 self.policy_fields(sample,status)
             else:

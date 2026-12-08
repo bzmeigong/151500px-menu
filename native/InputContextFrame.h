@@ -18,11 +18,11 @@ static bool identifyFrameLayerList(HWND window) {
             auto& c=*reinterpret_cast<Controls*>(value);if(++c.visited>256)return FALSE;
             wchar_t type[32]{};GetClassNameW(child,type,32);const auto id=GetDlgCtrlID(child);
             if(wcscmp(type,L"ComboBox")==0){if(id==2490)c.mask|=1;if(id==2493)c.mask|=2;}
-            if(wcscmp(type,L"Edit")==0){if(id==6093)c.mask|=4;if(id==6097)c.mask|=8;if(id==6092)c.mask|=32;}
-            if(wcscmp(type,L"ScrollBar")==0){if(id==6098)c.mask|=16;if(id==6094)c.mask|=64;}
+            if(wcscmp(type,L"Edit")==0){if(id==6093)c.mask|=4;if(id==6097)c.mask|=8;if(id==6092)c.mask|=32;if(id==6037)c.mask|=128;if(id==6038)c.mask|=256;}
+            if(wcscmp(type,L"ScrollBar")==0){if(id==6098)c.mask|=16;if(id==6094)c.mask|=64;if(id==6039)c.mask|=512;}
             return TRUE;
         },reinterpret_cast<LPARAM>(&controls));
-        return controls.visited<=256 && ((controls.mask&31)==31 || (controls.mask&103)==103);
+        return controls.visited<=256 && ((controls.mask&31)==31 || (controls.mask&103)==103 || (controls.mask&899)==899);
     }
     return false;
 }

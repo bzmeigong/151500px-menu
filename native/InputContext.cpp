@@ -580,7 +580,7 @@ static bool restoreGradientKeyboardFocus(HWND editor){
         if(focusPolicy && protectedFocus(focus))verifyContext(PolicyActivateCanvas);
         return true;
     }
-    if(focus && focus!=front && !frameLayerList(focus))return false;
+    if(focus && focus!=front && focus!=GetParent(canvas) && !frameLayerList(focus))return false;
     if(GetForegroundWindow()!=front || GradientNavigation::keyboardCanvas(editor,root)!=canvas)return false;
     SetFocus(canvas);
     return GetForegroundWindow()==front && GetFocus()==canvas;
