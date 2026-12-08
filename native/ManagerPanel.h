@@ -1,5 +1,8 @@
 #pragma once
 #include <shobjidl.h>
+#include "ManagerDiagnosticClock.h"
+
+static std::string shortcut(const std::string& raw);
 
 namespace ManagerPanel {
 inline constexpr wchar_t title[]=L"151500px-menu — 后台管理";
@@ -120,7 +123,10 @@ class Panel {
     std::string releaseNotesVersion;
     Rows comVersions;
     Clock::time_point refresh{},sent{};
+    ManagerDiagnosticClock diagnosticClock;
+    int lastDiagnosticSeconds=0;
     bool isEnglish=false,taskSelectionInitialized=false,reportedTransportFailure=false,slow=false;
+    bool showDiagnosticDetails=false;
 
     const char* t(Label label)const{return label.get(isEnglish);}
     auto value(std::initializer_list<const char*> keys)const->const Json&{return valueAt(state,keys);}
@@ -187,13 +193,23 @@ class Panel {
     void handle(const Json& response){
         std::string action=std::move(pending);
         pending.clear();
-        refresh=Clock::now()+std::chrono::milliseconds(action=="status"?2500:0);
+        const auto now=Clock::now();
+        refresh=now+std::chrono::milliseconds(action=="status"?2500:0);
         if(!yes(valueAt(response,{"ok"}))){notice=text(valueAt(response,{"error"}));return;}
         const auto& data=valueAt(response,{"data"});
         if(action=="status"){
             if(!data.is_object())return;
             state=data;
+            updateDiagnosticClock(now);
+            if(page()==Page::Diagnostics && value({"diagnostics","phase"})=="collecting")
+                refresh=now+std::chrono::milliseconds(500);
             if(draft.empty())isEnglish=value({"language"})=="en";
+            return;
+        }
+        if(action=="diagnostics.start" && data.is_object()){
+            state["diagnostics"]=data;
+            updateDiagnosticClock(now);
+            notice.clear();
             return;
         }
         notice=text(valueAt(data,{"message"}));
@@ -224,8 +240,8 @@ class Panel {
         for(const char* key:keys)if(!value({key}).is_null())data[key]=value({key});
         return data.empty()?std::string{}:data.dump(2);
     }
-    void exportReport(Label label,const char* reportName){
-        if(!button(label,canAct()))return;
+    void exportReport(Label label,const char* reportName,bool enabled=true){
+        if(!button(label,enabled && canAct()))return;
         const std::string suggestion=std::string(reportName)+".json";
         const auto path=chooseFile(owner,true,L"json",std::wstring(suggestion.begin(),suggestion.end()).c_str());
         if(!path.empty())submit("report.export",{{"report",reportName},{"path",path}});
@@ -508,16 +524,99 @@ class Panel {
             releaseNotesVersion=expanded?std::string{}:release;
         if(releaseNotesVersion==release)line(notes.get_ref<const std::string&>(),MenuTextRole::Secondary);
     }
+    static int diagnosticCount(const Json& value,int maximum){
+        return value.is_number_integer() && value>=0 && value<=maximum?value.get<int>():-1;
+    }
+    void updateDiagnosticClock(Clock::time_point now){
+        diagnosticClock.observe(value({"diagnostics","phase"})=="collecting",
+            diagnosticCount(value({"diagnostics","remaining_ms"}),30000),now);
+    }
+    static Label diagnosticStatus(const Json& phase,const Json& stage,bool partial){
+        if(phase=="collecting"){
+            if(stage=="prepare")return {"准备切回 Photoshop","Get ready to switch to Photoshop"};
+            if(stage=="sampling")return {"正在采集按键与窗口状态","Collecting shortcut and window activity"};
+            if(stage=="processing")return {"正在整理诊断报告","Preparing the diagnostic report"};
+            if(stage=="uxp")return {"正在检查 UXP 安装与加载","Checking UXP installation and loading"};
+            if(stage=="runtime")return {"正在检查运行状态和图层读取","Checking runtime and layer reads"};
+            return {"正在准备只读诊断","Preparing read-only checks"};
+        }
+        if(phase=="completed")return partial?Label{"部分检测未完成，可导出已有报告","Some checks did not complete. Report available."}:
+            Label{"诊断完成，可导出报告","Diagnostics complete. Report available."};
+        if(phase=="failed")return {"诊断未完成，请查看运行日志","Diagnostics failed. Check the service log."};
+        if(phase=="cancelled")return {"诊断已取消","Diagnostics cancelled"};
+        return {"尚未采集诊断","No diagnostics collected"};
+    }
+    static Label diagnosticFinding(const Json& value){
+        if(value=="uxp_loaded")return {"UXP 已连接","UXP is connected"};
+        if(value=="uxp_files_missing")return {"未找到当前用户的 UXP 插件文件","UXP plugin files for this user were not found"};
+        if(value=="uxp_registration_missing")return {"缺少插件加载登记，请保存并关闭 Photoshop 后修复",
+            "Plugin registration is missing. Save and close Photoshop before repairing it."};
+        if(value=="uxp_registration_disabled")return {"插件加载登记已禁用，可在插件管理中修复并启用",
+            "Plugin registration is disabled. Repair and enable it in Plugins."};
+        if(value=="uxp_registration_invalid")return {"插件加载登记异常，已保留原文件，请在插件管理中核对",
+            "Plugin registration is invalid. Review it in Plugins. Existing files were retained."};
+        if(value=="uxp_registration_outdated")return {"插件加载登记待同步，请保存并关闭 Photoshop 后修复",
+            "Plugin registration needs updating. Save and close Photoshop before repairing it."};
+        if(value=="uxp_current_host_logs_unavailable")return {"未取得本次 Photoshop 启动后的加载日志",
+            "Plugin loading logs since the current Photoshop launch are unavailable"};
+        if(value=="uxp_user_external_scan_not_observed")return {"本次启动日志未记录 External 目录扫描，加载原因待核对",
+            "The launch log has no External folder scan entry. The loading cause remains unconfirmed."};
+        return {"插件加载尚待核对，请查看报告","Plugin loading is unconfirmed. Review the report."};
+    }
     void diagnostics(){
         const Label scopes[]={{"综合检测","Full check"},{"菜单与快捷键","Menu and shortcuts"},{"UXP安装与加载","UXP installation and loading"},
             {"运行与图层读取","Runtime and layer reads"}};
         const char* scopeIds[]={"all","menu","uxp","runtime"};
+        const auto& phase=value({"diagnostics","phase"});
+        const auto& stage=value({"diagnostics","stage"});
+        const bool collecting=phase=="collecting";
+        const bool mayStart=!collecting && !flag({"stability","active"});
+        ImGui::BeginDisabled(!mayStart || !canAct());
         tabs("##diagnostics-scope",scopes,diagnosticScope);
-        action({"开始只读诊断","Run read-only diagnostics"},"diagnostics.start",!flag({"stability","active"}),{{"scope",scopeIds[diagnosticScope]}});
-        exportReport({"导出统一报告","Export diagnostics report"},"diagnostics.export");
-        exportReport({"导出自检报告","Export health report"},"version.health.export");
-        action({"标为已读","Mark as read"},"version.health.acknowledge");
-        report("##diagnostic-report",details({"diagnostics","input_diagnostics","version_health"}));
+        ImGui::EndDisabled();
+
+        const auto scope=collecting?s({"diagnostics","scope"}):std::string(scopeIds[diagnosticScope]);
+        if((scope=="all" || scope=="menu") && (!collecting || stage=="prepare" || stage=="starting" || stage=="sampling")){
+            line(t(collecting?Label{"切回 Photoshop，点击画布或图层列表，采集时依次按下方两个键。",
+                "Switch to Photoshop and click the canvas or Layers panel. Press these keys in order during sampling."}:
+                Label{"开始后有 5 秒切回 Photoshop。点击画布或图层列表，采集时依次按下方两个键。",
+                "After starting, you have 5 seconds to switch to Photoshop. Click the canvas or Layers panel, then press these keys during sampling."}),
+                MenuTextRole::Secondary);
+            const auto trigger=::shortcut(s({"settings","shortcuts","toggle"}));
+            if(!trigger.empty())line(trigger+"  /  F",MenuTextRole::Shortcut);
+        }
+        std::string summary=t(diagnosticStatus(phase,stage,flag({"diagnostics","partial"})));
+        const int seconds=diagnosticClock.seconds(Clock::now());
+        if(seconds>0)summary+="  "+std::to_string(seconds)+t({" 秒"," s"});
+        line(summary,MenuTextRole::Control);
+        if(collecting && stage=="sampling"){
+            const int total=diagnosticCount(value({"diagnostics","samples_total"}),10);
+            const int done=diagnosticCount(value({"diagnostics","samples_done"}),total);
+            if(total>0 && done>=0)fieldLine({"采样","Samples"},std::to_string(done)+" / "+std::to_string(total),
+                MenuTextRole::Secondary);
+        }
+        struct Component{const char* id;Label label;};
+        const Component components[]={{"menu",scopes[1]},{"uxp",scopes[2]},{"runtime",scopes[3]},
+            {"input",{"Hook 与输入保护","Hook and input protection"}}};
+        const auto& states=value({"diagnostics","components"});
+        for(const auto& component:components){
+            const auto& result=valueAt(states,{component.id});
+            if(result.is_string())fieldLine(component.label,t(result=="collecting"?Label{"检测中","Checking"}:
+                result=="completed"?Label{"已完成","Completed"}:result=="failed"?Label{"未完成","Incomplete"}:
+                Label{"待核对","Unconfirmed"}),MenuTextRole::Secondary);
+        }
+        const auto& findings=value({"diagnostics","findings"});
+        if(findings.is_array())for(const auto& finding:findings)
+            if(finding.is_string())line(t(diagnosticFinding(finding)),MenuTextRole::Secondary);
+
+        action({"开始只读诊断","Run read-only diagnostics"},"diagnostics.start",mayStart,{{"scope",scopeIds[diagnosticScope]}});
+        exportReport({"导出统一报告","Export diagnostics report"},"diagnostics.export",flag({"diagnostics","ready"}));
+        exportReport({"导出自检报告","Export health report"},"version.health.export",flag({"version_health","ready"}));
+        if(flag({"version_health","attention"}) && !flag({"version_health","acknowledged"}))
+            action({"标为已读","Mark as read"},"version.health.acknowledge");
+        if(button(showDiagnosticDetails?Label{"收起诊断详情","Hide diagnostic details"}:
+            Label{"诊断详情","Diagnostic details"}))showDiagnosticDetails=!showDiagnosticDetails;
+        if(showDiagnosticDetails)report("##diagnostic-report",details({"diagnostics","input_diagnostics","version_health"}));
     }
     void stability(){
         const Label profiles[]={{"标准：3轮，24次新增图层","Standard: 3 rounds, 24 new layers"},
@@ -569,7 +668,15 @@ public:
             return true;
         }
         if(pending.empty())slow=false;
-        if(visible && !pipe.failed && pending.empty() && Clock::now()>=refresh)submit("status");
+        const auto now=Clock::now();
+        if(visible && page()==Page::Diagnostics){
+            const int seconds=diagnosticClock.seconds(now);
+            if(seconds!=lastDiagnosticSeconds){
+                changed=true;
+                lastDiagnosticSeconds=seconds;
+            }
+        }
+        if(visible && !pipe.failed && pending.empty() && now>=refresh)submit("status");
         return changed;
     }
     std::string currentTheme()const{return s({"photoshop","ui_theme"});}
