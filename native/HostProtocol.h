@@ -82,8 +82,10 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         startGradientOverlay();
     }else if(type=="gradient.css.clipboard"){
         const HWND front=GetForegroundWindow();
+        DWORD process=0;
+        const HWND clipboardOwner=GetWindowThreadProcessId(window,&process) && process==GetCurrentProcessId()?window:nullptr;
         gradientPanel.receiveCssClipboard(event,front==window || gradientOwner.foreground(front) ||
-            (front && GetAncestor(front,GA_ROOTOWNER)==window));
+            (front && GetAncestor(front,GA_ROOTOWNER)==window),clipboardOwner);
     }else if(type=="gradient.clipboard"){
         gradientPanel.clipboard=event.at("paint");
         gradientPanel.clipboardPending=false;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "GradientCssClipboard.h"
+
 struct GradientPanel {
     static constexpr int end=4096;
     static constexpr int minWidth=560,maxWidth=900,overlayHeight=171;
@@ -156,13 +158,15 @@ struct GradientPanel {
         clipboardPending=true;
         std::cout<<event.dump(-1,' ',false,Json::error_handler_t::replace)<<std::endl;
     }
-    void receiveCssClipboard(const Json& event,bool owned) {
+    void receiveCssClipboard(const Json& event, bool owned, HWND clipboardOwner) {
         clipboardPending=false;
         if(!owned || !editable() || event.value("generation",uint64_t{})!=paintRevision ||
            event.value("channel",std::string())!=(channel?"stroke":"fill"))return;
         message=event.value("message","");
         if(event.contains("text")){
-            ImGui::SetClipboardText(event.at("text").get_ref<const std::string&>().c_str());
+            const auto& text=event.at("text");
+            if(!text.is_string() || !GradientCssClipboard::write(clipboardOwner,text.get_ref<const std::string&>()))
+                message="剪贴板写入失败，未复制 CSS 渐变";
         }else if(event.contains("paint") && event.at("paint")!=paint()){
             paint()=event.at("paint");
             selection={};primaryColor=anchorLane=anchorIndex=-1;gesture=none;picker.key.clear();
