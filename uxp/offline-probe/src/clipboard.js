@@ -211,7 +211,7 @@ function paintClipboardPart(command) {
   return /^shape\.(?:copy|paste)(Paint|Fill|Stroke|StrokeColor|FillStyle)$/.exec(command)?.[1];
 }
 
-function createPaintClipboard(ps,session,capture,selectionContext,readTree,shapePaint) {
+function createPaintClipboard(ps,session,capture,selectionContext,readTree,shapePaint,captureSingleFill=null) {
   let clipboard=null;
   const clone=v=>JSON.parse(JSON.stringify(v));
   const same=sameDescriptor;
@@ -229,7 +229,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
     return values;
   }
   function guard(context,request,accepted=false){if(context.isCancelled || !accepted && Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');}
-  async function identity(expected){const now=await capture();if(!same(now,expected))throw Error('形状外观目标已改变');return now;}
+  async function identity(expected,readTarget=capture){const now=await readTarget();if(!same(now,expected))throw Error('形状外观目标已改变');return now;}
   function checkLock(row,id,group) {
     const locks=row.layerLocking;
     if(!locks || row.layerID!==id || locks.protectAll || !group && (row.background || locks.protectComposite || locks.protectPosition || locks.protectTransparency))
@@ -253,8 +253,8 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
     }
     return null;
   }
-  async function snapshot(expected,context,request,accepted=false,scope=null) {
-    guard(context,request,accepted);await identity(expected);
+  async function snapshot(expected,context,request,accepted=false,scope=null,readTarget=capture) {
+    guard(context,request,accepted);await identity(expected,readTarget);
     const doc=ps.app.activeDocument;
     const gradient=request.command==='gradient.pasteLayers'?request.gradient:null;
     if(gradient){
@@ -309,7 +309,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
         fill:v.adjustment[0],stroke:v.AGMStrokeStyleInfo??null};
     };
     async function finish(scope,members){
-      await identity(expected);check();
+      await identity(expected,readTarget);check();
       const result={scope,identity:expected,members};
       if(JSON.stringify(result).length>4000000)throw Error('形状外观过于复杂，请减少批量图层');
       return result;
@@ -402,7 +402,11 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
       const {members}=await snapshot(expected,context,request);
       return storeCopy(copiedValue(part,members[0]),selectionContext());
     }
-    const timings=deferFillFeedback===true && request.command==='shape.pasteFill' && request.target?.layer_ids?.length===1?{}:null;
+    const knownSingleFill=deferFillFeedback===true && request.command==='shape.pasteFill' && request.target?.layer_ids?.length===1;
+    const timings=knownSingleFill?{}:null;
+    // The known route has a frozen single-layer target. Keep each fresh
+    // capture check and skip only the generic selection-size dispatch read.
+    const readTarget=knownSingleFill && captureSingleFill?captureSingleFill:capture;
     let stageStarted=timings?Date.now():0;
     function recordStage(name) {
       if(!timings)return;
@@ -416,7 +420,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
       guard(context,request);const expected=request.target;
       if(expected?.session!==session)throw Error('形状剪贴板会话已改变');
       if(!copying && !gradient && clipboard?.part!==part)throw Error('请先复制形状填充与描边；重启PS后需要重新复制');
-      const before=await snapshot(expected,context,request),doc=expected.document_id;
+      const before=await snapshot(expected,context,request,false,null,readTarget),doc=expected.document_id;
       recordStage('before_snapshot_ms');
       if(copying){
         const next=copiedValue(part,before.members[0]);
@@ -444,7 +448,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
       });
       let open=false,history;
       try {
-        guard(context,request);await identity(expected);
+        guard(context,request);await identity(expected,readTarget);
         const title={Fill:'粘贴填充',Stroke:'粘贴描边',StrokeColor:'粘贴描边颜色',FillStyle:'粘贴填充和图层样式',Paint:'粘贴形状填充与描边'};
         recordStage('prepare_write_ms');
         history=await context.hostControl.suspendHistory({documentID:doc,name:gradient?'粘贴渐变':title[part]});open=true;
@@ -454,7 +458,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
         for(const [index,member] of before.members.entries()){
           guard(context,request,accepted);
           if(!singlePaste)await batch([{_obj:'select',_target:target(member.id,doc),makeVisible:false,_options:{dialogOptions:'dontDisplay'}}]);
-          const current=await capture();
+          const current=await readTarget();
           if(current.session!==session || current.document_id!==doc || current.active_layer_id!==member.id || current.layer_ids.join(',')!==String(member.id))throw Error('形状粘贴目标已改变');
           guard(context,request,accepted);accepted=true;
           await batch([{_obj:'set',_target:[{_ref:'contentLayer',_enum:'ordinal',_value:'targetEnum'}],
@@ -465,7 +469,7 @@ function createPaintClipboard(ps,session,capture,selectionContext,readTree,shape
         // this and rolls back if Photoshop returned a different selection.
         if(!singlePaste)await choose(expected.layer_ids,expected.active_layer_id,doc);
         recordStage('write_ms');
-        const after=await snapshot(expected,context,request,true,before.scope);
+        const after=await snapshot(expected,context,request,true,before.scope,readTarget);
         for(let i=0;i<before.members.length;i++){
           const {fill:a,stroke:b,...rest}=after.members[i],{fill,stroke,...original}=before.members[i];
           const matches=gradient?shapePaint.gradientPasted({fill,stroke},{fill:a,stroke:b},wanted):

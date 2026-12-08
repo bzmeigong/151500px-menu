@@ -1,29 +1,46 @@
 const assert=require('node:assert/strict');
+const createLabels=require('../uxp/offline-probe/labels.js');
 const {createPaintClipboard}=require('../uxp/offline-probe/src/clipboard.js');
 const createShapePaint=require('../uxp/offline-probe/src/shape-gradient.js');
 const copy=v=>JSON.parse(JSON.stringify(v));
-function fixture(n=3){
+function fixture(n=3,hostVersion){
  let nativeEffects=null;
  let ids=[1],active=1,store=new Map(),histories=0,rollbacks=0,writes=0,pathReads=0,treeReads=0,backup,failAt=0,cancel=false,failedRollback=false;
- let selectCalls=0,combinedReads=0,countReads=0,contextReads=0,commits=0,drift=0,afterWrite=null;
- for(let id=1;id<=n;id++)store.set(id,{layerID:id,layerKind:4,hasVectorMask:true,parentLayerID:-1,itemIndex:n-id+1,
+  let selectCalls=0,combinedReads=0,countReads=0,contextReads=0,commits=0,drift=0,afterWrite=null,onSuspend=null;
+  let commitReads,rollbackReads;
+  const getterReads={documents:0,activeDocument:0,activeLayers:0};
+  for(let id=1;id<=n;id++)store.set(id,{layerID:id,layerKind:4,hasVectorMask:true,parentLayerID:-1,itemIndex:n-id+1,
+   layerSection:{_value:'layerSectionContent'},
   layerLocking:{protectAll:false,protectComposite:false,protectPosition:false,protectTransparency:false},name:'shape'+id,
   adjustment:[{_obj:'gradientLayer',angle:{_unit:'angleUnit',_value:27+id},gradient:{colors:[{color:{red:20*id}},{color:{red:250}}],transparency:[{opacity:43}]} }],
   AGMStrokeStyleInfo:{_obj:'strokeStyle',strokeStyleVersion:2,strokeEnabled:true,fillEnabled:true,strokeStyleLineWidth:{_unit:'pixelsUnit',_value:id},strokeStyleLineDashSet:[2,3],strokeStyleContent:{_obj:'solidColorLayer',color:{red:10*id}}},
   vectorMaskFeather:id+.1234,vectorMaskDensity:210-id,layerEffects:{shadow:id},hasUserMask:true,userMaskFeather:2,
   testPath:{shape:id,nodes:[1,2,3]}});
- const doc={id:7,mode:'RGB',bitsPerChannel:8};
+  const layers=[...store.keys()].map(id=>({id,kind:'gradient'}));
+  const doc={id:7,mode:'RGB',bitsPerChannel:8,layers,get activeLayers(){
+    getterReads.activeLayers++;return ids.map(id=>layers[id-1]);
+  }};
  const capture=async()=>({session:'s',document_id:doc.id,active_layer_id:active,layer_ids:ids.slice().sort((a,b)=>a-b)});
- const ps={constants:{DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16}},app:{activeDocument:doc},
+  const ps={constants:{DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16},
+     LayerKind:{GROUP:'group',GRADIENTFILL:'gradient'}},
+   app:{get activeDocument(){getterReads.activeDocument++;return doc;},get documents(){getterReads.documents++;return [doc];}},
   core:{executeAsModal:async fn=>fn({get isCancelled(){return cancel;},hostControl:{
-   suspendHistory:async()=>{histories++;backup={store:copy([...store]),ids:ids.slice(),active};return 1;},
-   resumeHistory:async(h,commit)=>{if(commit){commits++;return;}rollbacks++;if(failedRollback)throw Error('rollback unavailable');store=new Map(copy(backup.store));ids=backup.ids;active=backup.active;}
+    suspendHistory:async()=>{histories++;backup={document:doc.id,store:copy([...store]),ids:ids.slice(),active};onSuspend?.();return 1;},
+    resumeHistory:async(h,commit)=>{
+      if(commit){commits++;commitReads={...getterReads};return;}
+      rollbacks++;rollbackReads={...getterReads};
+      if(failedRollback)throw Error('rollback unavailable');
+      store=new Map(copy(backup.store));doc.id=backup.document;ids=backup.ids;active=backup.active;
+    }
   }})},action:{batchPlay:async commands=>{
    if(commands[0]._obj==='multiGet' && commands.some(command=>command._obj==='get' && command._target[0]._property==='pathContents'))combinedReads++;
    return commands.map(c=>{
    const id=(c._target?._ref??c._target)?.find(v=>v._ref==='layer')?._id;
+    if(c._obj==='multiGet' && id===undefined)return {list:copy([...store.values()])};
    if(c._obj==='multiGet')return Object.fromEntries(c.extendedReference[0].filter(k=>k in store.get(id)).map(k=>[k,copy(store.get(id)[k])]));
    if(c._obj==='get' && c._target[0]._property==='numberOfLayers'){countReads++;return {numberOfLayers:store.size};}
+    if(c._obj==='get' && c._target[0]._property==='hasBackgroundLayer')return {hasBackgroundLayer:false};
+    if(c._obj==='get' && c._target[0]._property==='layerID')return {layerID:active};
    if(c._obj==='get' && c._target[0]._property==='pathContents'){pathReads++;return {pathContents:copy(store.get(id).testPath)};}
    if(c._obj==='get')return copy(store.get(id));
    if(c._obj==='select'){selectCalls++;active=id;if(c.selectionModifier)ids.push(id);else ids=[id];return {};}
@@ -52,14 +69,81 @@ function fixture(n=3){
  const tree=async()=>{treeReads++;return {rows:[...store.keys()].map(id=>({layerID:id,parentLayerID:-1})),groups:new Map([...store.keys()].map(id=>[id,false]))};};
  const context=()=>{contextReads++;return {kind:'shape-fill'};};
  const api=createPaintClipboard(ps,'s',capture,context,tree,createShapePaint(ps,'s',capture,context));
+  const labels=hostVersion?createLabels(ps,'s',{hostVersion}):null;
  async function run(command,extra={},deferFillFeedback=false){
-  return api.execute({command,target:await capture(),expires_at_ms:Date.now()+10000,...extra},deferFillFeedback);
+   const request={command,target:await capture(),expires_at_ms:Date.now()+10000,...extra};
+   return labels?labels.setLabel(request,null,deferFillFeedback):api.execute(request,deferFillFeedback);
  }
  return {api,run,select(v){ids=v.slice();active=v.at(-1);},row:id=>store.get(id),pathReads:()=>pathReads,treeReads:()=>treeReads,countReads:()=>countReads,
   state:()=>({histories,commits,rollbacks,writes,contextReads,selectCalls,combinedReads,data:copy([...store]),ids:ids.slice(),active}),
+   getterReads:()=>({...getterReads}),resetGetterReads:()=>Object.keys(getterReads).forEach(key=>getterReads[key]=0),
+   commitReads:()=>commitReads,rollbackReads:()=>rollbackReads,whenHistoryOpens(fn){onSuspend=fn;},
   fail(n,rollback=false){failAt=n;failedRollback=rollback;},driftTo(id){drift=id;},alterWrite(fn){afterWrite=fn;},cancel(v){cancel=v;},doc};
 }
+
+async function checkedFillFixture(hostVersion='24.0.1'){
+ const f=fixture(3,hostVersion);
+ await f.run('shape.copyFill');
+ f.select([2]);f.resetGetterReads();
+ return f;
+}
+
+async function testSingleFillCapture(){
+ const optimized=await checkedFillFixture();
+ const verified=await optimized.run('shape.pasteFill',{},true);
+ assert.equal(verified.verified,true);
+ assert.deepEqual(optimized.commitReads(),{documents:6,activeDocument:14,activeLayers:12},
+   'Six checkpoints keep both DOM observations and skip the generic dispatch read');
+ assert.equal(optimized.state().histories,1);
+ assert.equal(optimized.state().commits,1);
+ assert.equal(optimized.state().writes,1);
+
+ const generic={documents:12,activeDocument:20,activeLayers:18};
+ const direct=await checkedFillFixture();
+ await direct.run('shape.pasteFill',{deferFillFeedback:true});
+ assert.deepEqual(direct.commitReads(),generic,'A request field cannot select the internal route');
+ const otherHost=await checkedFillFixture('24.0.2');
+ await otherHost.run('shape.pasteFill',{},true);
+ assert.deepEqual(otherHost.commitReads(),generic);
+
+ const multi=await checkedFillFixture();
+ multi.select([2,3]);
+ const multiResult=await multi.run('shape.pasteFill',{},true);
+ assert.equal(multiResult.count,2);
+ assert.equal(multiResult.paint_paste_timing,undefined);
+
+ const locked=await checkedFillFixture();
+ locked.row(2).layerLocking.protectAll=true;
+ await assert.rejects(locked.run('shape.pasteFill',{},true),/形状或祖先已锁定/);
+ assert.equal(locked.state().histories,0);
+ assert.equal(locked.state().writes,0);
+
+ for(const change of [f=>{f.doc.id=8;},f=>f.select([3]),f=>f.select([2,3])]){
+   const f=await checkedFillFixture();
+   const before=f.state();
+   f.whenHistoryOpens(()=>change(f));
+   await assert.rejects(f.run('shape.pasteFill',{},true),/形状粘贴目标已改变/);
+   assert.equal(f.state().writes,0,'Changed target after history opens must stop before the ordinal set');
+   assert.equal(f.state().rollbacks,1);
+   assert.deepEqual(f.state().data,before.data);
+   assert.deepEqual(f.state().ids,before.ids);
+   const observed=f.getterReads(),prior=f.rollbackReads();
+   assert.deepEqual(Object.fromEntries(Object.entries(observed).map(([key,count])=>[key,count-prior[key]])),
+     {documents:4,activeDocument:7,activeLayers:6},'Rollback retains both of its generic capture checks');
+ }
+ for(const rollbackFails of [false,true]){
+   const f=await checkedFillFixture(),before=f.state();
+   f.alterWrite(row=>{row.testPath.nodes[1]=2.25;});
+   f.fail(0,rollbackFails);
+   await assert.rejects(f.run('shape.pasteFill',{},true),e=>rollbackFails?e.resultUnknown===true:!e.resultUnknown);
+   assert.equal(f.state().commits,0);
+   assert.equal(f.state().rollbacks,1);
+   if(!rollbackFails)assert.deepEqual(f.state().data,before.data);
+ }
+}
+
 async function main(){
+ await testSingleFillCapture();
  for(const n of [1,2,8,128]){
   const f=fixture(n);assert(!f.api.available());await assert.rejects(f.run('shape.pastePaint'),/先复制/);
   const pathsBeforeCopy=f.pathReads(),treesBeforeCopy=f.treeReads();

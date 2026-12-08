@@ -21,7 +21,8 @@ module.exports = function createLabels(ps, session, options={}) {
   const nativePlan={total:null,single:true};
   const caps=createCapsActions(ps,session,capture,selectionContext,capsTree,captureSelection,nativeSelection,clipboardLayerWritable);
   const shapePaint=createShapePaint(ps,session,capture,selectionContext,options.legacyPreview===true);
-  const paintClipboard=createPaintClipboard(ps,session,captureSelection,selectionContext,creationTree,shapePaint);
+  const captureSingleFill=!nativeSelection && /^24\.0\.1(?:\.\d+)*$/.test(options.hostVersion)?capture:null;
+  const paintClipboard=createPaintClipboard(ps,session,captureSelection,selectionContext,creationTree,shapePaint,captureSingleFill);
   const {clipboardOptions,clipboardSmartCopy,hasKnownStyleClipboard,clearChoice,rememberClipboardCopy}=
     createClipboardRoutes(ps,session,captureSelection,paintClipboard,caps,setLabel,options.hostVersion);
   const stability=createStabilityFixture(ps,session,capture,documentTarget);
