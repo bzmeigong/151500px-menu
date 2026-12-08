@@ -10,11 +10,14 @@ MAX_SOURCE=524288
 MAX_XMP=2097152
 TABLE_FONT_FAMILIES=('Microsoft YaHei','SimSun','SimHei','Arial','Calibri','Times New Roman')
 TABLE_BORDER_STYLES=('grid','horizontal','three-line','outer','none')
+TABLE_MAX_ROWS=24
+TABLE_MAX_COLUMNS=12
 
 
 def table_cells(rows):
-    if not isinstance(rows,list) or not 1<=len(rows)<=12 or not isinstance(rows[0],list) or not 1<=len(rows[0])<=8:
-        raise ValueError('表格支持 1–12 行、1–8 列')
+    if (not isinstance(rows,list) or not 1<=len(rows)<=TABLE_MAX_ROWS or not isinstance(rows[0],list) or
+            not 1<=len(rows[0])<=TABLE_MAX_COLUMNS):
+        raise ValueError(f'表格支持 1–{TABLE_MAX_ROWS} 行、1–{TABLE_MAX_COLUMNS} 列')
     for row in rows:
         if not isinstance(row,list) or len(row)!=len(rows[0]):raise ValueError('表格各行列数必须相同')
         for cell in row:

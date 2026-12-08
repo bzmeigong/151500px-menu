@@ -1,9 +1,10 @@
 #pragma once
+#include "TableGrid.h"
 
 // Clipboard interchange preserves line breaks inside quoted cells. Parse only cells
 // that fit the schema, but recognize delimiters and escaped quotes throughout.
 namespace TableClipboard {
-using Grid=std::vector<std::vector<std::string>>;
+using TableGrid::Grid;
 struct Block {
     Grid rows;
     size_t columns=0;

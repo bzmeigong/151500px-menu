@@ -126,6 +126,23 @@ class TableLayoutProtocolTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(rejected.exists())
         self.assertEqual(self.worker.call_count,1,'Only different break widths or text need new shaping')
 
+    async def test_maximum_grid_fits_the_native_preview_and_preserves_the_commit_ticket(self):
+        self.tools.snapshot['table_document']=[1400,1100,72]
+        cells=[[f'{row}:{column}' for column in range(12)] for row in range(24)]
+        cells[-1][-1]+='\nLast line'
+        style={**self.args['style'],'row_weights':list(range(1,25)),'weights':list(range(1,13))}
+        args={**self.args,'cells':cells,'style':style,'layout':{'width':1200,'height':960}}
+        response=await self.tools.table_layout({**args,'preview_renderer':'direct2d'})
+        layout=response['layout']
+        self.assertEqual((len(layout['row_edges']),len(layout['column_edges'])),(25,13))
+        self.assertEqual(layout['cells'][-1][-1]['lines'],2)
+        self.assertEqual([len(call.args[0]['cells']) for call in self.worker.call_args_list],[16]*18)
+        self.tools._apply.assert_not_called()
+        await self.tools.table({**args,'layout_id':response['layout_id']})
+        compiled=self.tools._apply.await_args.kwargs['table_layout']
+        self.assertEqual(compiled.preview(renderer='direct2d'),layout)
+        self.assertEqual(self.worker.call_count,18)
+
     async def test_native_drawing_keeps_even_odd_glyphs_and_rejects_unknown_ops(self):
         model=self.tools._table_layout_model(self.tools.snapshot,self.args)
         compiled=table_pdf.prepare_wrap(model)

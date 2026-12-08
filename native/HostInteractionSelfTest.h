@@ -818,6 +818,35 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                editor.tableStyle().at("alignments")!=current.at("alignments") || editor.undoDrafts.size()!=2)
                 throw std::runtime_error("A supported wrapped preset lost the table contents or layout");
         }
+        {
+            MenuToolsPanel editor;editor.mode="typeset";editor.tablePlaced=true;
+            editor.cells={{"Before","Two"},{"Three","Four"}};
+            editor.loadTableStyle({{"wrap",true},{"row_weights",{3,5}},{"weights",{1,3}}});
+            editor.captureTable();editor.selectTableCell(0,false);
+            TableGrid::Grid grid(TableGrid::maxRows,std::vector<std::string>(TableGrid::maxColumns));
+            for(int row=0;row<TableGrid::maxRows;++row)for(int col=0;col<TableGrid::maxColumns;++col)
+                grid[row][col]=std::to_string(row)+","+std::to_string(col);
+            grid.back().back()="Last\nCell";
+            if(!editor.pasteTableBlock(TableClipboard::encode(grid)) || editor.cells!=grid ||
+               editor.tableRowWeights.size()!=grid.size() || editor.tableRowWeights.back()!=4 ||
+               editor.tableWeights.back()!=2 || std::abs(editor.tableEdges(480).back()-480.f)>.01f)
+                throw std::runtime_error("Large table paste lost a cell or layout weight");
+            const int last=TableGrid::index(TableGrid::maxRows-1,TableGrid::maxColumns-1);
+            editor.selectTableCell(last,true);
+            editor.cells.back().back()="Edited";
+            editor.tableCellChanged(TableGrid::maxRows-1,TableGrid::maxColumns-1);
+            editor.cancelTableCellEdit();
+            if(editor.cells!=grid || editor.tableCell!=last || editor.tableEditing)
+                throw std::runtime_error("Cancel did not restore the last cell of the expanded table");
+            editor.changeTableStructure(false,TableGrid::maxRows-1,TableGrid::maxColumns-1,1,true);
+            editor.changeTableStructure(true,TableGrid::maxRows-1,TableGrid::maxColumns-1,1,true);
+            if(editor.cells!=grid)throw std::runtime_error("Expanded grid permitted growth beyond its limits");
+            editor.restoreDraft(false);
+            if(editor.cells!=TableGrid::Grid{{"Before","Two"},{"Three","Four"}} || editor.tableRowWeights!=std::vector<int>{3,5})
+                throw std::runtime_error("A single table draft undo did not restore the old grid");
+            editor.restoreDraft(true);
+            if(editor.cells!=grid)throw std::runtime_error("Redo lost the expanded grid");
+        }
         for(bool navigationOnly:{true,false}){
             MenuToolsPanel editor;editor.active=editor.ready=true;editor.mode="typeset";editor.revision="box";
             editor.canvasTextFrame=editor.canvasWrap=true;
@@ -1146,8 +1175,8 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                 throw std::runtime_error("TSV paste did not extend from the selected cell in one checkpoint");
             const auto serialized=TableClipboard::encode(editor.cells),encodedQuote=TableClipboard::encode({{"a\"b","c"}});
             const auto limited=TableClipboard::parse("a\tb\tc\nd\te\tf",1,2);
-            if(TableClipboard::parse(serialized,12,8).rows!=editor.cells ||
-               TableClipboard::parse(encodedQuote,12,8).rows!=TableClipboard::Grid{{"a\"b","c"}} ||
+            if(TableClipboard::parse(serialized,TableGrid::maxRows,TableGrid::maxColumns).rows!=editor.cells ||
+               TableClipboard::parse(encodedQuote,TableGrid::maxRows,TableGrid::maxColumns).rows!=TableClipboard::Grid{{"a\"b","c"}} ||
                !limited.clipped || limited.rows!=TableClipboard::Grid{{"a","b"}})
                 throw std::runtime_error("TSV roundtrip or bounded paste failed");
             if(auto* painter=canvasGlyphTarget.prepare(device);!painter || !TableNativeDrawing::clippingSelfTest(*painter))
@@ -1232,7 +1261,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             io.AddMousePosEvent(rowHeaderX,bodyCenterY+2*scale);boxFrame();
             io.AddMouseButtonEvent(0,true);boxFrame();
             io.AddMouseButtonEvent(0,false);boxFrame();
-            if(editor.tableCell!=8 || editor.tableEditing)
+            if(editor.tableCell!=TableGrid::index(1,0) || editor.tableEditing)
                 throw std::runtime_error("A fitted wide table cropped its second row header");
             const auto tableCells=editor.cells;
             io.AddInputCharactersUTF8("中");boxFrame();boxFrame();
@@ -1255,7 +1284,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             io.AddKeyEvent(ImGuiKey_C,true);boxFrame();io.AddKeyEvent(ImGuiKey_C,false);io.AddKeyEvent(ImGuiMod_Ctrl,false);boxFrame();
             if(editor.cells.size()!=3 || editor.cells[1][1]!="乙" || editor.cells[2][0]!="三" || transfer!="甲")
                 throw std::runtime_error("Canvas keyboard TSV paste/copy missed the selected cell");
-            editor.restoreDraft(false);editor.selectTableCell(8,true);boxFrame();boxFrame();
+            editor.restoreDraft(false);editor.selectTableCell(TableGrid::index(1,0),true);boxFrame();boxFrame();
             transfer="A\tB\r\nC\tD";
             io.AddKeyEvent(ImGuiMod_Ctrl,true);io.AddKeyEvent(ImGuiKey_V,true);boxFrame();
             io.AddKeyEvent(ImGuiKey_V,false);io.AddKeyEvent(ImGuiMod_Ctrl,false);boxFrame();
@@ -1265,7 +1294,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                 throw std::runtime_error("Inline TSV paste was flattened into one cell");
             editor.restoreDraft(false);editor.selectTableCell(8,false);
             activateIcon(toolbar,"##canvas-background",2,"纯色背景");
-            if(editor.backgroundMode!=2 || editor.cells!=tableCells || editor.tableCell!=8)
+            if(editor.backgroundMode!=2 || editor.cells!=tableCells || editor.tableCell!=TableGrid::index(1,0))
                 throw std::runtime_error("Table background choice moved or changed the draft");
             activateIcon(toolbar,"##canvas-background",0,"文档背景");
             ImGui::ClearActiveID();

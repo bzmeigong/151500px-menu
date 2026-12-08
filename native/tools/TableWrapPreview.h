@@ -62,7 +62,7 @@ inline void MenuToolsPanel::acceptTableDrawing(const Json& result){
 
 inline void MenuToolsPanel::drawWrappedTableControls(float scale){
     if(tableCell<0)selectTableCell(0,false);
-    const int row=tableCell/8,col=tableCell%8;
+    const int row=TableGrid::row(tableCell),col=TableGrid::column(tableCell);
     if(row>=0 && row<int(cells.size()) && col>=0 && col<int(cells[row].size())){
         ImGui::PushID(tableCell);
         const float width=ImGui::GetContentRegionAvail().x;
@@ -74,7 +74,7 @@ inline void MenuToolsPanel::drawWrappedTableControls(float scale){
         if(ImGui::IsItemDeactivated()){tableEditing=false;lastTableEdit=-1;}
         if(enter && !composingText()){
             const int next=std::min(row+1,int(cells.size())-1);
-            selectTableCell(next*8+col,true);
+            selectTableCell(TableGrid::index(next,col),true);
         }
         ImGui::PopID();
     }
@@ -106,7 +106,7 @@ inline bool MenuToolsPanel::drawWrappedRowHandles(ImDrawList& draw,const ImRect&
     for(int row=0;row<rows;++row){
         const auto name=std::to_string(row+1);
         drawTableHeaderLabel(draw,{{railLeft,y(row)},{bounds.Min.x,y(row+1)}},name.c_str(),
-            tableCell>=0 && tableCell/8==row,scale);
+            tableCell>=0 && TableGrid::row(tableCell)==row,scale);
     }
     const double spare=tableNativeRowExtra*fit;
     const auto mouse=ImGui::GetIO().MousePos;
@@ -200,10 +200,10 @@ inline void MenuToolsPanel::drawNativeTable(ImDrawList& draw,ImVec2 top,ImVec2 d
             };
             const int row=coordinate(tableNativeRows,(mouse.y-bounds.Min.y)/fit);
             const int col=coordinate(tableNativeColumns,(mouse.x-bounds.Min.x)/fit);
-            selectTableCell(row*8+col,true);
+            selectTableCell(TableGrid::index(row,col),true);
         }
     }
-    const int row=tableCell/8,col=tableCell%8;
+    const int row=TableGrid::row(tableCell),col=TableGrid::column(tableCell);
     if(tableCell>=0 && row+1<int(tableNativeRows.size()) && col+1<int(tableNativeColumns.size())){
         draw.AddRect(screen(tableNativeColumns[col],tableNativeRows[row]),
             screen(tableNativeColumns[col+1],tableNativeRows[row+1]),ImGui::GetColorU32(ImGuiCol_NavCursor));

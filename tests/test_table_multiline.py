@@ -47,6 +47,19 @@ class TableMultilineTests(unittest.TestCase):
         self.assertEqual(content.count(' Do Q'), 128)
         self.assertTrue(all(len(row[0])<=128 for row in rows))
 
+    def test_maximum_grid_round_trips_schema_three_and_batches_pdf_glyphs(self):
+        rows = [[f'R{row}C{column}' for column in range(12)] for row in range(24)]
+        rows[-1][-1] += '\nLast line'
+        model = self.model(rows, {'weights': list(range(1,13)), 'alignments': ['left']*12})
+        model['canvas'].update(width=1200, height=960)
+        self.assertEqual(text_object.read(text_object.write('',model)),model)
+        content,glyphs = self.draw(model)
+        self.assertEqual([len(call.args[0]) for call in glyphs.call_args_list], [96,96,96,1])
+        self.assertEqual(content.count(' Do Q'), 24*12+1)
+        for overflow in (rows+[rows[0]], [row+['Extra'] for row in rows], rows[:-1]+[rows[-1][:-1]]):
+            with self.assertRaises(ValueError):
+                text_object.source({**model,'table':overflow})
+
     def test_blank_lines_do_not_create_tag_fill_or_outline_in_an_empty_cell(self):
         content,glyphs = self.draw(self.model([['\n\n', '文字\n更多']], {'mode':'tags','fill':[0,255,0]}))
         glyphs.assert_called_once_with(['文字','更多'])

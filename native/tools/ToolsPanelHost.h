@@ -96,7 +96,7 @@ struct MenuToolsPanel {
     bool pickTextOrigin=false,placingText=false;
     ImVec2 placeStart={};
     ImVec2 textOrigin={.1f,.1f};
-    std::vector<std::vector<std::string>> cells;
+    TableGrid::Grid cells;
     std::array<float,3> tableCanvas{};
     std::array<float,4> tableFrame{};
     ImVec2 tablePosition{.5f,.5f};
@@ -138,7 +138,7 @@ struct MenuToolsPanel {
     inline static constexpr const char* tableFontFamilies[]={"","Microsoft YaHei","SimSun","SimHei","Arial","Calibri","Times New Roman"};
     inline static constexpr const wchar_t* tablePostScriptFaces[]={L"MicrosoftYaHei",L"MicrosoftYaHei",L"SimSun",L"SimHei",L"ArialMT",L"Calibri",L"TimesNewRomanPSMT"};
     float tableColumnPointer=0;
-    std::array<int,8> tableWeights{1024,1024,1024,1024,1024,1024,1024,1024},tableColumnAlign{},tableDragWeights{};
+    TableGrid::ColumnWeights tableWeights=TableGrid::defaultColumnWeights(),tableColumnAlign{},tableDragWeights{};
     std::vector<FontSampleRaster::DraftLayout> tableGlyphs;
     std::vector<int> tableGlyphCells;
     struct TableCellLayout {
@@ -153,7 +153,7 @@ struct MenuToolsPanel {
         int multilineAlign=-1;
         float blockHeight=0.f;
     };
-    std::array<TableCellLayout,96> tableCellLayouts;
+    std::array<TableCellLayout,TableGrid::maxCells> tableCellLayouts;
     uint64_t tableGlyphDevice=0;
     inline static constexpr const char* tableAlignKeys[]={"left","center","right"};
     inline static constexpr const char* tableVerticalKeys[]={"top","center","bottom"};
@@ -733,7 +733,10 @@ struct MenuToolsPanel {
             boxFontPixels=result.value("box_font_pixels",0.f);
             boxShiftSupported=result.value("box_shift_supported",false);
             objectTextFrame=result.value("object_text_frame",Json(nullptr));resizeHandle=0;
-            tableObject=result.contains("table");
+            const bool savedTable=result.contains("table");
+            auto savedCells=savedTable?result.at("table").get<TableGrid::Grid>():TableGrid::Grid{};
+            if(savedTable && !TableGrid::valid(savedCells))throw std::invalid_argument("Invalid saved table dimensions");
+            tableObject=savedTable;
             tableNativeColor=result.value("table_native_drawing",false);
             tableCanvas=result.value(tableObject?"table_canvas":"table_document",std::array<float,3>{});
             tableFrame=result.value("table_frame",std::array<float,4>{});
@@ -744,7 +747,7 @@ struct MenuToolsPanel {
             tableNativeLayoutId.clear();tableNativeArgs=Json();tableNativePresented=false;
             tablePosition={.5f,.5f};tablePlaced=tableObject;tableGrip=0;tablePasteStatus.clear();tableFocus=tableEditing=false;tableCell=-1;tableLayoutDirty=true;
             if(tableObject){
-                cells=result.at("table").get<decltype(cells)>();
+                cells=std::move(savedCells);
                 for(const auto& row:cells)for(const auto& cell:row)requireText(cell);
                 textTab=6;
             }else{
@@ -896,7 +899,7 @@ struct MenuToolsPanel {
     void drawTableAppearance(float scale);
     void drawTablePresets(float scale);
     void drawTableSpacing(const char* title,int& uniform,bool& perSide,std::array<int,4>& sides,int defaultValue,float scale);
-    std::array<float,9> tableEdges(float width)const;
+    TableGrid::ColumnEdges tableEdges(float width)const;
     void selectTableCell(int index,bool edit);
     void cancelTableCellEdit();
     bool pasteTableBlock(std::string_view text);
