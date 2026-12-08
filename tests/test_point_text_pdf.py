@@ -74,7 +74,7 @@ class PointTextPdfTests(unittest.TestCase):
         rows.append(second)
         self.assertIsNone(point_text_pdf.layout(model))
 
-    def test_trial_exact_fonts_mixed_runs_tracking_pairs_and_utf16(self):
+    def test_trial_exact_fonts_mixed_runs_tracking_and_utf16(self):
         model = point_source()
         raw = model['layer']['text']
         raw['textKey'] = 'AV 中𠀀\rB'
@@ -83,21 +83,16 @@ class PointTextPdfTests(unittest.TestCase):
                    'color':{'_obj':'RGBColor','red':255,'grain':0,'blue':0},
                    'size':{'_unit':'pointsUnit','_value':18}}
         raw['textStyleRange'] = [
-            {'from':0,'to':2,'textStyle':{**style,'autoKern':'manual'}},
+            {'from':0,'to':2,'textStyle':style},
             {'from':2,'to':7,'textStyle':variant},
-            {'from':7,'to':9,'textStyle':{**style,'autoKern':'manual'}},
+            {'from':7,'to':9,'textStyle':style},
         ]
         raw['paragraphStyleRange'][0]['to'] = 9
-        raw['kerningRange'] = [
-            {'_obj':'kerningRange','from':0,'to':1,'kerning':0},
-            {'_obj':'kerningRange','from':1,'to':2,'kerning':-85},
-            {'_obj':'kerningRange','from':7,'to':8,'kerning':0},
-        ]
         self.assertIsNone(point_text_pdf.layout(model,extended=False))
         plan = point_text_pdf.layout(model,extended=True)
         first, second = plan.lines
         self.assertEqual(first.shape['text'],'AV 中𠀀')
-        self.assertEqual(first.shape['kerns'],[[0,-85]])
+        self.assertEqual(first.shape['kerns'],[])
         self.assertEqual(second.shape['kerns'],[])
         self.assertEqual([(run['from'],run['to']) for run in first.shape['runs']],[(0,2),(2,6)])
         self.assertEqual(first.shape['runs'][1]['font'],'CustomDisplay-BoldItalic')
@@ -179,9 +174,16 @@ class PointTextPdfTests(unittest.TestCase):
             raw['textStyleRange'][0]['textStyle'].update(
                 fontPostScriptName='ArialMT', textLanguage='englishLanguage', tracking=tracking)
             if pairs:
+                style = raw['textStyleRange'][0]['textStyle']
+                left_values = {caret-1:value for caret, value in pairs}
+                cuts = sorted({0,len(text)+1,*left_values,*(left+1 for left in left_values)})
+                raw['textStyleRange'] = [
+                    {'from':lo,'to':hi,'textStyle':{**style,'autoKern':{
+                        '_enum':'autoKern','_value':'manual' if lo in left_values else 'metricsKern'}}}
+                    for lo,hi in zip(cuts,cuts[1:])]
                 raw['kerningRange'] = [
-                    {'_obj':'kerningRange', 'from':right, 'to':right+1, 'kerning':value}
-                    for right, value in pairs]
+                    {'_obj':'kerningRange','from':left,'to':left+1,'kerning':value}
+                    for left,value in left_values.items()]
             plan = point_text_pdf.layout(model, extended=True)
             self.assertIsInstance(plan, point_text_pdf.PointPlan)
             payload = {'directory':'', 'lines':[plan.lines[0].shape]}
@@ -222,6 +224,50 @@ class PointTextPdfTests(unittest.TestCase):
                 self.assertEqual(clipped['status'], 3, clipped)
                 self.assertNotIn('outlines', clipped)
 
+    def test_trial_maps_photoshop_left_pairs_across_real_mode_split(self):
+        model = point_source()
+        model['canvas']['resolution'] = 72
+        raw = model['layer']['text']
+        raw['textKey'] = 'AVA'
+        raw['paragraphStyleRange'][0]['to'] = 4
+        style = {**raw['textStyleRange'][0]['textStyle'], 'fontPostScriptName':'ArialMT',
+                 'fontStyleName':'Regular','textLanguage':'englishLanguage'}
+        # Photoshop 24.0.1 readback after ordinary text.apply, .613, 72 DPI.
+        raw['textStyleRange'] = [
+            {'from':lo,'to':hi,'textStyle':{**style,'autoKern':{'_enum':'autoKern','_value':mode}}}
+            for lo,hi,mode in [(0,2,'manual'),(2,4,'metricsKern')]]
+        raw['kerningRange'] = [
+            {'_obj':'kerningRange','from':lo,'to':hi,'kerning':amount}
+            for lo,hi,amount in [(0,1,-120),(1,2,100)]]
+        shape = point_text_pdf.layout(model,extended=True).lines[0].shape
+        self.assertEqual(shape,{'text':'AVA','kerns':[[0,-120],[1,100]],'runs':[
+            {'from':0,'to':3,'font':'ArialMT','size':12,'tracking':0,'locale':'en-US'}]})
+        self.assertIsNone(point_text_pdf.layout(model,extended=False))
+
+        for edit in ({'fontPostScriptName':'Arial-BoldMT'}, {'fontStyleName':'Bold'},
+                     {'size':{'_unit':'pointsUnit','_value':13}}, {'tracking':5},
+                     {'color':{'_obj':'RGBColor','red':255,'grain':0,'blue':0}}):
+            with self.subTest(edit=edit):
+                candidate = copy.deepcopy(model)
+                candidate['layer']['text']['textStyleRange'][1]['textStyle'].update(edit)
+                self.assertIsNone(point_text_pdf.layout(candidate,extended=True))
+
+        legacy = copy.deepcopy(model)
+        legacy['schema'] = 2
+        self.assertIsNone(point_text_pdf.layout(legacy,extended=True))
+        right_based = copy.deepcopy(model)
+        for row in right_based['layer']['text']['kerningRange']:
+            row['from'] += 1
+            row['to'] += 1
+        self.assertIsNone(point_text_pdf.layout(right_based,extended=True))
+        manual_without_row = copy.deepcopy(model)
+        manual_without_row['layer']['text']['kerningRange'].pop(0)
+        self.assertIsNone(point_text_pdf.layout(manual_without_row,extended=True))
+
+        ranges = raw['kerningRange']
+        raw['kerningRange'] = [{**ranges[0], 'to':2, 'kerning':0}]
+        self.assertEqual(point_text_pdf.layout(model,extended=True).lines[0].shape['kerns'],[[0,0],[1,0]])
+
     def test_trial_optical_kerning_keeps_host_composition(self):
         model = point_source()
         model['layer']['text']['textStyleRange'][0]['textStyle']['autoKern'] = 'opticalKern'
@@ -236,10 +282,13 @@ class PointTextPdfTests(unittest.TestCase):
                 raw = model['layer']['text']
                 raw['textKey'] = '中文'
                 raw['textStyleRange'][0]['to'] = raw['paragraphStyleRange'][0]['to'] = 3
-                raw['textStyleRange'][0]['textStyle'].update({
-                    'fontPostScriptName':'AdobeSongStd-Light','fontName':'Adobe Song Std',
-                    'tracking':31,'autoKern':'manual','textLanguage':{'_value':'chineseLanguage'}})
-                raw['kerningRange'] = [{'_obj':'kerningRange','from':1,'to':2,'kerning':-120}]
+                style = {**raw['textStyleRange'][0]['textStyle'],
+                         'fontPostScriptName':'AdobeSongStd-Light','fontName':'Adobe Song Std',
+                         'tracking':31,'textLanguage':{'_value':'chineseLanguage'}}
+                raw['textStyleRange'] = [
+                    {'from':0,'to':1,'textStyle':{**style,'autoKern':'manual'}},
+                    {'from':1,'to':3,'textStyle':style}]
+                raw['kerningRange'] = [{'_obj':'kerningRange','from':0,'to':1,'kerning':-120}]
                 plan = point_text_pdf.layout(model,extended=True)
                 shape = plan.lines[0].shape
                 self.assertEqual(shape['text'],'中文')

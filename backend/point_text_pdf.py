@@ -213,32 +213,22 @@ def _read_style(style, paragraph, density):
 def _manual_pairs(raw, character_offsets):
     text = raw['textKey']
     offset_to_character = {offset: index for index, offset in enumerate(character_offsets)}
-    result, touched = {}, set()
+    result = {}
     end = 0
     for row in raw.get('kerningRange', []):
         lo, hi, kern = row['from'], row['to'], row['kerning']
-        if (row.get('_obj') != 'kerningRange' or not end <= lo < hi or
-                lo not in offset_to_character or hi not in offset_to_character or
+        if (row.get('_obj') != 'kerningRange' or type(lo) is not int or type(hi) is not int or
+                not end <= lo < hi or lo not in offset_to_character or hi not in offset_to_character or
                 type(kern) is not int or not -1000 <= kern <= 1000):
             raise ValueError('Invalid manual pair range')
+        # Photoshop stores the pair on the left character, including an explicit zero.
         for pos in range(offset_to_character[lo], offset_to_character[hi]):
-            # Photoshop stores the right character and may record a zero
-            # entry at the start of a line, where there is no preceding glyph.
-            right = character_offsets[pos]
-            if not pos or text[pos-1]=='\r' or text[pos]=='\r':
-                if kern:
-                    raise ValueError('Unsupported manual spacing at a line break')
-                touched.update(range(right, character_offsets[pos+1]))
-                if pos and text[pos]=='\r':
-                    touched.update(range(character_offsets[pos-1], right))
-                continue
-            if any(ord(c) > 0xffff for c in text[pos-1:pos+1]):
+            pair = text[pos:pos+2]
+            if len(pair) != 2 or '\r' in pair or any(ord(c) > 0xffff for c in pair):
                 raise ValueError('Unsupported manual spacing boundary')
-            left = character_offsets[pos-1]
-            result[left] = kern
-            touched.update((left, right))
+            result[character_offsets[pos]] = kern
         end = hi
-    return result, touched
+    return result
 
 
 def _native_layout(model):
@@ -254,7 +244,7 @@ def _native_layout(model):
     if not 0 < length <= 20000:
         return None
     offsets = set(character_offsets) | {length+1}
-    pairs, manual_positions = _manual_pairs(raw, character_offsets)
+    pairs = _manual_pairs(raw, character_offsets)
     styles = list(_ranges(raw, 'textStyle', offsets))
     paragraphs = list(_ranges(raw, 'paragraphStyle', offsets))
     density = canvas['resolution']/72
@@ -281,6 +271,8 @@ def _native_layout(model):
                                                   'spaceBefore','spaceAfter','hangingRoman'))):
             return None
         runs, colors, leading = [], [], []
+        line_pairs = [[position-start, value] for position, value in pairs.items() if start <= position < stop]
+        manual_style = None
         for lo, hi, style in styles:
             first, last = max(start, lo), min(stop, hi)
             if first >= last:
@@ -289,8 +281,15 @@ def _native_layout(model):
                 continue
             shaped = _read_style(style, paragraph, density)
             leading.append(shaped.leading)
-            if shaped.kern_mode == 'manual' and any(offset not in manual_positions for offset in range(first,last)):
+            manual = shaped.kern_mode == 'manual'
+            if (manual or line_pairs) and any((offset in pairs) != manual for offset in range(first, last)):
                 return None
+            if line_pairs:
+                physical_style = (shaped.font, style.get('fontStyleName'), shaped.size, shaped.leading,
+                                  shaped.tracking, shaped.locale, shaped.color)
+                if manual_style is not None and physical_style != manual_style:
+                    return None
+                manual_style = physical_style
             run = {'from': first-start, 'to': last-start, 'font': shaped.font,
                    'size': shaped.size, 'tracking': shaped.tracking, 'locale': shaped.locale}
             if (runs and colors[-1] == shaped.color and
@@ -306,7 +305,6 @@ def _native_layout(model):
             y += previous_leading if leading_mode == 'leadingBelow' else line_leading
         previous_leading = line_leading
         if line.strip():
-            line_pairs = [[position-start, value] for position, value in pairs.items() if start <= position < stop]
             result.append(PointLine({'text': line, 'runs': runs, 'kerns': line_pairs}, tuple(colors), align, y))
     return PointPlan(x, tuple(result))
 
