@@ -785,6 +785,117 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(editor.draft,{'edited':True})
         self.assertTrue(all(call.args[0]['view']==view for call in editor.send.await_args_list))
 
+    def css_editor(self, root, *, legacy=True):
+        bridge = SimpleNamespace(busy=False, execute_shape=AsyncMock(
+            return_value={'result':json.dumps({'verified':True})}))
+        app = SimpleNamespace(bridge=bridge, operation_lock=asyncio.Lock(), broadcast=AsyncMock(),
+                              desktop=SimpleNamespace(menu_epoch=4))
+        editor = GradientEditor(app)
+        editor.phase, editor.live, editor.legacy_preview = 'editing', True, legacy
+        editor.base, editor.draft = deepcopy(BASE), deepcopy(BASE)
+        editor.target = {'session':'s','document_id':7,'active_layer_id':9,'layer_ids':[9]}
+        editor.path = Path(root) / 'draft.json'
+        editor.view, editor.vector = {'document':[600,400]}, False
+        editor.panel_hint = None
+        editor.in_scope = Mock(return_value=True)
+        editor.require_focus, editor.require_target = Mock(), Mock()
+        editor.run_live, editor.send = AsyncMock(), AsyncMock()
+        return editor, self.bind_window(editor, Mock())
+
+    async def paste_css(self, editor, window):
+        await editor.dispatch_window_event(window, {'type':'gradient.css.paste', 'channel':'fill',
+            'generation':5, 'text':'linear-gradient(67deg, red, blue)', 'draft':editor.draft}, None)
+        return editor.send.await_args.args[0]
+
+    async def test_legacy_css_cancel_preserves_draft_and_never_enters_host_transaction(self):
+        for update_first in (False, True):
+            with self.subTest(update_first=update_first), tempfile.TemporaryDirectory() as root:
+                editor, window = self.css_editor(root)
+                reply = await self.paste_css(editor, window)
+                self.assertEqual((reply['generation'], reply['channel']), (5, 'fill'))
+                self.assertTrue(editor.live)
+                draft = {**BASE, 'fill':reply['paint']}
+                self.assertNotEqual(draft, BASE)
+                sample = {'draft':draft, 'legacy_css_token':reply['legacy_css_token']}
+                with patch('backend.gradient_editor.require_available') as available:
+                    if update_first:
+                        await editor.request('gradient.update', sample)
+                        await editor.compare_original(True)
+                    await editor.request('gradient.cancel', sample)
+                self.assertEqual(editor.phase, 'closed')
+                self.assertFalse(editor.live)
+                self.assertIsNone(editor.preview)
+                self.assertEqual(load_draft(editor.path, BASE, include_css_mode=True), (draft, True))
+                self.assertEqual(load_draft(editor.path, BASE), draft)
+                self.assertEqual(set(json.loads(editor.path.read_text('utf-8'))), set(BASE))
+                available.assert_not_called()
+                editor.run_live.assert_not_awaited()
+                editor.app.bridge.execute_shape.assert_not_awaited()
+
+    async def test_legacy_css_apply_uses_one_frozen_write_through_existing_local_apply(self):
+        with tempfile.TemporaryDirectory() as root:
+            editor, window = self.css_editor(root)
+            reply = await self.paste_css(editor, window)
+            draft = {**BASE, 'fill':reply['paint']}
+            sample = {'draft':draft, 'legacy_css_token':reply['legacy_css_token']}
+            captured = {}
+
+            async def write(value, *, frozen_target, focus_guard, before_dispatch):
+                focus_guard()
+                await before_dispatch(frozen_target)
+                captured.update(value=value, target=frozen_target)
+                return {'result':json.dumps({'verified':True})}
+
+            bridge = editor.app.bridge
+            bridge.execute_shape.side_effect = write
+            with patch('backend.gradient_editor.require_available'):
+                await editor.request('gradient.apply', sample)
+                with self.assertRaisesRegex(RuntimeError, '已结束或正在确认'):
+                    await editor.request('gradient.apply', sample)
+                await editor.task
+            bridge.execute_shape.assert_awaited_once()
+            editor.require_target.assert_called_once_with(editor.target)
+            self.assertEqual(captured, {'value':draft, 'target':editor.target})
+            self.assertEqual(editor.phase, 'closed')
+            self.assertFalse(editor.path.exists())
+            self.assertFalse(editor.app.operation_lock.locked())
+            editor.run_live.assert_not_awaited()
+
+    async def test_legacy_css_denies_import_during_an_active_preview_without_disturbing_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            editor, window = self.css_editor(root)
+            editor.phase = 'preview'
+            preview = editor.preview = Mock()
+            reply = await self.paste_css(editor, window)
+            self.assertIn('正在预览', reply['message'])
+            self.assertNotIn('paint', reply)
+            self.assertIs(editor.preview, preview)
+            self.assertEqual(editor.phase, 'preview')
+            self.assertTrue(editor.live)
+            self.assertEqual(editor.draft, BASE)
+            preview.update.assert_not_called()
+            preview.cancel.assert_not_called()
+            editor.app.bridge.execute_shape.assert_not_awaited()
+
+    async def test_css_without_current_offer_leaves_ordinary_legacy_and_native_preview_routing(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as root:
+                editor, window = self.css_editor(root, legacy=legacy)
+                reply = await self.paste_css(editor, window)
+                self.assertEqual('legacy_css_token' in reply, legacy)
+                draft = {**BASE, 'fill':reply['paint']}
+                if legacy:
+                    with self.assertRaisesRegex(ValueError, '编辑状态已改变'):
+                        await editor.request('gradient.update', {'draft':draft, 'legacy_css_token':'stale'})
+                    self.assertEqual(editor.draft, BASE)
+                    draft['fill']['options']['angle'] = 75
+                with patch('backend.gradient_editor.require_available'):
+                    await editor.request('gradient.update', {'draft':draft, 'pointerReleased':True})
+                await editor.task
+                editor.run_live.assert_awaited_once_with(editor.preview)
+                self.assertTrue(editor.live)
+                self.assertEqual(load_draft(editor.path, BASE, include_css_mode=True), (draft, False))
+
     async def test_legacy_duplicate_draft_update_does_not_start_modal_preview(self):
         editor=GradientEditor(SimpleNamespace(operation_lock=asyncio.Lock()))
         editor.phase='editing';editor.live=editor.legacy_preview=True

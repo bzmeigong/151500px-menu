@@ -70,6 +70,7 @@ struct GradientPanel {
     }
 
     bool clipboardPending=false;
+    std::string legacyCssToken;
     Json* embeddedPaint=nullptr;
     std::string phase,message;
     bool live=false,pending=false,dirty=false,released=false,terminal=false,dismissRequested=false;
@@ -146,6 +147,7 @@ struct GradientPanel {
     }
     void open(const Json& state){
         draft=state.at("draft");live=state.value("live",false);
+        legacyCssToken.clear();
         offeredPaint=nullptr;refreshBar=true;++paintRevision;
         clipboard=state.value("clipboard",Json());
         channel=state.value("channel",std::string())=="stroke" || draft.at("fill").at("kind")!="gradient"?1:0;
@@ -193,9 +195,12 @@ struct GradientPanel {
             if(!text.is_string() || !GradientCssClipboard::write(clipboardOwner,text.get_ref<const std::string&>()))
                 message="剪贴板写入失败，未复制 CSS 渐变";
         }else if(event.contains("paint") && event.at("paint")!=paint()){
+            const auto token=event.value("legacy_css_token",std::string{});
+            if(!token.empty())legacyCssToken=token;
             paint()=event.at("paint");
             selection={};primaryColor=anchorLane=anchorIndex=-1;gesture=none;picker.key.clear();
             released=true;paintChanged();
+            if(!token.empty())flush(true);
         }
     }
     void applyFittedColors(const std::vector<perceptual::Color>& samples){
@@ -256,6 +261,7 @@ struct GradientPanel {
     }
     void receive(const Json& state){
         phase=state.at("phase").get<std::string>();message=state.value("message","");
+        live=state.value("live",live);
         if(state.value("ack",false))pending=false;
         if(phase=="error")terminal=dismissRequested=false;
     }
@@ -265,6 +271,7 @@ struct GradientPanel {
         pending=true;dirty=released=false;lastSent=GetTickCount64();
         Json event{{"type",action},{"draft",draft},{"pointerReleased",finalSample}};
         if(mapMode())event["map_generation"]=mapGeneration;
+        if(!legacyCssToken.empty())event["legacy_css_token"]=legacyCssToken;
         std::cout<<event.dump()<<std::endl;
     }
     void finish(bool apply){

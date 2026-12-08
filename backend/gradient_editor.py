@@ -117,9 +117,14 @@ def checked_draft(base, draft):
     return value
 
 
-def load_draft(path, base):
+# Loading a draft always substitutes the freshly observed target revision.
+# Using the disk-only revision marker keeps the format readable by older backends.
+LEGACY_CSS_DRAFT_REVISION = 'legacy-css-draft:v1'
+
+
+def load_draft(path, base, *, include_css_mode=False):
     if not path.exists():
-        return base
+        return (base, False) if include_css_mode else base
     if path.stat().st_size > 65536:
         raise ValueError('原渐变草稿过大，已保留')
     try:
@@ -131,7 +136,8 @@ def load_draft(path, base):
                     for key in ('offset_x', 'offset_y'):
                         if key in base[channel].get('options', {}):
                             options.setdefault(key, base[channel]['options'][key])
-        return checked_draft(base, {**value, 'revision': base['revision']})
+        draft = checked_draft(base, {**value, 'revision': base['revision']})
+        return (draft, value.get('revision') == LEGACY_CSS_DRAFT_REVISION) if include_css_mode else draft
     except (TypeError, ValueError) as error:
         raise ValueError('原渐变草稿无法读取，已保留') from error
 
@@ -193,6 +199,8 @@ class GradientEditor:
         self.live = False
         self.tint = ''
         self.legacy_preview = False
+        self.legacy_css_draft = False
+        self.legacy_css_token = None
         self.clipboard = None
 
     def owns_overlay(self, root):
@@ -216,7 +224,8 @@ class GradientEditor:
                 self.preview.cancel()
 
     async def send_state(self, ack=False):
-        await self.send({'type':'gradient.state','phase':self.phase,'message':self.message,'ack':ack, **self.map_tags()})
+        await self.send({'type':'gradient.state','phase':self.phase,'message':self.message,'ack':ack,
+                         'live':self.live, **self.map_tags()})
 
     def map_tags(self):
         return {'map_mode': True, 'map_generation': self.map_generation} if self.map_context else {}
@@ -259,6 +268,8 @@ class GradientEditor:
                 width, height = 0., 0.
         if action == 'gradient.css.copy':
             return {'text':export_gradient(selected, width, height), 'message':'已复制 CSS 渐变'}
+        if self.legacy_preview and self.preview is not None:
+            raise RuntimeError('旧版 Photoshop 正在预览，请结束当前预览后再粘贴 CSS')
         imported = import_gradient(event.get('text'), width, height)
         imported_options = imported['options']
         for key in ('offset_x', 'offset_y'):
@@ -268,7 +279,18 @@ class GradientEditor:
                           'method':imported['method'], 'options':{
                               key:imported_options.get(key, value) if key != 'align' else value
                               for key,value in options.items()}}
-        return {'paint':checked_draft(self.base,draft)[channel], 'message':'CSS 渐变已载入草稿'}
+        paint = checked_draft(self.base, draft)[channel]
+        response = {'paint':paint, 'message':'CSS 渐变已载入草稿'}
+        if self.legacy_preview and paint != selected:
+            if not self.legacy_css_draft:
+                generation = event.get('generation')
+                if type(generation) is not int or not 0 < generation < 2**64:
+                    raise ValueError('CSS 渐变编辑状态已改变')
+                # Native echoes this only after accepting the reply for its current channel and paint revision.
+                self.legacy_css_token = secrets.token_hex(16)
+                response['legacy_css_token'] = self.legacy_css_token
+            response['message'] = 'CSS 渐变已载入本地草稿，应用后写入 Photoshop'
+        return response
 
     async def read_view(self, restore_tool=None, *, focus_return=False):
         bridge = self.app.bridge
@@ -905,7 +927,7 @@ class GradientEditor:
                 self.refresh_revision = False
                 await self.flush_draft()
                 self.path = draft_path(app.runtime, target, shape)
-                self.draft = await asyncio.to_thread(load_draft, self.path, self.base)
+                self.draft, saved_css = await asyncio.to_thread(load_draft, self.path, self.base, include_css_mode=True)
                 if map_context:
                     gradient_map.gradient(self.draft['fill'])
                 self.target, self.owner, self.panel_hint, self.channel = target, owner, panel_hint, channel
@@ -914,8 +936,10 @@ class GradientEditor:
                 self.map_generation = secrets.randbelow(2**52 - 1) + 1 if map_context else None
                 self.compared_preview = None
                 self.compare_release_pending = False
-                self.live = base.get('live_preview') is True
                 self.legacy_preview = base.get('preview_engine') == 'legacy-com'
+                self.legacy_css_draft = self.legacy_preview and saved_css
+                self.legacy_css_token = None
+                self.live = base.get('live_preview') is True and not self.legacy_css_draft
                 self.vector = base.get('vector') is True
                 self.view = None
                 self.initial_preview_attempted = False
@@ -960,9 +984,11 @@ class GradientEditor:
             self.draft_timer = None
         async with self.draft_lock:
             if self.draft_dirty:
-                value = self.draft
-                await asyncio.to_thread(write_draft, self.path, value)
-                if value is self.draft:self.draft_dirty = False
+                value, local_css = self.draft, self.legacy_css_draft
+                stored = {**value, 'revision':LEGACY_CSS_DRAFT_REVISION} if local_css else value
+                await asyncio.to_thread(write_draft, self.path, stored)
+                if value is self.draft and local_css == self.legacy_css_draft:
+                    self.draft_dirty = False
 
     async def refresh_restored_revision(self):
         if not self.refresh_revision:
@@ -999,10 +1025,24 @@ class GradientEditor:
             allowed = ('editing', 'preview', 'error') if action == 'gradient.cancel' else ('editing', 'preview')
             if self.phase not in allowed:
                 raise RuntimeError('渐变编辑已结束或正在确认')
-            if action == 'gradient.cancel':
+            cancel = action == 'gradient.cancel'
+            if cancel:
                 self.cancel_requested = True
-                if 'draft' in args:
-                    await self.save(self.check_window_draft(args['draft']))
+            value = self.check_window_draft(args.get('draft')) if not cancel or 'draft' in args else None
+            acknowledge_css = not self.legacy_css_draft and 'legacy_css_token' in args
+            if acknowledge_css:
+                token = args['legacy_css_token']
+                if not self.legacy_preview or type(token) is not str or token != self.legacy_css_token or value is None:
+                    raise ValueError('CSS 渐变编辑状态已改变')
+                if self.preview is not None:
+                    raise RuntimeError('旧版 Photoshop 正在预览，请结束当前预览后再粘贴 CSS')
+                self.legacy_css_draft = True
+                self.legacy_css_token = None
+                self.live = False
+                self.draft_dirty = True
+            if cancel:
+                if value is not None:
+                    await self.save(value)
                 if self.preview:
                     self.phase = 'closing'
                     self.preview.cancel()
@@ -1010,11 +1050,10 @@ class GradientEditor:
                     self.phase = 'closed'
                 await self.flush_draft()
                 return
-            value = self.check_window_draft(args.get('draft'))
             changed = value != self.draft
             await self.save(value)
             commit = action == 'gradient.apply'
-            if commit or args.get('pointerReleased') or not self.in_scope():await self.flush_draft()
+            if commit or acknowledge_css or args.get('pointerReleased') or not self.in_scope():await self.flush_draft()
             if not self.in_scope() and not commit:
                 self.message = '草稿已保存'
                 return
@@ -1054,7 +1093,11 @@ class GradientEditor:
             elif commit:
                 await asyncio.to_thread(self.path.unlink, missing_ok=True)
                 self.phase = 'closed'
-            if not commit:self.message = '正在编辑渐变' if self.draft_dirty else '草稿已保存'
+            if not commit:
+                if self.legacy_css_draft:
+                    self.message = '本地草稿 · 应用后写入 Photoshop'
+                else:
+                    self.message = '正在编辑渐变' if self.draft_dirty else '草稿已保存'
 
     async def preview_progress(self, preview, progress):
         if preview is not self.preview or self.phase != 'preview' or preview.phase != 'preview':
