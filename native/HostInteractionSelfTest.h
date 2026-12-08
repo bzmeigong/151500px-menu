@@ -2962,6 +2962,38 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
     if(!running)return;
     capsReady=true;panelKind=2;layerAware=true;layerKind=2;layerMask=15;layerCount=1;layerLocked=layerBackground=layerCrossParents=false;
     shapeEditor.prepare(Json{{"available",false}});taskBusy=busyFeedback=false;
+    {
+        const auto originalEpoch=menuEpoch;
+        menuEpoch=std::max<LPARAM>(1,menuEpoch);
+        setHoldMode(true);
+        const auto actionCount=testedActions.size();
+        const uint64_t flags=uint64_t(64)|(uint64_t(15)<<8)|(uint64_t(7)<<12)|(uint64_t(1)<<17);
+        const auto packet=[](const Json& update){
+            const auto payload=update.dump();
+            COPYDATASTRUCT data{0x4d435458,DWORD(payload.size()+1),const_cast<char*>(payload.c_str())};
+            return SendMessageW(window,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data));
+        };
+        Json update{{"epoch",menuEpoch-1},{"flags",flags},{"shape",{{"available",false}}},{"gradient_map",true}};
+        if(packet(update) || gradientMapMenuTarget())throw std::runtime_error("A stale layer snapshot exposed Gradient Map");
+        update["epoch"]=menuEpoch;
+        if(!packet(update) || !gradientMapMenuTarget())throw std::runtime_error("A verified Gradient Map snapshot did not enable its entry");
+        send("gradient.map.open",Json::object());
+        send("gradient.map.open");
+        if(testedActions.size()!=actionCount+1 || testedActions.back()!="gradient.map.open")
+            throw std::runtime_error("Gradient Map must dispatch exactly the current target without parameters");
+        update["flags"]=flags|(uint64_t(1)<<25);
+        if(!packet(update) || gradientMapMenuTarget())throw std::runtime_error("A locked Gradient Map still exposes editing");
+        update["flags"]=flags+(uint64_t(1)<<17);
+        if(!packet(update) || gradientMapMenuTarget())throw std::runtime_error("A multi-selection still exposes Gradient Map");
+        update["flags"]=flags;
+        update.erase("gradient_map");
+        if(!packet(update) || gradientMapMenuTarget())throw std::runtime_error("A new layer snapshot retained a Gradient Map grant");
+        update["gradient_map"]=true;
+        if(!packet(update) || !gradientMapMenuTarget())throw std::runtime_error("Gradient Map could not receive a new grant");
+        setHoldMode(true);
+        if(gradientMapMenuTarget())throw std::runtime_error("A reopened menu retained a Gradient Map grant");
+        menuEpoch=originalEpoch;layerKind=2;testedActions.resize(actionCount);
+    }
     setHoldMode(true);shapePanelOpen=true;holdMoved=true;numberFrame(ImGuiKey_None,false);
     auto* shortcutFont=menuFont(MenuTextRole::Shortcut);
     for(int i=0;i<7;++i){

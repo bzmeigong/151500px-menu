@@ -236,6 +236,7 @@ static unsigned layerMask=15;
 static int layerKind=0,layerCount=0;
 static bool textSourceLayer=false;
 static bool tableSourceLayer=false;
+static LPARAM gradientMapMenuEpoch=0;
 static unsigned quickMask=0;
 static const std::array<const char*,7> quickActions={"layer.new","layer.solid","layer.group","adjustment.curves","adjustment.hueSaturation","adjustment.colorBalance","adjustment.blackWhite"};
 static const std::array<const char*,7> quickLabels={"新建空白图层","新建纯色填充图层","选中图层打组","新建曲线调整图层","新建色相饱和度调整图层","新建色彩平衡调整图层","新建黑白调整图层"};
@@ -273,6 +274,8 @@ static bool returnInputsIdle() {
 }
 static bool canExecute() {return !menuToolsVisible() && !maskPreviewStarted && (panelKind==4?homepageCapable && !taskBusy:allowed) && !busyFeedback && !inputFocused && panelKind!=3;}
 static bool hasTextToolTarget(){return layerAware && (layerKind==4 || (layerKind==5 && textSourceLayer)) && layerCount==1;}
+static bool gradientMapMenuTarget(){return gradientMapMenuEpoch!=0 && gradientMapMenuEpoch==menuEpoch &&
+    panelKind==2 && capsReady && layerAware && layerKind==7 && layerCount==1 && !layerLocked && !layerBackground && canExecute();}
 static const char* textToolLabel(){return layerKind==5?(tableSourceLayer?"编辑表格":"文字源"):"画布排版";}
 static bool toolEnabled(int i) {return canExecute() && panelKind!=4 && (i==0?layerSearchReady:textSplitReady && hasTextToolTarget() && !layerLocked);}
 static bool shapeToolsEnabled() {return panelKind==1 && shapeToolsReady && layerAware && layerCount && layerKind && canExecute();}

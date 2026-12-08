@@ -366,11 +366,15 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                 if(hoverReturn || busyWake){menuEpoch=value.at("next_epoch").get<LPARAM>();shapeReturning=hoverReturnConfirmed=busyMenuWake=false;
                     busyFeedback=taskHasResult=taskFailed=false;completionStarted=0;notice.clear();taskError.clear();previewProgress.clear();
                     shapePanelOpen=shapeAutoExpanded=false;shapeExpansion={};shapeHoverReady=false;holdFinished=false;pinned=true;allowed=capable&&!taskBusy;}
+                const bool mapReported=value.contains("gradient_map") && value.at("gradient_map")==true;
+                gradientMapMenuEpoch=!hoverReturn && !busyWake && mapReported && panelKind==2 && !inputFocused &&
+                    layerKind==7 && layerCount==1 && !layerLocked && !layerBackground?menuEpoch:0;
                 if(!shapePanelOpen && !shapeExpansion.epoch)expandCurrentShapeFill();
             }else {shapeEditor.prepare(value);expandCurrentShapeFill();}
         }
         catch(...) {
             if(data->dwData==openTag)return FALSE;
+            if(data->dwData==0x4d435458)gradientMapMenuEpoch=0;
             shapeEditor.prepare(Json{{"available",false}});
         }
         frameDirty=true;
@@ -425,7 +429,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         if (IsWindowVisible(hwnd) && GetCursorPos(&point)) finishHold(point);
         return 0;
     }
-    if (msg==WM_APP+12) {panelKind=wp<=4?static_cast<int>(wp):0;inputFocused=lp!=0;resetMenu();return 0;}
+    if (msg==WM_APP+12) {gradientMapMenuEpoch=0;panelKind=wp<=4?static_cast<int>(wp):0;inputFocused=lp!=0;resetMenu();return 0;}
     if (msg==WM_APP) {
         std::unique_ptr<Json> event(reinterpret_cast<Json*>(lp));
         try { accept(*event); } catch (const std::exception& error) { notice=error.what(); }
@@ -444,6 +448,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     }
     if (msg==WM_SHOWWINDOW) {
         opened=wp!=0;
+        if(!opened)gradientMapMenuEpoch=0;
         const bool keepTypeset=menuTools.active && menuTools.mode=="typeset" && !holdFinished;
         if(!opened)menuTools.closeFontSamples();
         if(gradientWindow){

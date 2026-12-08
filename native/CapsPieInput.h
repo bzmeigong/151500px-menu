@@ -44,6 +44,7 @@ static int holdActionAt(POINT point) {
     return -1;
 }
 static void setHoldMode(bool enabled) {
+    gradientMapMenuEpoch=0;
     globalSettings.visible=globalSettings.pending=globalSettings.saved=false;
     gradientOffered=gradientLaunching=gradientOfferFailed=false;
     busyMenuWake=enabled && taskBusy && panelKind==2 && !inputFocused;

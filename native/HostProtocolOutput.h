@@ -3,6 +3,7 @@
 // Validated action publication before loading the individual host views.
 static void send(const char* action,const Json& params=Json()) {
     if(stabilityInspection)return;
+    if(std::string_view(action)=="gradient.map.open" && (!gradientMapMenuTarget() || !params.is_null()))return;
     for(int i:{9,10})if(std::string(action)==capsActions[i] && !capsEnabled(i))return;
     if((panelKind==0 || panelKind==1) && (std::string(action)=="moveToTop" || std::string(action)=="moveToBottom" ||
                        std::string(action)=="moveUp" || std::string(action)=="moveDown" || std::string(action)=="moveDocumentTop" || std::string(action)=="moveDocumentBottom"))return;
