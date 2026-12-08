@@ -2,6 +2,7 @@
 const {extendedLabelColors,selectionKind,selectionQuickMask,nativeSelectionContext,nativeCapture,nativeSelectionProperty}=require('./src/layer-context.js');
 const createLayerSearch=require('./src/search.js');
 const createLayerView=require('./src/layer-view.js');
+const createInterfacePreferences=require('./src/interface-preferences.js');
 const createTextTools=require('./src/text.js');
 const {readLayerEffects,createStabilityFixture,sameDescriptor}=require('./src/core.js');
 const {createLayerMove,createCapsActions,createLayerCommand}=require('./src/labels-sort.js');
@@ -524,35 +525,7 @@ module.exports = function createLabels(ps, session, options={}) {
       }
     },{commandName:'Menu recent document',timeOut:0});
   }
-  let interfaceState={ui_theme:'dark',ui_font_size:'small'};
-  const interfaceRead={font:false,theme:false};let interfaceReadAt=0;
-  async function interfacePreferences(checkpoint,once=false) {
-    // Only UXP DOM/get reads. Never execute JSX or enter a modal to observe UI.
-    if(checkpoint)await checkpoint();
-    if(!once || !interfaceRead.font)try {
-      const value=ps.app.preferences.interface.textFontSize, sizes=ps.constants.FontSize || {};
-      for(const key of ['SMALL','MEDIUM','LARGE'])if(sizes[key]!==undefined && value===sizes[key]){
-        interfaceState.ui_font_size=key.toLowerCase();interfaceRead.font=true;interfaceReadAt=Date.now();
-      }
-    } catch(_) {}
-    if(checkpoint)await checkpoint();
-    if(!once || !interfaceRead.theme)try {
-      const [value]=await ps.action.batchPlay([{_obj:'get',_target:[
-        {_ref:'property',_property:'interfacePrefs'},{_ref:'application',_enum:'ordinal',_value:'targetEnum'}],
-        _options:{dialogOptions:'dontDisplay'}}],{});
-      const raw=value?.interfacePrefs?.kuiBrightnessLevel;
-      const name=typeof raw==='string'?raw:raw?._value;
-      const theme={kPanelBrightnessOriginal:'light',kPanelBrightnessLightGray:'light-gray',
-        kPanelBrightnessMediumGray:'dark-gray',kPanelBrightnessDarkGray:'dark'}[name];
-      if(theme){interfaceState.ui_theme=theme;interfaceRead.theme=true;interfaceReadAt=Date.now();}
-    } catch(_) {}
-    if(checkpoint)await checkpoint();
-    if(once)return {
-      ...(interfaceRead.theme?{ui_theme:interfaceState.ui_theme}:{}),
-      ...(interfaceRead.font?{ui_font_size:interfaceState.ui_font_size}:{}),
-      ui_preferences_complete:interfaceRead.font&&interfaceRead.theme,ui_preferences_time_ms:interfaceReadAt};
-    return {...interfaceState};
-  }
+  const interfacePreferences=createInterfacePreferences(ps);
   // Fixed read-only comparison on an owned fixture only. The before path is
   // UXP51's discarded synchronous DOM preparation followed by its fresh native
   // read; after omits only that preparation. Neither path publishes capabilities
