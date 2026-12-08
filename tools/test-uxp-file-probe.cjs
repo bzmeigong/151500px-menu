@@ -1,11 +1,28 @@
 // Verifies request fencing; simulation cannot establish actual UXP loading.
 const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
+const createTextTools = require('../uxp/offline-probe/src/text.js');
 const source = fs.readFileSync('uxp/offline-probe/main.js', 'utf8');
 async function main() {
   const files = new Map(), writes = [];
+  let tableLayer=2,tableHistory=73,tableXmp='',tableWrites=0;
   const folder = {
     createFile: async name => ({name,write: async text => {
       files.set(name, text); writes.push({name, value: name.endsWith('.jsx')?text:JSON.parse(text)});
+      if(name.startsWith('legacy-prepared-')){
+        const ready=JSON.parse(text),{schema,id,operation,token,session}=ready;
+        const accepted=JSON.parse(files.get('result-'+id+'.json'));
+        assert.equal(accepted.phase,'accepted','A durable acceptance must precede native table dispatch');
+        assert.equal(accepted.session,session);
+        assert.equal(ready.prepared.kind,'new-table');
+        assert.equal(ready.prepared.anchor_history,tableHistory);
+        assert.equal(ready.prepared.source.schema,3);
+        ++tableWrites;
+        tableLayer=31;tableHistory++;tableXmp='owned-table-xmp';
+        const identity={schema,id,operation,token,session};
+        files.set('legacy-result-'+id+'.json',JSON.stringify({...identity,phase:'completed',result:{verified:true,layer_id:tableLayer}}));
+        files.set('legacy-exited-'+id+'.json',JSON.stringify({...identity,exited:true}));
+        files.set('text-object-final-'+id+'.json',JSON.stringify({...identity,xmp:tableXmp}));
+      }
     }}),
     getEntry: async name => {
       if(!files.has(name))throw Error('missing');
@@ -27,7 +44,23 @@ async function main() {
   const scheduled=[];
   function clipboardLabels(session) {
     clipboardTarget={session,document_id:1,active_layer_id:2,layer_ids:[2]};
+    const tablePS={app:{activeDocument:{width:1500,height:1000,resolution:72,mode:'rgb',bitsPerChannel:8,
+      colorProfileName:'sRGB IEC61966-2.1'}},constants:{DocumentMode:{RGB:'rgb'},BitsPerChannelType:{EIGHT:8}},
+      core:{getActiveTool:async()=>activeTool},action:{batchPlay:async commands=>commands.map(command=>{
+        if(command._obj==='multiGet')return {layerID:tableLayer,layerKind:5};
+        assert.equal(command._obj,'get','Table preflight must never write through UXP');
+        switch(command._target[0]._property||command._target[0]._ref){
+          case 'historyState':return {ID:tableHistory};
+          case 'XMPMetadataAsUTF8':return {XMPMetadataAsUTF8:tableXmp};
+          case 'smartObjectMore':return {smartObjectMore:{}};
+          case 'smartObject':return {smartObject:{placed:{_value:'vectorData'},linked:false}};
+          default:throw Error('Unexpected table preflight read');
+        }
+      })}};
+    const tableTools=createTextTools(tablePS,session,async()=>({session,document_id:1,
+      active_layer_id:tableLayer,layer_ids:[tableLayer]}));
     return {isolationID:()=>undefined,interfacePreferences:async()=>({}),selectionContext:()=>selection,
+      readText:tableTools.read,prepareLegacyText:tableTools.prepareObject,finishLegacyText:tableTools.finishObject,
       selectionContextFresh:async()=>{
         if(beforeFreshContext)await beforeFreshContext();
         return selection;
@@ -334,6 +367,46 @@ async function main() {
   await submit({...splitRequest,id:split.id,session:heartbeat.session,expires_at_ms:now+5000});
   assert.equal(splits,1);
   assert.equal(files.get('result-'+split.id+'.json'),split.durable);
+  const readTable=async()=>{
+    tableLayer=2;tableXmp='';
+    const {response}=await smart({text_inspect:true,table_only:true});
+    assert.equal(response.text.table_only,true);
+    return response.text;
+  };
+  const cells=(rows,cols)=>Array.from({length:rows},(_,r)=>Array.from({length:cols},(_,c)=>`${r+1}:${c+1}`));
+  async function submitTable(anchor,grid) {
+    const id=(serial++).toString(16).padStart(32,'0');
+    const identity={id,token:'test-token',session:heartbeat.session,operation:'set_label'};
+    files.set('text-object-input-'+id+'.json',JSON.stringify({...identity,params:{revision:anchor.revision,cells:grid}}));
+    const request={...identity,command:'text.object',target:anchor.target,expires_at_ms:now+5000};
+    await submit(request);
+    return {request,receipt:JSON.parse(files.get('result-'+id+'.json')),
+      prepared:writes.filter(row=>row.name==='legacy-prepared-'+id+'.json')};
+  }
+  for(const [rows,cols] of [[24,12],[12,8]]){
+    const grid=cells(rows,cols),before=tableWrites;
+    const result=await submitTable(await readTable(),grid);
+    assert.equal(result.receipt.phase,'completed');
+    assert.equal(result.receipt.result.verified,true);
+    assert.equal(result.prepared.length,1);
+    assert.deepEqual(result.prepared[0].value.prepared.source.table,grid);
+    assert.equal(tableWrites,before+1);
+    await submit(result.request);
+    assert.equal(tableWrites,before+1,'The same request must never release a second native table write');
+  }
+  for(const grid of [cells(25,12),cells(24,13)]){
+    const result=await submitTable(await readTable(),grid);
+    assert.equal(result.receipt.phase,'failed');assert.equal(result.receipt.result_unknown,false);
+    assert.match(result.receipt.error,/表格单元格无效/);
+    assert.equal(result.prepared.length,0);
+  }
+  const anchor=await readTable();
+  tableHistory++;
+  const changedTable=await submitTable(anchor,cells(24,12));
+  assert.equal(changedTable.receipt.phase,'failed');assert.equal(changedTable.receipt.result_unknown,false);
+  assert.match(changedTable.receipt.error,/改变/);
+  assert.equal(changedTable.prepared.length,0);
+  assert.equal(tableWrites,2,'Oversized or stale data must not release a native table write');
   console.log('PASS: network-free startup, token, expiry, operation and duplicate fencing; smart clipboard receipts');
 }
 async function capabilityMatrix() {

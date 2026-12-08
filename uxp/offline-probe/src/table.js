@@ -1,3 +1,7 @@
+// Keep the UXP preparation limits aligned with TableGrid and the schema-3 source validator.
+const TABLE_MAX_ROWS=24;
+const TABLE_MAX_COLUMNS=12;
+
 function createTableTools(ps,session,{capture,historyRequest,descriptorCommands,batch,sameTarget,same,prepareTextObject}) {
   async function tableAnchor(target) {
     if(target.session!==session || target.layer_ids.length!==1)throw Error('请在画布中单选一个放置表格的图层');
@@ -12,7 +16,8 @@ function createTableTools(ps,session,{capture,historyRequest,descriptorCommands,
 
   async function prepareTable({request,params,row,proofBefore,doc,existing,tableOnly}) {
     const cells=params.cells;
-    if(!Array.isArray(cells)||!cells.length||cells.length>12||!Array.isArray(cells[0])||!cells[0].length||cells[0].length>8||
+    if(!Array.isArray(cells)||!cells.length||cells.length>TABLE_MAX_ROWS||
+       !Array.isArray(cells[0])||!cells[0].length||cells[0].length>TABLE_MAX_COLUMNS||
        cells.some(r=>!Array.isArray(r)||r.length!==cells[0].length||r.some(c=>typeof c!=='string'||Array.from(c).length>128||/[\x00-\x09\x0b-\x1f]/.test(c))))throw Error('表格单元格无效');
     if(doc.mode!==ps.constants.DocumentMode.RGB||doc.bitsPerChannel!==ps.constants.BitsPerChannelType.EIGHT)throw Error('表格需要 RGB 8 位文档');
     if(existing&&(!params.object_source||!/^[0-9a-f]{64}$/.test(params.object_render)))throw Error('对象源身份不完整');
