@@ -4,10 +4,10 @@ VSVersionInfo(
   kids=[StringFileInfo([StringTable('040904B0', [
     StringStruct('CompanyName', '151500px-menu'),
     StringStruct('FileDescription', '151500px-menu desktop application'),
-    StringStruct('FileVersion', '0.4.595'),
+    StringStruct('FileVersion', '0.4.596'),
     StringStruct('InternalName', '151500px-menu'),
     StringStruct('OriginalFilename', '151500px-menu.exe'),
     StringStruct('ProductName', '151500px-menu'),
-    StringStruct('ProductVersion', '0.4.595')
+    StringStruct('ProductVersion', '0.4.596')
   ])]), VarFileInfo([VarStruct('Translation', [1033,1200])])]
 )
