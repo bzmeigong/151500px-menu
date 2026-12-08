@@ -1167,7 +1167,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             ImGui::ActivateItemByID(tableOptions->GetID("删除列"));boxFrame();
             if(editor.cells[0]!=std::vector<std::string>{"first","second"})
                 throw std::runtime_error("Delete column removed the wrong cells");
-            const auto priorTable=editor.cells;editor.selectTableCell(8+1,false);
+            const auto priorTable=editor.cells;editor.selectTableCell(TableGrid::index(1,1),false);
             const size_t undoBeforePaste=editor.undoDrafts.size();
             const char* spreadsheet="中文\t2\t3\t4\t5\r\n6\t7\t8\t9\t10\r\n11\t12\t13\t14\t15\r\n16\t17\t18\t19\t20\r\n";
             if(!editor.pasteTableBlock(spreadsheet) || editor.cells.size()!=5 || editor.cells.front().size()!=6 ||
@@ -1270,7 +1270,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             if(editor.tableEditing || editor.cells!=tableCells)throw std::runtime_error("Esc did not cancel the inline editing session");
             io.AddKeyEvent(ImGuiKey_Delete,true);boxFrame();io.AddKeyEvent(ImGuiKey_Delete,false);boxFrame();
             if(!editor.cells[1][0].empty())throw std::runtime_error("Delete did not clear selected cell");
-            editor.restoreDraft(false);editor.selectTableCell(8,false);
+            editor.restoreDraft(false);editor.selectTableCell(TableGrid::index(1,0),false);
             auto& clipboard=ImGui::GetPlatformIO();
             const auto savedGet=clipboard.Platform_GetClipboardTextFn;
             const auto savedSet=clipboard.Platform_SetClipboardTextFn;
@@ -1292,7 +1292,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             clipboard.Platform_ClipboardUserData=savedData;
             if(editor.cells.size()!=3 || editor.cells[1][1]!="B" || editor.cells[2][0]!="C" || editor.tableEditing)
                 throw std::runtime_error("Inline TSV paste was flattened into one cell");
-            editor.restoreDraft(false);editor.selectTableCell(8,false);
+            editor.restoreDraft(false);editor.selectTableCell(TableGrid::index(1,0),false);
             activateIcon(toolbar,"##canvas-background",2,"纯色背景");
             if(editor.backgroundMode!=2 || editor.cells!=tableCells || editor.tableCell!=TableGrid::index(1,0))
                 throw std::runtime_error("Table background choice moved or changed the draft");
