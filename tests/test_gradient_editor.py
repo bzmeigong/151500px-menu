@@ -566,18 +566,12 @@ class GradientMapMenuTargetTests(unittest.IsolatedAsyncioTestCase):
                 editor.prepare_window.assert_not_awaited()
                 desktop.hide_if_epoch.assert_not_called()
 
-    async def test_original_locked_map_and_stale_effect_do_not_get_the_map_read(self):
+    async def test_original_locked_map_does_not_get_the_map_read(self):
         editor, _, transport, _, _ = self.opening()
         editor.app.desktop.menu_layer_context['locked'] = True
         with self.assertRaisesRegex(ValueError, '未锁定渐变映射图层'):
             await editor.open({'menu_epoch': 6}, map_edit=True)
         transport.call.assert_not_called()
-
-        editor, _, transport, _, _ = self.opening()
-        with self.assertRaisesRegex(RuntimeError, '请选择一个未锁定的 Photoshop 图层'):
-            await editor.open({'menu_epoch': 6}, effect=True)
-        transport.call.assert_not_called()
-
 
 class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def bind_window(self, editor, process, hwnd=11, owner=12, epoch=4):
@@ -585,47 +579,131 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         editor.window = GradientWindow(process, hwnd, owner, epoch)
         return editor.window
 
+    def overlay_opening(self):
+        root=self.enterContext(tempfile.TemporaryDirectory())
+        target={'session':'s','document_id':7,'active_layer_id':9,'layer_ids':[9]}
+        snapshot={'revision':'effect-1','available':True,'target':target,
+                  'gradient':deepcopy(BASE['fill']),'color':{'mode':'RGBColor','depth':8,'profile':None}}
+        bridge=SimpleNamespace(transport=SimpleNamespace(call=Mock(return_value={'effect_gradient':snapshot})),
+            _status_snapshot=lambda:{},busy=False,execute_shape=AsyncMock(),execute_gradient_effect=AsyncMock(
+                return_value={'result':json.dumps({'verified':True})}))
+        desktop=SimpleNamespace(visible=True,menu_epoch=6,target=75,hwnd=87,color_editor_active=False,
+            menu_layer_context={**target,'plugin_time_ms':time.time()*1000},
+            panel_context=SimpleNamespace(current={'kind':'layers'}),preview_input_guard=False,
+            require_action_focus=Mock(),hide_if_epoch=Mock(),_workspace_root=lambda hwnd:75 if hwnd==75 else 0,
+            gui=SimpleNamespace(IsWindow=lambda hwnd:hwnd==87,IsWindowVisible=lambda hwnd:hwnd==87,
+                                GetWindow=Mock(return_value=75),GetForegroundWindow=Mock(return_value=75)))
+        app=SimpleNamespace(desktop=desktop,operation_lock=asyncio.Lock(),runtime=root,bridge=bridge,
+                            dispatch=AsyncMock(),broadcast=AsyncMock())
+        editor=GradientEditor(app)
+        editor.prepare_window=AsyncMock(return_value=(SimpleNamespace(stdin=Mock()),99))
+        editor.show_loading=AsyncMock()
+        editor.start_window=AsyncMock()
+        editor.require_focus=Mock()
+        editor.in_scope=Mock(return_value=True)
+        return editor,target,snapshot
+
     async def test_overlay_opens_fixed_target_and_only_applies_through_the_effect_transaction(self):
-        with tempfile.TemporaryDirectory() as root:
-            target={'session':'s','document_id':7,'active_layer_id':9,'layer_ids':[9]}
-            snapshot={'revision':'effect-1','available':True,'target':target,
-                      'gradient':deepcopy(BASE['fill']),'color':{'mode':'RGBColor','depth':8,'profile':None}}
-            bridge=SimpleNamespace(transport=SimpleNamespace(call=Mock(return_value={'effect_gradient':snapshot})),
-                _status_snapshot=lambda:{},busy=False,execute_shape=AsyncMock(),execute_gradient_effect=AsyncMock(
-                    return_value={'result':json.dumps({'verified':True})}))
-            desktop=SimpleNamespace(visible=True,menu_epoch=6,target=75,color_editor_active=False,
-                menu_layer_context={**target,'plugin_time_ms':time.time()*1000},
-                panel_context=SimpleNamespace(current={'kind':'layers'}),preview_input_guard=False,
-                require_action_focus=Mock(),hide_if_epoch=Mock())
-            app=SimpleNamespace(desktop=desktop,operation_lock=asyncio.Lock(),runtime=root,bridge=bridge,
-                                dispatch=AsyncMock(),broadcast=AsyncMock())
-            editor=GradientEditor(app)
-            editor.prepare_window=AsyncMock(return_value=(SimpleNamespace(stdin=Mock()),99))
-            editor.show_loading=AsyncMock()
-            editor.start_window=AsyncMock()
-            editor.require_focus=Mock()
-            editor.in_scope=Mock(return_value=True)
-            with patch('backend.gradient_editor.require_available'):
-                await editor.open({'menu_epoch':6},effect=True)
-                bridge.transport.call.assert_called_once_with('inspect',effect_gradient_target=target)
-                self.assertFalse(editor.live)
-                self.assertFalse(editor.legacy_preview)
-                self.assertEqual(editor.channel,'fill')
-                draft=deepcopy(editor.base)
-                draft['fill']['options']['angle']=70
-                await editor.request('gradient.update',{'draft':draft,'pointerReleased':True})
-                bridge.execute_gradient_effect.assert_not_awaited()
-                self.assertTrue(editor.path.is_file())
-                await editor.request('gradient.apply',{'draft':draft})
-                await editor.task
-            bridge.execute_gradient_effect.assert_awaited_once()
-            call=bridge.execute_gradient_effect.await_args
-            self.assertEqual(call.args,('effect-1',draft['fill']))
-            self.assertEqual(call.kwargs['frozen_target'],target)
-            bridge.execute_shape.assert_not_awaited()
-            app.dispatch.assert_not_awaited()
-            self.assertFalse(editor.path.exists())
-            self.assertFalse(app.operation_lock.locked())
+        editor,target,_=self.overlay_opening()
+        app=editor.app
+        bridge=app.bridge
+        with patch('backend.gradient_editor.require_available'):
+            await editor.open({'menu_epoch':6},effect=True)
+            bridge.transport.call.assert_called_once()
+            call=bridge.transport.call.call_args
+            self.assertEqual(call.args,('inspect',))
+            self.assertEqual(call.kwargs['effect_gradient_target'],target)
+            self.assertEqual(call.kwargs['expected_session'],target['session'])
+            self.assertTrue(callable(call.kwargs['before_publish']))
+            self.assertFalse(editor.live)
+            self.assertFalse(editor.legacy_preview)
+            self.assertEqual(editor.channel,'fill')
+            draft=deepcopy(editor.base)
+            draft['fill']['options']['angle']=70
+            await editor.request('gradient.update',{'draft':draft,'pointerReleased':True})
+            bridge.execute_gradient_effect.assert_not_awaited()
+            self.assertTrue(editor.path.is_file())
+            await editor.request('gradient.apply',{'draft':draft})
+            await editor.task
+        bridge.execute_gradient_effect.assert_awaited_once()
+        call=bridge.execute_gradient_effect.await_args
+        self.assertEqual(call.args,('effect-1',draft['fill']))
+        self.assertEqual(call.kwargs['frozen_target'],target)
+        bridge.execute_shape.assert_not_awaited()
+        app.dispatch.assert_not_awaited()
+        self.assertFalse(editor.path.exists())
+        self.assertFalse(app.operation_lock.locked())
+
+    async def test_overlay_old_menu_reuses_one_authoritative_same_target_inspect(self):
+        editor,target,response=self.overlay_opening()
+        app=editor.app
+        app.desktop.menu_layer_context.update(plugin_time_ms=time.time()*1000-258000,active_layer_id=None)
+
+        def inspect(operation, *, effect_gradient_target, expected_session, before_publish):
+            self.assertEqual((operation,effect_gradient_target,expected_session),('inspect',target,target['session']))
+            self.assertTrue(app.operation_lock.locked())
+            before_publish()
+            return {'effect_gradient':response}
+
+        app.bridge.transport.call.side_effect=inspect
+        with patch('backend.gradient_editor.require_available'):
+            await editor.open({'menu_epoch':6},effect=True)
+        app.bridge.transport.call.assert_called_once()
+        editor.start_window.assert_awaited_once()
+        app.bridge.execute_gradient_effect.assert_not_awaited()
+        self.assertEqual(editor.target,target)
+
+    async def test_overlay_rejects_missing_or_explicitly_unavailable_menu_target_before_inspect(self):
+        for patch_target in ({'layer_ids':[]},{'locked':True},{'background':True},
+                             {'active_layer_id':10},{'session':None}):
+            with self.subTest(patch_target=patch_target):
+                editor,_,_=self.overlay_opening()
+                editor.app.desktop.menu_layer_context.update(patch_target)
+                with self.assertRaisesRegex(RuntimeError,'请选择一个未锁定'):
+                    await editor.open({'menu_epoch':6},effect=True)
+                editor.app.bridge.transport.call.assert_not_called()
+                editor.prepare_window.assert_not_awaited()
+
+    async def test_overlay_rejects_changed_menu_or_live_target_at_read_boundaries(self):
+        for phase,change in (
+            ('before',lambda desk: setattr(desk,'menu_epoch',desk.menu_epoch+1)),
+            ('before',lambda desk: desk.gui.GetWindow.configure_mock(return_value=77)),
+            ('after',lambda desk: setattr(desk,'target',77)),
+            ('after',lambda desk: desk.gui.GetForegroundWindow.configure_mock(return_value=98)),
+            ('after',lambda desk: desk.menu_layer_context.update(document_id=56)),
+            ('after',lambda desk: desk.menu_layer_context.update(locked=True)),
+        ):
+            with self.subTest(phase=phase,change=change):
+                editor,_,response=self.overlay_opening()
+                app=editor.app
+
+                def inspect(*args,before_publish,**kwargs):
+                    if phase=='before':
+                        change(app.desktop)
+                    before_publish()
+                    if phase=='after':
+                        change(app.desktop)
+                    return {'effect_gradient':response}
+
+                app.bridge.transport.call.side_effect=inspect
+                with patch('backend.gradient_editor.require_available'), self.assertRaises(RuntimeError):
+                    await editor.open({'menu_epoch':6},effect=True)
+                app.bridge.transport.call.assert_called_once()
+                editor.start_window.assert_not_awaited()
+                app.bridge.execute_gradient_effect.assert_not_awaited()
+
+    async def test_overlay_cannot_open_from_negative_or_foreign_uxp_effect_inspection(self):
+        for changed in ({'available':False},{'session':'other'},{'document_id':56},{'layer_ids':[10]}):
+            with self.subTest(changed=changed):
+                editor,target,response=self.overlay_opening()
+                if 'available' in changed:
+                    response.update(changed)
+                else:
+                    response['target']={**target,**changed}
+                with patch('backend.gradient_editor.require_available'), self.assertRaisesRegex(RuntimeError,'没有可编辑'):
+                    await editor.open({'menu_epoch':6},effect=True)
+                editor.app.bridge.transport.call.assert_called_once()
+                editor.start_window.assert_not_awaited()
 
     def test_gradient_overlay_journal_refuses_incomplete_or_wrong_target_receipts(self):
         with tempfile.TemporaryDirectory() as root:
