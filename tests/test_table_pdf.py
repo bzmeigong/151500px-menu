@@ -92,21 +92,64 @@ class TablePdfTests(unittest.TestCase):
                 {'cells':['𠀀'],'family':None}, {'cells':['new'],'family':None},
                 {'cells':['𠀀'],'family':'Microsoft YaHei'}])
     def test_table_trial_keeps_reference_fallback_and_engine_cache_separate(self):
-        reference = [{'path':'reference'}]
-        directwrite = [{'path':'native'}]
+        reference = {'path':'reference'}
+        directwrite = {'path':'native'}
+        sample = '\u4e2d'
+        key = (sample, False)
         with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(table_pdf,'_request_outlines',
-                side_effect=[None,directwrite]) as native, patch.object(table_pdf,'_request_wpf',
-                return_value=reference) as wpf:
-            self.assertEqual(table_pdf._glyphs(['中']),reference)
+                side_effect=[None,[directwrite]]) as native, patch.object(table_pdf,'_request_wpf',
+                return_value=[reference]) as wpf:
+            with patch.dict('os.environ', {'PX_MENU_DIRECTWRITE_TABLE_TRIAL':'0'}):
+                self.assertEqual(list(table_pdf._table_outlines([[sample]],None,False)),[(key,reference)])
             native.assert_not_called()
-            with self.assertLogs(table_pdf.log,level='WARNING'):
-                self.assertEqual(table_pdf._glyphs(['中'],try_directwrite=True),reference)
-            with self.assertLogs(table_pdf.log,level='INFO'):
-                self.assertEqual(table_pdf._glyphs(['中'],try_directwrite=True),directwrite)
-                self.assertEqual(table_pdf._glyphs(['中'],try_directwrite=True),directwrite)
-            self.assertEqual(table_pdf._glyphs(['中']),reference)
+            with patch.dict('os.environ', {'PX_MENU_DIRECTWRITE_TABLE_TRIAL':'1'}):
+                with self.assertLogs(table_pdf.log,level='WARNING'):
+                    self.assertEqual(list(table_pdf._table_outlines([[sample]],None,False)),[(key,reference)])
+                with self.assertLogs(table_pdf.log,level='INFO'):
+                    self.assertEqual(list(table_pdf._table_outlines([[sample]],None,False)),[(key,directwrite)])
+                    self.assertEqual(list(table_pdf._table_outlines([[sample]],None,False)),[(key,directwrite)])
+            self.assertEqual(table_pdf._glyphs([sample]),[reference])
         self.assertEqual(native.call_count,2)
         self.assertEqual(wpf.call_count,1)
+
+    def test_late_trial_failure_falls_back_to_wpf_for_all_batches_and_weights(self):
+        body = [f'Cell {i}' for i in range(97)]
+        rows = [['Heading'],*[[cell] for cell in body]]
+        for missing in ('later regular batch', 'bold heading'):
+            with self.subTest(missing=missing):
+                def unverified(payload, *, missing_ok):
+                    if missing == 'later regular batch' and payload['cells'] == body[-1:]:
+                        return None
+                    if missing == 'bold heading' and payload.get('bold'):
+                        raise ValueError('Invalid bold reply')
+                    return [{'path':'directwrite'} for _ in payload['cells']]
+
+                def reference(payload):
+                    path = 'wpf-bold' if payload.get('bold') else 'wpf-regular'
+                    return [{'path':path} for _ in payload['cells']]
+
+                with patch.dict('os.environ', {'PX_MENU_DIRECTWRITE_TABLE_TRIAL':'1'}), \
+                     patch.dict(table_pdf._glyph_cache,{},clear=True), \
+                     patch.object(table_pdf,'_request_outlines',side_effect=unverified) as native, \
+                     patch.object(table_pdf,'_request_wpf',side_effect=reference) as wpf, \
+                     self.assertLogs(table_pdf.log,level='WARNING') as warnings:
+                    found = dict(table_pdf._table_outlines(rows,'Exact family',True))
+                self.assertEqual(found,{**{(cell,False):{'path':'wpf-regular'} for cell in body},
+                                         ('Heading',True):{'path':'wpf-bold'}})
+                self.assertEqual([entry.args[0]['cells'] for entry in wpf.call_args_list],
+                                 [body[:96],body[96:],['Heading']])
+                self.assertEqual(wpf.call_args.args[0],{'family':'Exact family','cells':['Heading'],'bold':True})
+                self.assertEqual(native.call_count,2 if missing == 'later regular batch' else 3)
+                self.assertEqual(len(warnings.output),1)
+
+    def test_missing_directwrite_executable_never_retries_the_same_binary(self):
+        payload = {'family':None,'cells':['body']}
+        with patch.object(table_pdf,'_worker_request',side_effect=FileNotFoundError) as worker, \
+             patch.object(table_pdf.subprocess,'run') as one_shot:
+            with self.assertRaises(FileNotFoundError):
+                table_pdf._request_outlines(payload,missing_ok=True)
+        worker.assert_called_once_with(payload)
+        one_shot.assert_not_called()
 
     def test_glyph_protocol_checks_metrics_paths_styles_and_missing_face(self):
         path='0 0 m\n1 1 l\n2 4 6 2 8 0 c\nh\nf*\n'
@@ -179,9 +222,10 @@ class TablePdfTests(unittest.TestCase):
     def test_directwrite_bold_trial_can_fall_back_to_bold_wpf(self):
         shape = [{'path':'bold-wpf'}]
         request = {'cells':['标题'],'family':None,'bold':True}
-        with patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(table_pdf,'_request_outlines',
+        with patch.dict('os.environ', {'PX_MENU_DIRECTWRITE_TABLE_TRIAL':'1'}), \
+             patch.dict(table_pdf._glyph_cache,{},clear=True), patch.object(table_pdf,'_request_outlines',
                 return_value=None) as native, patch.object(table_pdf,'_request_wpf',return_value=shape) as wpf:
             with self.assertLogs(table_pdf.log,level='WARNING'):
-                self.assertEqual(table_pdf._glyphs(['标题'],try_directwrite=True,bold=True),shape)
+                self.assertEqual(list(table_pdf._table_outlines([['标题']],None,True)),[(('标题',True),shape[0])])
             native.assert_called_once_with(request,missing_ok=True)
             wpf.assert_called_once_with(request)

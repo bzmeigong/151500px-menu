@@ -71,12 +71,14 @@ class TableAppearanceTests(unittest.TestCase):
     def test_header_and_body_keep_the_opt_in_glyph_engine(self):
         outline = {'bounds': [0, 0, 10, 10], 'path': '0 0 10 10 re f'}
         with patch.dict(os.environ, {'PX_MENU_DIRECTWRITE_TABLE_TRIAL': '1'}), \
-                patch.object(table_pdf, '_glyphs', return_value=[outline]) as glyphs:
+                patch.object(table_pdf, '_directwrite_table_glyphs', return_value=[outline]) as native, \
+                patch.object(table_pdf, '_glyphs') as legacy:
             self.draw({'header': True, 'header_bold': True}, [['Header'], ['Body']])
-        self.assertEqual(glyphs.call_args_list, [
-            call(['Body'], try_directwrite=True),
-            call(['Header'], try_directwrite=True, text_family=None, bold=True),
+        self.assertEqual(native.call_args_list, [
+            call(['Body']),
+            call(['Header'], text_family=None, bold=True),
         ])
+        legacy.assert_not_called()
 
     def test_three_line_single_row_has_two_distinct_terminal_lines(self):
         content = self.draw({'header': True, 'header_rule': True, 'border_style': 'three-line'}, [['', '']])

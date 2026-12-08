@@ -161,6 +161,8 @@ def _worker_request(payload, *, wpf=False):
 def _request_outlines(payload, *, missing_ok):
     try:
         return _read_glyph_response(_worker_request(payload), payload, missing_ok=missing_ok)
+    except FileNotFoundError:
+        raise  # The one-shot command uses the same missing executable.
     except (Empty, OSError, ValueError):
         _stop_glyph_worker()
     # The worker is isolated and read-only. A failed transport may be retried
@@ -273,34 +275,28 @@ def _cell_insets(style, width, height, density, rule, tags):
     return (top,right,bottom,left),tuple(max(cell_rule,n) for n in content),cell_rule
 
 
-def _glyphs(cells, *, text_family=None, try_directwrite=False, bold=False):
+def _cached_table_glyphs(cells, family, bold, engine, reader):
     if type(bold) is not bool:
         raise ValueError('表格字重无效')
-    if not cells:
-        return []
+    keys = [(engine, family, bold, cell) for cell in cells]
 
-    def cached(engine, reader):
-        keys = [(engine, text_family, bold, cell) for cell in cells]
+    def request(items):
+        payload = {'family': family, 'cells': [cell for _, _, _, cell in items]}
+        if bold:
+            payload['bold'] = True
+        return reader(payload)
 
-        def request(items):
-            payload = {'family': text_family, 'cells': [cell for _, _, _, cell in items]}
-            if bold:
-                payload['bold'] = True
-            return reader(payload)
+    return _cached_glyphs(keys, request)
 
-        return _cached_glyphs(keys, request)
 
-    if try_directwrite:
-        try:
-            result = cached('table-directwrite', lambda payload: _request_outlines(payload, missing_ok=True))
-        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
-            result = None
-        if result is not None:
-            log.info('DirectWrite 表格试验使用原生字形')
-            return result
-        log.warning('DirectWrite 表格试验回退到已验证的 WPF 字形')
+def _directwrite_table_glyphs(cells, *, text_family=None, bold=False):
+    return _cached_table_glyphs(cells, text_family, bold, 'table-directwrite',
+                                lambda payload: _request_outlines(payload, missing_ok=True))
+
+
+def _glyphs(cells, *, text_family=None, bold=False):
     try:
-        return cached('table-wpf', _request_wpf)
+        return _cached_table_glyphs(cells, text_family, bold, 'table-wpf', _request_wpf)
     except FileNotFoundError as error:
         raise ValueError('缺少表格字形排版组件 ControlHost.exe') from error
     except subprocess.TimeoutExpired as error:
@@ -315,8 +311,6 @@ def _visible_cell(value):
 
 def _table_outlines(rows, family, bold_header):
     glyph_options = {'text_family': family} if family else {}
-    if os.environ.get('PX_MENU_DIRECTWRITE_TABLE_TRIAL') == '1':
-        glyph_options['try_directwrite'] = True
     regular, bold = {}, {}
     for row, values in enumerate(rows):
         cells = bold if row == 0 and bold_header else regular
@@ -324,18 +318,31 @@ def _table_outlines(rows, family, bold_header):
             for line in value.split('\n'):
                 if _visible_cell(line):
                     cells[line] = None
-    for weight, cells in ((False, regular), (True, bold)):
-        if not cells:
-            continue
-        values = list(cells)
-        for start in range(0,len(values),96):
-            group = values[start:start+96]
+
+    def read_batches(reader):
+        for weight, cells in ((False, regular), (True, bold)):
+            values = list(cells)
             options = dict(glyph_options, text_family=family, bold=True) if weight else glyph_options
-            outlines = _glyphs(group, **options)
-            if outlines is None:
-                raise ValueError('所选表格字体无法生成全部单元格的矢量字形，请选择包含这些字符的字体')
-            for value, outline in zip(group, outlines, strict=True):
-                yield (value, weight), outline
+            for start in range(0, len(values), 96):
+                group = values[start:start+96]
+                outlines = reader(group, **options)
+                if outlines is None:
+                    raise ValueError('所选表格字体无法生成全部单元格的矢量字形，请选择包含这些字符的字体')
+                for value, outline in zip(group, outlines, strict=True):
+                    yield (value, weight), outline
+
+    if (regular or bold) and os.environ.get('PX_MENU_DIRECTWRITE_TABLE_TRIAL') == '1':
+        try:
+            # Resolve every batch before yielding any native outlines so a
+            # late fallback cannot mix engines in the same PDF.
+            outlines = list(read_batches(_directwrite_table_glyphs))
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+            log.warning('DirectWrite 表格试验回退到已验证的 WPF 字形')
+        else:
+            log.info('DirectWrite 表格试验使用原生字形')
+            yield from outlines
+            return
+    yield from read_batches(_glyphs)
 
 
 def _draw_cell_lines(ops, value, bold, forms, box, em, align, vertical, ink):
