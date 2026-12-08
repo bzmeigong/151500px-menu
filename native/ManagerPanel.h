@@ -1,5 +1,6 @@
 #pragma once
 #include <shobjidl.h>
+#include <string_view>
 #include "ManagerDiagnosticClock.h"
 
 static std::string shortcut(const std::string& raw);
@@ -7,6 +8,7 @@ static std::string shortcut(const std::string& raw);
 namespace ManagerPanel {
 inline constexpr wchar_t title[]=L"151500px-menu — 后台管理";
 inline constexpr float minWidth=560, minHeight=320;
+inline constexpr char shortcutCheckAction[]="settings.shortcuts.validate";
 
 struct Label {
     const char* chinese;
@@ -78,9 +80,11 @@ public:
 
     bool send(const std::string& action,const Json& args){
         if(failed)return false;
-        const std::string request=Json{{"id",++requestId},{"action",action},{"args",args}}.dump()+'\n';
+        const std::string request=Json{{"id",requestId+1},{"action",action},{"args",args}}.dump()+'\n';
+        if(request.size()>maxRequest)return false;
+        ++requestId;
         DWORD wrote=0;
-        if(request.size()>maxRequest || !WriteFile(output,request.data(),DWORD(request.size()),&wrote,nullptr) || wrote!=request.size()){
+        if(!WriteFile(output,request.data(),DWORD(request.size()),&wrote,nullptr) || wrote!=request.size()){
             failed=true;
             return false;
         }
@@ -118,11 +122,12 @@ class Panel {
     Pipe pipe;
     float scale=1.f;
     Json state=Json::object(),draft=Json::object();
+    Json requestedShortcuts,checkedShortcuts,shortcutRowIssues;
     int group=0,tab=0,diagnosticScope=0,testProfile=0;
     std::string pending,notice,photoshopPath,logText,packageToken,packageKind,packageDescription,taskId,comId,comDetails;
     std::string releaseNotesVersion;
     Rows comVersions;
-    Clock::time_point refresh{},sent{};
+    Clock::time_point refresh{},sent{},shortcutCheckAfter{};
     ManagerDiagnosticClock diagnosticClock;
     int lastDiagnosticSeconds=0;
     bool isEnglish=false,taskSelectionInitialized=false,reportedTransportFailure=false,slow=false;
@@ -178,10 +183,15 @@ class Panel {
         if(button(label,enabled && canAct()))submit(command,args);
     }
     void submit(const char* action,const Json& args=Json::object()){
-        if(!pending.empty() || !pipe.send(action,args))return;
+        if(!pending.empty())return;
+        if(!pipe.send(action,args)){
+            if(!pipe.failed && std::string_view(action)!=shortcutCheckAction)
+                notice=t({"管理请求超出长度限制","Management request is too large"});
+            return;
+        }
         pending=action;
         sent=Clock::now();
-        if(pending!="status")notice=t({"正在处理…","Working…"});
+        if(pending!="status" && pending!=shortcutCheckAction)notice=t({"正在处理…","Working…"});
     }
     void rememberPackage(const Json& data){
         packageToken=text(valueAt(data,{"token"}));
@@ -193,6 +203,18 @@ class Panel {
     void handle(const Json& response){
         std::string action=std::move(pending);
         pending.clear();
+        if(action==shortcutCheckAction){
+            if(requestedShortcuts.is_null() || requestedShortcuts!=shortcutDraft()){
+                requestedShortcuts=Json{};
+                return;
+            }
+            const auto& issues=valueAt(response,{"data","issues"});
+            if(yes(valueAt(response,{"ok"})) && issues.is_object()){
+                checkedShortcuts=requestedShortcuts;
+                shortcutRowIssues=issues;
+            }
+            return;
+        }
         const auto now=Clock::now();
         refresh=now+std::chrono::milliseconds(action=="status"?2500:0);
         if(!yes(valueAt(response,{"ok"}))){notice=text(valueAt(response,{"error"}));return;}
@@ -271,8 +293,42 @@ class Panel {
         const auto current=text(field(key,binding));
         auto edited=current;
         editField("##setting",label,edited);
-        if(current!=edited)draft[key]=std::move(edited);
+        if(current!=edited){
+            draft[key]=std::move(edited);
+            if(binding)shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(180);
+        }
         ImGui::PopID();
+    }
+    Json shortcutDraft()const{
+        static constexpr std::string_view prefix="shortcuts.";
+        Json shortcuts;
+        for(const auto& item:draft.items()){
+            const auto& key=item.key();
+            if(key.compare(0,prefix.size(),prefix)!=0)continue;
+            if(shortcuts.is_null()){
+                shortcuts=value({"settings","shortcuts"});
+                if(!shortcuts.is_object())return {};
+                shortcuts.erase("moveUp");
+                shortcuts.erase("moveDown");
+            }
+            shortcuts[key.substr(prefix.size())]=item.value();
+        }
+        return shortcuts;
+    }
+    bool shortcutDraftAllowsSave(const Json& shortcuts)const{
+        return shortcuts.is_null() || (shortcuts==checkedShortcuts && shortcutRowIssues.empty());
+    }
+    void shortcutIssueLine(Label label){
+        ImGui::PushStyleColor(ImGuiCol_Text,ImGui::GetStyleColorVec4(MenuControls::warningText));
+        line(t(label),MenuTextRole::Secondary);
+        ImGui::PopStyleColor();
+    }
+    void shortcutRowIssue(const char* binding){
+        const auto& issue=valueAt(shortcutRowIssues,{binding});
+        if(issue=="conflict")shortcutIssueLine({"快捷键不能重复","Shortcut already assigned"});
+        else if(issue=="required")shortcutIssueLine({"唤出与收起快捷键不能为空","Open and close shortcuts are required"});
+        else if(issue=="incomplete")shortcutIssueLine({"请选择触发键","Choose a trigger key"});
+        else if(issue=="invalid")shortcutIssueLine({"快捷键包含不支持的按键或组合","Unsupported shortcut key or combination"});
     }
     void editToggle(const char* key,Label label){
         ImGui::PushID(key);
@@ -383,10 +439,23 @@ class Panel {
         action({"退出后台服务","Quit service"},"service.quit",idle());
     }
     void settings(Page selected){
-        if(button({"保存","Save"},!draft.empty() && canAct()))submit("settings.patch",{{"settings",draft}});
+        const auto shortcuts=shortcutDraft();
+        const bool checked=!shortcuts.is_null() && shortcuts==checkedShortcuts;
+        const bool save=button({"保存","Save"},!draft.empty() && canAct() && shortcutDraftAllowsSave(shortcuts));
+        const bool editingAllowed=pending.empty() || pending=="status" || pending==shortcutCheckAction;
         ImGui::SameLine();
-        if(button({"取消","Cancel"},!draft.empty() && (pending.empty() || pending=="status")))draft.clear();
-        ImGui::BeginDisabled(!connected() || (!pending.empty() && pending!="status"));
+        if(button({"取消","Cancel"},!draft.empty() && editingAllowed)){
+            draft.clear();
+            checkedShortcuts=requestedShortcuts=Json{};
+        }
+        if(!draft.empty() && !shortcutDraftAllowsSave(shortcuts)){
+            if(checked)shortcutIssueLine({"保存前请修正快捷键","Fix the shortcuts before saving"});
+            else if(shortcuts==requestedShortcuts && pending!=shortcutCheckAction){
+                shortcutIssueLine({"未能检查快捷键，请缩短或修正后重试","Could not check shortcuts. Shorten or fix them and retry."});
+                if(button({"重试检查","Retry check"},canAct()))requestedShortcuts=Json{};
+            }else line(t({"正在检查快捷键…","Checking shortcuts…"}),MenuTextRole::Secondary);
+        }
+        ImGui::BeginDisabled(!connected() || !editingAllowed);
         if(selected==Page::Shortcuts){
             struct Shortcut{const char* key;Label caption;};
             constexpr Shortcut shortcuts[]={
@@ -399,7 +468,10 @@ class Panel {
                 {"editStyle",{"打开图层样式","Open layer style"}},{"convertSmartObject",{"转换为智能对象","Convert to smart object"}},
                 {"cutMove",{"剪切移动图层","Cut and move layers"}},
             };
-            for(const auto& item:shortcuts)edit((std::string("shortcuts.")+item.key).c_str(),item.caption,item.key);
+            for(const auto& item:shortcuts){
+                edit((std::string("shortcuts.")+item.key).c_str(),item.caption,item.key);
+                if(checked && !draft.empty())shortcutRowIssue(item.key);
+            }
         }else if(selected==Page::Behavior){
             editToggle("enabled",{"启用菜单与快捷键","Enable menu and shortcuts"});
             editToggle("ime_hook",{"启用输入法钩子","Enable IME hook"});
@@ -419,6 +491,8 @@ class Panel {
             editNumber("menu_height",{"菜单高度","Menu height"},300,240,1000);
         }
         ImGui::EndDisabled();
+        if(save && !draft.empty() && canAct() && shortcutDraftAllowsSave(shortcutDraft()))
+            submit("settings.patch",{{"settings",draft}});
     }
     void plugins(){
         uxpStatus(true);
@@ -676,7 +750,17 @@ public:
                 lastDiagnosticSeconds=seconds;
             }
         }
-        if(visible && !pipe.failed && pending.empty() && now>=refresh)submit("status");
+        if(visible && !pipe.failed && pending.empty()){
+            if(now>=refresh)submit("status");
+            else if(now>=shortcutCheckAfter){
+                const auto shortcuts=shortcutDraft();
+                if(!shortcuts.is_null() && shortcuts!=checkedShortcuts && shortcuts!=requestedShortcuts){
+                    requestedShortcuts=shortcuts;
+                    submit(shortcutCheckAction,{{"shortcuts",shortcuts}});
+                    changed=true;
+                }
+            }
+        }
         return changed;
     }
     std::string currentTheme()const{return s({"photoshop","ui_theme"});}

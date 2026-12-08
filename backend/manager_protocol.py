@@ -8,6 +8,7 @@ import stat
 from tempfile import NamedTemporaryFile
 
 from .plugins import MAX_PACKAGE
+from .settings import shortcut_issues
 
 
 MAX_REQUEST = 32 * 1024
@@ -92,6 +93,12 @@ class ManagerProtocol:
             return await app.dispatch(action, args)
         if getattr(app, 'closing', False) or getattr(app, 'updating', False):
             raise RuntimeError('后台正在关闭或更新，请稍后重试')
+        if action == 'settings.shortcuts.validate':
+            shortcuts = args.get('shortcuts')
+            if (set(args) != {'shortcuts'} or not isinstance(shortcuts, dict) or
+                    set(shortcuts) != SHORTCUTS or any(not isinstance(value, str) for value in shortcuts.values())):
+                raise ValueError('快捷键设置不完整')
+            return {'issues': {name: issue[0] for name, issue in shortcut_issues(shortcuts).items()}}
         if action == 'settings.patch':
             patch = args.get('settings')
             if not isinstance(patch, dict) or not patch or any(

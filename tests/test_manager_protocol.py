@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from backend.manager_protocol import MAX_PACKAGE, ManagerProtocol
-from backend.settings import DEFAULTS
+from backend.manager_protocol import MAX_PACKAGE, SHORTCUTS, ManagerProtocol
+from backend.settings import DEFAULTS, validate
 
 
 class CapturePipe(io.BytesIO):
@@ -40,6 +40,37 @@ class ManagerProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings['shortcuts']['toggle'], DEFAULTS['shortcuts']['toggle'])
         self.assertEqual(DEFAULTS['shortcuts']['cutMove'], 'capslock+x')
         self.assertIs(settings['ime_hook'], False)
+
+    async def test_shortcut_feedback_uses_save_rules_for_both_conflicting_rows(self):
+        stock = {key: DEFAULTS['shortcuts'][key] for key in SHORTCUTS}
+        shortcuts = dict(stock, toggle='', hide='ctrl+', select=' Ctrl+Shift+F7 ',
+                         color='shift+ctrl+f7', moveToTop='q')
+        reply = await self.protocol.request('settings.shortcuts.validate', {'shortcuts': shortcuts})
+        self.assertEqual(reply, {'issues': {'toggle': 'required', 'hide': 'incomplete', 'select': 'conflict',
+                                           'color': 'conflict', 'moveToTop': 'invalid'}})
+        self.app.preferences.get.assert_not_called()
+        self.app.dispatch.assert_not_awaited()
+        with self.assertRaises(ValueError):
+            validate({**DEFAULTS, 'shortcuts': {**DEFAULTS['shortcuts'], **shortcuts}})
+        shortcuts.update(toggle=stock['toggle'], hide=stock['hide'], color='', moveToTop='tab', editStyle='f')
+        reply = await self.protocol.request('settings.shortcuts.validate', {'shortcuts': shortcuts})
+        self.assertEqual(reply, {'issues': {}})
+        effective = validate({**DEFAULTS, 'shortcuts': {**DEFAULTS['shortcuts'], **shortcuts}})
+        self.assertEqual(effective['shortcuts']['select'], 'ctrl+shift+f7')
+
+    async def test_shortcut_feedback_rejects_obsolete_and_incomplete_payloads(self):
+        shortcuts = {key: DEFAULTS['shortcuts'][key] for key in SHORTCUTS}
+        invalid = (
+            {},
+            {'shortcuts': dict(shortcuts, moveUp='f6')},
+            {'shortcuts': {key: value for key, value in shortcuts.items() if key != 'hide'}},
+            {'shortcuts': dict(shortcuts, hide=27)},
+            {'shortcuts': shortcuts, 'path': 'unsafe.json'},
+        )
+        for payload in invalid:
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                await self.protocol.request('settings.shortcuts.validate', payload)
+        self.app.dispatch.assert_not_awaited()
 
     async def test_no_document_dispatch_or_obsolete_shortcut_write(self):
         for action, args in [('layer.action', {}), ('settings.patch', {'settings': {'shortcuts.moveUp': 'f6'}}),

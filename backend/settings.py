@@ -42,6 +42,33 @@ def chord(value):
     return tuple(KEYS[name] for name in names)
 
 
+def shortcut_issues(shortcuts):
+    """Return row codes and save errors using the same chord and conflict rules."""
+    issues = {}
+    seen = {}
+    for name, value in shortcuts.items():
+        if name in ("moveUp", "moveDown"):
+            continue
+        try:
+            keys = chord(value)
+        except ValueError as error:
+            incomplete = isinstance(value, str) and value.rstrip().endswith("+")
+            issues[name] = ("incomplete" if incomplete else "invalid", str(error))
+            continue
+        if not keys:
+            if name in ("toggle", "hide"):
+                issues[name] = ("required", "唤出与收起快捷键不能为空")
+            continue
+        identity = tuple(sorted(keys[:-1])) + keys[-1:]
+        if identity in seen:
+            conflict = ("conflict", "快捷键不能重复")
+            issues[name] = conflict
+            issues.setdefault(seen[identity], conflict)
+        else:
+            seen[identity] = name
+    return issues
+
+
 def validate(data):
     if isinstance(data,dict):
         data={k:v for k,v in data.items() if k!='t_key_hook'}
@@ -81,17 +108,12 @@ def validate(data):
         raise ValueError("快捷键设置不完整")
     # User removed step movement shortcuts; these remain menu-only commands.
     shortcuts['moveUp'] = shortcuts['moveDown'] = ''
-    parsed = []
+    issues = shortcut_issues(shortcuts)
+    if issues:
+        raise ValueError(next(iter(issues.values()))[1])
     for name, value in shortcuts.items():
-        keys = chord(value)
-        if not keys:
-            if name in ("toggle","hide"):raise ValueError("唤出与收起快捷键不能为空")
-            continue
-        normalized = tuple(sorted(keys[:-1])) + keys[-1:]
-        if normalized in parsed:
-            raise ValueError("快捷键不能重复")
-        parsed.append(normalized)
-        shortcuts[name] = value.lower().strip()
+        if value.strip():
+            shortcuts[name] = value.lower().strip()
     return result
 
 
