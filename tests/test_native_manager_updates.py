@@ -45,3 +45,16 @@ class NativeManagerUpdateContractTests(unittest.TestCase):
         self.assertEqual(change.groups(),LANGUAGES)
         self.assertIn('if(draft.empty())isEnglish=value({"language"})=="en";',PANEL)
         self.assertNotIn('"en-US"',PANEL)
+
+    def test_overview_preserves_busy_guard_and_grants_focus_only_for_start_action(self):
+        guard=PANEL.split('    bool canOpenOrStartPhotoshop()const{',1)[1].split('    }',1)[0]
+        self.assertIn('!flag({"photoshop","busy"})',guard)
+        self.assertIn('flag({"photoshop","connected"}) && value({"photoshop_start","phase"})=="unknown"',guard)
+        self.assertIn('GetForegroundWindow()==owner)\n            AllowSetForegroundWindow(backendPid);',PANEL)
+        self.assertIn('"photoshop.start",canOpenOrStartPhotoshop()',PANEL)
+
+    def test_update_uses_backend_status_even_when_the_release_is_older(self):
+        self.assertIn('s({"application_update","current"})',UPDATES)
+        self.assertIn('message.empty()?t(updateStatus(phase))',UPDATES)
+        self.assertIn('当前版本高于最新正式版',UPDATES)
+        self.assertIn('if(error!=message)line(error,MenuTextRole::Secondary);',UPDATES)

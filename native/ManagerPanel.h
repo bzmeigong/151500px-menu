@@ -119,6 +119,7 @@ class Panel {
     using Rows=std::vector<std::pair<std::string,std::string>>;
     using Clock=std::chrono::steady_clock;
     HWND owner;
+    DWORD backendPid;
     Pipe pipe;
     float scale=1.f;
     Json state=Json::object(),draft=Json::object();
@@ -140,6 +141,14 @@ class Panel {
     bool connected()const{return !state.empty() && !pipe.failed;}
     bool canAct()const{return connected() && pending.empty();}
     bool idle()const{return !flag({"photoshop","busy"}) && !flag({"photoshop_start","active"});}
+    bool canOpenOrStartPhotoshop()const{
+        return !flag({"photoshop","busy"}) && (!flag({"photoshop_start","active"}) ||
+            (flag({"photoshop","connected"}) && value({"photoshop_start","phase"})=="unknown"));
+    }
+    std::string startupMessage()const{
+        const auto phase=s({"photoshop_start","phase"});
+        return phase.empty() || phase=="idle"?std::string{}:s({"photoshop_start","message"});
+    }
     bool uxp()const{return value({"photoshop","execution_backend"})=="uxp-local-files";}
     Page page()const{
         return group==0?Page::Overview:group==1?static_cast<Page>(int(Page::Shortcuts)+tab):
@@ -184,6 +193,8 @@ class Panel {
     }
     void submit(const char* action,const Json& args=Json::object()){
         if(!pending.empty())return;
+        if(std::string_view(action)=="photoshop.start" && backendPid && GetForegroundWindow()==owner)
+            AllowSetForegroundWindow(backendPid);
         if(!pipe.send(action,args)){
             if(!pipe.failed && std::string_view(action)!=shortcutCheckAction)
                 notice=t({"管理请求超出长度限制","Management request is too large"});
@@ -235,6 +246,14 @@ class Panel {
             return;
         }
         notice=text(valueAt(data,{"message"}));
+        if(action=="photoshop.start"){
+            const auto& startup=valueAt(data,{"photoshop_start"});
+            if(startup.is_object())state["photoshop_start"]=startup;
+            if(!startupMessage().empty() && notice==startupMessage()){
+                notice.clear();
+                return;
+            }
+        }
         if(notice.empty())notice=t({"操作完成","Done"});
         if(action=="settings.patch")draft.clear();
         if(action=="package.preview" || action=="plugin.download")rememberPackage(data);
@@ -416,10 +435,16 @@ class Panel {
     void overview(){
         const bool active=flag({"photoshop","connected"});
         line(t(connected()?Label{"后台在线","Service online"}:Label{"正在连接后台…","Connecting to service…"}),MenuTextRole::Secondary);
-        fieldLine({"Photoshop 连接","Photoshop connection"},t(!active?Label{"未连接","Disconnected"}:
+        std::string connection=t(!active?Label{"未连接","Disconnected"}:
             flag({"photoshop","busy"})?Label{"操作进行中","Working"}:
-            flag({"photoshop","uxp_ready"})?Label{"已就绪","Ready"}:Label{"等待插件加载","Waiting for plugin"}));
-        if(!active)action({"启动 Photoshop","Start Photoshop"},"photoshop.start",idle());
+            flag({"photoshop","uxp_ready"})?Label{"已就绪","Ready"}:Label{"等待插件加载","Waiting for plugin"});
+        const auto message=startupMessage();
+        if(!message.empty() && message!=connection)connection+=" · "+message;
+        fieldLine({"Photoshop 连接","Photoshop connection"},connection);
+        const auto phase=s({"photoshop_start","phase"});
+        const bool starting=flag({"photoshop_start","active"}) && (phase=="starting" || phase=="waiting-uxp");
+        action(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
+            Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
         action({"刷新连接状态","Refresh status"},"status",true,{{"refresh",true}});
         action({"重启后台","Restart service"},"service.restart",idle());
         ImGui::Spacing();
@@ -568,26 +593,32 @@ class Panel {
         const auto stagedVersion=s({"application_update","staged","version"});
         const bool staged=value({"application_update","staged","version"}).is_string() && !stagedVersion.empty();
         action({"检查应用更新","Check for app updates"},"application.update.check",!updating);
-        action({"下载并校验","Download and verify"},"application.update.download",!updating && flag({"application_update","available"}));
-        action({"安装并重启后台","Install and restart service"},"application.update.install",
-            !updating && supported && staged && draft.empty() && idle() && !flag({"menu","visible"})
-            && !flag({"photoshop","uxp_recovery","active"}));
+        if(flag({"application_update","available"}) || staged){
+            action({"下载并校验","Download and verify"},"application.update.download",!updating && flag({"application_update","available"}));
+            action({"安装并重启后台","Install and restart service"},"application.update.install",
+                !updating && supported && staged && draft.empty() && idle() && !flag({"menu","visible"})
+                && !flag({"photoshop","uxp_recovery","active"}));
+        }
         const bool daily=flag({"application_update","auto_check"});
         action(daily?Label{"关闭每日检查","Turn off daily checks"}:Label{"开启每日检查","Turn on daily checks"},
             "application.update.auto",phase!="installing",{{"enabled",!daily}});
-        fieldLine({"当前版本","Current version"},s({"version"}));
-        if(!available.empty())fieldLine({"可用版本","Available version"},available);
+        const auto current=s({"application_update","current"});
+        fieldLine({"当前版本","Current version"},current.empty()?s({"version"}):current);
+        if(!available.empty())fieldLine({"可更新至","Update to"},available);
         else if(!release.empty())fieldLine({"上次查到的正式版","Last checked stable release"},release);
         if(staged)fieldLine({"待安装版本","Downloaded version"},stagedVersion,MenuTextRole::Control);
-        std::string status=t(phase=="ready" && !staged?Label{"需要重新下载","Download needed"}:updateStatus(phase));
+        const auto message=s({"application_update","message"});
+        const auto error=s({"application_update","error"});
+        std::string status=phase=="ready" && !staged?t({"需要重新下载","Download needed"}):
+            message.empty()?t(updateStatus(phase)):message=="当前版本高于最新正式版"?
+            t({"当前版本高于最新正式版","The current version is newer than the latest stable release"}):message;
         const auto& progress=value({"application_update","progress"});
         if(phase=="downloading" && progress.is_number_integer() && progress>=0 && progress<=100)
             status+="  "+progress.dump()+"%";
         fieldLine({"更新状态","Update status"},status,MenuTextRole::Control);
         if(staged && !supported)line(t({"当前启动方式不支持安装更新。","Updates cannot be installed from this launch mode."}),MenuTextRole::Secondary);
         if(staged && !draft.empty())line(t({"安装前请保存或取消设置改动。","Save or cancel settings changes before installing."}),MenuTextRole::Secondary);
-        if(phase=="error" || phase=="rolled-back")line(s({"application_update","message"}),MenuTextRole::Secondary);
-        line(s({"application_update","error"}),MenuTextRole::Secondary);
+        if(error!=message)line(error,MenuTextRole::Secondary);
         const auto& notes=value({"application_update","release","notes"});
         if(release.empty() || !notes.is_string() || notes.get_ref<const std::string&>().empty()){
             releaseNotesVersion.clear();
@@ -725,7 +756,7 @@ class Panel {
         report("##log-report",logText);
     }
 public:
-    explicit Panel(HWND window,DWORD parent):owner(window),pipe(parent){}
+    explicit Panel(HWND window,DWORD parent):owner(window),backendPid(parent),pipe(parent){}
     bool tick(bool visible){
         bool changed=false;
         const auto response=pipe.poll();

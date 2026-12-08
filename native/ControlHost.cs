@@ -17,6 +17,9 @@ sealed partial class ControlHost : Form
     const string WindowTitle = "151500px-menu — 后台管理";
     readonly ControlClient client;
     readonly SafeWaitHandle parent;
+    readonly int backendPid;
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
     [DllImport("kernel32.dll",SetLastError=true)] static extern SafeWaitHandle OpenProcess(uint access,bool inherit,int pid);
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(SafeWaitHandle handle,uint milliseconds);
     readonly Timer timer = new Timer { Interval = 2500 };
@@ -64,6 +67,7 @@ sealed partial class ControlHost : Form
                     throw new InvalidDataException("Management resources or owner handle unavailable");
                 form.state["settings"]=new Map { {"menu_width",640}, {"menu_height",480} };
                 form.Build();
+                form.TestPhotoshopAndUpdateState();
                 foreach (var page in new[]{"overview","settings","plugins","updates"}) {
                     form.ShowSection(page);
                     if (form.currentPage!=page || !form.sections.ContainsKey(page) ||
@@ -80,7 +84,7 @@ sealed partial class ControlHost : Form
     }
     ControlHost(Uri address,int pid,SafeWaitHandle owner)
     {
-        client = new ControlClient(address,pid); parent = owner;
+        client = new ControlClient(address,pid); parent = owner; backendPid = pid;
         using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("management.en.json"))
         using (var reader = new StreamReader(resource,Encoding.UTF8))
             translations = client.Json.Deserialize<Dictionary<string,string>>(reader.ReadToEnd());
@@ -202,9 +206,13 @@ sealed partial class ControlHost : Form
             Command("设为默认","photoshop.com.switch",()=>Idle && comVersions.SelectedItem!=null,()=>new {id=((KeyValuePair<string,string>)comVersions.SelectedItem).Value});
             Command("恢复原设置","photoshop.com.restore",()=>Idle);
             Page("updates","应用更新");
-            Command("检查应用更新","application.update.check");
-            Command("下载更新","application.update.download",()=>Flag("application_update","available"));
-            Command("安装更新","application.update.install",()=>Idle && Value("application_update","staged") is Map);
+            Command("检查应用更新","application.update.check",()=>!UpdateInProgress());
+            Command("下载并校验","application.update.download",()=>!UpdateInProgress() && Flag("application_update","available"));
+            updateDownload=(Button)actions.Controls[1];
+            Command("安装并重启后台","application.update.install",()=>!UpdateInProgress() && HasStagedUpdate() &&
+                Flag("application_update","supported") && edited.Count==0 && Idle && !Flag("menu","visible") &&
+                !Flag("photoshop","uxp_recovery","active"));
+            updateInstall=(Button)actions.Controls[2];
             Toggle("切换每日检查","application.update.auto","application_update","auto_check");
             Page("diagnostics","诊断");
             diagnosticScope=Select("检测范围","综合检测（推荐）","菜单与快捷键","UXP安装与加载","运行与图层读取");
@@ -392,7 +400,7 @@ sealed partial class ControlHost : Form
         case "settings":case "behavior":case "advanced":LoadFields();break;
         case "plugins":SetReport(page,T("UXP 执行插件")+"     v"+S("uxp","version")+"     "+T(Flag("uxp","enabled")?"已启用":"已暂停")+Environment.NewLine+S("uxp","plugin_dir")+Environment.NewLine+Environment.NewLine+T("诊断滤镜")+"     "+S("filter_install","message"));break;
         case "packages":SetReport(page,T("内置版本")+"   "+S("uxp","bundled_version")+Environment.NewLine+T("已安装版本")+"   "+S("uxp","version"));break;
-        case "updates":SetReport(page,T("当前版本")+"    v"+S("version")+Environment.NewLine+T("可用版本")+"    "+S("application_update","available_version")+Environment.NewLine+S("application_update","message")+Environment.NewLine+S("application_update","error"));break;
+        case "updates":RefreshApplicationUpdate();break;
         case "diagnostics":SetReport(page,Details(Section("diagnostics","input_diagnostics","version_health")));break;
         case "stability":SetReport(page,T("使用临时文档测试菜单和图层操作。测试期间请勿操作 Photoshop。")+Environment.NewLine+Details(Value("stability")));break;
         case "tasks":PaintTask();break;

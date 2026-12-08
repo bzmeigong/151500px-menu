@@ -13,8 +13,8 @@ function luminance(hex) {
     .reduce((sum,n,i)=>sum+n*[.2126,.7152,.0722][i],0);
 }
 test('four PS themes preserve native neutral palette and readable normal/hover/selected text',()=>{
-  const native = readFileSync(new URL('../../native/MenuHost.cpp',import.meta.url),'utf8');
-  const names = ['background','fill','text','muted','disabled','border','divider'];
+  const native = readFileSync(new URL('../../native/HostTheme.h',import.meta.url),'utf8');
+  const names = ['background','field','text','muted','disabled','border','divider'];
   for (const [index,name] of names.entries()) {
     const values = native.match(new RegExp(name+'\\[\\]=\\{([0-9,]+)\\}'))[1].split(',');
     Object.values(menuThemes).forEach((palette,i)=>{

@@ -8,6 +8,7 @@ import {applyMenuTheme} from './theme.mjs';
 import {stabilityIssue} from './stability.mjs';
 import {prefixOptions,triggerKeys,keyLabel,shortcutParts,triggerAllowed,changePrefix,changeTrigger,shortcutErrors} from './shortcuts.mjs';
 import {pages,tabsFor,readRoute,routeHref} from './navigation.mjs';
+import {photoshopAction, photoshopStartupMessage} from './photoshop-start.mjs';
 import './admin.css';
 
 const keyLabels = {toggle:'按住唤出 / 松开执行', hide:'收起菜单', select:'选择组内图层', color:'橙色图层标签', moveToTop:'移到顶部', moveToBottom:'移到底部',selectAbove:'单选上一个图层',selectBelow:'单选下一个图层',extendAbove:'向上扩展图层多选',extendBelow:'向下扩展图层多选',copyStyle:'复制图层样式',pasteStyle:'粘贴图层样式',editStyle:'打开图层样式',convertSmartObject:'转换为智能对象',cutMove:'剪切移动图层'};
@@ -65,7 +66,17 @@ function App() {
   });
   async function call(action,args={}) {
     setWorking(true);
-    try {const result=await client.request(action,args); if(action==='status')accept(result); if(action==='diagnostics.start')setState(previous=>({...previous,diagnostics:receivedDiagnostic(result)})); if(result.photoshop_start)setState(previous=>({...previous,photoshop_start:result.photoshop_start})); if(!['application.update.check','application.update.download','status','logs.read','diagnostics.export','stability.export','version.health.export'].includes(action))setNotice({ok:true,message:result.message || t("操作完成")}); return result;}
+    try {
+      const result=await client.request(action,args);
+      if(action==='status')accept(result);
+      if(action==='diagnostics.start')setState(previous=>({...previous,diagnostics:receivedDiagnostic(result)}));
+      if(result.photoshop_start)setState(previous=>({...previous,photoshop_start:result.photoshop_start}));
+      if(!['application.update.check','application.update.download','status','logs.read','diagnostics.export','stability.export','version.health.export'].includes(action)){
+        const duplicate=action==='photoshop.start' && result.message && result.message===photoshopStartupMessage(result.photoshop_start);
+        setNotice({ok:true,message:duplicate?'':result.message || t("操作完成")});
+      }
+      return result;
+    }
     catch(error){setNotice({ok:false,message:error.message}); throw error;}
     finally{setWorking(false);}
   }
@@ -198,10 +209,9 @@ function App() {
       <Show when={filter()?.enabled && filter()?.phase==='permission'}><button disabled={disabled()} onClick={()=>perform('filter.authorize')}>{t("授权安装滤镜")}</button></Show>
     </>;
   }
-  function PhotoshopStartup(){return <>
-    <p>{t(state().photoshop_start?.message) || t("等待启动状态")}<Show when={state().photoshop_start?.active}> · {state().photoshop_start?.elapsed_seconds || 0} {t("秒")}</Show></p>
-    <p>{t("打开后台或安装／更新插件后，请手动启动 Photoshop。")}</p>
-  </>;}
+  const photoshopButton=()=>photoshopAction(state().photoshop,state().photoshop_start);
+  function PhotoshopStartup(){return <Show when={photoshopStartupMessage(state().photoshop_start)}>{message=><p role="status">{t(message())}
+    <Show when={photoshopButton().starting}> · {state().photoshop_start?.elapsed_seconds || 0} {t("秒")}</Show></p>}</Show>;}
   const managedBusy=()=>disabled() || state().photoshop.busy || state().photoshop_start?.active;
   function InstallBadge(props){
     const labels={installed:'已安装',missing:'未安装',partial:'安装不完整',outdated:'待更新',unknown:'尚未核实',invalid:'需要检查',unsupported:'不适用'};
@@ -223,7 +233,8 @@ function App() {
   function Overview(){return <div class="panel-scroll">
     <section class="connection-card">
     <div class="section-heading"><div class="connection-title"><h2>{t("Photoshop 连接")}</h2><span classList={{'status-pill':true,good:state().photoshop.connected && state().photoshop.uxp_ready && !state().photoshop.busy,warn:state().photoshop.busy}}>{!state().photoshop.connected?t("未连接"):state().photoshop.busy?t("操作进行中"):state().photoshop.uxp_ready?t("已就绪"):t("等待插件加载")}</span></div>
-    <div class="buttons"><Show when={!state().photoshop.connected || state().photoshop_start?.active}><button class="primary" disabled={managedBusy()} onClick={()=>perform('photoshop.start')}>{state().photoshop_start?.active?t("正在启动…"):t("启动 Photoshop")}</button></Show><button disabled={disabled()} onClick={()=>perform('status',{refresh:true})}>{t("刷新连接状态")}</button><button disabled={disabled() || dirty() || restartingPid()} onClick={restartService}>{t(restartingPid()?'后台正在重启':'重启后台')}</button></div></div>
+    <div class="buttons"><button class="primary" disabled={disabled() || photoshopButton().disabled} onClick={()=>perform('photoshop.start')}>{t(photoshopButton().label)}</button><button disabled={disabled()} onClick={()=>perform('status',{refresh:true})}>{t("刷新连接状态")}</button><button disabled={disabled() || dirty() || restartingPid()} onClick={restartService}>{t(restartingPid()?'后台正在重启':'重启后台')}</button></div></div>
+    <PhotoshopStartup/>
     <Show when={state().photoshop.uxp_recovery?.active && state().tasks?.items?.some(task=>task.id===state().photoshop.uxp_recovery.task_id && task.state==='result-unknown')}><p role="status">{t('正在等待 Photoshop 确认原任务。重启后会继续核对，期间暂停新的修改。')}</p></Show>
     <Show when={state().photoshop.connected} fallback={<p>{t(state().photoshop.message) || t("检查中…")}</p>}>
       <div class="document-line"><strong class="document-name" title={state().photoshop.document}>{state().photoshop.document || t("Photoshop 首页")}</strong><span class="caption">{t("唤出菜单")} <kbd>{state().settings.shortcuts?.toggle || 'CapsLock'}</kbd></span></div>
@@ -231,7 +242,7 @@ function App() {
     <div class="status-grid"><div><span>Photoshop</span><strong>{state().photoshop.photoshop_version || '—'}</strong></div><div><span>{t("执行插件")}</span><strong>{state().photoshop.uxp_version ? 'v'+state().photoshop.uxp_version : '—'}</strong></div><div><span>{t("操作菜单")}</span><strong>{!state().settings.enabled?t("已暂停"):state().menu?.waiting_for_photoshop?t("等待 Photoshop"):state().menu?.ready?t("已启用"):t("准备中")}</strong></div></div>
     <UxpRecovery/>
     <Show when={!state().photoshop.status_fresh}><p class="error">{t("状态等待更新 · 显示缓存")}</p></Show>
-    <details class="help"><summary>{t("连接详情")}</summary><PhotoshopStartup/><dl class="info-list"><div><dt>{t("当前面板：")}</dt><dd>{t(state().menu?.panel_context?.label) || t("通用操作")}</dd></div><div><dt>{t("上次读取：")}</dt><dd>{state().photoshop.status_updated_at ? new Date(state().photoshop.status_updated_at).toLocaleTimeString(state().language || 'zh-CN') : '—'}</dd></div><div><dt>{t("程序：")}</dt><dd>{state().service?.executable || t("此服务未提供程序路径")}</dd></div></dl><p>{t(state().desktop)}</p><Show when={state().tray_error}><p class="error">{t("托盘：")}{state().tray_error}</p></Show><div class="buttons"><button class="danger" disabled={managedBusy()} onClick={()=>perform('service.quit')}>{t("退出后台服务")}</button></div></details>
+    <details class="help"><summary>{t("连接详情")}</summary><dl class="info-list"><div><dt>{t("当前面板：")}</dt><dd>{t(state().menu?.panel_context?.label) || t("通用操作")}</dd></div><div><dt>{t("上次读取：")}</dt><dd>{state().photoshop.status_updated_at ? new Date(state().photoshop.status_updated_at).toLocaleTimeString(state().language || 'zh-CN') : '—'}</dd></div><div><dt>{t("程序：")}</dt><dd>{state().service?.executable || t("此服务未提供程序路径")}</dd></div></dl><p>{t(state().desktop)}</p><Show when={state().tray_error}><p class="error">{t("托盘：")}{state().tray_error}</p></Show><div class="buttons"><button class="danger" disabled={managedBusy()} onClick={()=>perform('service.quit')}>{t("退出后台服务")}</button></div></details>
     </section>
     <ComponentStatus/>
     <div class="quick-links"><a href={routeHref('settings','keys')}>{t("设置快捷键")}</a><a href={routeHref('plugins','installed')}>{t("切换 Photoshop 版本")}</a><a href={routeHref('maintenance','logs')}>{t("查看日志")}</a></div>

@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 sealed partial class ControlHost
@@ -14,7 +15,8 @@ sealed partial class ControlHost
     Dictionary<string,string[]> themes;
     string currentPage="overview", activeTheme, lastKnownTheme="dark";
     Font headingFont;
-    Button versionLink, startButton;
+    Button versionLink, startButton, updateDownload, updateInstall;
+    string startupNotice="";
     Label connection, document, shortcut, photoshopVersion, pluginVersion, renderer, component;
     static FlowLayoutPanel Strip() { return new FlowLayoutPanel { Dock=DockStyle.Top, AutoSize=true, WrapContents=true, Padding=new Padding(6,3,6,3) }; }
     Label Caption(string text,bool heading=false)
@@ -73,6 +75,7 @@ sealed partial class ControlHost
     {
         if(!sections.ContainsKey(page))page="overview";
         currentPage=page;
+        if(page!="overview" && notice.Text==startupNotice)notice.Text="";
         SuspendLayout();
         try {
             foreach(var item in sections)item.Value.Visible=item.Key==page;
@@ -101,7 +104,7 @@ sealed partial class ControlHost
         card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));stack.Controls.Add(card);
         var title=Strip();title.Controls.Add(Caption("Photoshop 连接",true));connection=Caption("");title.Controls.Add(connection);
         toolbar.Dock=DockStyle.None;toolbar.Margin=Padding.Empty;toolbar.Padding=Padding.Empty;title.Controls.Add(toolbar);card.Controls.Add(title);
-        Command("启动 Photoshop","photoshop.start",()=>Idle && !Flag("photoshop","connected"));
+        Button("启动 Photoshop",OpenOrStartPhotoshop,CanOpenOrStartPhotoshop);
         startButton=(Button)toolbar.Controls[0];
         Command("刷新连接状态","status",()=>!busy,()=>new {refresh=true});Command("重启后台","service.restart",()=>Idle);
         var file=Strip();document=Caption("",true);shortcut=Caption("");file.Controls.Add(document);file.Controls.Add(shortcut);card.Controls.Add(file);
@@ -116,16 +119,94 @@ sealed partial class ControlHost
         var quick=Strip();Link(quick,"设置快捷键",()=>ShowSection("settings"));Link(quick,"切换 Photoshop 版本",()=>ShowSection("com"));
         Link(quick,"查看日志",()=>ShowSection("logs"));actions=quick;Command("退出后台服务","service.quit",()=>Idle);stack.Controls.Add(quick);
     }
+    bool CanOpenOrStartPhotoshop()
+    {
+        return !Flag("photoshop","busy") && (!Flag("photoshop_start","active") ||
+            (Flag("photoshop","connected") && S("photoshop_start","phase")=="unknown"));
+    }
+    string PhotoshopStartMessage()
+    {
+        string phase=S("photoshop_start","phase");
+        return phase=="" || phase=="idle"?"":S("photoshop_start","message");
+    }
+    async Task OpenOrStartPhotoshop()
+    {
+        if(WaitForSingleObject(parent,0)==258 && GetForegroundWindow()==Handle)
+            AllowSetForegroundWindow(backendPid);
+        var result=await client.Call("photoshop.start");
+        if(IsDisposed)return;
+        var startup=ControlClient.Get(result,"photoshop_start");
+        if(startup!=null)state["photoshop_start"]=startup;
+        var message=Convert.ToString(ControlClient.Get(result,"message"));
+        notice.Text=message==PhotoshopStartMessage()?"":T(message);
+    }
     void RefreshOverview()
     {
         bool connected=Flag("photoshop","connected");
-        startButton.Visible=!connected;
+        var phase=S("photoshop_start","phase");
+        bool starting=Flag("photoshop_start","active") && (phase=="starting" || phase=="waiting-uxp");
+        startButton.Text=T(connected?"打开 Photoshop":starting?"正在启动…":"启动 Photoshop");
+        var previousStartupNotice=startupNotice;
+        startupNotice=T(PhotoshopStartMessage());
+        if(notice.Text=="" || notice.Text==previousStartupNotice)notice.Text=startupNotice;
         connection.Text=T(!connected?"未连接":Flag("photoshop","busy")?"操作进行中":Flag("photoshop","uxp_ready")?"已就绪":"等待插件加载");
         document.Text=S("photoshop","document");if(document.Text=="")document.Text=T("Photoshop 首页");
         shortcut.Text=T("唤出菜单")+"   "+S("settings","shortcuts","toggle");
         photoshopVersion.Text=S("photoshop","photoshop_version");pluginVersion.Text=S("photoshop","uxp_version");
         renderer.Text=T(!Flag("settings","enabled")?"已暂停":Flag("menu","ready")?"已启用":"准备中");
         component.Text=T("UXP 执行插件")+"   v"+S("uxp","version")+"     "+T("诊断滤镜")+"   "+S("filter_install","message");
+    }
+    bool UpdateInProgress()
+    {
+        var phase=S("application_update","phase");
+        return phase=="checking" || phase=="downloading" || phase=="installing";
+    }
+    bool HasStagedUpdate() { return S("application_update","staged","version")!=""; }
+    static string DisplayVersion(string value) { return value==""?"—":"v"+value; }
+    void RefreshApplicationUpdate()
+    {
+        var current=S("application_update","current");
+        if(current=="")current=S("version");
+        var available=S("application_update","available_version");
+        var release=S("application_update","release","version");
+        var message=T(S("application_update","message"));
+        var error=T(S("application_update","error"));
+        var lines=new List<string>{T("当前版本")+"    "+DisplayVersion(current)};
+        if(available!="" || release!="")
+            lines.Add(T(available!=""?"可更新至":"上次查到的正式版")+"    "+DisplayVersion(available!=""?available:release));
+        if(message!="")lines.Add(message);
+        if(error!="" && error!=message)lines.Add(error);
+        SetReport("updates",String.Join(Environment.NewLine,lines));
+        updateDownload.Visible=updateInstall.Visible=Flag("application_update","available") || HasStagedUpdate();
+    }
+    void TestPhotoshopAndUpdateState()
+    {
+        var ps=new Dictionary<string,object>{{"connected",false},{"busy",false}};
+        var start=new Dictionary<string,object>{{"phase","starting"},{"active",true},{"message","正在通过桌面 COM 助手启动 Photoshop"}};
+        state["photoshop"]=ps;
+        state["photoshop_start"]=start;
+        RefreshOverview();
+        if(startButton.Text!="正在启动…" || CanOpenOrStartPhotoshop() || startupNotice!=S("photoshop_start","message"))
+            throw new InvalidOperationException("Cold startup UI is invalid");
+        start["phase"]="unknown";
+        RefreshOverview();
+        if(startButton.Text!="启动 Photoshop" || CanOpenOrStartPhotoshop())throw new InvalidOperationException("Unknown startup should remain protected");
+        ps["connected"]=true;
+        RefreshOverview();
+        if(startButton.Text!="打开 Photoshop" || !CanOpenOrStartPhotoshop())throw new InvalidOperationException("Existing Photoshop should open");
+        ps["busy"]=true;
+        if(CanOpenOrStartPhotoshop())throw new InvalidOperationException("Busy Photoshop should remain protected");
+        english=true;
+        RefreshOverview();
+        if(startButton.Text!="Open Photoshop")throw new InvalidOperationException("Open Photoshop translation is missing");
+        english=false;
+        state["application_update"]=new Dictionary<string,object>{{"current","0.4.615"},{"available_version",""},
+            {"release",new Dictionary<string,object>{{"version","0.4.611"}}},{"message","当前版本高于最新正式版"}};
+        RefreshApplicationUpdate();
+        var report=reports["updates"].Text;
+        if(!report.Contains("v0.4.615") || !report.Contains("v0.4.611") || !report.Contains("当前版本高于最新正式版"))
+            throw new InvalidOperationException("Current and stable release relationship is missing");
+        state.Remove("photoshop"); state.Remove("photoshop_start"); state.Remove("application_update");
     }
     void ApplyPalette()
     {
