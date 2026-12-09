@@ -1291,7 +1291,8 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             if _time.monotonic() - started_at >= 3.0:
                 try:warm_gradient(desktop)
                 except Exception:logging.exception('Gradient standby initialization failed')
-            idle=desktop and not desktop.photoshop_foreground and not desktop.visible and not app.clients and not (
+            manager_open = bool(app.control.process and app.control.process.poll() is None)
+            idle=desktop and not desktop.photoshop_foreground and not desktop.visible and not app.clients and not manager_open and not (
                 app.bridge.busy or app.operation_lock.locked() or app.photoshop_launcher.active or app.stability.active)
             try:
                 await asyncio.wait_for(app.status_wake.wait(),15 if idle else 3)
