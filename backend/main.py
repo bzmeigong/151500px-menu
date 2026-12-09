@@ -700,6 +700,11 @@ class Application(web.Application):
             result=await self.bridge.reconcile_result()
             await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
             return {**result,'message':result.get('message','没有待核对的 UXP 任务')}
+        if action == 'tasks.reconcile.dismiss':
+            if not isinstance(self.bridge,UxpBridge):raise ValueError('结果核对仅适用于 UXP 任务')
+            result=await self.bridge.dismiss_pending()
+            await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
+            return result
         if action=='photoshop.start':
             if self.operation_lock.locked() or self.bridge.busy or getattr(self.bridge,'_queue',[]):
                 raise RuntimeError('请等待当前操作结束；启动请求未排队')
@@ -1082,7 +1087,9 @@ class Application(web.Application):
             return {'message': '后台正在重启，原任务将继续核对' if resume else '后台正在重启'}
         if action == "service.quit":
             if self.filter_installing:raise RuntimeError('请先完成或取消滤镜安装，再退出后台')
-            if self.operation_lock.locked() or self.bridge.busy:raise RuntimeError("请先关闭图层样式窗口或等待操作结束，再退出后台")
+            if self.canvas_installing:raise RuntimeError('请先完成或取消画布组件安装，再退出后台')
+            active_op = self.bridge.has_active_operation() if hasattr(self.bridge, 'has_active_operation') else self.bridge.busy
+            if self.operation_lock.locked() or active_op:raise RuntimeError("请先关闭图层样式窗口或等待操作结束，再退出后台")
             # Let the response reach the browser before closing sockets.
             asyncio.get_running_loop().call_later(.2, self.stop_event.set)
             return {"message": "服务正在退出"}
@@ -1246,6 +1253,15 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 app.desktop._send_menu_event({'type':'gradient.open.failed','epoch':event_args.get('menu_epoch'),'message':str(exc)})
             if action in ('mask.preview.update','mask.preview.commit') and not getattr(app,'_mask_preview',None) and app.desktop:
                 app.desktop.event({'type':'mask.preview','active':False})
+            if action == 'service.quit' and os.name == 'nt' and app.tray:
+                def _notify_quit_error(message=str(exc)):
+                    try:
+                        import ctypes
+                        ctypes.windll.user32.MessageBoxW(0, message, '151500px-menu — 无法退出后台', 0x00000030)
+                    except Exception:
+                        pass
+                import threading
+                threading.Thread(target=_notify_quit_error, daemon=True, name='quit-error-dialog').start()
             await app.broadcast({"type": "notice", "scope": "interaction", "ok": False, "message": str(exc)})
     def notify(action):
         loop.call_soon_threadsafe(lambda: asyncio.create_task(notification(action)))
@@ -1275,7 +1291,8 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             if _time.monotonic() - started_at >= 3.0:
                 try:warm_gradient(desktop)
                 except Exception:logging.exception('Gradient standby initialization failed')
-            idle=desktop and not desktop.photoshop_foreground and not desktop.visible and not app.clients and not (
+            manager_open = bool(app.control.process and app.control.process.poll() is None)
+            idle=desktop and not desktop.photoshop_foreground and not desktop.visible and not app.clients and not manager_open and not (
                 app.bridge.busy or app.operation_lock.locked() or app.photoshop_launcher.active or app.stability.active)
             try:
                 await asyncio.wait_for(app.status_wake.wait(),15 if idle else 3)
@@ -1352,7 +1369,12 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             await asyncio.to_thread(app.desktop.close)
         if app.tray:
             await asyncio.to_thread(app.tray.close)
-        await asyncio.to_thread(app.control.close)
+        await asyncio.to_thread(app.control.close, True)
+        try:
+            from .table_pdf import close_glyph_worker
+            await asyncio.to_thread(close_glyph_worker)
+        except Exception:
+            logging.exception('Glyph worker cleanup failed')
         await app.photoshop_launcher.close()
         await app.bridge.close()
     if app.restart_requested:

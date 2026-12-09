@@ -3,6 +3,7 @@ import ctypes
 from ctypes import wintypes as W
 import hashlib
 import json
+import logging
 import math
 import time
 from .input_language import InputLanguage,process_exited,read_layout_journal
@@ -499,7 +500,7 @@ class InputMethod(InputLanguage):
             self.report['mechanism']='open-close-recovery' if old_context else 'ps-thread-context-association'
             examined=None;tool=None;context_before=None;episode=0;blocked_before=False;retry_after=0
             revision_before=None;next_tool_check=0;recovering=False;recovery_after=0;stable=None;stable_at=0
-            tool_event=None
+            tool_event=None;last_log_key=None;last_log_at=0.0
             delay=.05
             while not self.desktop.stop.is_set():
                 self.wake.wait(delay);self.wake.clear()
@@ -528,7 +529,11 @@ class InputMethod(InputLanguage):
                                             'policy_tick','policy_age_ms','context_nonce','context_revision','native_restored',
                                             'tsf_disabled','native_events','native_menu_held'):
                                     if key in early:sample[key]=early[key]
-                        except Exception as error:self.report['policy_error']=str(error) or type(error).__name__
+                        except Exception as error:
+                            msg=str(error) or type(error).__name__
+                            if self.report.get('policy_error')!=msg:
+                                logging.warning('IME focus policy error: %s',msg)
+                            self.report['policy_error']=msg
                     state_reader=getattr(self.desktop,'input_tool_state',None)
                     tool_state=state_reader(max_age_ms=2000) if sample.get('root') and state_reader else None
                     self.push_type_tool(tool_state)
@@ -697,9 +702,17 @@ class InputMethod(InputLanguage):
                         self.report['mechanism']='ps-thread-context-association'
                     self.report.pop('error_type',None);self.report.pop('native_error_code',None)
                 except Exception as error:
-                    self.report.update(state='unknown',error_type=type(error).__name__,native_error_code=getattr(error,'winerror',None))
+                    err_type=type(error).__name__
+                    err_code=getattr(error,'winerror',None)
+                    now_mono=time.monotonic()
+                    log_key=(err_type,err_code)
+                    if log_key!=last_log_key or now_mono-last_log_at>=60.0:
+                        logging.warning('IME monitor error (%s, winerror=%s): %s',err_type,err_code,error)
+                        last_log_key,last_log_at=log_key,now_mono
+                    self.report.update(state='unknown',error_type=err_type,native_error_code=err_code)
                     with self.lock:self.ready={}
                     self.complete_verification({})
+                    if err_code==1460:delay=max(delay,1.5)
         finally:
             if self.ime and self.focus_policy:
                 until=time.monotonic()+1.5

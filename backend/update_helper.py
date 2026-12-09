@@ -11,6 +11,7 @@ import sys
 import time
 from urllib.request import build_opener, ProxyHandler
 from .application_updates import HASH, directory_sha256, executable_version, sha256, version
+from .paths import system_dll_search
 from .settings import atomic_json
 
 
@@ -86,7 +87,7 @@ def replace(source, target):
     shutil.copy2(source,temporary)
     try:
         if sha256(temporary)!=sha256(source):raise ValueError('复制应用校验失败')
-        deadline=time.monotonic()+5
+        deadline=time.monotonic()+15
         while True:
             try:os.replace(temporary,target);return
             except PermissionError:
@@ -106,7 +107,7 @@ def replace_directory(source_dir, target_dir):
     moved_old=False
     try:
         if directory_sha256(temp_new)!=expected_sha:raise ValueError('复制运行目录校验失败')
-        deadline=time.monotonic()+5
+        deadline=time.monotonic()+15
         while True:
             try:
                 if target_dir.exists() and not moved_old:
@@ -139,8 +140,10 @@ def launch(target, data):
     command=[str(target),'--port',str(data['port']),'--data-dir',data['runtime']]
     if data['headless']:command.append('--headless')
     if data['no_desktop']:command.append('--no-desktop')
-    return subprocess.Popen(command,cwd=str(target.parent),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+    with system_dll_search():
+        return subprocess.Popen(command,cwd=str(target.parent),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,env={**os.environ,'PYINSTALLER_RESET_ENVIRONMENT':'1'},
+                                creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def health_matches(health, target, expected):

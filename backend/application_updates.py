@@ -25,6 +25,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 import zipfile
 
+from .paths import system_dll_search
 from .settings import atomic_json
 from .version import APP_VERSION
 
@@ -441,9 +442,11 @@ class ApplicationUpdates:
             job['layout']='onedir'
             job['internal_sha256']=staged['internal_sha256']
         atomic_json(folder/'job.json',job)
-        process=subprocess.Popen([str(helper),'--apply-update',str(folder/'job.json')],cwd=str(folder),
-                                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-                                 creationflags=subprocess.CREATE_NO_WINDOW)
+        with system_dll_search():
+            process=subprocess.Popen([str(helper),'--apply-update',str(folder/'job.json')],cwd=str(folder),
+                                     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                     env={**os.environ,'PYINSTALLER_RESET_ENVIRONMENT':'1'},
+                                     creationflags=subprocess.CREATE_NO_WINDOW)
         for _ in range(600):
             if (folder/'helper-ready.json').exists():
                 ready=json.loads((folder/'helper-ready.json').read_text('utf-8'))

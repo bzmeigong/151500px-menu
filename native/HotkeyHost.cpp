@@ -336,16 +336,23 @@ static int exitCodeOverride=0;
 
 // H-2: Detect Windows silently dropping WH_KEYBOARD_LL by comparing physical
 // RIDEV_INPUTSINK presses against hookKeySeq progress.
+// Note: on Windows WH_KEYBOARD_LL typically fires BEFORE WM_INPUT is queued,
+// so a recent WH_KEYBOARD_LL tick (<=80ms) proves the hook already saw the press.
 struct DeafnessDetector {
     bool pending=false;
-    ULONGLONG pendingSeq=0,pendingTick=0,lastForcedRenewTick=0;
+    ULONGLONG pendingSeq=0,pendingTick=0,lastForcedRenewTick=0,lastHookKeyTick=0;
     ULONGLONG lastDurationMs=0;
     void onRawPhysicalKeyDown(ULONGLONG currentHookSeq,ULONGLONG now) {
+        if(lastHookKeyTick>0 && now>=lastHookKeyTick && now-lastHookKeyTick<=80) {
+            pending=false;
+            return;
+        }
         if(!pending) {
             pending=true;pendingSeq=currentHookSeq;pendingTick=now;
         }
     }
-    void onHookKey(ULONGLONG currentHookSeq) {
+    void onHookKey(ULONGLONG currentHookSeq,ULONGLONG now) {
+        lastHookKeyTick=now;
         if(pending && currentHookSeq!=pendingSeq) pending=false;
     }
     int evaluate(ULONGLONG currentHookSeq,ULONGLONG now) {
@@ -963,7 +970,7 @@ static LRESULT CALLBACK frameProcedure(HWND window,UINT message,WPARAM wParam,LP
                 rawKeyDown[rawVk]=!isUp;
                 if(isUp) rawKeyUpTick[rawVk]=now; else rawKeyDownTick[rawVk]=now;
             }
-            if(!isUp && input.header.hDevice!=nullptr && rawVk>0 && rawVk<255) {
+            if(!isUp && input.header.hDevice!=nullptr && rawVk>0 && rawVk<255 && photoshopKeyScope(GetForegroundWindow())) {
                 deafness.onRawPhysicalKeyDown(hookKeySeq.load(std::memory_order_relaxed),now);
             }
             if(input.data.keyboard.VKey=='F' && isUp &&
@@ -1051,9 +1058,10 @@ static unsigned physicalModifiers(bool altDown=false) {
 static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
     CallbackTiming timing{keyboardPeakUs};
     if (code>=0) {
+        const auto now=GetTickCount64();
         const auto seq=hookKeySeq.fetch_add(1,std::memory_order_relaxed)+1;
-        deafness.onHookKey(seq);
-        lastInputTick=GetTickCount64();
+        deafness.onHookKey(seq,now);
+        lastInputTick=now;
         const auto& input=*reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
         if(input.vkCode=='F' && (message==WM_KEYUP || message==WM_SYSKEYUP)){frameLastUpTime=input.time;frameLastUpKnown=true;}
         if(input.vkCode=='F' && (message==WM_KEYDOWN || message==WM_SYSKEYDOWN) && frameRawReleased) {
@@ -2018,18 +2026,21 @@ static int selfTest() {
         check(stuck.event(VK_TAB,true,true,cfg,false,a,7000) && a==HoldBegin);
         auto r5=stuck.resetAll(7200);
         check(r5.count>=1 && r5.hadPending && stuck.pending==-1 && !stuck.physical[VK_TAB]);
-        // H-2: DeafnessDetector level 0 -> 1 -> 2 and recovery.
+        // H-2: DeafnessDetector level 0 -> 1 -> 2, recovery, and normal WH_KEYBOARD_LL-before-WM_INPUT order.
         DeafnessDetector det;
-        det.onRawPhysicalKeyDown(10,1000);
-        check(det.evaluate(10,1100)==0);           // < 150ms: wait
-        det.onHookKey(11);
-        check(det.evaluate(11,1300)==0);           // hook delivered: healthy
+        det.onHookKey(10,995);                      // Normal Windows order: hook fires before WM_INPUT
+        det.onRawPhysicalKeyDown(10,1000);          // WM_INPUT arrives 5ms later with same seq
+        check(det.evaluate(10,1300)==0);            // Holding key >150ms must NOT trigger false deafness
+        det.onRawPhysicalKeyDown(10,1200);          // >80ms after last hook: hook may be deaf
+        check(det.evaluate(10,1300)==0);            // < 150ms: wait
+        det.onHookKey(11,1320);
+        check(det.evaluate(11,1500)==0);            // hook delivered: healthy
         det.onRawPhysicalKeyDown(11,2000);
         check(det.evaluate(11,2160)==1 && det.lastDurationMs==160); // Level 1 forced renew
         det.onRawPhysicalKeyDown(11,2500);
-        check(det.evaluate(11,2660)==2);           // Repeat within 2s -> Level 2 (exit code 4)
+        check(det.evaluate(11,2660)==2);            // Repeat within 2s -> Level 2 (exit code 4)
         det.reset();
-        det.onRawPhysicalKeyDown(12,6000);      // >2s later -> resets back to Level 1
+        det.onRawPhysicalKeyDown(12,6000);          // >2s later -> resets back to Level 1
         check(det.evaluate(12,6200)==1);
     }
     {
@@ -2720,7 +2731,7 @@ int main(int argc,char** argv) {
     hookThread=GetCurrentThreadId(); MSG message; PeekMessageW(&message,nullptr,0,0,PM_NOREMOVE);
     frameParent=parent;frameBeginMessage=RegisterWindowMessageW(frameBeginName);frameCommitMessage=RegisterWindowMessageW(frameCommitName);frameRestoreMessage=RegisterWindowMessageW(frameRestoreName);frameReleaseMessage=RegisterWindowMessageW(frameReleaseName);
     WNDCLASSW frameClass{};frameClass.lpfnWndProc=frameProcedure;frameClass.hInstance=GetModuleHandleW(nullptr);frameClass.lpszClassName=frameEndpointClass;RegisterClassW(&frameClass);
-    frameEndpoint=CreateWindowW(frameEndpointClass,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,frameClass.hInstance,nullptr);
+    frameEndpoint=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,frameEndpointClass,L"",WS_POPUP,0,0,0,0,nullptr,nullptr,frameClass.hInstance,nullptr);
     if(!frameEndpoint || !SetPropW(frameEndpoint,frameOwnerProp,reinterpret_cast<HANDLE>(ULONG_PTR(parent))))return 1;
     if(!SetPropW(frameEndpoint,frameScreenProp,reinterpret_cast<HANDLE>(1)))return 1;
     if(!SetPropW(frameEndpoint,frameSoloProp,reinterpret_cast<HANDLE>(1)))return 1;
@@ -2811,7 +2822,9 @@ int main(int argc,char** argv) {
             if((++fastTicks%3)==0) {
                 HWND foreground=GetForegroundWindow();
                 updateForegroundScope(foreground);
-                observeActivation(foreground,photoshopKeyScopeSlow(foreground),now);
+                const bool psForeground=photoshopKeyScopeSlow(foreground);
+                if(!psForeground) deafness.reset();
+                observeActivation(foreground,psForeground,now);
                 sampleCapsState();
             }
         } else if (message.message==resetAndRenewMessage) {

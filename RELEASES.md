@@ -1,5 +1,12 @@
 # 发行记录
 
+## 0.4.628（UXP 0.3.212，目录版）
+
+修复架构切换后的按键/输入法 Hook 失聪误判、无法正常退出与更新锁死问题，并全面优化原生后台管理窗口：
+- **修复按键 Hook 失聪误判与永久锁死**：[HotkeyHost.cpp](native/HotkeyHost.cpp) 修正 H-2 `DeafnessDetector` 对 Windows `WH_KEYBOARD_LL` 先于 `WM_INPUT` 到达的时序判断（按 80ms 时间窗判定，长按 CapsLock / Tab / Shift / Ctrl / F 不再误判失聪），限定仅在 Photoshop 前台评估失聪并切离重置，`frameEndpoint` 改为隐藏顶级窗口以正常接收 `WM_POWERBROADCAST` 睡眠唤醒；[desktop.py](backend/desktop.py) 在热键进程退出时清零 `frame_host`、就绪时唤醒 IME 重绑，3 次失聪后改为 30s 冷却自愈而非永久退出守护线程，切回 PS 时补查 UIPI 权限；[input_method.py](backend/input_method.py) 为 IME 异常补齐 60s 节流日志与 `winerror=1460` 超时退避。
+- **修复无法正常退出、孤儿待核对锁死与目录版自更新**：[uxp_bridge.py](backend/uxp_bridge.py)、[main.py](backend/main.py) 与 [manager_protocol.py](backend/manager_protocol.py) 解耦 `service.quit` 与磁盘孤儿 `uxp-pending.json`（无活跃操作时允许正常退出并保留原记录），新增 `tasks.reconcile.dismiss` 将孤儿/失效待核对记录完整归档至 `uxp-pending-archive/` 后解除锁定；托盘退出失败时弹窗提示；退出收尾显式关闭 `GlyphOutlineHost` 并兜底终止超时管理窗；[application_updates.py](backend/application_updates.py) 与 [update_helper.py](backend/update_helper.py) 启动更新助手与新版进程时补齐 `system_dll_search()` 与 `PYINSTALLER_RESET_ENVIRONMENT=1`，目录替换重试窗口延至 15s。
+- **原生 C++ 后台管理窗口体验与视觉升级**：[HostManagerWindow.h](native/HostManagerWindow.h) 补齐 Windows 11 深/浅色标题栏同步（`DWMWA_USE_IMMERSIVE_DARK_MODE`）、`WM_ERASEBKGND`/`WM_PAINT` 拦截与 `frameLatency` 同步；[ManagerPanel.h](native/ManagerPanel.h) 修复 2.5s 轮询导致的按钮闪烁（并发点击自动排队）、主动退出/重启/更新时自动静默关窗、COM 默认版本与日志页首次自动加载及结构化展示、快捷键页新增 Tab/CapsLock 一键切换、修复画布组件 `not_installed` 状态与更新提示滞留，并将「组件安装」重构为现代应用风格的独立扩展卡片。
+
 ## 0.4.627（UXP 0.3.212，目录版）
 
 大幅提速文字面板字体加载与预览响应，优化图标比例并修复右侧底部按钮裁切：

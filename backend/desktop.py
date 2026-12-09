@@ -473,6 +473,7 @@ class Desktop:
         while not self.stop.is_set():
             self._read_native_events()
             self.ready.clear()
+            self.frame_host = 0
             if self.stop.is_set():
                 break
             old = self.native
@@ -498,11 +499,13 @@ class Desktop:
                     self.message = integrity.get('message') or '快捷键通道被系统阻止'
                     self.hook_event_log.append('hook.deaf_blocked', restarts_in_60s=len(self.hook_deaf_restarts),
                                                integrity_ok=integrity.get('ok'), message=self.message)
-                    logging.error('Native hotkey blocked after %d deaf restarts in 60s: %s',
+                    logging.error('Native hotkey blocked after %d deaf restarts in 60s: %s (retrying in 30s)',
                                   len(self.hook_deaf_restarts), self.message)
                     if self.status_changed:
                         self.status_changed()
-                    break
+                    self.hook_deaf_restarts.clear()
+                    if self.stop.wait(30):
+                        break
             else:
                 self.hook_event_log.append('hook.restart', reason='process-exited', exit_code=exit_code)
             self.message = "热键进程已停止，正在自动恢复"
@@ -520,6 +523,9 @@ class Desktop:
         foreground=self._is_photoshop(self.gui.GetForegroundWindow())
         if foreground==self.photoshop_foreground:return
         self.photoshop_foreground=foreground
+        if foreground and (not self.hook_integrity or not self.hook_integrity.get('photoshop')):
+            try:self.refresh_hook_integrity()
+            except Exception:logging.debug('Foreground hook integrity check skipped',exc_info=True)
         self.layer_wake.set()
         self.window_wake.set()
         if self.status_changed:self.status_changed()
@@ -537,6 +543,7 @@ class Desktop:
                     self.frame_host=event.get('frame_hwnd',0)
                     with self.frame_grant_lock:self.frame_grants.clear()
                     self.ready.set()
+                    if self.input_language:self.input_language.activity()
                     if self.input_focus:self.input_focus.invalidate(event.get('input_epoch',0))
                     try:self.refresh_hook_integrity()
                     except Exception:logging.debug('Initial hook integrity check skipped',exc_info=True)
