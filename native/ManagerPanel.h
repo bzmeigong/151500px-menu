@@ -562,6 +562,13 @@ class Panel {
                     ImGui::TableSetColumnIndex(1);fieldLine({"后台服务","Service"},t(connected()?Label{"在线","Online"}:Label{"连接中","Connecting"}),MenuTextRole::Control);
                     ImGui::EndTable();
                 }
+                if(s({"settings","shortcuts","toggle"})=="capslock"){
+                    ImGui::Spacing();
+                    shortcutIssueLine({"提示：当前唤出键为旧版配置 capslock，新版默认已改为 tab（CapsLock 用于组合快捷键）。",
+                        "Note: Open key is still legacy 'capslock'. New default is 'tab' (CapsLock is for combo shortcuts)."});
+                    primaryAction({"一键改为默认 Tab","Switch to default Tab"},"settings.patch",draft.empty(),
+                        {{"settings",{{"shortcuts.toggle","tab"}}}});
+                }
                 ImGui::Spacing();
                 primaryAction(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
                     Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
@@ -666,14 +673,38 @@ class Panel {
         ImGui::BeginDisabled(!connected() || !editingAllowed);
         if(selected==Page::Shortcuts){
             const auto currentToggle=text(field("shortcuts.toggle","toggle"));
-            line(t({"快捷切换唤出键","Quick switch open key"}),MenuTextRole::Secondary);
-            if(button({"设为 Tab","Use Tab"},currentToggle!="tab")){
-                draft["shortcuts.toggle"]="tab";
-                shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(50);
+            if(currentToggle=="capslock"){
+                shortcutIssueLine({"当前唤出键仍为旧版配置 capslock，新版默认已调整为 tab（CapsLock 仅作组合快捷键前缀）。",
+                    "Open key is still legacy 'capslock'. New default is 'tab' (CapsLock is used as combo prefix)."});
+            }
+            if(currentToggle=="capslock"){
+                if(primaryButton({"设为默认 Tab","Use default Tab"})){
+                    draft["shortcuts.toggle"]="tab";
+                    shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(50);
+                }
+            }else{
+                if(button({"设为 Tab","Use Tab"},currentToggle!="tab")){
+                    draft["shortcuts.toggle"]="tab";
+                    shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(50);
+                }
             }
             ImGui::SameLine();
             if(button({"设为 CapsLock","Use CapsLock"},currentToggle!="capslock")){
                 draft["shortcuts.toggle"]="capslock";
+                shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(50);
+            }
+            ImGui::SameLine();
+            if(button({"恢复全部默认快捷键","Reset shortcuts to defaults"})){
+                static constexpr std::pair<const char*,const char*> defaults[]={
+                    {"shortcuts.toggle","tab"},{"shortcuts.hide","esc"},{"shortcuts.select","capslock+a"},
+                    {"shortcuts.color",""},{"shortcuts.moveToTop",""},{"shortcuts.moveToBottom",""},
+                    {"shortcuts.selectAbove","capslock+w"},{"shortcuts.selectBelow","capslock+s"},
+                    {"shortcuts.extendAbove","shift+capslock+w"},{"shortcuts.extendBelow","shift+capslock+s"},
+                    {"shortcuts.copyShapeFill","capslock+d"},{"shortcuts.copyStyle","capslock+c"},
+                    {"shortcuts.pasteStyle","capslock+v"},{"shortcuts.editStyle","capslock+f"},
+                    {"shortcuts.convertSmartObject","f5"},{"shortcuts.cutMove","capslock+x"},
+                };
+                for(const auto& item:defaults)draft[item.first]=item.second;
                 shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(50);
             }
             ImGui::Spacing();
