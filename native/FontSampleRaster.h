@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 #include <string>
 
@@ -16,6 +17,8 @@ class FontSampleRaster {
     template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
     Ptr<IDWriteFactory3> write;
     Ptr<IDWriteFontSet> fonts;
+    Ptr<IDWriteFontCollection1> systemCollection;
+    std::unordered_map<std::wstring,UINT32> postScriptIndex;
     Ptr<ID2D1Factory> draw;
     Ptr<IWICImagingFactory> wic;
     Ptr<IWICBitmap> sampleBitmap;
@@ -36,9 +39,30 @@ class FontSampleRaster {
     std::filesystem::path photoshopFonts;
     bool initializeFonts(){
         if(fonts)return true;
-        return SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory3),
-                   reinterpret_cast<IUnknown**>(write.ReleaseAndGetAddressOf()))) &&
-               SUCCEEDED(write->GetSystemFontSet(fonts.ReleaseAndGetAddressOf()));
+        if(FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory3),
+                   reinterpret_cast<IUnknown**>(write.ReleaseAndGetAddressOf()))) ||
+           FAILED(write->GetSystemFontSet(fonts.ReleaseAndGetAddressOf())))return false;
+        write->GetSystemFontCollection(false,systemCollection.ReleaseAndGetAddressOf(),false);
+        postScriptIndex.clear();
+        const UINT32 total=fonts->GetFontCount();
+        postScriptIndex.reserve(total);
+        for(UINT32 i=0;i<total;++i){
+            Ptr<IDWriteLocalizedStrings> psNames;
+            BOOL exists=FALSE;
+            if(FAILED(fonts->GetPropertyValues(i,DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME,&exists,psNames.GetAddressOf())) || !exists || !psNames)
+                continue;
+            const UINT32 count=psNames->GetCount();
+            for(UINT32 j=0;j<count;++j){
+                UINT32 len=0;
+                if(FAILED(psNames->GetStringLength(j,&len)) || !len || len>512)continue;
+                std::wstring ps(len+1,L'\0');
+                if(SUCCEEDED(psNames->GetString(j,ps.data(),len+1))){
+                    ps.resize(len);
+                    postScriptIndex.try_emplace(std::move(ps),i);
+                }
+            }
+        }
+        return true;
     }
     bool initialize(){
         return initializeFonts() && (draw || SUCCEEDED(
@@ -62,17 +86,67 @@ class FontSampleRaster {
         return false;
     }
     const Face& draftFace(const std::wstring& name) {
-        if(draftFaces.size()>=128 && !draftFaces.count(name))draftFaces.clear();
+        if(draftFaces.size()>=512 && !draftFaces.count(name))draftFaces.clear();
         auto [at,inserted]=draftFaces.try_emplace(name);
         auto& face=at->second;
         if(!inserted || name.empty())return face;
+        if(const auto indexed=postScriptIndex.find(name);indexed!=postScriptIndex.end()){
+            Ptr<IDWriteFontFaceReference> reference;
+            if(SUCCEEDED(fonts->GetFontFaceReference(indexed->second,reference.GetAddressOf())) &&
+               reference->GetLocality()==DWRITE_LOCALITY_LOCAL &&
+               SUCCEEDED(reference->CreateFontFace(face.physical.GetAddressOf()))){
+                Ptr<IDWriteLocalizedStrings> names;
+                if(systemCollection && SUCCEEDED(face.physical->GetFamilyNames(names.GetAddressOf())) && names && names->GetCount()>0){
+                    UINT32 length=0;
+                    if(SUCCEEDED(names->GetStringLength(0,&length)) && length>0 && length<=512){
+                        std::wstring familyName(length+1,L'\0');
+                        if(SUCCEEDED(names->GetString(0,familyName.data(),length+1))){
+                            familyName.resize(length);
+                            UINT32 famIndex=0;BOOL famExists=FALSE;
+                            if(SUCCEEDED(systemCollection->FindFamilyName(familyName.c_str(),&famIndex,&famExists)) && famExists){
+                                face.collection=systemCollection;
+                                face.family=std::move(familyName);
+                                face.weight=face.physical->GetWeight();
+                                face.style=face.physical->GetStyle();
+                                face.stretch=face.physical->GetStretch();
+                                return face;
+                            }
+                        }
+                    }
+                }
+                // Fallback for faces whose WWS family isn't directly addressable in systemCollection.
+                Ptr<IDWriteFontSetBuilder> builder;
+                Ptr<IDWriteFontSet> singleSet;
+                Ptr<IDWriteFontFamily> family;
+                Ptr<IDWriteFont> font;
+                if(SUCCEEDED(write->CreateFontSetBuilder(builder.GetAddressOf())) &&
+                   SUCCEEDED(builder->AddFontFaceReference(reference.Get())) &&
+                   SUCCEEDED(builder->CreateFontSet(singleSet.GetAddressOf())) &&
+                   SUCCEEDED(write->CreateFontCollectionFromFontSet(singleSet.Get(),face.collection.GetAddressOf())) &&
+                   SUCCEEDED(static_cast<IDWriteFontCollection*>(face.collection.Get())->GetFontFamily(0,family.GetAddressOf())) &&
+                   SUCCEEDED(family->GetFamilyNames(names.ReleaseAndGetAddressOf())) &&
+                   SUCCEEDED(family->GetFont(0,font.GetAddressOf()))){
+                    UINT32 length=0;
+                    if(SUCCEEDED(names->GetStringLength(0,&length)) && length<=512){
+                        face.family.resize(length+1);
+                        if(SUCCEEDED(names->GetString(0,face.family.data(),length+1))){
+                            face.family.resize(length);
+                            face.weight=font->GetWeight();face.style=font->GetStyle();face.stretch=font->GetStretch();
+                            return face;
+                        }
+                        face.family.clear();
+                    }
+                }
+            }
+            face={};
+            return face;
+        }
         const DWRITE_FONT_PROPERTY identity{DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME,name.c_str(),L"en-us"};
         Ptr<IDWriteFontSet> match;
         Ptr<IDWriteFontFamily> family;
         Ptr<IDWriteLocalizedStrings> names;
         Ptr<IDWriteFont> font;
-        if((FAILED(fonts->GetMatchingFonts(&identity,1,match.GetAddressOf())) || match->GetFontCount()!=1) &&
-           !findPhotoshopFace(name,identity,match))return face;
+        if(!findPhotoshopFace(name,identity,match))return face;
         Ptr<IDWriteFontFaceReference> reference;
         if(FAILED(match->GetFontFaceReference(0,reference.GetAddressOf())) || reference->GetLocality()!=DWRITE_LOCALITY_LOCAL ||
            FAILED(reference->CreateFontFace(face.physical.GetAddressOf())))return face;

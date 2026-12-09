@@ -1,5 +1,15 @@
 # 发行记录
 
+## 0.4.627（UXP 0.3.212，目录版）
+
+大幅提速文字面板字体加载与预览响应，优化图标比例并修复右侧底部按钮裁切：
+- **字体列表与实时预览全面提速**：
+  - [menu_tools.py](backend/menu_tools.py) 按 Photoshop 会话缓存字体目录，并在 `text.read` 命中缓存时直接随响应下发；[ToolsPanelHost.h](native/tools/ToolsPanelHost.h) 增加进程内按会话复用缓存并在画布就绪后后台自动预取 `text.fonts`，再次打开面板与点击字体下拉无需等待。
+  - [FontSampleRaster.h](native/FontSampleRaster.h) 在首次初始化时一次性建立 DirectWrite `PostScriptName -> FontSet` O(1) 索引并复用系统 `IDWriteFontCollection1`（避免每次滚动线性扫描系统字体集与重复建集合），并将字体缓存上限从 128 提升至 512。
+  - [FontSampleWork.h](native/FontSampleWork.h)、[HostWindow.h](native/HostWindow.h) 与 [TypesetInspector.h](native/tools/TypesetInspector.h) 新增采样完成即时窗口唤醒（`WM_APP+42`），队列与就绪上限提升至 32、单帧纹理上传上限从 3 提升至 12、纹理 LRU 缓存从 96 提升至 256，预览样例限制为前 20 个宽字符，消除不移动鼠标时字体样例停滞与滚动卡顿。
+- **优化文字面板图标大小与字符栏比例**：[MenuControls.h](native/MenuControls.h)、[TypesetInspector.h](native/tools/TypesetInspector.h)、[TypesetSidebar.h](native/tools/TypesetSidebar.h) 与 [TypesetCanvas.h](native/tools/TypesetCanvas.h) 为属性面板图标组提供紧凑档（`24 px` 行高对齐输入框、`12 px` 图标），并将参数前导图标与 inline 小图标按钮收紧至 `13 px`，顶部字符栏高度同步收紧以留出更多画布空间。
+- **修复右侧栏底部提交按钮裁切与标题字数显示**：[ToolsPanelHost.h](native/tools/ToolsPanelHost.h) 精确预留底部操作区高度并禁止外层容器溢出滚动，[TypesetSidebar.h](native/tools/TypesetSidebar.h) 将底部「生成矢量智能对象」与「写回原文字层」改为全宽对齐堆叠，并将字数/行数统计拆分为独立次级信息行避免被长图层名截断。
+
 ## 0.4.626（UXP 0.3.212，目录版）
 
 收口按键 Hook 计划 H-3 桌面重启与 WF-5/WF-6 渐变、文本高频工具：

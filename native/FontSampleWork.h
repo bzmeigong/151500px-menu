@@ -30,11 +30,14 @@ private:
     std::deque<Job> queued;
     std::map<std::string,Sample> ready;
     uint64_t scope=0,runningScope=0;
-    HWND owner=nullptr;
+    HWND owner=nullptr,notifyWindow=nullptr;
+    bool notifyPosted=false;
     std::string runningFace;
     int frame=0,runningFrame=0;
     bool stop=false;
     std::thread worker;
+    static constexpr size_t maxPending=32;
+    static constexpr UINT notifyMessage=WM_APP+42;
 
     void run(){
         const auto com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
@@ -57,7 +60,13 @@ private:
                 guard.lock();
                 result.frame=runningFrame;
                 runningScope=0;runningFace.clear();
-                if(job.scope==scope && result.frame+1>=frame && ready.size()<12)ready.emplace(std::move(job.id),std::move(result));
+                HWND wake=nullptr;
+                if(job.scope==scope && result.frame+1>=frame && ready.size()<maxPending){
+                    ready.emplace(std::move(job.id),std::move(result));
+                    if(notifyWindow && !notifyPosted){notifyPosted=true;wake=notifyWindow;}
+                }
+                guard.unlock();
+                if(wake)PostMessageW(wake,notifyMessage,0,0);
             }
         }
         if(SUCCEEDED(com))CoUninitialize();
@@ -68,20 +77,24 @@ public:
         {std::lock_guard guard(lock);stop=true;}
         changed.notify_one();worker.join();
     }
-    uint64_t begin(HWND workspace){
+    uint64_t begin(HWND workspace,HWND notify=nullptr){
         std::lock_guard guard(lock);
-        owner=workspace;
+        owner=workspace;notifyWindow=notify;notifyPosted=false;
         queued.clear();ready.clear();frame=0;
         return ++scope;
     }
     void cancel(uint64_t ticket){
         std::lock_guard guard(lock);
-        if(ticket==scope){++scope;queued.clear();ready.clear();}
+        if(ticket==scope){++scope;queued.clear();ready.clear();notifyPosted=false;}
+    }
+    bool hasPending(uint64_t ticket){
+        std::lock_guard guard(lock);
+        return ticket==scope && (!queued.empty() || !ready.empty() || runningScope==scope);
     }
     void nextFrame(uint64_t ticket,int currentFrame){
         std::lock_guard guard(lock);
         if(ticket!=scope)return;
-        frame=currentFrame;
+        frame=currentFrame;notifyPosted=false;
         for(auto it=ready.begin();it!=ready.end();){
             if(it->second.frame+12<frame)it=ready.erase(it);
             else ++it;
@@ -99,7 +112,7 @@ public:
         if(runningScope==scope && runningFace==id){runningFrame=frame;return {};}
         for(auto& job:queued)if(job.id==id){job.frame=frame;return {};}
         while(!queued.empty() && queued.front().frame+1<frame)queued.pop_front();
-        if(queued.size()<12){
+        if(queued.size()<maxPending){
             queued.push_back({scope,owner,frame,id,std::move(face),sample,width,height,em});
             changed.notify_one();
         }

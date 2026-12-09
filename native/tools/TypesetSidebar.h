@@ -60,26 +60,23 @@ inline void MenuToolsPanel::drawTypesetAction(float scale,bool available,bool al
         table && !canWriteTable(available)?"请检查表格尺寸并输入有效内容":
         split && vectorObject && !objectSplitSupported?"此文字对象需要核对可拆分的文字源":splitBlock?splitBlock:planId.empty()?"等待预览结果计算完成":
         "请检查当前草稿和预览结果";
+    const float actionWidth=alignRight?ImGui::GetContentRegionAvail().x:0.f;
     if(original&&!scoped&&!scopedListSaved){
         ImGui::BeginDisabled(!eligible);
-        if(MenuControls::button("生成矢量智能对象",scale))submit("text.vector",Json{{"revision",revision},{"plan_id",planId}});
+        if(MenuControls::button("生成矢量智能对象",scale,false,0.f,actionWidth))submit("text.vector",Json{{"revision",revision},{"plan_id",planId}});
         ImGui::EndDisabled();
     }
     if(offersPlainTextCreate()){
         ImGui::BeginDisabled(!eligible || composingText());
-        if(MenuControls::button("新建普通文字层",scale))submit("text.apply",Json{{"revision",revision},
+        if(MenuControls::button("新建普通文字层",scale,false,0.f,actionWidth))submit("text.apply",Json{{"revision",revision},
             {"plan_id",planId},{"position",{textOrigin.x,textOrigin.y}}});
         ImGui::EndDisabled();
-    }
-    if(alignRight){
-        const auto w=ImGui::CalcTextSize(label).x+2*ImGui::GetStyle().FramePadding.x;
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX()+std::max(0.f,ImGui::GetContentRegionAvail().x-w));
     }
     const auto& io=ImGui::GetIO();
     const bool keyboard=mode=="typeset" && eligible && !composingText() && !io.KeyAlt && !io.KeySuper &&
         io.KeyCtrl && !io.KeyShift && !ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopup) &&
         (ImGui::IsKeyPressed(ImGuiKey_Enter,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter,false));
-    if(MenuControls::primaryButton(label,0,eligible,reason) || keyboard){
+    if(MenuControls::primaryButton(label,actionWidth,eligible,reason) || keyboard){
         if(table){
             auto args=tableArguments();
             if(tableWrap){
@@ -368,7 +365,7 @@ inline void MenuToolsPanel::drawListStyle(float scale,bool unified){
         }else{textTab=4;editingCanvasResult=false;changedText();}
     };
     const char* lists[]={"项目列表","编号列表","移除列表"};const int listGlyphs[]={83,84,85};
-    if(MenuControls::iconSegments("##list-mode",lists,listGlyphs,listMode,scale))updateTool();
+    if(MenuControls::iconSegments("##list-mode",lists,listGlyphs,listMode,scale,false,false,unified))updateTool();
     if(listMode==0) {
         const char* markers[]={"随层级 • ◦ ▪","•","◦","▪","–","✓","自定义"};if(MenuControls::segments("##list-markers",markers,listMarker,scale))updateTool();
         if(listMarker==6){MenuControls::input("##list-custom","项目符号（一个字符）",listCustom,sizeof(listCustom));if(ImGui::IsItemEdited())updateTool();}
@@ -377,7 +374,7 @@ inline void MenuToolsPanel::drawListStyle(float scale,bool unified){
         MenuControls::input("##list-start","起始编号 1—9999",listStart,sizeof(listStart));if(ImGui::IsItemEdited())updateTool();
     }
     int indent=-1;const char* actions[]={"减少缩进","增加缩进"};const int indentGlyphs[]={99,100};
-    if(MenuControls::iconSegments("##list-indent",actions,indentGlyphs,indent,scale)){
+    if(MenuControls::iconSegments("##list-indent",actions,indentGlyphs,indent,scale,false,false,unified)){
         const int delta=indent==0?-1:1;
         if(showsCanvasResult()){
             const auto changed=menuIndentLines(draft,selectionStart,selectionEnd,cursorPos,delta);
@@ -435,14 +432,7 @@ inline void MenuToolsPanel::drawTextKind(float scale,bool available){
 
 inline void MenuToolsPanel::drawText(float scale,bool available,bool pinnedAction) {
     if(!revision.empty()){
-        int chars=0,lines=1;
-        for(const unsigned char* p=reinterpret_cast<const unsigned char*>(draft);*p;++p){
-            if((*p&0xc0)!=0x80)++chars;
-            if(*p=='\n')++lines;
-        }
-        char meta[192];
-        std::snprintf(meta,sizeof(meta),"%s · %d 字 / %d 行",layerName.c_str(),chars,lines);
-        MenuControls::detailLine(meta,scale,ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.x);
+        MenuControls::detailLine(layerName.c_str(),scale,ImGui::GetFrameHeight()+ImGui::GetStyle().ItemSpacing.x);
         ImGui::SameLine();
     }
     ImGui::BeginDisabled(pending || !available);
@@ -453,6 +443,16 @@ inline void MenuToolsPanel::drawText(float scale,bool available,bool pinnedActio
         clearPreview();clearProof();changedText();submit("text.read",Json::object());
     }
     ImGui::EndDisabled();
+    if(!revision.empty()){
+        int chars=0,lines=1;
+        for(const unsigned char* p=reinterpret_cast<const unsigned char*>(draft);*p;++p){
+            if((*p&0xc0)!=0x80)++chars;
+            if(*p=='\n')++lines;
+        }
+        char stats[64];
+        std::snprintf(stats,sizeof(stats),"%d 字 · %d 行",chars,lines);
+        MenuControls::detailLine(stats,scale);
+    }
     if(revision.empty()){
         MenuTextStyle text(MenuTextRole::Secondary);
         ImGui::TextWrapped("%s",error.empty()?"正在读取文字…":error.c_str());

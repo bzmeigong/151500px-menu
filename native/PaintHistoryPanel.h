@@ -99,12 +99,21 @@ static bool load(Json& data){
     return true;
 }
 static bool save(const Json& value,bool pinned,bool remove=false){
-    if(path.empty() || !valid(value))return false;
+    if(path.empty() || !valid(value)){
+        std::cerr<<"PaintHistory::save invalid empty="<<path.empty()<<" valid="<<valid(value)<<std::endl;
+        return false;
+    }
     const auto lock=CreateFileW((path.wstring()+L".lock").c_str(),GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if(lock==INVALID_HANDLE_VALUE)return false;
+    if(lock==INVALID_HANDLE_VALUE){
+        std::cerr<<"PaintHistory::save lock failed win32="<<GetLastError()<<" path="<<path.u8string()<<std::endl;
+        return false;
+    }
     struct Guard {HANDLE file;~Guard(){CloseHandle(file);}} guard{lock};
     Json data;
-    if(!load(data))return false;
+    if(!load(data)){
+        std::cerr<<"PaintHistory::save load failed path="<<path.u8string()<<std::endl;
+        return false;
+    }
     const auto key=value.at("kind").get<std::string>()+(pinned?"-saved":"-recent");
     auto& rows=data[key];if(rows.is_null())rows=Json::array();
     auto entry=portable(value);
@@ -112,12 +121,18 @@ static bool save(const Json& value,bool pinned,bool remove=false){
     auto prev=std::find(rows.begin(),rows.end(),entry);
     if(prev!=rows.end())rows.erase(prev);
     if(!remove){
-        if(pinned && rows.size()>=32)return false;
+        if(pinned && rows.size()>=32){
+            std::cerr<<"PaintHistory::save pinned limit reached"<<std::endl;
+            return false;
+        }
         rows.insert(rows.begin(),std::move(entry));
     }
     while(!pinned && rows.size()>maxRecent)rows.erase(rows.end()-1);
     const auto tmp=path.wstring()+L".tmp";
-    {std::ofstream stream(std::filesystem::path(tmp),std::ios::binary|std::ios::trunc);stream<<data.dump();stream.close();if(!stream)return false;}
+    {std::ofstream stream(std::filesystem::path(tmp),std::ios::binary|std::ios::trunc);stream<<data.dump();stream.close();if(!stream){
+        std::cerr<<"PaintHistory::save tmp write failed win32="<<GetLastError()<<std::endl;
+        return false;
+    }}
     // Windows readers can briefly hold the old file without FILE_SHARE_DELETE.
     for(unsigned attempt=0;!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);++attempt){
         const DWORD error=GetLastError();

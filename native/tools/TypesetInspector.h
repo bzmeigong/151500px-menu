@@ -457,7 +457,10 @@ inline std::wstring MenuToolsPanel::chosenFontSample()const {
     std::wstring text(count,L'\0');MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,draft+from,to-from,text.data(),count);
     for(auto& ch:text)if(ch<32)ch=L' ';
     const auto first=text.find_first_not_of(L' ');
-    return first==std::wstring::npos?L"Aa":text.substr(first);
+    if(first==std::wstring::npos)return L"Aa";
+    auto result=text.substr(first);
+    if(result.size()>20)result.resize(20);
+    return result;
 }
 
 inline void MenuToolsPanel::closeFontSamples(){
@@ -487,13 +490,13 @@ inline void MenuToolsPanel::drawFontSample(const std::string& id,const std::wstr
         if(fontSampleScope)fontSampleWork().nextFrame(fontSampleScope,frame);
     }
     auto found=fontSamples.find(id);
-    if(found==fontSamples.end() && fontSampleDrawn<3){
+    if(found==fontSamples.end() && fontSampleDrawn<12){
         auto oldest=fontSamples.end();
         if(fontSamples.size()>=fontSampleLimit){
             oldest=leastRecentlyUsedFontSample(frame);
             if(oldest==fontSamples.end())return;
         }
-        if(!fontSampleScope)fontSampleScope=fontSampleWork().begin(GetWindow(window,GW_OWNER));
+        if(!fontSampleScope)fontSampleScope=fontSampleWork().begin(GetWindow(window,GW_OWNER),window);
         auto rendered=fontSampleWork().request(fontSampleScope,frame,id,wideText(id),sample,width,height,em);
         if(!rendered)return;
         ++fontSampleDrawn;
@@ -770,7 +773,7 @@ inline void MenuToolsPanel::drawTypography(float scale,TypographyRegion region) 
                 stageStyle(row.key,std::move(value));
             }else if(row.draftValue)changedStyle();
             else changedText();
-        },true);
+        },true,true);
     };
     if(characters && section("字符",true)){
         if(mode=="typeset" && (fontsAvailable || !fonts.empty())){
@@ -860,8 +863,8 @@ inline void MenuToolsPanel::drawTypography(float scale,TypographyRegion region) 
             const char* full[]={"左对齐","居中","右对齐","两端对齐，末行左","两端对齐，末行居中","两端对齐，末行右","全部两端对齐"};
             const int fullIcons[]={50,51,52,53,54,55,56};
             const bool changed=advancedTypography && paragraphIndentsSupported
-                ?MenuControls::iconSegments("##align",full,fullIcons,selected,scale)
-                :MenuControls::iconSegments("##align",basic,basicIcons,selected,scale);
+                ?MenuControls::iconSegments("##align",full,fullIcons,selected,scale,false,false,true)
+                :MenuControls::iconSegments("##align",basic,basicIcons,selected,scale,false,false,true);
             if(changed){paragraphAlign=selected+1;stageStyle("align",alignmentKeys[selected]);}
             if(paragraphAlign && MenuControls::iconButton("沿用原对齐",88,scale)){paragraphAlign=0;stageStyle("align",nullptr);}
             ImGui::EndDisabled();

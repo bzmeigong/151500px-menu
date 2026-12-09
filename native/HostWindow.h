@@ -408,6 +408,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         if(msg==WM_APP+37)openShapeGradient();
         return TRUE;
     }
+    if(msg==WM_APP+42){frameDirty=true;return 0;}
     if (msg==WM_APP+25 || msg==WM_APP+41) {
         // The foreground menu process can hand activation back to its owner;
         // the backend process often cannot, especially after a native script.

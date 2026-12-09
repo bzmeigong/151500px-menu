@@ -54,7 +54,37 @@ struct MenuToolsPanel {
         int lastDrawFrame=-1;
     };
     FontSampleRaster fontRaster;
-    static constexpr size_t fontSampleLimit=96;
+    static constexpr size_t fontSampleLimit=256;
+    struct FontCatalogCache {
+        std::string session;
+        std::vector<FontFace> fonts;
+        std::vector<std::pair<std::string,std::string>> families;
+        std::unordered_map<std::string,size_t> fontById;
+        std::unordered_map<std::string,std::unordered_map<std::string,size_t>> fontsByFamilyStyle;
+    };
+    static FontCatalogCache& fontCatalogCache(){static FontCatalogCache cache;return cache;}
+    std::string revisionSession()const{
+        const auto colon=revision.find(':');
+        return colon==std::string::npos?std::string():revision.substr(0,colon);
+    }
+    bool restoreCachedFonts(){
+        const auto sess=revisionSession();
+        auto& cache=fontCatalogCache();
+        if(sess.empty() || cache.session!=sess || cache.fonts.empty())return false;
+        fonts=cache.fonts;families=cache.families;fontById=cache.fontById;fontsByFamilyStyle=cache.fontsByFamilyStyle;
+        return true;
+    }
+    void rememberCachedFonts()const{
+        const auto sess=revisionSession();
+        if(sess.empty() || fonts.empty())return;
+        auto& cache=fontCatalogCache();
+        cache.session=sess;cache.fonts=fonts;cache.families=families;cache.fontById=fontById;cache.fontsByFamilyStyle=fontsByFamilyStyle;
+    }
+    void maybePrefetchFonts(){
+        if(mode=="typeset" && !tableObject && !revision.empty() && fontsAvailable && fonts.empty() && !fontsRequested && !pending){
+            fontsRequested=true;submit("text.fonts",Json{{"revision",revision}});
+        }
+    }
     std::map<std::string,FontSample> fontSamples;
     uint64_t fontSampleUseSerial=0;
     std::wstring fontSampleText;
@@ -593,6 +623,7 @@ struct MenuToolsPanel {
         if(mode=="search")return (searchDirty && !pending && !previewPending && ready) ||
             (previewHovered>=0 && now-previewAt<.25);
         return viewDirty || fontCandidate!=fontPreview || (findDirty && !pending && ready) ||
+            (fontSampleScope && fontSampleWork().hasPending(fontSampleScope)) ||
             (textDirty && !pending && ready && now-textChanged<.12);
     }
     int kind=0,request=0;
@@ -838,6 +869,8 @@ struct MenuToolsPanel {
             findSourceOrigins.clear();findOriginAnchor.clear();
             source=result.at("text").get<std::string>();sourceDisplay=source;std::replace(sourceDisplay.begin(),sourceDisplay.end(),'\r','\n');
             revision=result.at("revision").get<std::string>();layerName=result.at("name").get<std::string>();
+            if(fonts.empty() && fontsAvailable)restoreCachedFonts();
+            else if(!fonts.empty())rememberCachedFonts();
             grouping[0]=0;splitLayout=source.find_first_of("\r\n")==std::string::npos?1:0;regroup();requireText(source);requireText(layerName);
             scopedStyles=false;setDraft(sourceDisplay);
             loadStyleRanges(result.value("style_ranges",Json(nullptr)));
@@ -849,10 +882,14 @@ struct MenuToolsPanel {
                 if(standaloneTable){textTab=6;tablePlaced=true;captureTable();textDirty=false;}
                 else if(!tableObject)textTab=0;
                 if(canvasAvailable)requestCanvas();
-                else {canvasState=CanvasState::limited;canvasMessage=standaloneTable?"当前画布背景不可用，可继续编辑表格。":"当前以文字模式编辑，可直接拆分图层。";}
+                else {
+                    canvasState=CanvasState::limited;canvasMessage=standaloneTable?"当前画布背景不可用，可继续编辑表格。":"当前以文字模式编辑，可直接拆分图层。";
+                    maybePrefetchFonts();
+                }
             }
         } else if(action=="text.fonts"){
             loadFonts(result.value("fonts",Json::array()));
+            rememberCachedFonts();
         } else if(action=="text.canvas"){
             const auto actualRevision=result.value("revision",std::string());
             if(actualRevision.empty()){
@@ -879,6 +916,7 @@ struct MenuToolsPanel {
                     canvasInk=ImGui::ColorConvertFloat4ToU32({color[0]/255.f,color[1]/255.f,color[2]/255.f,1.f});
                 }
             }
+            maybePrefetchFonts();
         } else if(action=="text.proof"){
             if(result.value("isolated",false)!=(backgroundMode!=0))return;
             if(result.value("table",false)){
@@ -1343,17 +1381,21 @@ struct MenuToolsPanel {
                 if(tableBeside){drawTableInspector({tableWidth,bodyHeight},scale);ImGui::SameLine();}
             }
             const bool canEdit=available && (!typeset || hostForeground);
-            ImGui::BeginChild("##text-body",{0,bodyHeight},ImGuiChildFlags_None);
+            ImGui::BeginChild("##text-body",{0,bodyHeight},ImGuiChildFlags_None,
+                typeset?ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse:0);
             const float stacked=showTable && !tableBeside?std::floor((bodyHeight-h-gap)*.45f):0.f;
             if(stacked>0)drawTableInspector({0,stacked},scale);
-            const float actionsHeight=(offersPlainTextCreate() || (offersOriginalTextWrite() && !scopedListSaved && localListRange[0]<0)?2.f:1.f)*(h+gap)+menuDenseGap*scale;
+            const bool hasSecondaryAction=offersPlainTextCreate() || (offersOriginalTextWrite() && !scopedListSaved && localListRange[0]<0);
+            const float footerButtonH=std::max(h,ImGui::GetFrameHeight());
+            const float footerGap=ImGui::GetStyle().ItemSpacing.y;
+            const float actionsHeight=(hasSecondaryAction?2.f:1.f)*footerButtonH+(hasSecondaryAction?3.f:2.f)*footerGap+menuDenseGap*scale+2.f*scale;
             if(typeset)ImGui::BeginChild("##text-options",{0,std::max(h,bodyHeight-actionsHeight-(stacked>0?stacked+gap:0))},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
             drawText(scale,canEdit,typeset);
             if(typeset){
                 ImGui::EndChild();
                 const auto sepAt=ImGui::GetCursorScreenPos();
                 ImGui::GetWindowDrawList()->AddLine(sepAt,{sepAt.x+ImGui::GetContentRegionAvail().x,sepAt.y},ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
-                ImGui::Dummy({0,menuDenseGap*scale});
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY()+menuDenseGap*scale);
                 drawTypesetAction(scale,canEdit,true);
             }
             ImGui::EndChild();

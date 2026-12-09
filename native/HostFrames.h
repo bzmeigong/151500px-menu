@@ -81,7 +81,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 if (fontBuilds!=(frames==1?1u:2u))
                     throw std::runtime_error("Cached size switch unexpectedly rebuilt fonts");
                 if (frames>=2) for (auto* cached:menuFonts)
-                    if (!cached->GetFontBaked(cached->LegacySize)->IsGlyphLoaded(0x9F98))
+                    if (!cached->GetFontBaked(cached->LegacySize)->FindGlyphNoFallback(0x9F98))
                         throw std::runtime_error("Dynamic Chinese glyph missing from a cached size");
             }
             // Prepare pending fonts while hidden, on receipt of PS status.

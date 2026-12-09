@@ -114,8 +114,8 @@ inline void buttonCursor() {
     if(GetCursorPos(&at) && WindowFromPoint(at)==ImGui::GetWindowViewport()->PlatformHandleRaw)
         SetCursor(LoadCursorW(nullptr,IDC_HAND));
 }
-inline bool button(const char* label,float scale,bool compact=false,float height=0.f) {
-    const bool clicked=ImGui::Button(label,{0,height>0?height:(compact?menuShortcutHeight:menuControlHeight)*scale});
+inline bool button(const char* label,float scale,bool compact=false,float height=0.f,float width=0.f) {
+    const bool clicked=ImGui::Button(label,{width,height>0?height:(compact?menuShortcutHeight:menuControlHeight)*scale});
     buttonCursor();return clicked;
 }
 inline bool primaryButton(const char* label,float width=0.f,bool enabled=true,const char* disabledTip=nullptr) {
@@ -227,6 +227,7 @@ inline int listChoice(const char* id,const char* current,const std::vector<std::
         if(ImGui::IsItemEdited())filter->Build();
     }
     std::vector<int> visible;
+    visible.reserve(rows.size());
     int selected=-1;
     for(int i=0;i<int(rows.size());++i){
         if(filter && !filter->PassFilter(rows[i].first.c_str()) && !filter->PassFilter(rows[i].second.c_str()))continue;
@@ -402,7 +403,7 @@ inline void tip(const char* text,float scale,const ImRect* bounds) {
 struct FieldScrub {float value,low,high,step,quantum;bool firstChange=false;};
 inline bool fieldIcon(const char* label,int icon,float scale,float gap=-1,FieldScrub* scrub=nullptr) {
     const auto a=ImGui::GetCursorScreenPos();
-    const float h=ImGui::GetFrameHeight(),glyph=controlIconSize(h,h,scale);
+    const float h=ImGui::GetFrameHeight(),glyph=std::min((figmaBasicIconSize+1.f)*scale,controlIconSize(h,h,scale));
     bool changed=false;
     if(scrub && std::isfinite(scrub->value)){
         ImGui::InvisibleButton(label,{glyph,h});
@@ -468,7 +469,8 @@ inline bool iconButton(const char* label,int icon,float scale,bool compact=false
     const auto a=ImGui::GetCursorScreenPos();
     const float side=(compact?menuShortcutHeight:menuControlHeight)*scale;
     const float h=height>0?height:side;
-    const float glyph=controlIconSize(side,h,scale),inset=(side-glyph)*.5f;
+    const float glyph=height>0?controlIconSize(side,h,scale):std::min((figmaBasicIconSize+1.f)*scale,controlIconSize(side,h,scale));
+    const float inset=(side-glyph)*.5f;
     const ImVec2 b={a.x+side,a.y+h};
     const bool clicked=ImGui::InvisibleButton(label,{side,h},ImGuiButtonFlags_EnableNav);
     buttonCursor();
@@ -493,9 +495,11 @@ struct IconGroupItem {
     bool showLabel=false;
 };
 template<size_t N,class ItemAt,class Activate>
-bool iconGroup(const char* id,float scale,bool fitContent,const ItemAt& itemAt,const Activate& activate,bool fillRow=false){
+bool iconGroup(const char* id,float scale,bool fitContent,const ItemAt& itemAt,const Activate& activate,bool fillRow=false,bool compact=false){
     const auto origin=ImGui::GetCursorScreenPos();
-    const float width=ImGui::GetContentRegionAvail().x,w=figmaDisplayIconWidth*scale,h=figmaDisplayWidgetHeight*scale,gap=menuPanelGap*scale;
+    const float width=ImGui::GetContentRegionAvail().x;
+    const float h=(compact?menuControlHeight:figmaDisplayWidgetHeight)*scale;
+    const float w=(compact?menuControlHeight:figmaDisplayIconWidth)*scale,gap=menuPanelGap*scale;
     std::array<IconGroupItem,N> items{};
     std::array<float,N> widths{};
     for(size_t i=0;i<N;++i){
@@ -531,7 +535,7 @@ bool iconGroup(const char* id,float scale,bool fitContent,const ItemAt& itemAt,c
             if(!seam)buttonCursor();
             const auto fill=ImGui::IsItemActive()?ImGuiCol_ButtonActive:item.selected?ImGuiCol_Header:ImGuiCol_ButtonHovered;
             segment(draw,at,itemEnd,left,right,!disabled && ((!seam && ImGui::IsItemHovered()) || item.selected || ImGui::IsItemActive()),scale,false,fill);
-            const float icon=controlIconSize(w,h,scale);
+            const float icon=compact?std::min(figmaBasicIconSize*scale,controlIconSize(w,h,scale)):controlIconSize(w,h,scale);
             const auto ink=ImGui::GetColorU32(disabled?ImGuiCol_TextDisabled:ImGuiCol_Text);
             drawControlIcon(draw,item.glyph,{at.x+((item.showLabel?w:side)-icon)*.5f,at.y+(h-icon)*.5f},icon,ink,ImGui::GetColorU32(ImGuiCol_Button));
             if(item.showLabel)draw->AddText({at.x+w,at.y+(h-ImGui::GetTextLineHeight())*.5f},ink,item.title);
@@ -554,9 +558,9 @@ bool iconGroup(const char* id,float scale,bool fitContent,const ItemAt& itemAt,c
     ImGui::PopID();ImGui::SetCursorScreenPos(origin);
     ImGui::Dummy({fitContent?usedWidth:width,y-origin.y-gap});return changed;
 }
-template<size_t N> bool iconSegments(const char* id,const char* const (&names)[N],const int (&icons)[N],int& selected,float scale,bool fitContent=false,bool showLabels=false) {
+template<size_t N> bool iconSegments(const char* id,const char* const (&names)[N],const int (&icons)[N],int& selected,float scale,bool fitContent=false,bool showLabels=false,bool compact=false) {
     return iconGroup<N>(id,scale,fitContent,[&](int i){return IconGroupItem{names[i],icons[i],selected==i,true,false,{},showLabels};},
-        [&](int i){selected=i;});
+        [&](int i){selected=i;},false,compact);
 }
 inline bool resultRow(const char* id,int icon,const char* title,const char* detail,float scale,bool& previewHover,ImVec2& previewAnchor,bool* previewClick=nullptr,bool previewAvailable=true,bool* editThumbnail=nullptr) {
     const auto at=ImGui::GetCursorScreenPos();const float width=ImGui::GetContentRegionAvail().x,h=menuSearchRowHeight*scale,pad=menuControlPadding*scale;

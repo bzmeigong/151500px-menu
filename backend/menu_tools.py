@@ -22,6 +22,7 @@ class MenuTools:
         self.preview_request=None
         self.search=LayerSearch(app)
         self.text=TextTools(app)
+        self._font_catalog_cache=None
 
     async def split_selection(self,desktop,epoch,original,first):
         # UXP publishes selection independently of the completed history step.
@@ -237,15 +238,27 @@ class MenuTools:
                     canvas=text_canvas.connection(self.app.runtime,self.app.desktop.target)
                     result['canvas_available']=bool(canvas or result.get('canvas_reference_available'))
                     result['canvas_edit_available']=bool(canvas and canvas['version']>=2 and 'table' not in result)
+                session_id=result['target'].get('session')
+                if isinstance(result.get('fonts'),list) and result['fonts']:
+                    self._font_catalog_cache=(session_id,result['fonts'])
+                elif result.get('fonts_available') is True and self._font_catalog_cache and self._font_catalog_cache[0]==session_id:
+                    result['fonts']=self._font_catalog_cache[1]
             elif action=='text.fonts':
                 saved=self.text.snapshot
                 if not saved or set(params)!={'revision'} or params['revision']!=saved['revision'] or saved.get('fonts_available') is not True:
                     raise ValueError('请重新读取文字后选择字体')
-                catalog=await asyncio.to_thread(self.app.bridge.transport.call,'inspect',text_fonts=True)
-                if catalog.get('session')!=saved['target']['session'] or not isinstance(catalog.get('fonts'),list):
-                    raise RuntimeError('PS 字体目录已过期，请重新读取')
-                await guard()
-                result={'fonts':catalog['fonts']}
+                session_id=saved['target']['session']
+                if self._font_catalog_cache and self._font_catalog_cache[0]==session_id:
+                    await guard()
+                    result={'fonts':self._font_catalog_cache[1]}
+                else:
+                    catalog=await asyncio.to_thread(self.app.bridge.transport.call,'inspect',text_fonts=True)
+                    if catalog.get('session')!=session_id or not isinstance(catalog.get('fonts'),list):
+                        raise RuntimeError('PS 字体目录已过期，请重新读取')
+                    if catalog['fonts']:
+                        self._font_catalog_cache=(session_id,catalog['fonts'])
+                    await guard()
+                    result={'fonts':catalog['fonts']}
             elif action=='text.canvas':
                 saved=self.text.snapshot
                 background=params.get('background',False)

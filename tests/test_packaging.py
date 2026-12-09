@@ -64,7 +64,7 @@ class PackagingTests(unittest.TestCase):
                      patch.dict(sys.modules, {'comtypes.client': installer}), \
                      patch('subprocess.run') as gate:
                     runpy.run_path(str(ROOT/'151500px-menu.spec'), init_globals={
-                        'SPECPATH': str(ROOT), 'Analysis': analysis, 'PYZ': Mock(), 'EXE': exe,
+                        'SPECPATH': str(ROOT), 'Analysis': analysis, 'PYZ': Mock(), 'EXE': exe, 'COLLECT': Mock(),
                     })
                     data.update(analysis.call_args.kwargs)
                     self.assertIn('test_menu_ui_contract.py', gate.call_args.args[0])

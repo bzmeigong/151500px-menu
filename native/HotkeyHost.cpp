@@ -2261,7 +2261,7 @@ static int selfTest() {
         check(machine.event(key,false,true,cfg,false,result,1040) && result==None);
         machine.event(shift,false,true,cfg,false,result,1050);
         check(machine.event(20,false,true,cfg,false,result,1060) && result!=HoldRelease && result!=HoldPin);
-        cfg.textInput=true;KeyMachine guarded;
+        cfg.editorInput=true;KeyMachine guarded;
         guarded.event(shift,true,true,cfg,true,result);guarded.event(20,true,true,cfg,true,result);
         check(!guarded.event(key,true,true,cfg,true,result) && result==None);
     }
@@ -2349,12 +2349,12 @@ static int selfTest() {
     check(state.event(20,false,true,cfg,false,action) && action==HoldCancel);
     state.event(20,true,true,cfg,false,action);
     check(state.event(20,false,false,cfg,false,action) && action==HoldCancel);
-    cfg.textInput=true;
+    cfg.editorInput=true;
     state.event(20,true,true,cfg,false,action);
     check(!state.event(65,true,true,cfg,false,action) && action==None);
     state.event(65,false,true,cfg,false,action);
     check(state.event(20,false,true,cfg,false,action) && action==HoldCancel);
-    cfg.textInput=false;
+    cfg.editorInput=false;
     check(!state.event(20,true,false,cfg,false,action));
     check(!state.event(20,false,false,cfg,false,action));
     state.event(162,true,true,cfg,false,action);

@@ -936,7 +936,7 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
     const float findHeight=showFind?(wideFind?2.f:3.f)*(h+ImGui::GetStyle().ItemSpacing.y)+menuDenseGap*scale:0.f;
     ImGui::BeginGroup();
     const bool showCharacterBar=!tableObject && sourceStyles.is_object() && !revision.empty();
-    const float characterHeight=showCharacterBar?std::min(bodyHeight*.33f,5.5f*(h+gap)):0;
+    const float characterHeight=showCharacterBar?std::min(bodyHeight*.33f,4.85f*(h+gap)):0;
     if(showCharacterBar){
         MenuControls::PropertyRowSpacing spacing(scale);
         ImGui::BeginChild("##layout-character-bar",{centerWidth,characterHeight},ImGuiChildFlags_Borders);
