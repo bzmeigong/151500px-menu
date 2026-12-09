@@ -222,6 +222,24 @@ class HookReliabilityTests(unittest.TestCase):
             tray.set_warning('test warning')
             self.assertEqual(tray.warning, 'test warning')
 
+            # Shortcut corner tip omits 'Caps:' prefix and splits into clean items.
+            desktop.settings = {
+                'enabled': True,
+                'shortcuts': {
+                    'copyShapeFill': 'CapsLock+D',
+                    'copyStyle': 'CapsLock+C',
+                    'pasteStyle': 'CapsLock+V',
+                    'cutMove': 'CapsLock+X',
+                    'editStyle': 'CapsLock+F',
+                    'selectAbove': 'CapsLock+W',
+                    'selectBelow': 'CapsLock+S',
+                },
+            }
+            tip_items = desktop._shortcut_tip_items()
+            self.assertEqual(tip_items[0], 'D 复制填充')
+            self.assertNotIn('Caps:', desktop._shortcut_tip_text())
+            self.assertIn(' | ', desktop._shortcut_tip_text())
+
 
 if __name__ == '__main__':
     unittest.main()

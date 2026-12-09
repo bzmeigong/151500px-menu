@@ -19,7 +19,7 @@ inline int MenuToolsPanel::groupCallback(ImGuiInputTextCallbackData* data){
     return 0;
 }
 
-inline bool MenuToolsPanel::shapeGroup(GroupLayout& layout,std::array<int,2> range,float width,float em){
+inline bool MenuToolsPanel::shapeGroup(GroupLayout& layout,std::array<int,2> range,float width,float em,ImU32 ink){
     auto* painter=scopedStyles?canvasGlyphTarget.prepare(device):nullptr;
     if(!painter)return false;
     if(layout.generation==draftGeneration && layout.deviceGeneration==canvasGlyphTarget.generation() &&
@@ -27,13 +27,133 @@ inline bool MenuToolsPanel::shapeGroup(GroupLayout& layout,std::array<int,2> ran
     layout.generation=draftGeneration;layout.deviceGeneration=canvasGlyphTarget.generation();
     layout.first=range[0];layout.last=range[1];layout.width=width;layout.em=em;
     return layout.ready=shapeDraftRange(std::string_view(draft+range[0],range[1]-range[0]),range[0],styleDraft,false,
-        width,1048576.f,em,0,true,*painter,layout.rows);
+        width,1048576.f,em,ink,true,*painter,layout.rows);
 }
 
 inline std::string MenuToolsPanel::splitRule()const{return std::to_string(splitMode)+"|"+std::to_string(splitLayout)+"|"+grouping+"|"+separator;}
 
 inline bool MenuToolsPanel::hasSplitFields()const{
     return mode=="typeset" && textTab==3 && !groupFields.empty() && groupDraft==draft && groupRule==splitRule();
+}
+
+inline std::vector<std::array<int,2>> MenuToolsPanel::computeLocalSplitRanges()const{
+    const std::string_view text(draft);
+    if(text.empty())return {};
+    std::vector<int> ends;
+    if(splitMode==0){
+        std::vector<int> lines;
+        for(size_t i=0;i<text.size();++i)if(text[i]=='\n')lines.push_back(int(i)+1);
+        if(lines.empty() || lines.back()!=int(text.size()))lines.push_back(int(text.size()));
+        const std::string spec=grouping[0]?std::string(grouping):menuDefaultGroups(draft);
+        int expected=1;
+        size_t pos=0;
+        bool ok=true;
+        while(pos<spec.size()){
+            while(pos<spec.size() && (spec[pos]==' ' || spec[pos]==','))++pos;
+            if(pos>=spec.size())break;
+            size_t comma=spec.find(',',pos);
+            if(comma==std::string::npos)comma=spec.size();
+            const std::string part=spec.substr(pos,comma-pos);
+            pos=comma;
+            int a=0,b=0;char extra=0;
+            const int matched=std::sscanf(part.c_str()," %d - %d %c",&a,&b,&extra);
+            if(matched==2){
+                if(a!=expected || b<a || b>int(lines.size())){ok=false;break;}
+                ends.push_back(lines[b-1]);expected=b+1;
+            }else if(std::sscanf(part.c_str()," %d %c",&a,&extra)==1){
+                if(a!=expected || a>int(lines.size())){ok=false;break;}
+                ends.push_back(lines[a-1]);expected=a+1;
+            }else{ok=false;break;}
+            if(ends.size()>64){ok=false;break;}
+        }
+        if(!ok || expected!=int(lines.size())+1)return {};
+    }else if(splitMode==1){
+        const std::string_view sep(separator);
+        if(sep.empty())return {};
+        size_t at=0;
+        while(at<text.size()){
+            const size_t hit=text.find(sep,at);
+            if(hit==std::string_view::npos)break;
+            const int end=int(hit+sep.size());
+            if(end>0 && (ends.empty() || end!=ends.back()))ends.push_back(end);
+            if(ends.size()>64)return {};
+            at=hit+sep.size();
+        }
+        if(ends.empty() || ends.back()!=int(text.size()))ends.push_back(int(text.size()));
+    }else{
+        return {};
+    }
+    const auto hasNonSpace=[&](int from,int to){
+        for(int i=from;i<to;++i){
+            const unsigned char c=static_cast<unsigned char>(text[i]);
+            if(c>' ' && !(i+2<to && c==0xEF && static_cast<unsigned char>(text[i+1])==0xBB && static_cast<unsigned char>(text[i+2])==0xBF))return true;
+        }
+        return false;
+    };
+    std::vector<std::array<int,2>> ranges;
+    int start=0;
+    for(int end:ends){
+        const int stop=(end>start && text[end-1]=='\n')?end-1:end;
+        if(hasNonSpace(start,stop))ranges.push_back({start,stop});
+        start=end;
+    }
+    if(ranges.size()<2 || ranges.size()>64)return {};
+    return ranges;
+}
+
+inline void MenuToolsPanel::syncLocalSplitFields(){
+    if(mode!="typeset" || textTab!=3)return;
+    auto ranges=computeLocalSplitRanges();
+    if(ranges.size()>=2)replaceSplitFields(std::move(ranges));
+}
+
+inline bool MenuToolsPanel::breakWrappedLinesForSplit(){
+    const std::string_view current(draft);
+    if(current.empty() || current.find('\n')!=std::string_view::npos)return false;
+    if(localLayout.size()!=1 || !localLayout[0].text)return false;
+    UINT32 count=0;
+    localLayout[0].text->GetLineMetrics(nullptr,0,&count);
+    if(count<2 || count>64)return false;
+    std::vector<DWRITE_LINE_METRICS> metrics(count);
+    if(FAILED(localLayout[0].text->GetLineMetrics(metrics.data(),count,&count)) || count<2)return false;
+    const auto unitBytes=textUnitPositions(current);
+    const int totalUnits=int(unitBytes.size())-2;
+    std::vector<std::pair<int,int>> lineSpans;
+    UINT32 u=0;
+    for(UINT32 i=0;i<count;++i){
+        const UINT32 nextU=std::min<UINT32>(totalUnits,u+metrics[i].length);
+        const UINT32 contentEnd=nextU>u+metrics[i].trailingWhitespaceLength?nextU-metrics[i].trailingWhitespaceLength:nextU;
+        const int b0=unitBytes[std::min<int>(int(u),totalUnits)];
+        const int b1=unitBytes[std::min<int>(int(contentEnd),totalUnits)];
+        if(b1>b0)lineSpans.emplace_back(b0,b1);
+        u=nextU;
+    }
+    if(lineSpans.size()<2)return false;
+    std::string rebuilt;
+    rebuilt.reserve(current.size()+lineSpans.size());
+    std::vector<int> oldToNew(current.size()+1,0);
+    int prevOld=0;
+    for(size_t idx=0;idx<lineSpans.size();++idx){
+        const auto [b0,b1]=lineSpans[idx];
+        if(idx>0)rebuilt.push_back('\n');
+        const int newStart=int(rebuilt.size());
+        for(int k=prevOld;k<b0;++k)oldToNew[k]=newStart;
+        rebuilt.append(current.data()+b0,b1-b0);
+        for(int k=b0;k<=b1;++k)oldToNew[k]=newStart+(k-b0);
+        prevOld=b1;
+    }
+    for(int k=prevOld;k<=int(current.size());++k)oldToNew[k]=int(rebuilt.size());
+    if(rebuilt.size()>=sizeof(draft))return false;
+    checkpointDraft();
+    const auto remap=[&](int byte,bool){return oldToNew[std::clamp(byte,0,int(current.size()))];};
+    if(scopedStyles){styleDraft.remap(remap);nextCharacterStyles.clear();nextCharacterAt=-1;editorStyleRange={-1,-1,-1,-1};}
+    else if(styleBytes[0]>=0){styleBytes={remap(styleBytes[0],false),remap(styleBytes[1],true)};}
+    styleAnchor=rebuilt;
+    std::memcpy(draft,rebuilt.c_str(),rebuilt.size()+1);
+    ++draftBufferId;
+    cursorPos=selectionStart=selectionEnd=0;
+    changedText();
+    return true;
 }
 
 inline void MenuToolsPanel::replaceSplitFields(std::vector<std::array<int,2>> ranges){
@@ -71,6 +191,7 @@ inline void MenuToolsPanel::drawGroupFields(ImVec2 at,float width,float em,ImU32
     splitCanvasBounds=ImRect(at,at);
     ImGui::PushID("##canvas-split-fields");ImGui::PushID(draftBufferId);ImGui::PushID(groupFieldRevision);
     const float inset=menuCompactGap*scale;
+    const float frameGap=std::max(8.f*scale,inset*2.f);
     const float inner=std::max(1.f,width-2*inset);
     auto* draw=ImGui::GetWindowDrawList();
     auto* font=menuFont(MenuTextRole::Body);
@@ -86,13 +207,13 @@ inline void MenuToolsPanel::drawGroupFields(ImVec2 at,float width,float em,ImU32
         std::memcpy(groupBuffer.data(),draft+range[0],bytes);groupBuffer[bytes]=0;
         const char* content=groupBuffer.data();
         auto& layout=groupLayouts[i];
-        const bool styled=shapeGroup(layout,range,inner,em);
+        const bool styled=shapeGroup(layout,range,inner,em,ink) && !layout.rows.empty();
         float height=styled?layout.rows.back().bottom:font->CalcTextSizeA(em,FLT_MAX,inner,content,content+bytes).y;
         if(!styled && bytes && content[bytes-1]=='\n')height+=em;
         height=std::max(em,height);
         height=std::ceil(height)+2*inset;
         const ImVec2 end={at.x+width,at.y+height};
-        if(reference)draw->AddRectFilled(at,end,ImGui::GetColorU32(ImGuiCol_FrameBg));
+        draw->AddRectFilled(at,end,ImGui::GetColorU32(ImGuiCol_FrameBg,reference?1.f:.38f),ImGui::GetStyle().FrameRounding);
         const ImVec2 origin={at.x+inset,at.y+inset};
         GroupCursor cursor{std::clamp(selectionStart-range[0],0,bytes),std::clamp(selectionEnd-range[0],0,bytes),
             std::clamp(cursorPos-range[0],0,bytes),0,-1,std::string_view(draft+range[0],bytes)};
@@ -138,7 +259,7 @@ inline void MenuToolsPanel::drawGroupFields(ImVec2 at,float width,float em,ImU32
                 lastSelectionStart=std::min(selectionStart,selectionEnd);lastSelectionEnd=std::max(selectionStart,selectionEnd);
             }
         }
-        if(styled && (!changed || shapeGroup(layout,range,inner,em))){
+        if(styled && (!changed || (shapeGroup(layout,range,inner,em,ink) && !layout.rows.empty()))){
             const auto units=[&](int byte){return byte>0?MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,
                 draft+range[0],std::min(byte,range[1]-range[0]),nullptr,0):0;};
             draw->PushClipRect(origin,end,true);
@@ -146,8 +267,18 @@ inline void MenuToolsPanel::drawGroupFields(ImVec2 at,float width,float em,ImU32
                 inner,height-inset,units(cursor.start),units(cursor.end),units(cursor.cursor));
             draw->PopClipRect();
         }
-        draw->AddRect(at,end,ImGui::GetColorU32(active?ImGuiCol_NavCursor:ImGuiCol_Border),0,0,menuControlBorder*scale);
-        splitCanvasBounds.Max=end;at.y=end.y+inset;
+        draw->AddRect(at,end,ImGui::GetColorU32(ImGuiCol_NavCursor,active?1.f:.48f),ImGui::GetStyle().FrameRounding,0,(active?1.5f:1.f)*menuControlBorder*scale);
+        {
+            MenuTextStyle badgeFont(MenuTextRole::Secondary);
+            char tag[12];std::snprintf(tag,sizeof(tag),"%d",int(i)+1);
+            const auto tagSize=ImGui::CalcTextSize(tag);
+            const float padX=std::round(4.f*scale),padY=std::round(1.f*scale);
+            const ImVec2 bEnd={at.x-std::round(4.f*scale),at.y+tagSize.y+2*padY};
+            const ImVec2 bMin={bEnd.x-tagSize.x-2*padX,at.y};
+            draw->AddRectFilled(bMin,bEnd,ImGui::GetColorU32(active?ImGuiCol_NavCursor:ImGuiCol_FrameBg),ImGui::GetStyle().FrameRounding);
+            draw->AddText({bMin.x+padX,bMin.y+padY},ImGui::GetColorU32(active?ImGuiCol_WindowBg:ImGuiCol_TextDisabled),tag);
+        }
+        splitCanvasBounds.Max=end;at.y=end.y+frameGap;
         ImGui::PopID();
     }
     ImGui::PopID();ImGui::PopID();ImGui::PopID();
@@ -158,11 +289,49 @@ inline void MenuToolsPanel::loadViewSettings(const Json& value) {
     const auto rgb=value.value("rgb",std::array<float,3>{1,1,1});
     std::copy(rgb.begin(),rgb.end(),backgroundRgb);
     canvasZoom=value.value("zoom",1.f);canvasPan={};canvasAngle=0;
+    sourceCanvasScale=0.f;lastBaseFit=0.f;applySourceCanvasZoom=false;
     canvasZoomMode=canvasZoomDragging=canvasRotating=canvasPanning=false;
     const int scope=value.value("scope",0);
     scopeExplicit=scope!=0;styleScope=std::max(0,scope-1);
     editorStyleRange={-1,-1,-1,-1};
     viewDirty=false;
+}
+
+inline float MenuToolsPanel::photoshopViewportDpi(const Json& viewport)const{
+    if(viewport.is_array() && viewport.size()==4 &&
+       std::all_of(viewport.begin(),viewport.end(),[](const Json& v){return v.is_number() && std::isfinite(v.get<double>());})){
+        const RECT rc{std::lround(viewport[0].get<double>()),std::lround(viewport[1].get<double>()),
+                      std::lround(viewport[2].get<double>()),std::lround(viewport[3].get<double>())};
+        if(rc.right>rc.left && rc.bottom>rc.top){
+            if(const HMONITOR monitor=MonitorFromRect(&rc,MONITOR_DEFAULTTONEAREST)){
+                const float dpi=ImGui_ImplWin32_GetDpiScaleForMonitor(monitor);
+                if(std::isfinite(dpi) && dpi>0.f)return dpi;
+            }
+        }
+    }
+    if(const HWND owner=window?GetWindow(window,GW_OWNER):nullptr){
+        const float dpi=ImGui_ImplWin32_GetDpiScaleForHwnd(owner);
+        if(std::isfinite(dpi) && dpi>0.f)return dpi;
+    }
+    const float dpi=window?ImGui_ImplWin32_GetDpiScaleForHwnd(window):1.f;
+    return std::isfinite(dpi) && dpi>0.f?dpi:1.f;
+}
+
+inline void MenuToolsPanel::loadDocumentView(const Json& value){
+    sourceCanvasScale=0.f;applySourceCanvasZoom=false;
+    if(!value.is_object())return;
+    double scale=0.0;
+    if(value.contains("zoom") && value.at("zoom").is_number()){
+        scale=value.at("zoom").get<double>();
+    }else if(value.contains("matrix_scale") && value.at("matrix_scale").is_number()){
+        const double matrixScale=value.at("matrix_scale").get<double>();
+        if(std::isfinite(matrixScale) && matrixScale>0.0)
+            scale=matrixScale*double(photoshopViewportDpi(value.value("viewport",Json(nullptr))));
+    }
+    if(std::isfinite(scale) && scale>=.05 && scale<=32.0){
+        sourceCanvasScale=float(scale);
+        applySourceCanvasZoom=true;
+    }
 }
 
 inline void MenuToolsPanel::changedView(){viewDirty=true;lastViewChange=ImGui::GetTime();}
@@ -171,7 +340,7 @@ inline void MenuToolsPanel::saveViewSettings(bool reset) {
     if(!viewDirty && !reset)return;
     const Json value=reset?Json(nullptr):Json{{"background",backgroundMode},
         {"rgb",std::array<float,3>{backgroundRgb[0],backgroundRgb[1],backgroundRgb[2]}},
-        {"zoom",canvasZoom},{"scope",scopeExplicit?styleScope+1:0}};
+        {"zoom",std::clamp(canvasZoom,.25f,8.f)},{"scope",scopeExplicit?styleScope+1:0}};
     sendMenuTool("menu.tools.preferences",Json{{"view_settings",value}});
     viewDirty=false;
 }
@@ -999,6 +1168,11 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
     }else if(thumbnail && extent.x>1 && extent.y>1){
         if(editingOnCanvas())markEditable(available && hostForeground);
         const ImVec2 end={p.x+extent.x,p.y+extent.y};
+        const auto visibleSize=ImVec2{canvasSourceWidth>0?canvasSourceWidth:(tableCanvas[0]>0?tableCanvas[0]:thumbnailSize.x),
+            canvasSourceHeight>0?canvasSourceHeight:(tableCanvas[1]>0?tableCanvas[1]:thumbnailSize.y)};
+        const float baseFit=std::min(extent.x/visibleSize.x,extent.y/visibleSize.y);
+        lastBaseFit=baseFit;
+        const float minZoom=minCanvasZoom(baseFit),maxZoom=maxCanvasZoom(baseFit);
         const auto& io=ImGui::GetIO();
         const auto pointer=io.MousePos;
         const bool hovered=ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows|ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)
@@ -1045,16 +1219,16 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
             canvasZoomDragging=false;
             const float width=std::abs(canvasZoomStart.x-zoomEnd.x),height=std::abs(canvasZoomStart.y-zoomEnd.y);
             if(ImGui::IsMousePosValid(&pointer) && width>=6*scale && height>=6*scale){
-                const float next=std::clamp(canvasZoom*std::min(extent.x/width,extent.y/height),.25f,8.f);
+                const float next=std::clamp(canvasZoom*std::min(extent.x/width,extent.y/height),minZoom,maxZoom);
                 canvasPan={(center.x+canvasPan.x-(canvasZoomStart.x+zoomEnd.x)*.5f)*next/canvasZoom,
                     (center.y+canvasPan.y-(canvasZoomStart.y+zoomEnd.y)*.5f)*next/canvasZoom};
-                canvasZoom=next;canvasZoomMode=false;changedView();
+                canvasZoom=next;canvasZoomMode=false;applySourceCanvasZoom=false;changedView();
             }else if(zooming && hovered && width<6*scale && height<6*scale){
-                const float next=std::min(8.f,canvasZoom*1.2f);
+                const float next=std::min(maxZoom,canvasZoom*1.2f);
                 const float ratio=next/canvasZoom;
                 canvasPan={pointer.x-center.x+(center.x+canvasPan.x-pointer.x)*ratio,
                     pointer.y-center.y+(center.y+canvasPan.y-pointer.y)*ratio};
-                canvasZoom=next;canvasZoomMode=false;changedView();
+                canvasZoom=next;canvasZoomMode=false;applySourceCanvasZoom=false;changedView();
             }
         }
         if(hovered){
@@ -1062,11 +1236,11 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
             if(!zooming && io.MouseWheel && !resizeHandle && io.KeyAlt && editingOnCanvas() && scopedStyles && !composingText()){
                 rotateViewTo(canvasAngle+io.MouseWheel*15.f);
             }else if(!zooming && io.MouseWheel && !resizeHandle){
-                const float next=std::clamp(canvasZoom*std::pow(1.2f,io.MouseWheel),.25f,8.f);
+                const float next=std::clamp(canvasZoom*std::pow(1.2f,io.MouseWheel),minZoom,maxZoom);
                 const float shift=1.f-next/canvasZoom;
                 canvasPan.x+=(io.MousePos.x-p.x-extent.x*.5f-canvasPan.x)*shift;
                 canvasPan.y+=(io.MousePos.y-p.y-extent.y*.5f-canvasPan.y)*shift;
-                canvasZoom=next;
+                canvasZoom=next;applySourceCanvasZoom=false;
                 changedView();
             }
         }
@@ -1074,25 +1248,40 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
         if(canvasPanning && (ImGui::IsMouseDragging(0,2*scale) || ImGui::IsMouseDragging(2,2*scale))){
             canvasPan={panBefore.x+io.MousePos.x-panGestureStart.x,panBefore.y+io.MousePos.y-panGestureStart.y};
         }
-        const auto visibleSize=ImVec2{canvasSourceWidth>0?canvasSourceWidth:(tableCanvas[0]>0?tableCanvas[0]:thumbnailSize.x),
-            canvasSourceHeight>0?canvasSourceHeight:(tableCanvas[1]>0?tableCanvas[1]:thumbnailSize.y)};
         const CanvasViewTransform rotation({},canvasAngle);
         const auto rotatedSize=[&](ImVec2 size){
             return ImVec2{std::abs(rotation.cosine)*size.x+std::abs(rotation.sine)*size.y,
                 std::abs(rotation.sine)*size.x+std::abs(rotation.cosine)*size.y};
         };
-        const float baseFit=std::min(extent.x/visibleSize.x,extent.y/visibleSize.y);
+        if(applySourceCanvasZoom && sourceCanvasScale>0.f && baseFit>0.f){
+            canvasZoom=std::clamp(sourceCanvasScale/baseFit,minZoom,maxZoom);
+            const float appliedFit=baseFit*canvasZoom;
+            const ImVec2 appliedSize={visibleSize.x*appliedFit,visibleSize.y*appliedFit};
+            canvasPan={};
+            if((appliedSize.x>extent.x+1.f || appliedSize.y>extent.y+1.f) && !newText && !tableObject && canvasTextFrame){
+                const float width=textBox[2]-textBox[0],height=textBox[3]-textBox[1];
+                const float unitsX=sourceBoxSize[0]>0?width/sourceBoxSize[0]:0,unitsY=sourceBoxSize[1]>0?height/sourceBoxSize[1]:0;
+                const auto offset=rotation.apply({
+                    (textBox[0]+draftBoxOffset*unitsX+(unitsX?draftBoxSize[0]*unitsX:width)*.5f-.5f)*visibleSize.x*appliedFit,
+                    (textBox[1]+(unitsY?draftBoxSize[1]*unitsY:height)*.5f-.5f)*visibleSize.y*appliedFit});
+                if(appliedSize.x>extent.x+1.f)canvasPan.x=-offset.x;
+                if(appliedSize.y>extent.y+1.f)canvasPan.y=-offset.y;
+            }
+            applySourceCanvasZoom=false;
+        }
         if(fitView){
+            applySourceCanvasZoom=false;
             const auto bounds=rotatedSize(visibleSize);
-            canvasZoom=std::clamp(std::min(extent.x/bounds.x,extent.y/bounds.y)/baseFit,.25f,8.f);
+            canvasZoom=std::clamp(std::min(extent.x/bounds.x,extent.y/bounds.y)/baseFit,minZoom,maxZoom);
         }
         if(focusText){
+            applySourceCanvasZoom=false;
             const float width=textBox[2]-textBox[0],height=textBox[3]-textBox[1];
             const float unitsX=sourceBoxSize[0]>0?width/sourceBoxSize[0]:0,unitsY=sourceBoxSize[1]>0?height/sourceBoxSize[1]:0;
             const auto textSize=rotatedSize({(unitsX?draftBoxSize[0]*unitsX:width)*visibleSize.x,
                 (unitsY?draftBoxSize[1]*unitsY:height)*visibleSize.y});
             if(textSize.x>0 && textSize.y>0){
-                canvasZoom=std::clamp(.85f*std::min(extent.x/textSize.x,extent.y/textSize.y)/baseFit,.25f,8.f);
+                canvasZoom=std::clamp(.85f*std::min(extent.x/textSize.x,extent.y/textSize.y)/baseFit,minZoom,maxZoom);
                 const auto offset=rotation.apply({(textBox[0]+draftBoxOffset*unitsX+
                     (unitsX?draftBoxSize[0]*unitsX:width)*.5f-.5f)*visibleSize.x*baseFit*canvasZoom,
                     (textBox[1]+(unitsY?draftBoxSize[1]*unitsY:height)*.5f-.5f)*visibleSize.y*baseFit*canvasZoom});

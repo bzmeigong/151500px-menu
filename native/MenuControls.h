@@ -210,7 +210,8 @@ inline void propertyInput(const char* id,const char* hint,char* value,size_t cap
 }
 inline int listChoice(const char* id,const char* current,const std::vector<std::pair<std::string,std::string>>& rows,ImGuiTextFilter* filter=nullptr,bool* open=nullptr,int* hovered=nullptr,
                       const std::function<void(int,ImVec2,ImVec2)>& sample={},float scale=0,
-                      const char* emptyText="正在读取字体…",const char* filterHint="搜索字体",const char* selectedKey=nullptr) {
+                      const char* emptyText="正在读取字体…",const char* filterHint="搜索字体",const char* selectedKey=nullptr,
+                      const std::function<void(int,ImVec2)>& prefetch={}) {
     ImGui::SetNextItemWidth(-1);
     if(!ImGui::BeginCombo(id,current,ImGuiComboFlags_HeightLarge)){
         if(scale>0 && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) &&
@@ -236,10 +237,14 @@ inline int listChoice(const char* id,const char* current,const std::vector<std::
     }
     const float lineHeight=ImGui::GetTextLineHeight(),rowInset=menuDenseGap*scale,rowHeight=lineHeight+2*rowInset;
     int chosen=-1;
+    int firstVisible=-1,lastVisible=-1;
+    ImVec2 sampleSize{};
     ImGuiListClipper clipper;
     clipper.Begin(int(visible.size()),rowHeight+ImGui::GetStyle().ItemSpacing.y);
     if(appearing && selected>=0)clipper.IncludeItemByIndex(selected);
     while(clipper.Step())for(int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i){
+        if(firstVisible<0 || i<firstVisible)firstVisible=i;
+        if(i>lastVisible)lastVisible=i;
         const int index=visible[i];
         const auto& name=rows[index].first;
         requireText(name);
@@ -255,9 +260,19 @@ inline int listChoice(const char* id,const char* current,const std::vector<std::
         list->AddText({at.x,at.y+rowInset},ImGui::GetColorU32(ImGuiCol_Text),name.c_str());
         list->PopClipRect();
         if(sample){
-            sample(index,{split,at.y+rowInset},{itemEnd.x-ImGui::GetStyle().FramePadding.x,at.y+rowInset+lineHeight});
+            const ImVec2 sampleAt{split,at.y+rowInset};
+            const ImVec2 sampleEnd{itemEnd.x-ImGui::GetStyle().FramePadding.x,at.y+rowInset+lineHeight};
+            sampleSize={sampleEnd.x-sampleAt.x,sampleEnd.y-sampleAt.y};
+            sample(index,sampleAt,sampleEnd);
         }
         ImGui::PopID();
+    }
+    if(prefetch && firstVisible>=0 && sampleSize.x>=8.f && sampleSize.y>=8.f){
+        const int total=int(visible.size());
+        const int afterEnd=std::min(total,lastVisible+1+10);
+        for(int i=lastVisible+1;i<afterEnd;++i)prefetch(visible[i],sampleSize);
+        const int beforeStart=std::max(0,firstVisible-6);
+        for(int i=firstVisible-1;i>=beforeStart;--i)prefetch(visible[i],sampleSize);
     }
     ImGui::EndCombo();
     return chosen;

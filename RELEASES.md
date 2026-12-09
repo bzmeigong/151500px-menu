@@ -1,5 +1,20 @@
 # 发行记录
 
+## 0.4.630（UXP 0.3.213，目录版）
+
+紧急修复 `0.4.627` 引入的打开文字排版窗口首帧崩溃回归，对齐文字排版默认画布倍率，优化字体下拉流畅度，将列表与拆分统一为实时开关并修复溢出文本框拆分失败：
+- **统一编辑与实时多画框拆分，修复溢出文本框拆分失败**：
+  - [TypesetSidebar.h](native/tools/TypesetSidebar.h)、[TypesetCanvas.h](native/tools/TypesetCanvas.h) 与 [ToolsPanelHost.h](native/tools/ToolsPanelHost.h) 移除割裂的「编辑文字 / 拆分模式」切换，将「拆分」改为右侧常驻开关（按行分组 / 分隔符 / 正则分隔，再点已激活项关闭拆分并保留全部编辑内容）；开启按行分组时对无显式换行的自动折行段落框按当前折行实时拆分为多个独立画框，同时支持客户端即时分段与编号描边预览（无需等待预览回执、不闪回单框），且在 `splitTypographySupported` 就绪时移除误导性的「请先写入排版改动」提示。
+  - [text.js](uxp/offline-probe/src/text.js)（UXP `0.3.213`）在拆分段落文本框（`box`）时在透明测量副本上自动扩展文本框下界以无裁切测算各组真实位置，并为每个拆分生成的新图层按其内容高度设置文本框下界，修复编辑或换行后文字超出原文本框高度时触发 `溢出文本框的文字暂不能安全拆分` 导致无法应用拆分的问题。
+- **修复文字排版首帧 Dear ImGui 边界断言崩溃**：[ToolsPanelHost.h](native/tools/ToolsPanelHost.h) 在 `text.read` 尚未返回（`revision` 为空）时跳过右侧底栏分隔线与操作按钮渲染，并将底栏间距由 `ImGui::SetCursorPosY(...)` 改为 `ImGui::Dummy(...)`，消除首帧无后续控件提交触发 `imgui.cpp:11476` 断言导致 `MenuHost.exe` 退出及管道断开的问题。
+- **文字排版默认放大比例对齐 Photoshop 原画布**：[menu_tools.py](backend/menu_tools.py) 在 `text.read` 读取当前目标时通过只读 `gradient_view` 获取 Photoshop 实时 `viewTransform` 与视口范围并随响应返回 `document_view`；[ToolsPanelHost.h](native/tools/ToolsPanelHost.h)、[TypesetCanvas.h](native/tools/TypesetCanvas.h) 与 [TablePanel.h](native/tools/TablePanel.h) 按目标显示器 DPI 换算物理像素倍率并以此作为打开文字排版／表格画布的默认放大比例（超出视口时自动居中到当前文字框，工具栏倍率按钮直接显示文档真实倍率并支持 `5%–3200%` 缩放，点击或 `Ctrl+0` 仍可一键适合窗口；无法读取原画布倍率时回退既有视图配置）。
+- **彻底消除字体下拉滚动卡顿跳动并提速预览采样**：
+  - [TypesetInspector.h](native/tools/TypesetInspector.h) 与 [ToolsPanelHost.h](native/tools/ToolsPanelHost.h) 在 `loadFonts`／`restoreCachedFonts` 收到字体目录时一次性预注册所有字体家族与字重名称字形，消除滚动经过新中日文字体名时反复触发 63–94 ms 全量 ImGui 字体图集重建导致的滚动跳帧；并在关闭重开文字排版时保留 `fontRaster` 与 `fontSamples` 纹理缓存（上限扩至 1024，`draftFaces` 上限扩至 2048，设备释放由 [HostGraphics.h](native/HostGraphics.h) 统一清理），滚轮滑动期间延后悬停画布预览触发。
+  - [FontSampleWork.h](native/FontSampleWork.h)、[FontSampleRaster.h](native/FontSampleRaster.h) 与 [MenuControls.h](native/MenuControls.h) 将字体样例渲染升级为 3 线程预热优先队列池（打开排版即后台预建 DirectWrite 索引；优先渲染当前可视行、立即淘汰已滚出屏幕的旧任务、放宽慢字体完成结果保留帧窗、移除单帧 12 项上传上限），并增加可见区上下各 6–10 行的低优先级预取，使滚动下拉时字体样例平滑连续呈现。
+- **列表控件改为实时开关交互**：[TypesetSidebar.h](native/tools/TypesetSidebar.h) 与 [ToolsPanelHost.h](native/tools/ToolsPanelHost.h) 将排版侧栏的「列表」重构为「项目列表 / 编号列表」双开关按钮（再次点击已激活项即关闭并实时移除列表），移除独立的「移除列表」与「应用列表到文字框」按钮；开启列表后自动展开符号/编号样式与层级缩进（含 `Tab`/`Shift+Tab`）并全部实时生效（自定义符号与起始编号输入防抖且不抢焦点，普通文本关闭列表后恢复「写回原文字层」）。
+- **修复写回原文字层需重复点击才能关闭**：[menu_tools.py](backend/menu_tools.py) 对普通原文字层写回（`text.apply`/`text.write`）不再返回 `continue_editing=true` 重载排版窗；[ToolsPanelHost.h](native/tools/ToolsPanelHost.h) 与 [TypesetSidebar.h](native/tools/TypesetSidebar.h) 在非续编提交成功后立即保存视图并关闭排版窗，并支持在 120 ms 自动预览防抖或计算期间直接点击提交自动排队落盘，确保单次点击即完成写回并关闭。
+- **优化 Caps 快捷键角标提示样式**：[desktop.py](backend/desktop.py)、[MenuTypography.h](native/MenuTypography.h) 与 [ShortcutCornerTip.h](native/ShortcutCornerTip.h) 去掉开头的 `Caps:` 前缀，收小字号与外边距，并将各项之间的 `·` 改为纵向细分隔线分割。
+
 ## 0.4.629（UXP 0.3.212，目录版）
 
 落地按键 Hook 可靠性第二版修复计划（H-7 至 H-11），彻底隔离钩子线程、停止每秒盲续装、改为按计数判定失聪，并补齐 Photoshop 线程内漏键观测与外部慢钩子预警：

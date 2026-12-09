@@ -2,12 +2,27 @@
 import asyncio
 import json
 import logging
+import math
 import time
+from .capabilities import UxpCapabilities
+from .gradient_editor import checked_view
 from .operation_target import validate_target
 from .layer_context import fresh, validate
 from .layer_search import LayerSearch, require_available
 from .text_tools import TextTools
 from . import text_canvas,typeset_settings
+
+
+def document_view_from_gradient(view):
+    checked=checked_view(view)
+    matrix=checked['matrix']
+    det=abs(matrix[0]*matrix[3]-matrix[1]*matrix[2])
+    if not math.isfinite(det) or det<1e-8:
+        raise ValueError('Photoshop 画布变换不可用')
+    matrix_scale=1.0/math.sqrt(det)
+    if not math.isfinite(matrix_scale) or not 0.001<=matrix_scale<=64.0:
+        raise ValueError('Photoshop 画布倍率超出范围')
+    return {'matrix_scale':matrix_scale,'viewport':checked['viewport'],'document':checked['document']}
 
 
 class MenuTools:
@@ -23,6 +38,36 @@ class MenuTools:
         self.search=LayerSearch(app)
         self.text=TextTools(app)
         self._font_catalog_cache=None
+
+    async def _read_document_view(self,target):
+        bridge=getattr(self.app,'bridge',None)
+        transport=getattr(bridge,'transport',None)
+        if not transport or not isinstance(target,dict):
+            return None
+        ids=target.get('layer_ids')
+        session=target.get('session')
+        if (not isinstance(session,str) or not session or
+                not isinstance(ids,list) or len(ids)!=1 or
+                type(target.get('document_id')) is not int or
+                type(target.get('active_layer_id')) is not int):
+            return None
+        try:
+            observe=getattr(transport,'observe',None)
+            if not callable(observe):
+                return None
+            observed=await asyncio.to_thread(observe)
+            if not isinstance(observed,tuple) or len(observed)!=2 or not isinstance(observed[1],dict):
+                return None
+            heartbeat=observed[1]
+            if heartbeat.get('session')!=session or not UxpCapabilities.from_heartbeat(heartbeat).gradient_view:
+                return None
+            response=await asyncio.to_thread(transport.call,'inspect',gradient_view_target=target)
+            if not isinstance(response,dict) or response.get('session')!=session:
+                return None
+            return document_view_from_gradient(response.get('gradient_view'))
+        except Exception as error:
+            logging.debug('Typeset document view read skipped: %s',error)
+            return None
 
     async def split_selection(self,desktop,epoch,original,first):
         # UXP publishes selection independently of the completed history step.
@@ -238,6 +283,10 @@ class MenuTools:
                     canvas=text_canvas.connection(self.app.runtime,self.app.desktop.target)
                     result['canvas_available']=bool(canvas or result.get('canvas_reference_available'))
                     result['canvas_edit_available']=bool(canvas and canvas['version']>=2 and 'table' not in result)
+                document_view=await self._read_document_view(result['target'])
+                if document_view is not None:
+                    await guard()
+                    result['document_view']=document_view
                 session_id=result['target'].get('session')
                 if isinstance(result.get('fonts'),list) and result['fonts']:
                     self._font_catalog_cache=(session_id,result['fonts'])
@@ -351,8 +400,6 @@ class MenuTools:
                         current=await self.split_selection(desktop,epoch,original,next_layer)
                 elif action=='text.table' or new_text_engine or written.get('engine')=='native-pdf-vector':
                     next_layer=written.get('layer_id')
-                elif action in ('text.apply','text.write') and original.get('kind')=='text' and len(original.get('layer_ids',[]))==1:
-                    next_layer=original['layer_ids'][0]
                 if type(next_layer) is int and next_layer>0:
                     result['continue_editing']=bool(epoch==desktop.menu_epoch and desktop.visible and fresh(current)
                         and written.get('verified') and current.get('layer_ids')==[next_layer]

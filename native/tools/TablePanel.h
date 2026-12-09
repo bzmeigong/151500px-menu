@@ -950,17 +950,25 @@ inline void MenuToolsPanel::drawTableCanvas(float scale,ImU32 pasteboard,bool av
     const ImVec2 viewportCenter={viewportStart.x+viewportSize.x*.5f,viewportStart.y+viewportSize.y*.5f};
     const ImVec2 end={p.x+extent.x,p.y+extent.y},size=tableSize();
     const ImVec2 document=tableObject?(tableGrip?tableResizeDocument:size):ImVec2{tableCanvas[0],tableCanvas[1]};
+    const float baseFit=document.x>0 && document.y>0?std::min(viewportSize.x/document.x,viewportSize.y/document.y):0.f;
+    lastBaseFit=baseFit;
+    const float minZoom=minCanvasZoom(baseFit),maxZoom=maxCanvasZoom(baseFit);
+    if(applySourceCanvasZoom && sourceCanvasScale>0.f && baseFit>0.f){
+        canvasZoom=std::clamp(sourceCanvasScale/baseFit,minZoom,maxZoom);
+        canvasPan={};
+        applySourceCanvasZoom=false;
+    }
     ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##table-canvas",extent);
     const auto& io=ImGui::GetIO();
     const bool over=ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows|ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseHoveringRect(p,end);
     if(over && available && io.MouseWheel){
         ImGui::SetKeyOwner(ImGuiKey_MouseWheelY,ImGui::GetCurrentWindow()->ID);
-        const float zoom=std::clamp(canvasZoom*std::pow(1.2f,io.MouseWheel),.25f,8.f);
+        const float zoom=std::clamp(canvasZoom*std::pow(1.2f,io.MouseWheel),minZoom,maxZoom);
         const float shift=1.f-zoom/canvasZoom;
         canvasPan.x+=(io.MousePos.x-viewportCenter.x-canvasPan.x)*shift;
         canvasPan.y+=(io.MousePos.y-viewportCenter.y-canvasPan.y)*shift;
-        canvasZoom=zoom;changedView();
+        canvasZoom=zoom;applySourceCanvasZoom=false;changedView();
     }
     const bool spacePan=ImGui::IsKeyDown(ImGuiKey_Space) && !tableEditing && !io.KeyCtrl && !io.KeyAlt;
     if(over && available && (ImGui::IsMouseClicked(ImGuiMouseButton_Middle) ||
@@ -969,7 +977,7 @@ inline void MenuToolsPanel::drawTableCanvas(float scale,ImU32 pasteboard,bool av
     }
     if(!ImGui::IsMouseDown(ImGuiMouseButton_Middle) && !(spacePan && ImGui::IsMouseDown(ImGuiMouseButton_Left)))canvasPanning=false;
     if(canvasPanning)canvasPan={panBefore.x+io.MousePos.x-panGestureStart.x,panBefore.y+io.MousePos.y-panGestureStart.y};
-    const float fit=std::min(viewportSize.x/document.x,viewportSize.y/document.y)*canvasZoom;
+    const float fit=baseFit*canvasZoom;
     const ImVec2 top={viewportCenter.x-document.x*fit*.5f+canvasPan.x,viewportCenter.y-document.y*fit*.5f+canvasPan.y};
     const ImVec2 documentEnd={top.x+document.x*fit,top.y+document.y*fit};
     auto& draw=*ImGui::GetWindowDrawList();
@@ -1519,7 +1527,8 @@ inline void MenuToolsPanel::drawStandaloneTable(float scale,float gap,float h,Im
         ImGui::SameLine();
         const char* zoomLabels[]={"缩小","放大","适合窗口"};const int zoomIcons[]={75,76,77};int zoom=-1;
         if(MenuControls::iconSegments("##table-zoom",zoomLabels,zoomIcons,zoom,scale,true)){
-            if(zoom==2){canvasZoom=1;canvasPan={};}else canvasZoom=std::clamp(canvasZoom*(zoom==0?1.f/1.2f:1.2f),.25f,8.f);
+            applySourceCanvasZoom=false;
+            if(zoom==2){canvasZoom=1;canvasPan={};}else canvasZoom=std::clamp(canvasZoom*(zoom==0?1.f/1.2f:1.2f),minCanvasZoom(lastBaseFit),maxCanvasZoom(lastBaseFit));
             changedView();
         }
         for(const bool redo:{false,true}){

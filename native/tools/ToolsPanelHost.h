@@ -54,7 +54,7 @@ struct MenuToolsPanel {
         int lastDrawFrame=-1;
     };
     FontSampleRaster fontRaster;
-    static constexpr size_t fontSampleLimit=256;
+    static constexpr size_t fontSampleLimit=1024;
     struct FontCatalogCache {
         std::string session;
         std::vector<FontFace> fonts;
@@ -72,6 +72,8 @@ struct MenuToolsPanel {
         auto& cache=fontCatalogCache();
         if(sess.empty() || cache.session!=sess || cache.fonts.empty())return false;
         fonts=cache.fonts;families=cache.families;fontById=cache.fontById;fontsByFamilyStyle=cache.fontsByFamilyStyle;
+        for(const auto& row:families)requireText(row.first);
+        for(const auto& face:fonts)if(!face.style.empty())requireText(face.style);
         return true;
     }
     void rememberCachedFonts()const{
@@ -194,6 +196,12 @@ struct MenuToolsPanel {
     inline static constexpr const char* tableVerticalKeys[]={"top","center","bottom"};
     inline static constexpr const char* tableColumnAlignKeys[]={"inherit","left","center","right"};
     float canvasZoom=1,canvasAngle=0;
+    float sourceCanvasScale=0.f,lastBaseFit=0.f;
+    bool applySourceCanvasZoom=false;
+    float minCanvasZoom(float baseFit)const{return baseFit>0.f?std::min(.25f,.05f/baseFit):.25f;}
+    float maxCanvasZoom(float baseFit)const{return baseFit>0.f?std::max(8.f,32.f/baseFit):8.f;}
+    float photoshopViewportDpi(const Json& viewport)const;
+    void loadDocumentView(const Json& value);
     ImVec2 canvasPan{},panGestureStart{},panBefore{};
     bool canvasZoomMode=false,canvasZoomDragging=false,canvasRotating=false;
     ImVec2 canvasZoomStart{};
@@ -366,10 +374,13 @@ struct MenuToolsPanel {
         std::string_view text;
     };
     static int groupCallback(ImGuiInputTextCallbackData* data);
-    bool shapeGroup(GroupLayout& layout,std::array<int,2> range,float width,float em);
+    bool shapeGroup(GroupLayout& layout,std::array<int,2> range,float width,float em,ImU32 ink=0);
     std::string splitRule()const;
     ImRect splitCanvasBounds{};
     bool hasSplitFields()const;
+    std::vector<std::array<int,2>> computeLocalSplitRanges()const;
+    void syncLocalSplitFields();
+    bool breakWrappedLinesForSplit();
     void replaceSplitFields(std::vector<std::array<int,2>> ranges);
     void applyPendingSplitFields();
     void replaceGroupText(size_t index,std::string_view text);
@@ -424,6 +435,8 @@ struct MenuToolsPanel {
         }
         nextCharacterStyles=std::move(state.typingStyles);nextCharacterAt=state.typingAt;
         draftList=std::move(state.list);draftListChanged=state.listChanged;
+        if(draftList.is_object())syncListControls(draftList);
+        listAutoApplyPending=false;listPreserveFocus=false;
         findSourceOrigins=std::move(state.sourceOrigins);findOriginAnchor=draft;
         selectionStart=selectionEnd=cursorPos=std::min(cursorPos,int(state.text.size()));
         while(cursorPos>0 && (static_cast<unsigned char>(draft[cursorPos])&0xc0)==0x80)--cursorPos;
@@ -464,12 +477,18 @@ struct MenuToolsPanel {
     std::array<int,2> selectedStyleBytes(int scope)const;
     Json styleChanges()const;
     void restoreList(const Json& value);
+    void syncListControls(const Json& value);
+    void scheduleLiveList(bool preserveFocus,double delay=0.0);
+    bool listAutoApplyPending=false,listPreserveFocus=false;
+    double listAutoApplyAt=0;
     int listMarker=0,listNumbering=0,indentCommand=0,selectionStart=0,selectionEnd=0,lastSelectionStart=0,lastSelectionEnd=0,cursorPos=0,draftBufferId=0;
     bool restoreDraftFocus=false;
     bool showCanvasSource=false;
     bool editingCanvasResult=false;
     int directTextTool=-1,textTab=0,replaceMode=0,caseMode=0,tidyMode=0,listMode=0,splitMode=0,splitLayout=0,draftGeneration=0,previewGeneration=0,resultCount=0;
     std::string pendingAction,writeProgress,planId,resultValue,resultPreview,resultKind;
+    std::string pendingCommitAction;
+    Json pendingCommitArgs;
     std::vector<int> resultDraftOrigins;
     std::vector<MenuControls::TextRange> textMatches;std::string matchSource;
     bool textDirty=false;double textChanged=0;
@@ -498,7 +517,7 @@ struct MenuToolsPanel {
         origins.insert(origins.begin()+first,newEnd-first,inherited);
         findOriginAnchor=draft;
     }
-    void changedText(){if(directTextTool>=0||localListRange[0]>=0){directTextTool=-1;textTab=0;localListRange={-1,-1};}remapKerning();remapStyleRange();remapFindOrigins();if(!scopedStyles)styleAnchor=draft;proofCurrent=false;proofAttempt.clear();sharpAttempt=sharpProofScale=1;++draftGeneration;planId.clear();resultValue.clear();resultPreview.clear();resultKind.clear();resultDraftOrigins.clear();textMatches.clear();matchSource.clear();error.clear();textDirty=true;textChanged=ImGui::GetTime();}
+    void changedText(){pendingCommitAction.clear();pendingCommitArgs=nullptr;if(directTextTool>=0||localListRange[0]>=0){directTextTool=-1;textTab=0;localListRange={-1,-1};}remapKerning();remapStyleRange();remapFindOrigins();if(!scopedStyles)styleAnchor=draft;proofCurrent=false;proofAttempt.clear();sharpAttempt=sharpProofScale=1;++draftGeneration;planId.clear();resultValue.clear();resultPreview.clear();resultKind.clear();resultDraftOrigins.clear();textMatches.clear();matchSource.clear();error.clear();textDirty=true;textChanged=ImGui::GetTime();}
     void changedStyle(){
         styleBytes=selectedStyleBytes(styleScope);styleAnchor=draft;
         styleEndOfText=styleBytes[1]>int(styleAnchor.size());
@@ -533,7 +552,12 @@ struct MenuToolsPanel {
         if(panel.indentCommand) {
             const auto result=menuIndentLines(data->Buf,data->SelectionStart,data->SelectionEnd,data->CursorPos,panel.indentCommand);panel.indentCommand=0;
             if(!result.error.empty()){panel.error=result.error;requireText(panel.error);}
-            else if(result.text!=data->Buf){data->DeleteChars(0,data->BufTextLen);data->InsertChars(0,result.text.c_str());data->SelectionStart=result.start;data->SelectionEnd=result.end;data->CursorPos=result.cursor;}
+            else if(result.text!=data->Buf){
+                data->DeleteChars(0,data->BufTextLen);data->InsertChars(0,result.text.c_str());data->SelectionStart=result.start;data->SelectionEnd=result.end;data->CursorPos=result.cursor;
+                if(panel.mode=="typeset" && panel.listParagraphsManaged()){
+                    panel.listAutoApplyPending=true;panel.listAutoApplyAt=ImGui::GetTime();panel.listPreserveFocus=false;
+                }
+            }
         }
         const bool selectionChanged=panel.selectionStart!=data->SelectionStart || panel.selectionEnd!=data->SelectionEnd;
         const bool rangeChanged=selectionChanged && data->SelectionStart!=data->SelectionEnd;
@@ -622,7 +646,7 @@ struct MenuToolsPanel {
         const auto now=ImGui::GetTime();
         if(mode=="search")return (searchDirty && !pending && !previewPending && ready) ||
             (previewHovered>=0 && now-previewAt<.25);
-        return viewDirty || fontCandidate!=fontPreview || (findDirty && !pending && ready) ||
+        return viewDirty || listAutoApplyPending || fontCandidate!=fontPreview || (findDirty && !pending && ready) ||
             (fontSampleScope && fontSampleWork().hasPending(fontSampleScope)) ||
             (textDirty && !pending && ready && now-textChanged<.12);
     }
@@ -649,7 +673,24 @@ struct MenuToolsPanel {
     bool windowResizeMessage(HWND hwnd,UINT message,WPARAM wp);
     void toggleMaximized();
 
-    void reset(){editorColors.discard();closeFontSamples();clearPreview();clearProof();*this=MenuToolsPanel{};}
+    void clearDeviceCache(){closeFontSamples();fontSamples.clear();fontSampleUseSerial=0;fontSampleDevice=nullptr;}
+    void reset(){
+        editorColors.discard();closeFontSamples();clearPreview();clearProof();
+        auto keepRaster=std::move(fontRaster);
+        auto keepSamples=std::move(fontSamples);
+        const auto keepUseSerial=fontSampleUseSerial;
+        auto keepText=std::move(fontSampleText);
+        auto* keepDevice=fontSampleDevice;
+        const auto keepW=fontSampleWidth,keepH=fontSampleHeight;
+        const auto keepEm=fontSampleEm;
+        *this=MenuToolsPanel{};
+        fontRaster=std::move(keepRaster);
+        fontSamples=std::move(keepSamples);
+        fontSampleUseSerial=keepUseSerial;
+        fontSampleText=std::move(keepText);
+        fontSampleDevice=keepDevice;
+        fontSampleWidth=keepW;fontSampleHeight=keepH;fontSampleEm=keepEm;
+    }
     void open(const char* value){reset();opening=true;mode=value;sendMenuTool("menu.tools.open",Json{{"mode",value}});}
     void traceTypeset(const char* stage)const{
         if(mode=="typeset" && openedAt && !selfTest && !stabilityInspection)
@@ -763,7 +804,10 @@ struct MenuToolsPanel {
             }else{
                 error=message;
                 if(pendingAction=="text.read")traceTypeset("text-unavailable");
-                if(pendingAction=="text.preview" && directTextTool>=0){directTextTool=-1;textTab=0;textDirty=true;textChanged=ImGui::GetTime();}
+                if(pendingAction=="text.preview"){
+                    pendingCommitAction.clear();pendingCommitArgs=nullptr;
+                    if(directTextTool>=0){directTextTool=-1;textTab=0;textDirty=true;textChanged=ImGui::GetTime();}
+                }
             }
             return;
         }
@@ -780,7 +824,10 @@ struct MenuToolsPanel {
             clearPreview();
             canvasState=CanvasState::idle;canvasMessage.clear();fallbackDraftActive=false;canvasReference=false;
             canvasSourceWidth=canvasSourceHeight=0;
+            lastBaseFit=0.f;
+            loadDocumentView(result.value("document_view",Json(nullptr)));
             fontRaster.setPhotoshopOwner(GetWindow(window,GW_OWNER));
+            if(mode=="typeset")fontSampleWork().warmup(GetWindow(window,GW_OWNER));
             if(newText){pickTextOrigin=true;placingText=false;textOrigin={.1f,.1f};}
             vectorObject=result.value("vector_object",false);
             plainTextCreate=newText && result.value("plain_text_create",false);
@@ -967,8 +1014,19 @@ struct MenuToolsPanel {
             resultPreview=result.at("preview").get<std::string>();resultKind=result.at("kind").get<std::string>();resultCount=result.at("count").get<int>();requireText(resultPreview);
             if(directTextTool==textTab && resultKind=="replace"){
                 directTextTool=-1;
-                continueTextResult();
+                const bool preserveFocus=listPreserveFocus;listPreserveFocus=false;
+                continueTextResult(false,!preserveFocus);
                 tableEditing=tableFocus=false;
+            }else if(!pendingCommitAction.empty()){
+                const bool expectedSplit=textTab==3;
+                const auto actionToRun=std::move(pendingCommitAction);
+                auto extraArgs=std::move(pendingCommitArgs);
+                pendingCommitAction.clear();pendingCommitArgs=nullptr;
+                if(!planId.empty() && resultKind==(expectedSplit?"split":"replace")){
+                    Json args={{"revision",revision},{"plan_id",planId}};
+                    if(extraArgs.is_object())args.update(extraArgs);
+                    submit(actionToRun.c_str(),std::move(args));
+                }
             }
         } else if(action=="text.table" || result.value("continue_editing",false)){
             source.clear();revision.clear();clearPreview();clearProof();
@@ -977,8 +1035,10 @@ struct MenuToolsPanel {
                 if(mode=="typeset")focusFromPhotoshop();
                 submit("text.read",Json::object());
             }
-            else send("hide");
-        } else if(action=="text.split" || action=="text.apply" || action=="text.write" || action=="text.vector") {source.clear();revision.clear();clearPreview();clearProof();changedText();}
+            else{saveViewSettings();send("hide");reset();}
+        } else if(action=="text.split" || action=="text.apply" || action=="text.write" || action=="text.vector") {
+            saveViewSettings();send("hide");reset();
+        }
     }
     static int tableDimension(const char* field);
     static bool tableCellHasInk(const std::string& value);
@@ -1040,6 +1100,7 @@ struct MenuToolsPanel {
     void closeFontSamples();
     decltype(fontSamples)::iterator leastRecentlyUsedFontSample(int frame);
     void drawFontSample(const std::string& id,const std::wstring& sample,ImVec2 at,ImVec2 end);
+    void prefetchFontSample(const std::string& id,const std::wstring& sample,ImVec2 size);
     void setFont(const std::string& id);
     void updateFontPreview(std::string candidate);
     void drawManualKerning(float scale);
@@ -1050,7 +1111,7 @@ struct MenuToolsPanel {
     bool canWriteTable(bool available)const;
     bool usesCanvasResult()const;
     bool showsCanvasResult()const;
-    void continueTextResult(bool keepTool=false);
+    void continueTextResult(bool keepTool=false,bool focusDraft=true);
     void applyToTextFrame(int tool);
     void textFrameAction(int tool,const char* label,float scale);
     bool offersOriginalTextWrite()const;
@@ -1122,8 +1183,9 @@ struct MenuToolsPanel {
                 const bool zoomIn=ImGui::IsKeyPressed(ImGuiKey_Equal,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd,false);
                 const bool zoomOut=ImGui::IsKeyPressed(ImGuiKey_Minus,false) || ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract,false);
                 if(fitKey || zoomIn || zoomOut){
+                    applySourceCanvasZoom=false;
                     if(fitKey){canvasZoom=1;canvasPan={};}
-                    else canvasZoom=std::clamp(canvasZoom*(zoomIn?1.2f:1.f/1.2f),.25f,8.f);
+                    else canvasZoom=std::clamp(canvasZoom*(zoomIn?1.2f:1.f/1.2f),minCanvasZoom(lastBaseFit),maxCanvasZoom(lastBaseFit));
                     changedView();
                 }
             }
@@ -1268,15 +1330,18 @@ struct MenuToolsPanel {
                 ImGui::PushID("##canvas-toolbar");
                 const char* zoomLabels[]={"缩小","放大","适合窗口"};const int zoomGlyphs[]={75,76,77};int zoomAction=-1;
                 if(MenuControls::iconSegments("##canvas-zoom",zoomLabels,zoomGlyphs,zoomAction,scale,true)){
+                    applySourceCanvasZoom=false;
                     if(zoomAction==2){fitView=true;canvasZoom=1;canvasPan={};}
-                    else canvasZoom=std::clamp(zoomAction==0?canvasZoom/1.2f:canvasZoom*1.2f,.25f,8.f);
+                    else canvasZoom=std::clamp(zoomAction==0?canvasZoom/1.2f:canvasZoom*1.2f,minCanvasZoom(lastBaseFit),maxCanvasZoom(lastBaseFit));
                     changedView();
                 }
                 {
-                    char zoomText[16];std::snprintf(zoomText,sizeof(zoomText),"%.0f%%",canvasZoom*100.f);
-                    const float zoomPillW=ImGui::CalcTextSize("800%").x+2*ImGui::GetStyle().FramePadding.x;
+                    const float shownZoom=lastBaseFit>0.f?(lastBaseFit*canvasZoom):
+                        (applySourceCanvasZoom && sourceCanvasScale>0.f?sourceCanvasScale:canvasZoom);
+                    char zoomText[16];std::snprintf(zoomText,sizeof(zoomText),"%.0f%%",shownZoom*100.f);
+                    const float zoomPillW=ImGui::CalcTextSize("1600%").x+2*ImGui::GetStyle().FramePadding.x;
                     joinToolbar(zoomPillW,false);
-                    if(MenuControls::button(zoomText,scale,false,toolbarHeight)){fitView=true;canvasZoom=1;canvasPan={};changedView();}
+                    if(MenuControls::button(zoomText,scale,false,toolbarHeight)){fitView=true;applySourceCanvasZoom=false;canvasZoom=1;canvasPan={};changedView();}
                     if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("当前画布倍率 · 点击适合窗口（Ctrl+0）",scale);
                 }
                 if(newText && thumbnail){
@@ -1388,15 +1453,17 @@ struct MenuToolsPanel {
             const bool hasSecondaryAction=offersPlainTextCreate() || (offersOriginalTextWrite() && !scopedListSaved && localListRange[0]<0);
             const float footerButtonH=std::max(h,ImGui::GetFrameHeight());
             const float footerGap=ImGui::GetStyle().ItemSpacing.y;
-            const float actionsHeight=(hasSecondaryAction?2.f:1.f)*footerButtonH+(hasSecondaryAction?3.f:2.f)*footerGap+menuDenseGap*scale+2.f*scale;
+            const float actionsHeight=revision.empty()?0.f:((hasSecondaryAction?2.f:1.f)*footerButtonH+(hasSecondaryAction?3.f:2.f)*footerGap+menuDenseGap*scale+2.f*scale);
             if(typeset)ImGui::BeginChild("##text-options",{0,std::max(h,bodyHeight-actionsHeight-(stacked>0?stacked+gap:0))},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
             drawText(scale,canEdit,typeset);
             if(typeset){
                 ImGui::EndChild();
-                const auto sepAt=ImGui::GetCursorScreenPos();
-                ImGui::GetWindowDrawList()->AddLine(sepAt,{sepAt.x+ImGui::GetContentRegionAvail().x,sepAt.y},ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY()+menuDenseGap*scale);
-                drawTypesetAction(scale,canEdit,true);
+                if(!revision.empty()){
+                    const auto sepAt=ImGui::GetCursorScreenPos();
+                    ImGui::GetWindowDrawList()->AddLine(sepAt,{sepAt.x+ImGui::GetContentRegionAvail().x,sepAt.y},ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
+                    ImGui::Dummy({0.f,menuDenseGap*scale});
+                    drawTypesetAction(scale,canEdit,true);
+                }
             }
             ImGui::EndChild();
         }

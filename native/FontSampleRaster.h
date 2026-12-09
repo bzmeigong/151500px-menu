@@ -86,7 +86,7 @@ class FontSampleRaster {
         return false;
     }
     const Face& draftFace(const std::wstring& name) {
-        if(draftFaces.size()>=512 && !draftFaces.count(name))draftFaces.clear();
+        if(draftFaces.size()>=2048 && !draftFaces.count(name))draftFaces.clear();
         auto [at,inserted]=draftFaces.try_emplace(name);
         auto& face=at->second;
         if(!inserted || name.empty())return face;
@@ -177,6 +177,10 @@ public:
     IWICImagingFactory* imagingFactory(){
         if(!wic)CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(wic.GetAddressOf()));
         return wic.Get();
+    }
+    void warmup(HWND owner){
+        if(owner)setPhotoshopOwner(owner);
+        initialize();
     }
     void setPhotoshopOwner(HWND owner){
         DWORD pid=0;

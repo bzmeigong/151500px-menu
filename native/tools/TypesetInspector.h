@@ -426,7 +426,11 @@ inline void MenuToolsPanel::loadFonts(const Json& rows){
         const auto& face=fonts[i];
         fontById.try_emplace(face.id,i);
         fontsByFamilyStyle[face.family].try_emplace(face.style,i);
-        if(families.empty() || families.back().first!=face.family)families.emplace_back(face.family,face.id);
+        if(families.empty() || families.back().first!=face.family){
+            families.emplace_back(face.family,face.id);
+            requireText(face.family);
+        }
+        if(!face.style.empty())requireText(face.style);
     }
 }
 
@@ -490,7 +494,7 @@ inline void MenuToolsPanel::drawFontSample(const std::string& id,const std::wstr
         if(fontSampleScope)fontSampleWork().nextFrame(fontSampleScope,frame);
     }
     auto found=fontSamples.find(id);
-    if(found==fontSamples.end() && fontSampleDrawn<12){
+    if(found==fontSamples.end()){
         auto oldest=fontSamples.end();
         if(fontSamples.size()>=fontSampleLimit){
             oldest=leastRecentlyUsedFontSample(frame);
@@ -518,6 +522,17 @@ inline void MenuToolsPanel::drawFontSample(const std::string& id,const std::wstr
     }
 }
 
+inline void MenuToolsPanel::prefetchFontSample(const std::string& id,const std::wstring& sample,ImVec2 size){
+    const int width=int(std::round(size.x)),height=int(std::round(size.y));
+    const float em=ImGui::GetFontSize();
+    if(width<8 || height<8 || !device || fontSamples.find(id)!=fontSamples.end())return;
+    if(fontSampleText!=sample || fontSampleWidth!=width || fontSampleHeight!=height ||
+       fontSampleEm!=em || fontSampleDevice!=device)return;
+    const auto frame=ImGui::GetFrameCount();
+    if(!fontSampleScope)fontSampleScope=fontSampleWork().begin(GetWindow(window,GW_OWNER),window);
+    fontSampleWork().prefetch(fontSampleScope,frame,id,wideText(id),sample,width,height,em);
+}
+
 inline void MenuToolsPanel::setFont(const std::string& id){
     if(!scopedStyles && scopeSupported && !scopeExplicit && selectionStart!=selectionEnd)styleScope=1;
     std::snprintf(styleValues[0],sizeof(styleValues[0]),"%s",id.c_str());stageStyle(styleKeys[0],id);
@@ -526,6 +541,7 @@ inline void MenuToolsPanel::setFont(const std::string& id){
 inline void MenuToolsPanel::updateFontPreview(std::string candidate){
     const auto now=ImGui::GetTime();
     if(candidate!=fontCandidate){fontCandidate=std::move(candidate);fontHoverSince=now;}
+    else if(!candidate.empty() && ImGui::GetIO().MouseWheel!=0.f){fontHoverSince=now;}
     if(fontCandidate!=fontPreview && (fontCandidate.empty() || now-fontHoverSince>=.20)){
         fontPreview=fontCandidate;
         if(scopedStyles)localDraftGeneration=-1;
@@ -798,8 +814,14 @@ inline void MenuToolsPanel::drawTypography(float scale,TypographyRegion region) 
                 if(!sample)sample=chosenFontSample();
                 drawFontSample(face,*sample,at,end);
             };
+            const auto prefetchSample=[&](const std::string& face,ImVec2 size){
+                if(!sample)sample=chosenFontSample();
+                prefetchFontSample(face,*sample,size);
+            };
             const int chosen=MenuControls::listChoice("##font-family",family,families,&fontFilter,&opened,&familyHover,
-                [&](int row,ImVec2 at,ImVec2 end){drawSample(familyFace(row),at,end);},scale);
+                [&](int row,ImVec2 at,ImVec2 end){drawSample(familyFace(row),at,end);},scale,
+                "正在读取字体…","搜索字体",nullptr,
+                [&](int row,ImVec2 size){prefetchSample(familyFace(row),size);});
             if(opened && fonts.empty() && !fontsRequested && !pending){
                 fontsRequested=true;submit("text.fonts",Json{{"revision",revision}});
             }
@@ -813,7 +835,8 @@ inline void MenuToolsPanel::drawTypography(float scale,TypographyRegion region) 
                 for(const auto& row:fonts)if(row.family==face->family)faces.emplace_back(row.style.empty()?row.id:row.style,row.id);
                 int faceHover=-1;
                 const int picked=MenuControls::listChoice("##font-face",shown.c_str(),faces,&faceFilter,nullptr,&faceHover,
-                    [&](int row,ImVec2 at,ImVec2 end){drawSample(faces[row].second,at,end);},scale,"没有可用字重","搜索字重",id.c_str());
+                    [&](int row,ImVec2 at,ImVec2 end){drawSample(faces[row].second,at,end);},scale,"没有可用字重","搜索字重",id.c_str(),
+                    [&](int row,ImVec2 size){prefetchSample(faces[row].second,size);});
                 if(picked>=0){
                     setFont(faces[picked].second);
                 }else if(faceHover>=0 && faces[faceHover].second!=id)hoveredFont=faces[faceHover].second;

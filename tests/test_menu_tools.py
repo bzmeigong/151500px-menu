@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from backend.menu_tools import MenuTools
+from backend.menu_tools import MenuTools, document_view_from_gradient
 from backend.text_tools import TextTools
 from backend.layer_search import LayerSearch
 from backend.desktop import Desktop, typeset_bounds
@@ -47,6 +47,20 @@ class CanvasGeometryTests(unittest.TestCase):
         self.assertFalse(valid_text_frame({**frame,'em':float('inf')}))
         self.assertFalse(valid_text_frame({**frame,'box':[.9,0,.25,1]}))
         self.assertFalse(valid_text_frame({**frame,'color':[255,0,-1]}))
+
+    def test_document_view_from_gradient_extracts_rotation_invariant_scale(self):
+        # 200% DPI at 100% PS zoom -> matrix [2, 0, 0, 2, ...] -> matrix_scale 0.5
+        view=document_view_from_gradient({'matrix':[2,0,0,2,-525,-614],'viewport':[0,0,1920,1080],'document':[800,600]})
+        self.assertAlmostEqual(view['matrix_scale'],0.5,places=6)
+        self.assertEqual(view['viewport'],[0,0,1920,1080])
+        self.assertEqual(view['document'],[800,600])
+        # 90-degree rotated 200% zoom -> det = 0.25 -> matrix_scale = 2.0
+        rotated=document_view_from_gradient({'matrix':[0,.5,-.5,0,-75,60],'viewport':[-960,30,0,900],'document':[200,100]})
+        self.assertAlmostEqual(rotated['matrix_scale'],2.0,places=6)
+        for bad in ({'matrix':[1,2,1,2,0,0],'viewport':[0,0,100,100],'document':[100,100]},
+                    {'matrix':[10000,0,0,10000,0,0],'viewport':[0,0,100,100],'document':[100,100]}):
+            with self.assertRaises(ValueError):
+                document_view_from_gradient(bad)
 
 
 class GeneratorPixelFormatTests(unittest.IsolatedAsyncioTestCase):
@@ -215,6 +229,37 @@ class MenuToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.tools.text.write.call_args.args[0],args)
         self.assertEqual(self.app.desktop.require_menu_tools.call_count,2)
         self.app.broadcast.assert_awaited_once_with({'type':'notice','scope':'operation','ok':True,'message':'written'})
+
+    async def test_text_read_attaches_document_view_when_gradient_view_is_available(self):
+        target={'session':'s','document_id':1,'active_layer_id':2,'layer_ids':[2]}
+        self.tools.text.read=AsyncMock(return_value={'target':target,'revision':'r','name':'标题','text':'hello'})
+        heartbeat={'session':'s','photoshop_version':'24.0.1','probe_version':'0.3.212'}
+        raw_view={'matrix':[2,0,0,2,-100,-80],'viewport':[0,0,1920,1080],'document':[1200,800],'layer':None}
+        call=Mock(return_value={'session':'s','gradient_view':raw_view})
+        self.app.bridge=SimpleNamespace(transport=SimpleNamespace(observe=Mock(return_value=(True,heartbeat)),call=call))
+        result=await self.tools.request(self.request('text.read'))
+        call.assert_called_once_with('inspect',gradient_view_target=target)
+        self.assertAlmostEqual(result['document_view']['matrix_scale'],0.5,places=6)
+        self.assertEqual(result['document_view']['viewport'],[0,0,1920,1080])
+
+    async def test_text_read_ignores_document_view_errors_without_failing(self):
+        target={'session':'s','document_id':1,'active_layer_id':2,'layer_ids':[2]}
+        self.tools.text.read=AsyncMock(return_value={'target':target,'revision':'r','name':'标题','text':'hello'})
+        heartbeat={'session':'s','photoshop_version':'24.0.1','probe_version':'0.3.212'}
+        call=Mock(side_effect=RuntimeError('transient view error'))
+        self.app.bridge=SimpleNamespace(transport=SimpleNamespace(observe=Mock(return_value=(True,heartbeat)),call=call))
+        result=await self.tools.request(self.request('text.read'))
+        self.assertNotIn('document_view',result)
+        self.assertEqual(result['revision'],'r')
+
+    async def test_original_text_writeback_closes_without_reloading_editor(self):
+        desktop=self.app.desktop
+        desktop.visible=True;desktop.menu_epoch=7
+        desktop.menu_layer_context={'session':'s','document_id':1,'layer_ids':[2],'kind':'text'}
+        desktop.layer_context={**desktop.menu_layer_context,'plugin_time_ms':int(time.time()*1000)}
+        self.tools.text.apply=AsyncMock(return_value={'message':'OK','result':json.dumps({'verified':True,'count':1})})
+        result=await self.tools.request(self.request('text.apply'))
+        self.assertFalse(result.get('continue_editing',False))
 
     async def test_table_follows_only_the_verified_new_layer_in_the_same_document(self):
         desktop=self.app.desktop

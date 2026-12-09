@@ -54,6 +54,7 @@ static void releaseDevice() {
     releaseTarget();
     hostSurface.close();
     if (context) {context->Release();context=nullptr;}
+    menuTools.clearDeviceCache();
     menuTools.clearPreview();
     if (device) {device->Release();device=nullptr;}
 }

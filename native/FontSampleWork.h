@@ -1,12 +1,16 @@
 #pragma once
 #include "FontSampleRaster.h"
+#include <climits>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <thread>
+#include <vector>
 
-// The font, Direct2D and WIC objects stay on this worker. Only CPU pixels
+// The font, Direct2D and WIC objects stay on these worker threads. Only CPU pixels
 // cross to the render thread, which owns the Direct3D textures.
 class FontSampleWork {
 public:
@@ -29,28 +33,61 @@ private:
     std::condition_variable changed;
     std::deque<Job> queued;
     std::map<std::string,Sample> ready;
-    uint64_t scope=0,runningScope=0;
-    HWND owner=nullptr,notifyWindow=nullptr;
+    std::set<std::pair<uint64_t,std::string>> running;
+    uint64_t scope=0;
+    HWND owner=nullptr,notifyWindow=nullptr,warmupOwner=nullptr;
+    uint64_t warmupGen=0;
     bool notifyPosted=false;
-    std::string runningFace;
-    int frame=0,runningFrame=0;
+    int frame=0;
     bool stop=false;
-    std::thread worker;
-    static constexpr size_t maxPending=32;
+    std::vector<std::thread> workers;
+    static constexpr size_t workerCount=3;
+    static constexpr size_t maxPending=64;
+    static constexpr size_t maxReady=128;
     static constexpr UINT notifyMessage=WM_APP+42;
+
+    void pruneStaleLocked(){
+        for(auto it=queued.begin();it!=queued.end();){
+            if(it->scope!=scope || it->frame+2<frame)it=queued.erase(it);
+            else ++it;
+        }
+    }
 
     void run(){
         const auto com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
         {
             FontSampleRaster raster;
             HWND previousOwner=nullptr;
+            uint64_t seenWarmup=0;
             for(;;){
                 std::unique_lock guard(lock);
-                changed.wait(guard,[&]{return stop || !queued.empty();});
+                changed.wait(guard,[&]{return stop || !queued.empty() || seenWarmup!=warmupGen;});
                 if(stop)break;
-                auto job=std::move(queued.front());queued.pop_front();
-                if(job.scope!=scope || job.frame+1<frame)continue;
-                runningScope=job.scope;runningFace=job.id;runningFrame=job.frame;
+                if(queued.empty() && seenWarmup!=warmupGen){
+                    seenWarmup=warmupGen;
+                    HWND warmTarget=warmupOwner;
+                    guard.unlock();
+                    if(SUCCEEDED(com)){
+                        raster.warmup(warmTarget);
+                        previousOwner=warmTarget;
+                    }
+                    continue;
+                }
+                pruneStaleLocked();
+                if(queued.empty())continue;
+                size_t bestIdx=0;
+                int bestFrame=INT_MIN;
+                for(size_t i=0;i<queued.size();++i){
+                    if(queued[i].frame>bestFrame){
+                        bestFrame=queued[i].frame;
+                        bestIdx=i;
+                    }
+                }
+                auto job=std::move(queued[bestIdx]);
+                queued.erase(queued.begin()+bestIdx);
+                const std::pair<uint64_t,std::string> runKey{job.scope,job.id};
+                running.insert(runKey);
+                seenWarmup=warmupGen;
                 guard.unlock();
                 Sample result{FontSampleRaster::Result::unavailable,{}};
                 if(SUCCEEDED(com)){
@@ -58,10 +95,10 @@ private:
                     result.status=raster.render(job.face,job.sample,job.width,job.height,job.em,result.pixels);
                 }
                 guard.lock();
-                result.frame=runningFrame;
-                runningScope=0;runningFace.clear();
+                running.erase(runKey);
+                result.frame=std::max(job.frame,frame);
                 HWND wake=nullptr;
-                if(job.scope==scope && result.frame+1>=frame && ready.size()<maxPending){
+                if(job.scope==scope && job.frame+16>=frame && ready.size()<maxReady){
                     ready.emplace(std::move(job.id),std::move(result));
                     if(notifyWindow && !notifyPosted){notifyPosted=true;wake=notifyWindow;}
                 }
@@ -72,10 +109,20 @@ private:
         if(SUCCEEDED(com))CoUninitialize();
     }
 public:
-    FontSampleWork():worker(&FontSampleWork::run,this){}
+    FontSampleWork(){
+        workers.reserve(workerCount);
+        for(size_t i=0;i<workerCount;++i)workers.emplace_back(&FontSampleWork::run,this);
+    }
     ~FontSampleWork(){
         {std::lock_guard guard(lock);stop=true;}
-        changed.notify_one();worker.join();
+        changed.notify_all();
+        for(auto& w:workers)if(w.joinable())w.join();
+    }
+    void warmup(HWND workspace){
+        std::lock_guard guard(lock);
+        warmupOwner=workspace;
+        ++warmupGen;
+        changed.notify_all();
     }
     uint64_t begin(HWND workspace,HWND notify=nullptr){
         std::lock_guard guard(lock);
@@ -89,16 +136,44 @@ public:
     }
     bool hasPending(uint64_t ticket){
         std::lock_guard guard(lock);
-        return ticket==scope && (!queued.empty() || !ready.empty() || runningScope==scope);
+        if(ticket!=scope)return false;
+        if(!queued.empty() || !ready.empty())return true;
+        for(const auto& item:running)if(item.first==scope)return true;
+        return false;
     }
     void nextFrame(uint64_t ticket,int currentFrame){
         std::lock_guard guard(lock);
         if(ticket!=scope)return;
         frame=currentFrame;notifyPosted=false;
         for(auto it=ready.begin();it!=ready.end();){
-            if(it->second.frame+12<frame)it=ready.erase(it);
+            if(it->second.frame+30<frame)it=ready.erase(it);
             else ++it;
         }
+    }
+    void enqueueLocked(int priorityFrame,const std::string& id,std::wstring face,const std::wstring& sample,
+                       int width,int height,float em){
+        if(running.count({scope,id}))return;
+        for(auto& job:queued){
+            if(job.id==id){
+                if(priorityFrame>job.frame)job.frame=priorityFrame;
+                return;
+            }
+        }
+        pruneStaleLocked();
+        if(queued.size()>=maxPending){
+            size_t worstIdx=0;
+            int worstFrame=INT_MAX;
+            for(size_t i=0;i<queued.size();++i){
+                if(queued[i].frame<worstFrame){
+                    worstFrame=queued[i].frame;
+                    worstIdx=i;
+                }
+            }
+            if(priorityFrame<=worstFrame)return;
+            queued.erase(queued.begin()+worstIdx);
+        }
+        queued.push_back({scope,owner,priorityFrame,id,std::move(face),sample,width,height,em});
+        changed.notify_one();
     }
     std::optional<Sample> request(uint64_t ticket,int currentFrame,const std::string& id,
                                   std::wstring face,const std::wstring& sample,int width,int height,float em){
@@ -109,14 +184,16 @@ public:
             auto result=std::move(found->second);ready.erase(found);
             return result;
         }
-        if(runningScope==scope && runningFace==id){runningFrame=frame;return {};}
-        for(auto& job:queued)if(job.id==id){job.frame=frame;return {};}
-        while(!queued.empty() && queued.front().frame+1<frame)queued.pop_front();
-        if(queued.size()<maxPending){
-            queued.push_back({scope,owner,frame,id,std::move(face),sample,width,height,em});
-            changed.notify_one();
-        }
+        enqueueLocked(currentFrame,id,std::move(face),sample,width,height,em);
         return {};
+    }
+    void prefetch(uint64_t ticket,int currentFrame,const std::string& id,
+                  std::wstring face,const std::wstring& sample,int width,int height,float em){
+        std::lock_guard guard(lock);
+        if(ticket!=scope)return;
+        if(ready.find(id)!=ready.end())return;
+        // Lower priority than currently visible rows so visible samples always win.
+        enqueueLocked(currentFrame-1,id,std::move(face),sample,width,height,em);
     }
 };
 

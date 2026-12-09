@@ -1497,9 +1497,9 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                style.at("alignments")!=Json({"inherit","right"}) || style.at("mode")!="tags" || style.at("radius")!=18)
                 throw std::runtime_error("Table columns or tag appearance did not round-trip");
             ImGui::ClearActiveID();editor.selectTableCell(0,false);boxFrame();
-            activateIcon(options,"##text-edit-mode",1,"拆分模式");
+            activateIcon(options,"##split-mode",0,"按行分组");
             if(editor.textTab!=3 || !editor.tablePlaced)throw std::runtime_error("Starting split lost the table");
-            activateIcon(options,"##text-edit-mode",0,"编辑文字");
+            activateIcon(options,"##split-mode",0,"按行分组");
             if(editor.textTab!=0)throw std::runtime_error("Ending split did not return to the text frame");
             if(!editor.tablePlaced || editor.cells[0][1]!="second")throw std::runtime_error("Changing text tools discarded the table");
             editor.tablePlaced=false;boxFrame();boxFrame();

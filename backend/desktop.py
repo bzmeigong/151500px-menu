@@ -1147,7 +1147,7 @@ class Desktop:
         if self.caps_tip_visible:
             self.update_shortcut_tip(True)
 
-    def _shortcut_tip_text(self):
+    def _shortcut_tip_items(self):
         shortcuts = self.settings.get('shortcuts') or {}
         def caps_key(name):
             raw = str(shortcuts.get(name, '')).strip().lower()
@@ -1175,7 +1175,11 @@ class Desktop:
         if x_key: items.append(f'{x_key} 移动')
         if f_key: items.append(f'{f_key} 样式窗')
         if w_key and s_key: items.append(f'{w_key}/{s_key} 选层')
-        return 'Caps: ' + ' · '.join(items) if items else ''
+        return items
+
+    def _shortcut_tip_text(self):
+        items = self._shortcut_tip_items()
+        return ' | '.join(items) if items else ''
 
     def update_shortcut_tip(self, visible):
         enabled = bool(self.settings.get('shortcut_corner_tip', True))
@@ -1195,11 +1199,13 @@ class Desktop:
             if not owner:
                 self.caps_tip_visible = False
                 show = False
+        items = self._shortcut_tip_items() if show else []
         self._send_menu_event({
             'type': 'shortcut.tip',
             'visible': show,
             'owner': owner,
-            'text': self._shortcut_tip_text() if show else '',
+            'items': items,
+            'text': ' | '.join(items) if items else '',
         })
 
     @window_transition

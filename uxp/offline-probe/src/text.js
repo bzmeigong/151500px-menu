@@ -1295,6 +1295,17 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           if(preparedOriginal.textKey.textKey!==prepared.textKey||!stylesMatch(preparedOriginal.textKey,prepared,resolution)||!same(layout(preparedOriginal.textKey),layout(before.textKey)))throw Error('拆分前的文字或样式读回不一致');
           raw=preparedOriginal.textKey;prepareWrite=textWriteCommand(raw);
         }
+        let measureShape=null,origBoxTop=0,origBoxBottom=0,boxScaleToPx=1;
+        if(shape.char._value==='box'&&shape.bounds&&Number.isFinite(shape.bounds.top)&&Number.isFinite(shape.bounds.bottom)){
+          origBoxTop=shape.bounds.top;origBoxBottom=shape.bounds.bottom;
+          const origHeight=origBoxBottom-origBoxTop;
+          boxScaleToPx=Number.isFinite(resolution)&&resolution>0?(resolution/72):1;
+          if(origHeight>0&&origHeight<=100000){
+            measureShape=clone(raw.textShape);
+            measureShape[0].bounds.bottom=Math.fround(origBoxTop+Math.min(100000,Math.max(origHeight*8,origHeight+4000/boxScaleToPx)));
+          }
+        }
+        const identityOrigins=measureShape?Array.from({length:raw.textKey.length+1},(_,i)=>Math.min(i,raw.textKey.length-1)):null;
         for(const group of groups) {
           if(context.isCancelled)throw Error('文本操作已取消');
           phase='复制分组 '+(created.length+1);
@@ -1306,6 +1317,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           const setup=[];
           if(!flags.visible)setup.push({_obj:'show',_target:[{_ref:'layer',_id:target.active_layer_id}],_options:{dialogOptions:'silent'}});
           setup.push(opacityTo(target.active_layer_id,0));
+          if(measureShape)setup.push(prepareWrite({...mappedText(raw,raw.textKey,identityOrigins),textShape:clone(measureShape)}));
           const readCopy=property(target);
           const initial=await batch([...setup,readCopy]),fullRow=initial[setup.length];
           if(!sameCopy(fullRow,target)||fullRow.textKey?.textKey!==raw.textKey||
@@ -1364,8 +1376,15 @@ function createTextTools(ps,session,capture,readTree,options={}) {
           const click=clone(raw.textClickPoint);
           if(click?.horizontal?._unit!=='percentUnit'||click?.vertical?._unit!=='percentUnit'||!Number.isFinite(click.horizontal._value)||!Number.isFinite(click.vertical._value))throw Error('无法核对文字锚点');
           click.horizontal._value+=dx/width*100;click.vertical._value+=dy/height*100;
+          let placedValue={...value,textClickPoint:click};
+          if(measureShape){
+            const neededHeight=Math.min(100000,Math.max(1,Math.ceil((Math.max(box[3],box[3]-box[1])+16)/boxScaleToPx)));
+            const placedShape=clone(raw.textShape);
+            placedShape[0].bounds.bottom=Math.fround(origBoxTop+neededHeight);
+            placedValue={...value,textClickPoint:click,textShape:placedShape};
+          }
           if(context.isCancelled)throw Error('文本操作已取消');
-          const [,placed]=await batch([prepareWrite({...value,textClickPoint:click}),readCopy]),actualClick=placed.textKey?.textClickPoint;
+          const [,placed]=await batch([prepareWrite(placedValue),readCopy]),actualClick=placed.textKey?.textClickPoint;
           if(!sameCopy(placed,target)||placed.textKey?.textKey!==group.text||!Number.isFinite(actualClick?.horizontal?._value)||!Number.isFinite(actualClick?.vertical?._value)||
               !same(placed.textKey.antiAlias,raw.antiAlias)||!same(placed.textKey.textGridding,raw.textGridding)||!same(placed.textKey.orientation,raw.orientation)||!same(placed.textKey.transform,raw.transform)||Math.abs((actualClick?.horizontal?._value-click.horizontal._value)*width/100)>.05||Math.abs((actualClick?.vertical?._value-click.vertical._value)*height/100)>.05)throw Error('拆分位置或样式读回不一致');
           // Verify both writes from one comparison when their style runs agree.
