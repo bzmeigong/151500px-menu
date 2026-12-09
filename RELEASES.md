@@ -1,5 +1,13 @@
 # 发行记录
 
+## 0.4.629（UXP 0.3.212，目录版）
+
+落地按键 Hook 可靠性第二版修复计划（H-7 至 H-11），彻底隔离钩子线程、停止每秒盲续装、改为按计数判定失聪，并补齐 Photoshop 线程内漏键观测与外部慢钩子预警：
+- **H-7 独立 `TIME_CRITICAL` 钩子线程与无锁队列**：[HotkeyHost.cpp](native/HotkeyHost.cpp) 将低级键鼠钩子（`WH_KEYBOARD_LL` / `WH_MOUSE_LL`）拆分到独立的 `THREAD_PRIORITY_TIME_CRITICAL` 钩子线程，仅负责钩子回调、100 ms 线程间隔监测与钩子独占状态（`KeyMachine` / 配置快照 / 自愈 / 续装）；主线程作为控制线程接管 WinEvent、`WM_INPUT`、WTS 会话/电源消息、配置解析与健康上报，并将渐变 `F/Z/R/Space` 的 `SetForegroundWindow` 迁出回调投递至控制线程；进程内事件队列改为无锁 MPSC 环形缓冲，健康上报区分 `hook_thread_gap_ms`（超过 50 ms 记录异常）与 `control_thread_gap_ms`。
+- **H-8 停止每秒盲续装 + H-9 按计数判定失聪**：[HotkeyHost.cpp](native/HotkeyHost.cpp) 取消 1 秒定时盲续装（避免每秒重回钩子链首替后续外部慢钩子承担超时），仅在 H-9 确认失聪、H-10 PS 内漏键、会话/电源/桌面切换或后台显式请求（`{"renew_hooks":true}`）时重装，失聪续装等待按住的键松开或最多延后 300 ms；以每键原子计数 `hookDownCount[vk]` / `rawDownCount[vk]` + `hookAnySeq` 替代原时间窗失聪判定（无“谁先到达”时间假设，300 ms 未匹配且钩子无任何回调才判失聪，一级恢复不清空 `KeyMachine`，仅清除原始输入/异步状态证明已松开的键；10 s 内两次一级重装仍失聪且 Photoshop 在前台才二级退出重启）。
+- **H-10 第 1 步（只观察）Photoshop 线程内漏键检测**：[FrameKeyProtocol.h](native/FrameKeyProtocol.h)、[InputContextFrame.h](native/InputContextFrame.h)、[InputContext.cpp](native/InputContext.cpp) 与 [HotkeyHost.cpp](native/HotkeyHost.cpp) 通过零系统调用的共享内存时间戳核对到达 Photoshop UI 线程的 `WM_KEYDOWN VK_CAPITAL` 是否已被低级钩子认领，未认领时（保持非输入区、`Ctrl+Alt+CapsLock` 放行与只观察不改行为）立即上报 `hook.missed_in_ps` 并触发一级钩子重装。
+- **H-11 外部慢钩子预警与诊断展示**：[desktop.py](backend/desktop.py)、[main.py](backend/main.py)、[diagnostics.py](backend/diagnostics.py) 与 [ManagerPanel.h](native/ManagerPanel.h) 在 `next_hook_peak_us` 连续 3 次超过 200 ms 时于诊断页与托盘提示“其他软件的键盘钩子响应慢（最高 X ms），可能导致快捷键漏键”及排查方法，记录 `hook.external_slow` 与前台程序，并在诊断页展示钩子/控制线程间隔、PS 第二通道附着状态及最近 PS 内漏键记录。
+
 ## 0.4.628（UXP 0.3.212，目录版）
 
 修复架构切换后的按键/输入法 Hook 失聪误判、无法正常退出与更新锁死问题，并全面优化原生后台管理窗口：

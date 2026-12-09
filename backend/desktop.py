@@ -249,7 +249,13 @@ class Desktop:
         self.hook_blocked=False
         self.hook_last_deaf=None
         self.hook_last_reconciled=None
+        self.hook_last_missed_in_ps=None
         self.hook_integrity=None
+        self.slow_next_hook_streak=0
+        self.slow_next_hook_peak_ms=0
+        self.slow_next_hook_clear_streak=0
+        self.slow_external_hook={'active':False,'peak_ms':0,'streak':0,'foreground_pid':None,'foreground_class':'','foreground_process':'','message':''}
+        self.on_tray_warning=None
         from .process_integrity import HookEventLog
         self.hook_event_log=HookEventLog(self.runtime/'hook-events.jsonl',max_events=500)
         self.frame_host=0;self.frame_grants={};self.frame_grant_lock=threading.Lock()
@@ -590,29 +596,7 @@ class Desktop:
                 elif event.get('type') == 'caps.trace':
                     logging.info('CapsLock hook decision: %s', event)
                 elif event.get('type') == 'hook.health':
-                    now_mono = time.monotonic()
-                    self.hook_health=(now_mono,dict(event))
-                    if self.input_focus:self.input_focus.reconcile_epoch(event.get('input_epoch'))
-                    dropped = int(event.get('dropped_total') or 0)
-                    slow_cb = (event.get('callback_peak_us') or 0) > 50000
-                    slow_next = (event.get('next_hook_peak_us') or 0) > 50000
-                    slow_thread = (event.get('hook_thread_gap_ms') or 0) > 500
-                    renew_bad = event.get('renew_ok') is False
-                    dropped_inc = dropped > self.hook_health_reported_drops
-                    abnormal = renew_bad or dropped_inc or slow_cb or slow_next or slow_thread
-                    if abnormal or now_mono - self.hook_health_logged_at >= 30.0:
-                        self.hook_health_logged_at = now_mono
-                        logging.info('Native hook health: %s', event)
-                    if renew_bad:
-                        self.hook_event_log.append('hook.renew_failed', renew_us=event.get('renew_us'), gap_ms=event.get('timer_gap_ms'))
-                    if slow_cb or slow_next or slow_thread:
-                        self.hook_event_log.append('hook.slow_callback',
-                                                   callback_peak_us=event.get('callback_peak_us'),
-                                                   next_hook_peak_us=event.get('next_hook_peak_us'),
-                                                   hook_thread_gap_ms=event.get('hook_thread_gap_ms'))
-                    if dropped_inc:
-                        self.hook_event_log.append('hook.dropped', dropped_total=dropped, delta=dropped - self.hook_health_reported_drops)
-                    self.hook_health_reported_drops = dropped
+                    self._process_hook_health(event)
                 elif event.get('type') == 'hook.reconciled':
                     self.hook_last_reconciled = self.hook_event_log.append(
                         'hook.reconciled', key=event.get('key'), count=event.get('count'),
@@ -620,10 +604,23 @@ class Desktop:
                     logging.warning('Native hook state reconciled: %s', event)
                 elif event.get('type') == 'hook.deaf':
                     self.hook_last_deaf = self.hook_event_log.append(
-                        'hook.deaf', level=event.get('level'), duration_ms=event.get('duration_ms'),
+                        'hook.deaf', level=event.get('level'),
+                        unmatched_count=event.get('unmatched_count'),
+                        duration_ms=event.get('duration_ms'),
                         pid=event.get('pid'), window_class=event.get('window_class', ''),
-                        process_scope=event.get('process_scope'), renew_ok=event.get('renew_ok'))
+                        process_scope=event.get('process_scope'),
+                        next_hook_peak_us=event.get('next_hook_peak_us'),
+                        renew_ok=event.get('renew_ok'))
                     logging.warning('Native hook deafness detected: %s', event)
+                elif event.get('type') == 'hook.missed_in_ps':
+                    self.hook_last_missed_in_ps = self.hook_event_log.append(
+                        'hook.missed_in_ps', key_time_ms=event.get('key_time_ms'),
+                        pid=event.get('pid'), window_class=event.get('window_class', ''),
+                        next_hook_peak_us=event.get('next_hook_peak_us'),
+                        renew_requested=event.get('renew_requested'))
+                    logging.warning('Photoshop UI thread observed unclaimed CapsLock (H-10): %s', event)
+                    if callable(self.status_changed):
+                        self.status_changed()
                 elif event.get('type') == 'caps.tip':
                     self.update_shortcut_tip(bool(event.get('visible')))
                 elif event.get('type') == 'caps.state':
@@ -649,6 +646,121 @@ class Desktop:
                     logging.error("Native hotkey error: %s", event)
         except Exception:
             logging.exception("Native hotkey event stream failed")
+
+    def request_hook_renew(self):
+        with self.native_lock:
+            if not self.native or self.native.poll() is not None or not self.native.stdin:
+                return False
+            try:
+                self.native.stdin.write('{"renew_hooks":true}\n')
+                self.native.stdin.flush()
+                return True
+            except OSError:
+                logging.warning("Explicit hook renewal request failed", exc_info=True)
+                return False
+
+    def _foreground_summary(self):
+        info = {'pid': None, 'window_class': '', 'process': ''}
+        try:
+            import ctypes as _c
+            import win32gui, win32process
+            hwnd = win32gui.GetForegroundWindow()
+            if not hwnd:
+                return info
+            info['window_class'] = win32gui.GetClassName(hwnd) or ''
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            info['pid'] = int(pid) if pid else None
+            if pid:
+                k32 = _c.windll.kernel32
+                handle = k32.OpenProcess(0x1000, False, pid)
+                if handle:
+                    try:
+                        buf = _c.create_unicode_buffer(1024)
+                        size = _c.c_ulong(len(buf))
+                        if k32.QueryFullProcessImageNameW(handle, 0, buf, _c.byref(size)):
+                            info['process'] = Path(buf.value).name
+                    finally:
+                        k32.CloseHandle(handle)
+        except Exception:
+            pass
+        return info
+
+    def _process_hook_health(self, event, now_mono=None):
+        now_mono = time.monotonic() if now_mono is None else now_mono
+        self.hook_health=(now_mono,dict(event))
+        if self.input_focus:self.input_focus.reconcile_epoch(event.get('input_epoch'))
+        dropped = int(event.get('dropped_total') or 0)
+        cb_peak = int(event.get('callback_peak_us') or 0)
+        next_peak = int(event.get('next_hook_peak_us') or 0)
+        hook_gap = int(event.get('hook_thread_gap_ms') or 0)
+        ctrl_gap = int(event.get('control_thread_gap_ms') or 0)
+        slow_cb = cb_peak > 50000
+        slow_next = next_peak > 50000
+        # H-7 Step 5: Dedicated TIME_CRITICAL hook thread gap > 50 ms is abnormal.
+        hook_gap_limit = 50 if event.get('dedicated_hook_thread') else 500
+        slow_thread = hook_gap > hook_gap_limit
+        renew_bad = event.get('renew_ok') is False
+        dropped_inc = dropped > self.hook_health_reported_drops
+        abnormal = renew_bad or dropped_inc or slow_cb or slow_next or slow_thread
+        if abnormal or now_mono - self.hook_health_logged_at >= 30.0:
+            self.hook_health_logged_at = now_mono
+            logging.info('Native hook health: %s', event)
+        if renew_bad:
+            self.hook_event_log.append('hook.renew_failed', renew_us=event.get('renew_us'), gap_ms=event.get('timer_gap_ms'))
+        if slow_cb or slow_next or slow_thread:
+            self.hook_event_log.append('hook.slow_callback',
+                                       callback_peak_us=cb_peak,
+                                       next_hook_peak_us=next_peak,
+                                       hook_thread_gap_ms=hook_gap,
+                                       control_thread_gap_ms=ctrl_gap)
+        if dropped_inc:
+            self.hook_event_log.append('hook.dropped', dropped_total=dropped, delta=dropped - self.hook_health_reported_drops)
+        self.hook_health_reported_drops = dropped
+        # H-11: External slow-hook warning when CallNextHookEx peak exceeds 200 ms
+        # for 3 consecutive health intervals.
+        if next_peak > 200000:
+            self.slow_next_hook_streak += 1
+            self.slow_next_hook_clear_streak = 0
+            peak_ms = max(1, round(next_peak / 1000))
+            prev_active = bool(self.slow_external_hook.get('active'))
+            prev_peak = int(self.slow_external_hook.get('peak_ms') or 0)
+            self.slow_next_hook_peak_ms = max(self.slow_next_hook_peak_ms, peak_ms)
+            if self.slow_next_hook_streak >= 3:
+                fg = self._foreground_summary()
+                msg = f"其他软件的键盘钩子响应慢（最高 {self.slow_next_hook_peak_ms} ms），可能导致快捷键漏键"
+                self.slow_external_hook = {
+                    'active': True,
+                    'peak_ms': self.slow_next_hook_peak_ms,
+                    'streak': self.slow_next_hook_streak,
+                    'foreground_pid': fg['pid'],
+                    'foreground_class': fg['window_class'],
+                    'foreground_process': fg['process'],
+                    'message': msg,
+                }
+                if (not prev_active) or (self.slow_next_hook_peak_ms >= prev_peak + 50):
+                    self.hook_event_log.append('hook.external_slow',
+                                               peak_ms=self.slow_next_hook_peak_ms,
+                                               streak=self.slow_next_hook_streak,
+                                               foreground_pid=fg['pid'],
+                                               foreground_class=fg['window_class'],
+                                               foreground_process=fg['process'])
+                    logging.warning('External slow keyboard hook detected (H-11): %s', self.slow_external_hook)
+                if callable(self.on_tray_warning):
+                    self.on_tray_warning(msg)
+                if callable(self.status_changed):
+                    self.status_changed()
+        else:
+            self.slow_next_hook_streak = 0
+            if self.slow_external_hook.get('active'):
+                self.slow_next_hook_clear_streak += 1
+                if self.slow_next_hook_clear_streak >= 10:
+                    self.slow_next_hook_clear_streak = 0
+                    self.slow_next_hook_peak_ms = 0
+                    self.slow_external_hook = {'active': False, 'peak_ms': 0, 'streak': 0, 'foreground_pid': None, 'foreground_class': '', 'foreground_process': '', 'message': ''}
+                    if callable(self.on_tray_warning):
+                        self.on_tray_warning('')
+                    if callable(self.status_changed):
+                        self.status_changed()
 
     def _launch_overlay(self):
         self._reap_parked_overlay()
@@ -2292,6 +2404,21 @@ class Tray:
         self.ready = threading.Event()
         self.error = ""
         self.update_version = ""
+        self.warning = ""
+
+    def set_warning(self, message):
+        message = str(message or "")
+        if self.warning == message:
+            return
+        self.warning = message
+        hwnd = self.hwnd
+        if hwnd:
+            import win32gui
+            try:
+                win32gui.PostMessage(hwnd, self.UPDATE_MESSAGE, 0, 0)
+            except win32gui.error:
+                if win32gui.IsWindow(hwnd):
+                    logging.exception("Tray warning notification failed")
 
     def set_update_version(self, version):
         if self.update_version == version:
@@ -2332,6 +2459,9 @@ class Tray:
                 tip = f"151500px-menu v{APP_VERSION}"
                 if version:
                     tip += f"\n可更新至 v{version}"
+                if self.warning:
+                    tip += f"\n{self.warning}"
+                tip = tip[:127]
                 data = (self.hwnd, 1, g.NIF_ICON | g.NIF_MESSAGE | g.NIF_TIP, c.WM_USER + 1, tray_icon, tip)
                 if icon_added:
                     try:

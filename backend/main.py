@@ -1304,6 +1304,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             app.desktop, app.tray = Desktop(f"http://127.0.0.1:{port}", notify, app.preferences.get(), app.runtime), Tray(notify)
             app.tray.set_update_version(app.application_updates.snapshot()['available_version'])
             app.application_updates.on_checked = app.tray.set_update_version
+            app.desktop.on_tray_warning = app.tray.set_warning
             app.desktop.status_changed=lambda:loop.call_soon_threadsafe(app.status_wake.set)
             pending=getattr(getattr(app.bridge,'transport',None),'pending',None)
             app.desktop.overlay_can_idle=lambda:not (app.bridge.busy or app.operation_lock.locked() or

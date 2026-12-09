@@ -705,7 +705,7 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
         return 0;
     }
     if(message==WM_DESTROY) {
-        frameEnd(true);frameHost=nullptr;
+        frameEnd(true);closeCapsClaimView();frameHost=nullptr;lastCapsMissedTick=0;
         focusPolicy=false;
         clearCanvasState(CanvasNone);
         typeToolActive=false;typeToolKnown=false;
@@ -937,6 +937,10 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK InputContextQueueHook(int code
         if(message.wParam=='F' && (message.message==WM_KEYDOWN || message.message==WM_KEYUP || message.message==WM_SYSKEYDOWN || message.message==WM_SYSKEYUP) &&
            frameKeyboard(HC_ACTION,message.wParam,message.lParam,message.time)) {
             message.message=WM_NULL;message.wParam=message.lParam=0;
+        }
+        // H-10 Step 1: Observe-only detection of VK_CAPITAL that reached PS UI thread unclaimed.
+        if(message.message==WM_KEYDOWN && message.wParam==VK_CAPITAL) {
+            observeMissedCaps(message);
         }
         const CWPSTRUCT event{message.lParam,message.wParam,message.message,message.hwnd};
         observeMessage(event);

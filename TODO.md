@@ -5,7 +5,7 @@
 文字与表格写入已在 0.4.531／UXP 0.3.164 本机候选验证。点文字和表格可外排后置入、独占对象原层更新。后续仍需复验其他宿主、复杂排版耗时及大画布编辑流畅度。[测试条件与结果](PERFORMANCE.md#文字与表格写入)
 
 - 0.4.527 的画布右栏、组合写回及一次撤销已在 Photoshop 24.0.1 验收。后续在其他 Photoshop 版本复验背景读取和拆分。[实测范围](RELEASES.md)
-- [ ] **按键 Hook 反复失效（2026-12-08 计划，0.4.623 已落地代码与单测，待实机长测验收）**。0.4.622 已先修画布文字退出后 `canvas_text_editing` 卡死与 PS 24.0.1 重启版图层面板签名缺失（`6037/6038/6039`）；0.4.623 已落实 H-1 键状态自愈（含全键 `RIDEV_INPUTSINK`、`WM_WTSSESSION_CHANGE`/`WM_POWERBROADCAST`/`EVENT_SYSTEM_DESKTOPSWITCH` 与 `gradientBlocked`/`winRight` 复位）、H-2 钩子失聪检测与三级恢复、H-3 进程完整性级别核查、H-4 钩子线程减负、H-5 首键零阻塞缓存补判与 H-6 `hook-events.jsonl` 持久日志与 30s 降噪。待完成实体键盘锁屏/UAC/Alt+Tab 与 30 分钟双档长测验收。[修复计划](docs/HOTKEY-HOOK-RELIABILITY-PLAN-2026-12-08.md)
+- [ ] **按键 Hook 反复失效（2026-12-08 计划，0.4.629 已落地第二版 H-7 至 H-11 代码与单测，待实机长测验收）**。0.4.622–0.4.626 落地第一版 H-1/H-3/H-5/H-6；0.4.628 修复 H-2 误报并已完成 H-12 本机部署；**0.4.629 落地第二版 H-7 至 H-11**：独立 `THREAD_PRIORITY_TIME_CRITICAL` 钩子线程与无锁 MPSC 队列（渐变 `SetForegroundWindow` 迁至控制线程，健康上报区分 `hook_thread_gap_ms` 与 `control_thread_gap_ms`，超过 50 ms 记录异常）、H-8 取消 1 秒盲续装（仅在确认失聪/PS 内漏键/会话电源桌面切换/显式请求时续装，失聪续装等待松键或最多 300 ms）、H-9 每键原子计数 + `hookAnySeq` 失聪判定（不清空 `KeyMachine`，仅 10 s 内 2 次一级续装仍失聪且 PS 前台时二级重启）、H-10 第 1 步（只观察）`InputContext.dll` PS 线程内漏键检测与即时一级续装、H-11 外部慢钩子连续 3 次 >200 ms 的诊断页/托盘提示与排查建议。待完成实体键盘 Chrome/记事本 10 分钟连续打字、400 ms 慢钩子注入对照、双核低优先级 30 分钟压测验收，以及 H-10 第 2 步原型评估。[修复计划](docs/HOTKEY-HOOK-RELIABILITY-PLAN-2026-12-08.md)
 
 **实施顺序（2026-11-24，以 v0.4.444 为基线）**
 

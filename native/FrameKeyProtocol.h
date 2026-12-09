@@ -1,4 +1,6 @@
 #pragma once
+#include <atomic>
+#include <cstdint>
 static constexpr wchar_t frameScreenProp[]=L"PhotoshopMenu.FrameKey.ScreenMode.v1";
 static constexpr wchar_t frameSoloProp[]=L"PhotoshopMenu.FrameKey.ShiftSolo.v1";
 static constexpr wchar_t frameEndpointClass[]=L"PhotoshopMenu.FrameKey.v1";
@@ -19,3 +21,15 @@ static constexpr wchar_t frameReleaseName[]=L"PhotoshopMenu.FrameKey.Release.v1"
 static constexpr wchar_t frameReleasedProp[]=L"PhotoshopMenu.FrameKey.Released.v1";
 static constexpr wchar_t frameReleaseTimeProp[]=L"PhotoshopMenu.FrameKey.ReleaseTime.v1";
 static constexpr wchar_t frameActiveRootProp[]=L"PhotoshopMenu.FrameKey.ActiveRoot.v1";
+// H-10 Step 1: Observe-only missed CapsLock notification from PS UI thread.
+static constexpr wchar_t capsClaimTickProp[]=L"PhotoshopMenu.Caps.ClaimTick.v1";
+static constexpr wchar_t capsMissedName[]=L"PhotoshopMenu.Caps.Missed.v1";
+static constexpr wchar_t capsClaimMapPrefix[]=L"Local\\PhotoshopMenu.CapsClaim.v1.";
+struct CapsClaimShared {
+    std::atomic<std::uint64_t> claimTickMs;
+    std::atomic<std::uint64_t> claimSeq;
+    std::atomic<std::uint32_t> capsTimeMs;
+    std::atomic<std::uint32_t> reserved;
+};
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free, "CapsClaimShared must be lock-free");
+static_assert(std::atomic<std::uint32_t>::is_always_lock_free, "CapsClaimShared must be lock-free");

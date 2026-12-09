@@ -135,6 +135,93 @@ class HookReliabilityTests(unittest.TestCase):
             self.assertNotEqual(tools._font_catalog_cache[0], 's2')
         asyncio.run(run())
 
+    def test_h7_h10_h11_desktop_health_and_external_slow_hook_warning(self):
+        from types import SimpleNamespace
+        from backend.desktop import Desktop, Tray
+        from backend.diagnostics import input_report
+
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop = Desktop('http://127.0.0.1:15151', lambda *a: None, {'enabled': True}, Path(tmp))
+            warnings = []
+            status_hits = []
+            desktop.on_tray_warning = warnings.append
+            desktop.status_changed = lambda: status_hits.append(1)
+            desktop._foreground_summary = lambda: {'pid': 4321, 'window_class': 'Chrome_WidgetWin_1', 'process': 'chrome.exe'}
+            desktop.native = SimpleNamespace(pid=999, poll=lambda: None)
+            desktop.ready = SimpleNamespace(is_set=lambda: True)
+            desktop.input_language = SimpleNamespace(report={'focus_policy': True, 'state': 'native-attached'})
+
+            # H-7: dedicated_hook_thread gap > 50 ms records hook.slow_callback.
+            desktop._process_hook_health({
+                'type': 'hook.health',
+                'dedicated_hook_thread': True,
+                'hook_thread_gap_ms': 65,
+                'control_thread_gap_ms': 120,
+                'since_last_renew_ms': 15000,
+                'callback_peak_us': 1200,
+                'next_hook_peak_us': 10000,
+                'dropped_total': 0,
+                'renew_ok': True,
+                'renew_attempted': False,
+            })
+            recent = desktop.hook_event_log.recent(10)
+            self.assertEqual(recent[-1]['type'], 'hook.slow_callback')
+            self.assertEqual(recent[-1]['hook_thread_gap_ms'], 65)
+            self.assertEqual(recent[-1]['control_thread_gap_ms'], 120)
+
+            # H-11: 2 consecutive next_hook_peak_us > 200ms do NOT trigger warning yet.
+            for peak in (250000, 310000):
+                desktop._process_hook_health({
+                    'type': 'hook.health', 'dedicated_hook_thread': True,
+                    'hook_thread_gap_ms': 5, 'control_thread_gap_ms': 10,
+                    'callback_peak_us': 500, 'next_hook_peak_us': peak,
+                    'dropped_total': 0, 'renew_ok': True,
+                })
+            self.assertFalse(desktop.slow_external_hook['active'])
+            self.assertEqual(warnings, [])
+
+            # 3rd consecutive > 200ms triggers H-11 warning + tray + hook.external_slow log.
+            desktop._process_hook_health({
+                'type': 'hook.health', 'dedicated_hook_thread': True,
+                'hook_thread_gap_ms': 5, 'control_thread_gap_ms': 10,
+                'callback_peak_us': 500, 'next_hook_peak_us': 420000,
+                'dropped_total': 0, 'renew_ok': True,
+            })
+            self.assertTrue(desktop.slow_external_hook['active'])
+            self.assertEqual(desktop.slow_external_hook['peak_ms'], 420)
+            self.assertEqual(desktop.slow_external_hook['foreground_process'], 'chrome.exe')
+            self.assertIn('420 ms', desktop.slow_external_hook['message'])
+            self.assertEqual(len(warnings), 1)
+            self.assertIn('420 ms', warnings[0])
+            self.assertTrue(any(e['type'] == 'hook.external_slow' for e in desktop.hook_event_log.recent(20)))
+
+            # H-10 Step 1 + input_report includes new fields.
+            desktop.hook_last_missed_in_ps = desktop.hook_event_log.append(
+                'hook.missed_in_ps', key_time_ms=12345, pid=64720, window_class='Photoshop',
+                next_hook_peak_us=420000, renew_requested=True)
+            report = input_report(desktop)
+            self.assertTrue(report['second_channel_attached'])
+            self.assertEqual(report['last_missed_in_ps']['window_class'], 'Photoshop')
+            self.assertTrue(report['slow_external_hook']['active'])
+            self.assertEqual(report['health']['control_thread_gap_ms'], 10)
+            self.assertTrue(report['health']['dedicated_hook_thread'])
+
+            # 10 consecutive fast intervals clear H-11 warning cleanly.
+            for _ in range(10):
+                desktop._process_hook_health({
+                    'type': 'hook.health', 'dedicated_hook_thread': True,
+                    'hook_thread_gap_ms': 2, 'control_thread_gap_ms': 5,
+                    'callback_peak_us': 300, 'next_hook_peak_us': 8000,
+                    'dropped_total': 0, 'renew_ok': True,
+                })
+            self.assertFalse(desktop.slow_external_hook['active'])
+            self.assertEqual(warnings[-1], '')
+
+            # Tray warning setter updates state without hwnd safely.
+            tray = Tray(lambda *a: None)
+            tray.set_warning('test warning')
+            self.assertEqual(tray.warning, 'test warning')
+
 
 if __name__ == '__main__':
     unittest.main()

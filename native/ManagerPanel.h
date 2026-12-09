@@ -1098,6 +1098,27 @@ class Panel {
             line(t({"快捷键通道被系统阻止，请检查权限并通过桌面重启后台。","Shortcut hook is blocked by Windows; restart from desktop."}),MenuTextRole::Control);
             action({"通过桌面重新启动后台","Restart via Desktop"},"service.restart.desktop");
         }
+        if(flag({"input_diagnostics","slow_external_hook","active"})){
+            const auto slowMsg=s({"input_diagnostics","slow_external_hook","message"});
+            if(!slowMsg.empty())line(slowMsg,MenuTextRole::Control);
+            line(t({"排查建议：逐个退出输入法以外的常驻工具（远程控制、截图、键鼠驱动、宏工具、游戏覆盖层），对照提示是否消失。",
+                "Tip: Exit non-IME resident tools one by one (remote control, screenshot, input drivers, macro tools, overlays) and check whether the warning clears."}),
+                MenuTextRole::Secondary);
+        }
+        const auto& hookHealth=value({"input_diagnostics","health"});
+        if(hookHealth.is_object() && hookHealth.contains("hook_thread_gap_ms")){
+            const auto hookGap=text(valueAt(hookHealth,{"hook_thread_gap_ms"}));
+            const auto ctrlGap=hookHealth.contains("control_thread_gap_ms")?text(valueAt(hookHealth,{"control_thread_gap_ms"})):"-";
+            fieldLine({"钩子 / 控制线程间隔","Hook / Control thread gap"},hookGap+" ms / "+ctrlGap+" ms",MenuTextRole::Secondary);
+        }
+        if(value({"input_diagnostics","second_channel_attached"}).is_boolean())
+            fieldLine({"PS 第二通道","PS second channel"},
+                t(flag({"input_diagnostics","second_channel_attached"})?Label{"已附着（只观察）","Attached (observe-only)"}:Label{"未附着","Unavailable"}),
+                MenuTextRole::Secondary);
+        const auto& lastMissed=value({"input_diagnostics","last_missed_in_ps"});
+        if(lastMissed.is_object())
+            fieldLine({"最近 PS 内漏键","Last PS missed Caps"},
+                text(valueAt(lastMissed,{"window_class"}))+" · PID "+text(valueAt(lastMissed,{"pid"})),MenuTextRole::Secondary);
         const auto& lastDeaf=value({"input_diagnostics","last_deaf"});
         if(lastDeaf.is_object())
             fieldLine({"最近 Hook 失聪","Last hook deafness"},

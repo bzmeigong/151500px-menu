@@ -1,11 +1,68 @@
 #pragma once
+#include <cwchar>
 #include "FrameKeyProtocol.h"
 static HWND frameHost=nullptr,frameLayerClick=nullptr;
 static ULONGLONG frameInputEpoch=1,framePressId=0,framePressTick=0;
 static bool frameKeyOwned=false,frameDrainUp=false;
 static ULONGLONG frameTypeUntil=0;
 static bool frameTypePending() {return GetTickCount64()<frameTypeUntil;}
-static UINT frameBeginMessage=0,frameCommitMessage=0,frameRestoreMessage=0,frameReleaseMessage=0;
+static UINT frameBeginMessage=0,frameCommitMessage=0,frameRestoreMessage=0,frameReleaseMessage=0,capsMissedMessage=0;
+static HANDLE capsClaimMapping=nullptr;
+static const CapsClaimShared* capsClaimView=nullptr;
+static ULONGLONG capsClaimRetryTick=0,lastCapsMissedTick=0;
+static void closeCapsClaimView() {
+    if(capsClaimView){UnmapViewOfFile(capsClaimView);capsClaimView=nullptr;}
+    if(capsClaimMapping){CloseHandle(capsClaimMapping);capsClaimMapping=nullptr;}
+    capsClaimRetryTick=0;
+}
+static void openCapsClaimView() {
+    closeCapsClaimView();
+    if(!ownerId)return;
+    wchar_t name[96]{};
+    std::swprintf(name,96,L"%ls%lu",capsClaimMapPrefix,static_cast<unsigned long>(ownerId));
+    HANDLE mapping=OpenFileMappingW(FILE_MAP_READ,FALSE,name);
+    if(!mapping)return;
+    const auto* view=static_cast<const CapsClaimShared*>(MapViewOfFile(mapping,FILE_MAP_READ,0,0,sizeof(CapsClaimShared)));
+    if(!view){CloseHandle(mapping);return;}
+    capsClaimMapping=mapping;
+    capsClaimView=view;
+}
+static bool capsClaimedRecently(ULONGLONG now,DWORD messageTime) {
+    if(!capsClaimView && ownerId && (!capsClaimRetryTick || now-capsClaimRetryTick>=1000)) {
+        capsClaimRetryTick=now;
+        openCapsClaimView();
+    }
+    if(capsClaimView) {
+        const auto claimTick=capsClaimView->claimTickMs.load(std::memory_order_acquire);
+        if(claimTick>0 && now>=claimTick && (now-claimTick)<=250)return true;
+        const auto capsTime=capsClaimView->capsTimeMs.load(std::memory_order_acquire);
+        if(capsTime!=0 && DWORD(messageTime-capsTime)<=250)return true;
+    }
+    if(frameHost) {
+        const auto propTick=static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(GetPropW(frameHost,capsClaimTickProp)));
+        if(propTick!=0 && DWORD(DWORD(now)-propTick)<=250)return true;
+    }
+    return false;
+}
+static void observeMissedCaps(const MSG& message) {
+    if(message.message!=WM_KEYDOWN || message.wParam!=VK_CAPITAL)return;
+    if((message.lParam&0x40000000L)!=0)return;
+    // Ctrl+Alt+CapsLock always passes through to Windows/Photoshop.
+    if((GetKeyState(VK_CONTROL)&0x8000) && (GetKeyState(VK_MENU)&0x8000))return;
+    if(!frameHost || !control || !capsMissedMessage || !IsWindow(frameHost))return;
+    if(!policyForeground() || canvasTextEditing || entryPending || compositionActive || candidateLists)return;
+    GUITHREADINFO info{};info.cbSize=sizeof(info);
+    if(!GetGUIThreadInfo(0,&info) || !info.hwndFocus || info.hwndCaret || info.hwndMenuOwner || info.hwndMoveSize)return;
+    if(!ownFocus(info.hwndFocus))return;
+    wchar_t name[32]{};GetClassNameW(info.hwndFocus,name,32);
+    if(wcscmp(name,L"Edit")==0 || wcscmp(name,L"RichEdit20W")==0 || wcscmp(name,L"RichEdit50W")==0 || wcscmp(name,L"ComboBox")==0)return;
+    if(compositionBusy(info.hwndFocus))return;
+    const auto now=GetTickCount64();
+    if(capsClaimedRecently(now,message.time))return;
+    if(lastCapsMissedTick && now>=lastCapsMissedTick && now-lastCapsMissedTick<200)return;
+    lastCapsMissedTick=now;
+    PostMessageW(frameHost,capsMissedMessage,WPARAM(message.time),reinterpret_cast<LPARAM>(control));
+}
 static bool identifyFrameLayerList(HWND window) {
     if(!window || !IsWindowVisible(window) || GetAncestor(window,GA_ROOTOWNER)!=root)return false;
     wchar_t name[32]{};GetClassNameW(window,name,32);
@@ -115,11 +172,12 @@ static bool frameKeyboard(int code,WPARAM key,LPARAM data,DWORD messageTime=DWOR
     return 1;
 }
 static bool configureFrameHost(HWND host) {
-    if(host==frameHost)return true;
-    if(!host){frameEnd(true);frameHost=nullptr;SetPropW(control,frameHostProp,nullptr);return true;}
+    if(host==frameHost){if(host && !capsClaimView)openCapsClaimView();return true;}
+    if(!host){frameEnd(true);closeCapsClaimView();frameHost=nullptr;SetPropW(control,frameHostProp,nullptr);return true;}
     wchar_t name[64]{};GetClassNameW(host,name,64);
     if(wcscmp(name,frameEndpointClass)!=0 || reinterpret_cast<ULONG_PTR>(GetPropW(host,frameOwnerProp))!=ownerId)return false;
     frameBeginMessage=RegisterWindowMessageW(frameBeginName);frameCommitMessage=RegisterWindowMessageW(frameCommitName);frameRestoreMessage=RegisterWindowMessageW(frameRestoreName);frameReleaseMessage=RegisterWindowMessageW(frameReleaseName);
+    capsMissedMessage=RegisterWindowMessageW(capsMissedName);
     if(!frameBeginMessage || !frameCommitMessage || !frameRestoreMessage)return false;
-    frameHost=host;SetPropW(control,frameRootProp,root);SetPropW(control,frameHostProp,host);SetPropW(control,frameCurrentProp,reinterpret_cast<HANDLE>(frameInputEpoch));return true;
+    frameHost=host;openCapsClaimView();SetPropW(control,frameRootProp,root);SetPropW(control,frameHostProp,host);SetPropW(control,frameCurrentProp,reinterpret_cast<HANDLE>(frameInputEpoch));return true;
 }
