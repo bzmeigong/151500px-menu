@@ -18,10 +18,18 @@ static LRESULT CALLBACK managerWindowProcedure(HWND hwnd,UINT msg,WPARAM wp,LPAR
         SetWindowPos(hwnd,nullptr,rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top,SWP_NOZORDER|SWP_NOACTIVATE);
         frameDirty=true;return 0;
     }
+    if(msg==WM_ERASEBKGND)return 1;
+    if(msg==WM_PAINT){PAINTSTRUCT ps{};BeginPaint(hwnd,&ps);EndPaint(hwnd,&ps);frameDirty=true;return 0;}
     if(msg==WM_SIZE && wp!=SIZE_MINIMIZED)resizeTargets(LOWORD(lp),HIWORD(lp));
-    if(msg!=WM_TIMER)frameDirty=true;
+    if(msg!=WM_TIMER && msg!=WM_NCHITTEST && msg!=WM_SETCURSOR && msg!=WM_GETMINMAXINFO && msg!=WM_GETICON)frameDirty=true;
     if(ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd,msg,wp,lp))return 1;
     return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+static void applyManagerTitleBarTheme(HWND hwnd){
+    const BOOL dark=(uiTheme!="light" && uiTheme!="medium-light")?TRUE:FALSE;
+    constexpr DWORD darkModeAttr=20; // DWMWA_USE_IMMERSIVE_DARK_MODE
+    DwmSetWindowAttribute(hwnd,darkModeAttr,&dark,sizeof(dark));
 }
 
 static int runManagerWindow(DWORD parent,const std::function<void()>& loadFont){
@@ -30,6 +38,7 @@ static int runManagerWindow(DWORD parent,const std::function<void()>& loadFont){
     ManagerPanel::Panel panel(window,parent);
     auto& io=ImGui::GetIO();
     SetWindowTextW(window,ManagerPanel::title);
+    applyManagerTitleBarTheme(window);
     ShowWindow(window,SW_SHOW);
     setOpacity(1.f);
     while(WaitForSingleObject(managerParent,0)==WAIT_TIMEOUT){
@@ -49,7 +58,10 @@ static int runManagerWindow(DWORD parent,const std::function<void()>& loadFont){
             const bool themeChanged=knownTheme(nextTheme) && uiTheme!=nextTheme;
             if(themeChanged)uiTheme=nextTheme;
             if(fontChanged)uiFontSize=nextFont;
-            if(dpiChanged || themeChanged){scale=dpi;theme();}
+            if(dpiChanged || themeChanged){
+                scale=dpi;theme();
+                if(themeChanged)applyManagerTitleBarTheme(window);
+            }
             if(dpiChanged || fontChanged || fontDirty){
                 ImGui_ImplDX11_InvalidateDeviceObjects();
                 loadFont();
@@ -69,6 +81,7 @@ static int runManagerWindow(DWORD parent,const std::function<void()>& loadFont){
             context->OMSetRenderTargets(1,&hostSurface.target,nullptr);
             context->ClearRenderTargetView(hostSurface.target,clear);
             ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            if(hostSurface.frameLatency)WaitForSingleObject(hostSurface.frameLatency,50);
             if(FAILED(hostSurface.swapChain->Present(1,0))){
                 if(!recoverRenderer())return 1;
                 frameDirty=true;continue;
@@ -76,7 +89,7 @@ static int runManagerWindow(DWORD parent,const std::function<void()>& loadFont){
             // A real input may request glyphs or advance a visible caret.
             frameDirty=frameDirty || fontDirty || ImGui::IsAnyItemActive();
         }
-        const DWORD delay=visible?(frameDirty?125:30):250;
+        const DWORD delay=visible?(frameDirty?16:30):250;
         const DWORD wake=MsgWaitForMultipleObjectsEx(1,&managerParent,delay,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
         if(wake==WAIT_FAILED)return 1;
     }

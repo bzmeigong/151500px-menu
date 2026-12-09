@@ -113,7 +113,7 @@ class ControlWindow:
             threading.Thread(target=self.manager.serve, args=(process, loop, stopping),
                              daemon=True, name="native-manager").start()
 
-    def close(self):
+    def close(self, force=False):
         with self._lifecycle:
             process = self.process
             if process is None:
@@ -124,6 +124,22 @@ class ControlWindow:
                 return
             hwnd = self.hwnd or self._find_window()
             if not self._owns(hwnd):
+                if force:
+                    self.stopping.set()
+                    for stream in (getattr(process, 'stdin', None), getattr(process, 'stdout', None)):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                    terminate = getattr(process, 'terminate', None)
+                    if terminate is not None:
+                        try:
+                            terminate()
+                            process.wait(timeout=2)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    self.hwnd = None
                 return
             import win32gui
 
@@ -133,5 +149,19 @@ class ControlWindow:
             try:
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                return
+                if not force:
+                    return
+                for stream in (getattr(process, 'stdin', None), getattr(process, 'stdout', None)):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                terminate = getattr(process, 'terminate', None)
+                if terminate is not None:
+                    try:
+                        terminate()
+                        process.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
             self.hwnd = None

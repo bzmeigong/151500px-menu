@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import shutil
 import time
 import threading
 from .photoshop_bridge import PhotoshopBridge, worker_deadline
@@ -537,6 +538,15 @@ class UxpBridge(PhotoshopBridge):
                 self._active_task_id=pending['task_id']
                 if 'task_record' in pending:self.tasks.restore_uxp_task(pending['task_record'])
 
+    def has_active_operation(self):
+        worker = getattr(self, '_operation_future', None)
+        if getattr(self, '_uxp_worker_active', False) or (worker is not None and not worker.done()):
+            return True
+        pending = self.transport.pending
+        if pending.value or pending.error:
+            return False
+        return bool(self.busy)
+
     def can_resume_reconciliation(self):
         pending = self.transport.pending
         worker = getattr(self, '_operation_future', None)
@@ -549,6 +559,40 @@ class UxpBridge(PhotoshopBridge):
                     json.loads(pending.path.read_text('utf-8')) == pending.value)
         except (KeyError, OSError, ValueError):
             return False
+
+    async def dismiss_pending(self):
+        """Archive an orphaned/unverifiable pending record and release the active slot without fabricating an outcome."""
+        async with self._reconcile_lock:
+            pending = self.transport.pending
+            if not isinstance(pending, PendingUxp):
+                return {'active': False, 'message': '没有待核对的 UXP 任务'}
+            if not pending.value and not pending.error:
+                return {'active': False, 'message': '没有待核对的 UXP 任务'}
+            if self.has_active_operation():
+                raise RuntimeError('原 UXP 操作仍在执行中，不能归档待核对记录')
+            snap = pending.snapshot()
+            history_missing = False
+            if pending.value:
+                try:
+                    self.tasks.get(pending.value['task_id'])
+                except ValueError:
+                    history_missing = True
+            if not pending.error and not history_missing and snap.get('session_current'):
+                raise RuntimeError('原 UXP 会话仍在运行，请先点“核对 UXP 任务结果”或等待原操作结束')
+            archive_path = ''
+            if pending.path.exists():
+                archive_dir = pending.path.parent / 'uxp-pending-archive'
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                stamp = time.strftime('%Y%m%d-%H%M%S')
+                suffix = (pending.value or {}).get('task_id') or 'invalid'
+                target = archive_dir / f'uxp-pending-{stamp}-{suffix}.json'
+                await asyncio.to_thread(shutil.copy2, pending.path, target)
+                archive_path = str(target)
+            await asyncio.to_thread(pending.clear)
+            pending.error = ''
+            self.busy = False
+            self._recovery_feedback = '已归档原 UXP 待核对记录并解除锁定（保留原证据，未重发操作）'
+            return {'active': False, 'archived': archive_path, 'message': self._recovery_feedback}
 
     async def reconcile_result(self):
         """Read original receipt only; never publish a request or query PS state."""

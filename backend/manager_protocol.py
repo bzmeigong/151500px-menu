@@ -29,7 +29,7 @@ ACTIONS = {
     'photoshop.com.status', 'photoshop.com.switch', 'photoshop.com.restore',
     'application.update.check', 'application.update.download', 'application.update.install',
     'application.update.auto', 'diagnostics.start', 'version.health.acknowledge', 'stability.start',
-    'stability.stop', 'stability.cleanup', 'tasks.cancel', 'tasks.reconcile', 'logs.read',
+    'stability.stop', 'stability.cleanup', 'tasks.cancel', 'tasks.reconcile', 'tasks.reconcile.dismiss', 'logs.read',
 }
 REPORTS = {'diagnostics.export', 'version.health.export', 'stability.export', 'tasks.list'}
 
