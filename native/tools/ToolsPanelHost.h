@@ -1393,10 +1393,12 @@ struct MenuToolsPanel {
             drawText(scale,canEdit,typeset);
             if(typeset){
                 ImGui::EndChild();
-                const auto sepAt=ImGui::GetCursorScreenPos();
-                ImGui::GetWindowDrawList()->AddLine(sepAt,{sepAt.x+ImGui::GetContentRegionAvail().x,sepAt.y},ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY()+menuDenseGap*scale);
-                drawTypesetAction(scale,canEdit,true);
+                if(!revision.empty()){
+                    const auto sepAt=ImGui::GetCursorScreenPos();
+                    ImGui::GetWindowDrawList()->AddLine(sepAt,{sepAt.x+ImGui::GetContentRegionAvail().x,sepAt.y},ImGui::GetColorU32(ImGuiCol_Border),menuControlBorder*scale);
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY()+menuDenseGap*scale);
+                    drawTypesetAction(scale,canEdit,true);
+                }
             }
             ImGui::EndChild();
         }
