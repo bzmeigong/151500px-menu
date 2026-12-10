@@ -165,11 +165,11 @@ class Panel {
         if(!button(name))return false;
         group=toGroup;tab=toTab;return true;
     }
-    template<size_t N> bool tabs(const char* id,const Label (&labels)[N],int& selected){
+    template<size_t N> bool tabs(const char* id,const Label (&labels)[N],int& selected,bool inlineGroup=false){
         const char* names[N];
         for(size_t i=0;i<N;++i)names[i]=t(labels[i]);
         for(const char* name:names)requireText(name);
-        return MenuControls::segments(id,names,selected,scale);
+        return MenuControls::segments(id,names,selected,scale,inlineGroup);
     }
     bool button(Label label,bool enabled=true){
         const char* name=t(label);requireText(name);
@@ -379,6 +379,22 @@ class Panel {
         value.copy(buffer.data(),buffer.size()-1);
         MenuControls::input(id,"",buffer.data(),buffer.size());
         if(ImGui::IsItemEdited())value=buffer.data();
+    }
+    void editInline(const char* key,const char* binding=nullptr){
+        ImGui::PushID(key);
+        const auto current=text(field(key,binding));
+        auto edited=current;
+        std::array<char,8193> buffer{};
+        edited.copy(buffer.data(),buffer.size()-1);
+        MenuControls::input("##setting","",buffer.data(),buffer.size());
+        if(ImGui::IsItemEdited()){
+            edited=buffer.data();
+            if(current!=edited){
+                draft[key]=std::move(edited);
+                if(binding)shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(180);
+            }
+        }
+        ImGui::PopID();
     }
     void edit(const char* key,Label label,const char* binding=nullptr){
         ImGui::PushID(key);
@@ -692,32 +708,21 @@ class Panel {
     void settings(Page selected){
         const auto shortcuts=shortcutDraft();
         const bool checked=!shortcuts.is_null() && shortcuts==checkedShortcuts;
-        const bool showSave=selected==Page::Shortcuts || !draft.empty();
-        const bool save=showSave && button({"保存","Save"},!draft.empty() && canAct() && shortcutDraftAllowsSave(shortcuts));
         const bool editingAllowed=pending.empty() || pending=="status" || pending==shortcutCheckAction;
-        if(showSave){
+        const bool canSave=!draft.empty() && canAct() && shortcutDraftAllowsSave(shortcuts);
+        bool save=false;
+        if(selected==Page::Shortcuts){
+            const auto currentToggle=text(field("shortcuts.toggle","toggle"));
+            save=canSave?primaryButton({"保存","Save"},true):button({"保存","Save"},false);
             ImGui::SameLine();
             if(button({"取消","Cancel"},!draft.empty() && editingAllowed)){
                 draft.clear();
                 checkedShortcuts=requestedShortcuts=Json{};
             }
-        }
-        if(!draft.empty() && !shortcutDraftAllowsSave(shortcuts)){
-            if(checked)shortcutIssueLine({"保存前请修正快捷键","Fix the shortcuts before saving"});
-            else if(shortcuts==requestedShortcuts && pending!=shortcutCheckAction){
-                shortcutIssueLine({"未能检查快捷键，请缩短或修正后重试","Could not check shortcuts. Shorten or fix them and retry."});
-                if(button({"重试检查","Retry check"},canAct()))requestedShortcuts=Json{};
-            }else line(t({"正在检查快捷键…","Checking shortcuts…"}),MenuTextRole::Secondary);
-        }
-        ImGui::BeginDisabled(!connected() || !editingAllowed);
-        if(selected==Page::Shortcuts){
-            const auto currentToggle=text(field("shortcuts.toggle","toggle"));
+            ImGui::BeginDisabled(!connected() || !editingAllowed);
+            ImGui::SameLine();
             if(currentToggle=="capslock"){
-                shortcutIssueLine({"当前唤出键仍为旧版配置 capslock，新版默认已调整为 tab（CapsLock 仅作组合快捷键前缀）。",
-                    "Open key is still legacy 'capslock'. New default is 'tab' (CapsLock is used as combo prefix)."});
-            }
-            if(currentToggle=="capslock"){
-                if(primaryButton({"设为默认 Tab","Use default Tab"})){
+                if(primaryButton({"设为 Tab","Use Tab"})){
                     draft["shortcuts.toggle"]="tab";
                     shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(50);
                 }
@@ -733,7 +738,7 @@ class Panel {
                 shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(50);
             }
             ImGui::SameLine();
-            if(button({"恢复全部默认快捷键","Reset shortcuts to defaults"})){
+            if(button({"恢复默认","Reset defaults"})){
                 static constexpr std::pair<const char*,const char*> defaults[]={
                     {"shortcuts.toggle","tab"},{"shortcuts.hide","esc"},{"shortcuts.select","capslock+a"},
                     {"shortcuts.color",""},{"shortcuts.moveToTop",""},{"shortcuts.moveToBottom",""},
@@ -746,24 +751,86 @@ class Panel {
                 for(const auto& item:defaults)draft[item.first]=item.second;
                 shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(50);
             }
+            if(currentToggle=="capslock"){
+                shortcutIssueLine({"当前唤出键为旧版 capslock，建议切换为默认 tab（CapsLock 作为组合前缀）。",
+                    "Open key is legacy 'capslock'. Recommended default is 'tab' (CapsLock as combo prefix)."});
+            }
+            if(!draft.empty() && !shortcutDraftAllowsSave(shortcuts)){
+                if(checked)shortcutIssueLine({"保存前请修正标黄快捷键","Fix highlighted shortcuts before saving"});
+                else if(shortcuts==requestedShortcuts && pending!=shortcutCheckAction){
+                    shortcutIssueLine({"未能检查快捷键，请缩短或修正后重试","Could not check shortcuts. Shorten or fix them and retry."});
+                    if(button({"重试检查","Retry check"},canAct()))requestedShortcuts=Json{};
+                }else line(t({"正在检查快捷键…","Checking shortcuts…"}),MenuTextRole::Secondary);
+            }
             ImGui::Spacing();
             struct Shortcut{const char* key;Label caption;};
-            constexpr Shortcut shortcuts[]={
-                {"toggle",{"按住唤出 / 松开执行","Hold to open / release to run"}},{"hide",{"收起菜单","Close menu"}},
-                {"select",{"选择组内图层","Select layers in group"}},{"color",{"橙色图层标签","Orange layer label"}},
-                {"moveToTop",{"移到顶部","Move to top"}},{"moveToBottom",{"移到底部","Move to bottom"}},
-                {"selectAbove",{"单选上一个图层","Select previous layer"}},{"selectBelow",{"单选下一个图层","Select next layer"}},
-                {"extendAbove",{"向上扩展多选","Extend selection up"}},{"extendBelow",{"向下扩展多选","Extend selection down"}},
+            constexpr Shortcut items[]={
+                {"toggle",{"按住唤出 / 松开执行","Hold to open / release"}},
+                {"hide",{"收起菜单","Close menu"}},
+                {"selectAbove",{"单选上一个图层","Select previous layer"}},
+                {"selectBelow",{"单选下一个图层","Select next layer"}},
+                {"extendAbove",{"向上扩展多选","Extend selection up"}},
+                {"extendBelow",{"向下扩展多选","Extend selection down"}},
+                {"moveToTop",{"移到顶部","Move to top"}},
+                {"moveToBottom",{"移到底部","Move to bottom"}},
+                {"select",{"选择组内图层","Select layers in group"}},
+                {"color",{"橙色图层标签","Orange layer label"}},
+                {"copyStyle",{"复制图层样式","Copy layer style"}},
+                {"pasteStyle",{"粘贴样式 / 填充","Paste style / fill"}},
+                {"editStyle",{"打开图层样式","Open layer style"}},
                 {"copyShapeFill",{"复制形状填充","Copy shape fill"}},
-                {"copyStyle",{"复制图层样式","Copy layer style"}},{"pasteStyle",{"粘贴样式 / 填充","Paste style / fill"}},
-                {"editStyle",{"打开图层样式","Open layer style"}},{"convertSmartObject",{"转换为智能对象","Convert to smart object"}},
+                {"convertSmartObject",{"转换为智能对象","Convert to smart object"}},
                 {"cutMove",{"剪切移动图层","Cut and move layers"}},
             };
-            for(const auto& item:shortcuts){
-                edit((std::string("shortcuts.")+item.key).c_str(),item.caption,item.key);
-                if(checked && !draft.empty())shortcutRowIssue(item.key);
+            const bool twoPairs=ImGui::GetContentRegionAvail().x>=640*scale;
+            if(twoPairs){
+                if(ImGui::BeginTable("##shortcuts-grid",4,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH)){
+                    ImGui::TableSetupColumn("lbl-l",ImGuiTableColumnFlags_WidthStretch,1.1f);
+                    ImGui::TableSetupColumn("in-l",ImGuiTableColumnFlags_WidthFixed,165*scale);
+                    ImGui::TableSetupColumn("lbl-r",ImGuiTableColumnFlags_WidthStretch,1.1f);
+                    ImGui::TableSetupColumn("in-r",ImGuiTableColumnFlags_WidthFixed,165*scale);
+                    for(size_t i=0;i<std::size(items);i+=2){
+                        ImGui::TableNextRow();
+                        for(size_t side=0;side<2 && i+side<std::size(items);++side){
+                            const auto& item=items[i+side];
+                            ImGui::TableSetColumnIndex(int(side*2));
+                            ImGui::AlignTextToFramePadding();
+                            line(t(item.caption),MenuTextRole::Control);
+                            ImGui::TableSetColumnIndex(int(side*2+1));
+                            editInline((std::string("shortcuts.")+item.key).c_str(),item.key);
+                            if(checked && !draft.empty())shortcutRowIssue(item.key);
+                        }
+                    }
+                    ImGui::EndTable();
+                }
+            }else{
+                if(ImGui::BeginTable("##shortcuts-list",2,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH)){
+                    ImGui::TableSetupColumn("lbl",ImGuiTableColumnFlags_WidthStretch,1.f);
+                    ImGui::TableSetupColumn("in",ImGuiTableColumnFlags_WidthFixed,185*scale);
+                    for(const auto& item:items){
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::AlignTextToFramePadding();
+                        line(t(item.caption),MenuTextRole::Control);
+                        ImGui::TableSetColumnIndex(1);
+                        editInline((std::string("shortcuts.")+item.key).c_str(),item.key);
+                        if(checked && !draft.empty())shortcutRowIssue(item.key);
+                    }
+                    ImGui::EndTable();
+                }
             }
+            ImGui::EndDisabled();
         }else{
+            if(!draft.empty()){
+                save=canSave?primaryButton({"保存","Save"},true):button({"保存","Save"},false);
+                ImGui::SameLine();
+                if(button({"取消","Cancel"},editingAllowed)){
+                    draft.clear();
+                    checkedShortcuts=requestedShortcuts=Json{};
+                }
+                ImGui::Spacing();
+            }
+            ImGui::BeginDisabled(!connected() || !editingAllowed);
             extensionCard("##card-behavior-core",{"核心开关","Core Toggles"},
                 t(flag({"settings","enabled"})?Label{"已启用","Enabled"}:Label{"已暂停","Paused"}),!flag({"settings","enabled"}),
                 {"点击开关即时生效","Changes apply immediately."},
@@ -791,11 +858,17 @@ class Panel {
                     if(tabs("##render",modes,selectedMode))draft["render_mode"]=values[selectedMode];
                     edit("gradient_layer_tint",{"渐变图层高亮颜色","Gradient layer highlight"});
                     edit("update_url",{"更新清单 HTTPS 地址","HTTPS update manifest address"});
-                    editNumber("menu_width",{"菜单宽度","Menu width"},360,300,1200);
-                    editNumber("menu_height",{"菜单高度","Menu height"},300,240,1000);
+                    if(ImGui::BeginTable("##menu-dims",2,ImGuiTableFlags_SizingStretchSame)){
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        editNumber("menu_width",{"菜单宽度","Menu width"},360,300,1200);
+                        ImGui::TableSetColumnIndex(1);
+                        editNumber("menu_height",{"菜单高度","Menu height"},300,240,1000);
+                        ImGui::EndTable();
+                    }
                 });
+            ImGui::EndDisabled();
         }
-        ImGui::EndDisabled();
         if(save && !draft.empty() && canAct() && shortcutDraftAllowsSave(shortcutDraft()))
             submit("settings.patch",{{"settings",draft}});
     }
@@ -1302,8 +1375,8 @@ public:
         ImGui::SetNextWindowSize(size);
         MenuControls::PanelStyle controls(scale);
         ImGui::Begin("##manager",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoScrollbar);
-        if(tabs("##manager-groups",groups,group))tab=0;
-        const char* languageButton=isEnglish?"简体中文":"English";
+        if(tabs("##manager-groups",groups,group,true))tab=0;
+        const char* languageButton=isEnglish?"中文":"EN";
         const std::string version=s({"version"});
         const std::string verLabel=version.empty()?std::string{}:("v"+version);
         {
