@@ -617,6 +617,9 @@ class Panel {
                 primaryAction(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
                     Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
                 ImGui::SameLine();
+                if(paused)primaryAction({"恢复扩展","Resume"},"settings.patch",draft.empty(),{{"settings",{{"enabled",true}}}});
+                else action({"暂停扩展","Pause"},"settings.patch",draft.empty(),{{"settings",{{"enabled",false}}}});
+                ImGui::SameLine();
                 action({"刷新","Refresh"},"status",true,{{"refresh",true}});
                 ImGui::SameLine();
                 action({"重启后台","Restart"},"service.restart",idle());
@@ -624,22 +627,7 @@ class Panel {
                 action({"退出后台","Quit"},"service.quit",canQuit());
             });
 
-        // 2. 常用开关（2x2 紧凑网格，点击即生效）
-        extensionCard("##card-toggles",{"常用开关","Quick Toggles"},
-            t(paused?Label{"已暂停","Paused"}:Label{"已启用","Active"}),paused,{"",""},
-            [&]{
-                if(ImGui::BeginTable("##toggles-grid",2,ImGuiTableFlags_SizingStretchSame)){
-                    ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0);compactSwitchCell("enabled",{"菜单与快捷键","Menu & shortcuts"});
-                    ImGui::TableSetColumnIndex(1);compactSwitchCell("ime_hook",{"输入法防干扰","IME hook"});
-                    ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0);compactSwitchCell("remote_compatibility",{"远程操作兼容","Remote compatibility"});
-                    ImGui::TableSetColumnIndex(1);compactSwitchCell("shortcut_corner_tip",{"CapsLock 提示","CapsLock tip"});
-                    ImGui::EndTable();
-                }
-            });
-
-        // 3. 扩展组件一览卡片
+        // 2. 扩展组件一览卡片
         const auto uxpInst=s({"uxp","installation"});
         const auto filterInst=s({"filter_install","installation"});
         const auto filterPhase=s({"filter_install","phase"});
@@ -831,19 +819,19 @@ class Panel {
                 ImGui::Spacing();
             }
             ImGui::BeginDisabled(!connected() || !editingAllowed);
-            extensionCard("##card-behavior-core",{"核心开关","Core Toggles"},
-                t(flag({"settings","enabled"})?Label{"已启用","Enabled"}:Label{"已暂停","Paused"}),!flag({"settings","enabled"}),
-                {"点击开关即时生效","Changes apply immediately."},
+            extensionCard("##card-behavior-core",{"功能开关","Toggles"},
+                t({"点击即生效","Applies immediately"}),false,{"",""},
                 [&]{
-                    if(ImGui::BeginTable("##beh-core",2,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH)){
-                        ImGui::TableSetupColumn("label",ImGuiTableColumnFlags_WidthStretch);
-                        ImGui::TableSetupColumn("switch",ImGuiTableColumnFlags_WidthFixed,84*scale);
-                        instantSwitchRow("enabled",{"操作菜单与快捷键","Menu & shortcuts"});
-                        instantSwitchRow("ime_hook",{"输入法防干扰","IME hook"});
-                        instantSwitchRow("remote_compatibility",{"远程操作兼容","Remote control compatibility"});
-                        instantSwitchRow("shortcut_corner_tip",{"CapsLock 角落提示","CapsLock corner tip"});
-                        instantSwitchRow("right_click_hide",{"在菜单内右键收起","Right-click to dismiss menu"});
-                        instantSwitchRow("open_control_on_start",{"启动时打开后台管理","Open management on launch"});
+                    if(ImGui::BeginTable("##beh-core",2,ImGuiTableFlags_SizingStretchSame)){
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);compactSwitchCell("enabled",{"操作菜单与快捷键","Menu & shortcuts"});
+                        ImGui::TableSetColumnIndex(1);compactSwitchCell("ime_hook",{"输入法防干扰","IME hook"});
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);compactSwitchCell("remote_compatibility",{"远程操作兼容","Remote compatibility"});
+                        ImGui::TableSetColumnIndex(1);compactSwitchCell("shortcut_corner_tip",{"CapsLock 角落提示","CapsLock corner tip"});
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);compactSwitchCell("right_click_hide",{"在菜单内右键收起","Right-click to dismiss"});
+                        ImGui::TableSetColumnIndex(1);compactSwitchCell("open_control_on_start",{"启动时打开后台管理","Open manager on launch"});
                         ImGui::EndTable();
                     }
                 });
