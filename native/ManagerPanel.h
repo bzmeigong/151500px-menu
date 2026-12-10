@@ -531,25 +531,28 @@ class Panel {
         const bool active=flag({"photoshop","connected"});
         const bool uxpReady=flag({"photoshop","uxp_ready"});
         const bool busy=flag({"photoshop","busy"});
-        std::string connection=t(!active?Label{"未连接","Disconnected"}:
+        const bool paused=!flag({"settings","enabled"});
+        std::string connection=t(paused?Label{"扩展已暂停","Extension paused"}:
+            !active?Label{"未连接","Disconnected"}:
             busy?Label{"操作进行中","Working"}:
             uxpReady?Label{"已就绪","Ready"}:Label{"等待插件加载","Waiting for plugin"});
         const auto message=startupMessage();
-        if(!message.empty() && message!=connection)connection+=" · "+message;
+        if(!paused && !message.empty() && message!=connection)connection+=" · "+message;
         const auto phase=s({"photoshop_start","phase"});
         const bool starting=flag({"photoshop_start","active"}) && (phase=="starting" || phase=="waiting-uxp");
 
         // 1. Photoshop 运行状态卡片
-        extensionCard("##card-ps",{"Photoshop 运行状态","Photoshop Status"},connection,!active || !uxpReady,
-            connected()?Label{"后台服务运行中，所有操作实时响应","Background service is online and ready."}:
-                Label{"正在连接后台服务…","Connecting to background service…"},
+        extensionCard("##card-ps",{"Photoshop 运行状态","Photoshop Status"},connection,paused || !active || !uxpReady,
+            !connected()?Label{"正在连接后台服务…","Connecting to background service…"}:
+                paused?Label{"已暂停热键、输入法 Hook 与自动安装；后台保持运行，随时可一键恢复","Hotkeys, IME hook, and auto-installs are paused while the background service stays running."}:
+                Label{"后台服务运行中，所有操作实时响应","Background service is online and ready."},
             [&]{
                 if(ImGui::BeginTable("##ps-grid",2,ImGuiTableFlags_SizingStretchSame)){
                     const auto doc=s({"photoshop","document"});
                     const auto psVer=s({"photoshop","photoshop_version"});
                     const auto uxpVer=s({"photoshop","uxp_version"});
                     const auto toggleKey=s({"settings","shortcuts","toggle"});
-                    const auto menuState=t(!flag({"settings","enabled"})?Label{"已暂停","Paused"}:
+                    const auto menuState=t(paused?Label{"已暂停","Paused"}:
                         flag({"menu","ready"})?Label{"已启用","Enabled"}:Label{"准备中","Starting"});
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);fieldLine({"当前文档","Document"},doc.empty()?t({"Photoshop 首页","Photoshop home"}):doc,MenuTextRole::Control);
@@ -570,14 +573,25 @@ class Panel {
                         {{"settings",{{"shortcuts.toggle","tab"}}}});
                 }
                 ImGui::Spacing();
-                primaryAction(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
-                    Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
+                if(paused){
+                    primaryAction({"恢复扩展","Resume extension"},"settings.patch",draft.empty(),
+                        {{"settings",{{"enabled",true}}}});
+                    ImGui::SameLine();
+                    action(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
+                        Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
+                }else{
+                    primaryAction(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
+                        Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
+                    ImGui::SameLine();
+                    action({"暂停扩展","Pause extension"},"settings.patch",draft.empty(),
+                        {{"settings",{{"enabled",false}}}});
+                }
                 ImGui::SameLine();
                 action({"刷新状态","Refresh"},"status",true,{{"refresh",true}});
                 ImGui::SameLine();
                 action({"重启后台","Restart"},"service.restart",idle());
                 ImGui::SameLine();
-                action({"退出后台","Quit"},"service.quit",canQuit());
+                action({"完全退出后台","Quit service"},"service.quit",canQuit());
             });
 
         // 2. 扩展组件一览卡片

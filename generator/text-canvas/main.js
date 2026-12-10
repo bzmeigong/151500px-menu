@@ -8,8 +8,18 @@ const identityScript = "(function(){if(!app.documents.length)return '';var d=app
 const textGeometryScript = fs.readFileSync(path.join(__dirname, "text-geometry.jsx"), "utf8");
 
 exports.init = function (generator) {
-    const config = JSON.parse(fs.readFileSync(path.join(__dirname, "connection.json"), "utf8"));
-    if (!path.isAbsolute(config.folder) || !idPattern.test(config.token)) throw Error("Invalid canvas connection");
+    let config;
+    try {
+        config = JSON.parse(fs.readFileSync(path.join(__dirname, "connection.json"), "utf8"));
+        if (!config || !path.isAbsolute(config.folder) || !idPattern.test(config.token)) {
+            console.error("151500px-menu-text-canvas: invalid connection.json");
+            return;
+        }
+        fs.mkdirSync(config.folder, {recursive: true});
+    } catch (error) {
+        console.error("151500px-menu-text-canvas: init skipped:", error && error.message || error);
+        return;
+    }
     const session = crypto.randomBytes(16).toString("hex");
     function publish(name, data) {
         const file = path.join(config.folder, name);
@@ -18,7 +28,12 @@ exports.init = function (generator) {
         fs.renameSync(tmp, file);
     }
     const ready = {session, token:config.token, pid:process.pid, photoshopPid:process.ppid, version:4};
-    publish("ready.json", JSON.stringify(ready));
+    try {
+        publish("ready.json", JSON.stringify(ready));
+    } catch (error) {
+        console.error("151500px-menu-text-canvas: publish ready.json failed:", error && error.message || error);
+        return;
+    }
     let active = false;
     const seen = new Map();
     async function read(name) {
@@ -160,10 +175,18 @@ exports.init = function (generator) {
         } catch(e) { result.error=String(e); }
         finally {
             if(ownsRead)active=false;
-            if(accepted){trace.total_ms=elapsed();publish(id+".json",JSON.stringify(result));}
+            if(accepted){
+                trace.total_ms=elapsed();
+                try{publish(id+".json",JSON.stringify(result));}catch(err){console.error("Canvas receipt publish failed",err && err.code || err);}
+            }
         }
     }
-    fs.watch(config.folder,(event,name)=>{if(typeof name==="string")read(name);});
+    try {
+        const watcher=fs.watch(config.folder,(event,name)=>{if(typeof name==="string")read(name);});
+        watcher.on("error",(err)=>{console.error("Canvas watcher error",err && err.code || err);});
+    } catch (error) {
+        console.error("Canvas watcher unavailable",error && error.code || error);
+    }
     const scan=setInterval(()=>{
         if(active)return;
         try {

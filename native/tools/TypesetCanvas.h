@@ -1046,11 +1046,13 @@ inline bool MenuToolsPanel::drawDraft(float height,float scale) {
         MenuTextStyle body(MenuTextRole::Body);
         ImGui::BeginChild("##body-viewport",{-1,height},ImGuiChildFlags_Borders,ImGuiWindowFlags_HorizontalScrollbar);
         const ImVec2 origin=ImGui::GetCursorScreenPos();
+        const float boxScale=docPxPerPt>0.f?docPxPerPt:1.f;
+        const float boxW=draftBoxSize[0]*boxScale,boxH=draftBoxSize[1]*boxScale;
         const float em=ImGui::GetFontSize(),zoom=em/boxFontPixels;
         const auto ink=ImGui::GetColorU32(ImGuiCol_Text);
-        const bool styled=layoutLocalDraft(draftBoxSize[0],draftBoxSize[1],boxFontPixels,false,ink);
-        const float contentHeight=styled && !localLayout.empty()?std::max(draftBoxSize[1],localLayout.back().bottom):draftBoxSize[1];
-        const ImVec2 size={std::max(1.f,draftBoxSize[0]*zoom),std::max(em,contentHeight*zoom)};
+        const bool styled=layoutLocalDraft(boxW,boxH,boxFontPixels,false,ink);
+        const float contentHeight=styled && !localLayout.empty()?std::max(boxH,localLayout.back().bottom):boxH;
+        const ImVec2 size={std::max(1.f,boxW*zoom),std::max(em,contentHeight*zoom)};
         const int before=cursorPos;
         const auto pointer=ImGui::GetIO().MousePos;
         if(!ImGui::IsMouseDown(0))canvasPicking=false;
@@ -1451,8 +1453,9 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
             const float draftEm=canvasEm>0?canvasEm*layoutHeight:(docPxPerPt>0?12.f*docPxPerPt:menuFont(MenuTextRole::Body)->LegacySize);
             const float boxWidth=(draftFrame[2]-draftFrame[0])*layoutWidth;
             const float boxHeight=(draftFrame[3]-draftFrame[1])*layoutHeight;
+            const float boxScale=docPxPerPt>0.f?docPxPerPt:1.f;
             const bool styled=paragraphBox && hasParagraphMetrics()
-                ?layoutLocalDraft(draftBoxSize[0],draftBoxSize[1],boxFontPixels,processedCanvas)
+                ?layoutLocalDraft(draftBoxSize[0]*boxScale,draftBoxSize[1]*boxScale,boxFontPixels,processedCanvas)
                 :layoutLocalDraft(paragraphBox?boxWidth*draftBoxSize[0]/sourceBoxSize[0]:boxWidth,
                     paragraphBox?boxHeight*draftBoxSize[1]/sourceBoxSize[1]:boxHeight,draftEm,processedCanvas);
             ImVec2 factor=styled?ImVec2{(textEnd.x-textAt.x)/localDraftWidth,(textEnd.y-textAt.y)/localDraftHeight}:ImVec2{1,1};
