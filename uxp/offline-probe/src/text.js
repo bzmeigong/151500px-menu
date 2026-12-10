@@ -199,7 +199,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         else if(scale)target[key]=Math.fround(value/100)*100;
         else if(auto){target.autoLeading=true;delete target.leading;delete target.impliedLeading;}
         else{
-          const unit=target[key]?._unit==='pointsUnit'?'pointsUnit':'pixelsUnit';
+          const inheritedUnit=target[key]?._unit||target.baseParentStyle?.[key]?._unit||text.textStyleRange?.[0]?.textStyle?.baseParentStyle?.[key]?._unit;
+          const unit=inheritedUnit==='pointsUnit'?'pointsUnit':'pixelsUnit';
           // Photoshop stores these distances as single-precision values.
           target[key]={_unit:unit,_value:Math.fround(unit==='pixelsUnit'?value*resolution/72:value)};
           if(key==='leading')target.autoLeading=false;
@@ -411,6 +412,11 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         const offset=baseline===undefined||baseline===0?0:pixels(baseline,resolution);
         if(field==='textStyle'&&Number.isFinite(offset))delete style.baselineShift;
         if(field==='textStyle'&&style.autoLeading===true)delete style.leading;
+        if(field==='textStyle')for(const k of ['size','leading'])if(style[k]&&typeof style[k]==='object'&&'_unit' in style[k]&&'_value' in style[k]){
+          if(style[k]._unit==='pointsUnit'&&resolution===undefined)resolution=ps.app.activeDocument.resolution;
+          const px=pixels(style[k],resolution);
+          if(Number.isFinite(px))style[k]=Math.fround(px);
+        }
         if(field==='paragraphStyle'&&style.hyphenate===true)
           for(const [key,value] of Object.entries(hyphenationDefaults))if(style[key]===undefined)style[key]=value;
         // Photoshop omits the mojikumi descriptor when the selected set is Off.
