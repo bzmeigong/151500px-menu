@@ -41,7 +41,15 @@
     if(box){
         if(shape0.hasKey(s('bounds'))){
             var b=shape0.getObjectValue(s('bounds'));
-            var bl=b.getDouble(s('left')),bt=b.getDouble(s('top')),br=b.getDouble(s('right')),bb=b.getDouble(s('bottom'));
+            var ptToPx=d.resolution/72;
+            function boundPx(key){
+                if(b.getType(key)===DescValueType.UNITDOUBLE){
+                    var u=b.getUnitDoubleType(key),v=b.getUnitDoubleValue(key);
+                    return u===s('pixelsUnit')?v:v*ptToPx;
+                }
+                return b.getDouble(key)*ptToPx;
+            }
+            var bl=boundPx(s('left')),bt=boundPx(s('top')),br=boundPx(s('right')),bb=boundPx(s('bottom'));
             w=(br-bl)*scale;h=(bb-bt)*scale;
             if(havePos){x+=bl*scale;y+=bt*scale;}
         }else{
