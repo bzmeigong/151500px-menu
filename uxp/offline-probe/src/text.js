@@ -249,8 +249,10 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         const documentWidth=sourceWidth??ps.app.activeDocument.width;
         if(!params.box_size||!Number.isFinite(shift)||Math.abs(shift)>100000||anchor?._unit!=='percentUnit'||
            !Number.isFinite(anchor._value)||!Number.isFinite(documentWidth)||documentWidth<=0)throw Error('当前文字框无法移动左边缘');
+        const res=resolution??ps.app.activeDocument.resolution;
+        const ptToPx=(Number.isFinite(res)&&res>0?res:72)/72;
         mapped.textClickPoint=clone(raw.textClickPoint);
-        mapped.textClickPoint.horizontal._value=Math.fround(anchor._value+100*shift/documentWidth);
+        mapped.textClickPoint.horizontal._value=Math.fround(anchor._value+100*(shift*ptToPx)/documentWidth);
       }
       if(params.text_kind==='paint')mapped.textShape=clone(raw.textShape);
       if(params.text_kind==='box')mapped.textClickPoint=clone(raw.textClickPoint);
@@ -635,7 +637,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
       const amount=key=>bounds?.[key]?._value??bounds?.[key];
       const left=amount('left'),top=amount('top'),width=amount('right')-left,height=amount('bottom')-top;
       if(![width,height].every(side=>Number.isFinite(side)&&side>0&&side<=100000))return null;
-      result.box_size=[Math.max(1,width),Math.max(1,height)];
+      const ptScale=72/(Number.isFinite(doc.resolution)&&doc.resolution>0?doc.resolution:72);
+      result.box_size=[Math.max(1,width*ptScale),Math.max(1,height*ptScale)];
       result.origin=[left/doc.width,top/doc.height];
     }
     return result;

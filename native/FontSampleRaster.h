@@ -161,8 +161,9 @@ class FontSampleRaster {
         face.weight=font->GetWeight();face.style=font->GetStyle();face.stretch=font->GetStretch();
         return face;
     }
-    IDWriteTextFormat* draftFormat(float em,DWRITE_TEXT_ALIGNMENT align,bool wrap,float leading){
-        const float effectiveLeading=leading>0.f?leading:em*1.2f;
+    IDWriteTextFormat* draftFormat(float em,DWRITE_TEXT_ALIGNMENT align,bool wrap,float leading,float autoLeadingRatio=1.2f){
+        const float ratio=(std::isfinite(autoLeadingRatio) && autoLeadingRatio>=.5f && autoLeadingRatio<=5.f)?autoLeadingRatio:1.2f;
+        const float effectiveLeading=leading>0.f?leading:em*ratio;
         const auto key=std::make_tuple(em,align,wrap,effectiveLeading);
         if(const auto known=draftFormats.find(key);known!=draftFormats.end())return known->second.Get();
         Ptr<IDWriteTextFormat> format;
@@ -291,7 +292,7 @@ public:
                 }
             }
             const float formatEm=firstRunEm>0.f?firstRunEm:em;
-            const auto format=draftFormat(formatEm,marker?DWRITE_TEXT_ALIGNMENT_LEADING:paragraph.align,wrap&&!marker,paragraph.leading);
+            const auto format=draftFormat(formatEm,marker?DWRITE_TEXT_ALIGNMENT_LEADING:paragraph.align,wrap&&!marker,paragraph.leading,paragraph.autoLeadingRatio);
             if(!format)return result;
             Ptr<IDWriteTextLayout> layout;
             auto text=paragraph.text.substr(from,to-from);

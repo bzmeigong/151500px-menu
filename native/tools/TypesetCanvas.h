@@ -1318,16 +1318,18 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
                 }
                 if(ImGui::IsMouseReleased(0)){
                     checkpointDraft();
+                    const float pxToPt=docPxPerPt>0.f?(1.f/docPxPerPt):1.f;
                     textOrigin=box?ImVec2{x,y}:ImVec2{std::min(placeStart.x,.99f),std::min(placeStart.y,std::max(0.f,1.f-canvasEm))};
-                    draftBoxSize=box?std::array<float,2>{w*visibleSize.x,h*visibleSize.y}:std::array<float,2>{};
+                    draftBoxSize=box?std::array<float,2>{w*visibleSize.x*pxToPt,h*visibleSize.y*pxToPt}:std::array<float,2>{};
                     paragraphIndentsSupported=box;pickTextOrigin=placingText=false;restoreDraftFocus=true;changedText();
                 }
             }
         }
         if(newText){
             canvasWrap=draftBoxSize[0]>0;
-            textBox={textOrigin.x,textOrigin.y,canvasWrap?textOrigin.x+draftBoxSize[0]/visibleSize.x:1.f,
-                canvasWrap?textOrigin.y+draftBoxSize[1]/visibleSize.y:1.f};
+            const float boxScale=docPxPerPt>0.f?docPxPerPt:1.f;
+            textBox={textOrigin.x,textOrigin.y,canvasWrap?textOrigin.x+draftBoxSize[0]*boxScale/visibleSize.x:1.f,
+                canvasWrap?textOrigin.y+draftBoxSize[1]*boxScale/visibleSize.y:1.f};
         }
         const bool supportsTable=!tableObject && tableCanvas[0]>0 && tableCanvas[1]>0 && !cells.empty();
         const ImVec2 tableDoc={tableCanvas[0],tableCanvas[1]};
@@ -1343,9 +1345,10 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
         auto draftFrame=textBox;
         if(canvasTextFrame && textKindChanged() && textShapeDocument[0]>0 && textShapeDocument[1]>0){
             canvasWrap=draftTextKind=="box";
+            const float boxScale=docPxPerPt>0.f?docPxPerPt:1.f;
             if(canvasWrap){draftFrame[0]=measuredTextOrigin[0];draftFrame[1]=measuredTextOrigin[1];}
-            draftFrame[2]=canvasWrap?draftFrame[0]+draftBoxSize[0]/textShapeDocument[0]:1.f;
-            draftFrame[3]=canvasWrap?draftFrame[1]+draftBoxSize[1]/textShapeDocument[1]:1.f;
+            draftFrame[2]=canvasWrap?draftFrame[0]+draftBoxSize[0]*boxScale/textShapeDocument[0]:1.f;
+            draftFrame[3]=canvasWrap?draftFrame[1]+draftBoxSize[1]*boxScale/textShapeDocument[1]:1.f;
         }
         const ImVec2 inputStart={min.x+draftFrame[0]*imageSize.x,min.y+draftFrame[1]*imageSize.y};
         const ImVec2 inputEnd={min.x+draftFrame[2]*imageSize.x,min.y+draftFrame[3]*imageSize.y};

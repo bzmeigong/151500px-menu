@@ -1,5 +1,17 @@
 # 发行记录
 
+## 0.4.631（UXP 0.3.217，目录版）
+
+合入非 72 DPI 文字排版与自动行距预览修复、后台管理窗精简重构、一键暂停/恢复扩展及 `F2` 图层重命名快捷键，并修复代码核查发现的热键接线与预览生效问题：
+- **非 72 DPI 段落框与 DirectWrite 自动行距预览修复**：
+  - [text-geometry.jsx](generator/text-canvas/text-geometry.jsx)、[TypesetCanvas.h](native/tools/TypesetCanvas.h) 与 [text.js](uxp/offline-probe/src/text.js)（UXP `0.3.217`）统一非 72 DPI 文档下段落文本框的 points ↔ 文档像素换算（覆盖已有段落框预览、新建段落框拖拽、点文字转段落框及左边缘拖动偏移）。
+  - [text_tools.py](backend/text_tools.py)、[ToolsPanelHost.h](native/tools/ToolsPanelHost.h)、[TypesetCanvas.h](native/tools/TypesetCanvas.h) 与 [FontSampleRaster.h](native/FontSampleRaster.h) 读取 Photoshop 实际 `autoLeadingPercentage` 并真正接入 `draftFormat()` 生效，同时以首段字号作为基准 em 防止混合字号段落首行下沉；[text.js](uxp/offline-probe/src/text.js) 归一化 `stylesMatch` 中 `size`/`leading` 的单位比较，并为 `imaging.getPixels` 补齐 `executeAsModal` 包装。
+- **`F2` 重命名图层快捷键与快捷键导入/导出/过滤**：
+  - [HotkeyHost.cpp](native/HotkeyHost.cpp)、[commands.py](backend/commands.py)、[settings.py](backend/settings.py)、[uxp_bridge.py](backend/uxp_bridge.py)、[labels-sort.js](uxp/offline-probe/src/labels-sort.js)、[GlobalSettingsPanel.h](native/GlobalSettingsPanel.h) 与 [HostProtocol.h](native/HostProtocol.h) 完整接入默认 `F2` 的 `renameLayer`（重命名图层）热键与 UXP 执行链路（含版本门禁与交互式模态标记）。
+  - [manager_protocol.py](backend/manager_protocol.py) 与 [ManagerPanel.h](native/ManagerPanel.h) 新增快捷键快速搜索过滤及 JSON 导出/导入。
+- **一键暂停/恢复扩展、后台管理窗精简重构与 Generator 防护**：
+  - [desktop.py](backend/desktop.py)、[main.py](backend/main.py) 与 [ManagerPanel.h](native/ManagerPanel.h) 在概览页与系统托盘新增一键暂停/恢复扩展开关（暂停时保持后台运行、停止轮询自动安装并同步刷新 IME 状态）；管理窗顶栏精简为 5 项一级导航，在概览页内联管理三大扩展组件并将 PS COM 设置整合至设置页；[HostTheme.h](native/HostTheme.h) 在 Photoshop 最浅外观下菜单改用浅灰底色；[main.js](generator/text-canvas/main.js) 加固 Generator 启动与 `fs.watch` 异常防护。
+
 ## 0.4.630（UXP 0.3.213，目录版）
 
 紧急修复 `0.4.627` 引入的打开文字排版窗口首帧崩溃回归，对齐文字排版默认画布倍率，优化字体下拉流畅度，将列表与拆分统一为实时开关并修复溢出文本框拆分失败：

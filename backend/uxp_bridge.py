@@ -288,6 +288,8 @@ class UxpTransport:
                     raise RuntimeError('请更新并重新加载 UXP 0.3.18，以支持转换智能对象；未提交操作')
                 if payload.get('command')=='convertSmartObjectsIndividually' and version(heartbeat.get('probe_version'))<(0,3,65):
                     raise RuntimeError('逐层转换需要更新并重启PS加载UXP0.3.65；未提交操作')
+                if payload.get('command')=='renameLayer' and version(heartbeat.get('probe_version'))<(0,3,215):
+                    raise RuntimeError('重命名图层需要更新并重启PS加载UXP0.3.215；未提交操作')
                 if payload.get('command') in PAINT_CLIPBOARD and version(heartbeat.get('probe_version'))<(0,3,154):
                     raise RuntimeError('请更新并重新加载 Photoshop 执行插件')
                 if payload.get('command') in ('shape.copyPaint','shape.pastePaint') and version(heartbeat.get('probe_version'))<(0,3,41):
@@ -396,7 +398,7 @@ class UxpTransport:
                     if input_path is not None:input_path.unlink(missing_ok=True)
                     if text_request is not None:text_request.unlink(missing_ok=True)
                     raise
-                interactive=operation=='set_label' and (payload.get('command') in ('editStyle','shape.preview','shape.legacy.preview') or payload.get('command')=='layer.frame' and payload.get('frame_preview') is True)
+                interactive=operation=='set_label' and (payload.get('command') in ('editStyle','renameLayer','shape.preview','shape.legacy.preview') or payload.get('command')=='layer.frame' and payload.get('frame_preview') is True)
                 started=time.monotonic()
                 response_timeout=self.response_timeout if timeout is None else min(timeout,self.response_timeout)
                 deadline=None if interactive else started+(min(response_timeout,30) if text_read else response_timeout)

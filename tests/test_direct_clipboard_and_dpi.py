@@ -178,6 +178,17 @@ class DirectClipboardAndDpiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await proto.request('settings.shortcuts.import', {'path': str(bad_path)})
 
+    def test_rename_layer_wired_in_hotkey_host_and_auto_leading_used_in_raster(self):
+        hotkey_src = Path('native/HotkeyHost.cpp').read_text('utf-8')
+        self.assertIn('RenameLayer', hotkey_src)
+        self.assertIn('"renameLayer"', hotkey_src)
+        self.assertIn('a==RenameLayer', hotkey_src)
+        raster_src = Path('native/FontSampleRaster.h').read_text('utf-8')
+        self.assertIn('paragraph.autoLeadingRatio', raster_src)
+        self.assertIn('em*ratio', raster_src)
+        bridge_src = Path('backend/uxp_bridge.py').read_text('utf-8')
+        self.assertIn("payload.get('command')=='renameLayer'", bridge_src)
+
 
 if __name__ == '__main__':
     unittest.main()

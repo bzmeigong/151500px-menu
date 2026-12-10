@@ -91,12 +91,12 @@ async function main(){
   const original=successful.scene().row.textKey,identity=[0,1,2,3,4,5];
   assert.equal(original.textStyleRange[1].from,1);assert.equal(original.textStyleRange[1].to,3);
   const point=await tools.read(true);
-  assert.deepEqual(clone(point.native_text_shape),{kind:'paint',document_size:[600,400],box_size:[120,45],origin:[.03,.0625]});
+  assert.deepEqual(clone(point.native_text_shape),{kind:'paint',document_size:[600,400],box_size:[60,22.5],origin:[.03,.0625]});
   const geometry={value:original.textKey,origins:identity,count:0};
   await tools.replace(request(point,{...geometry,text_kind:'box',box_size:point.native_text_shape.box_size}));
   const boxed=successful.scene().row.textKey;
   assert.equal(boxed.textShape[0].char._value,'box');
-  assert.equal(boxed.textShape[0].bounds.right,120);
+  assert.equal(boxed.textShape[0].bounds.right,60);
   assert.equal(boxed.textClickPoint.horizontal._value,3);assert.equal(boxed.textClickPoint.vertical._value,6.25);
   assert.deepEqual(boxed.textStyleRange,original.textStyleRange);
   assert.deepEqual(boxed.paragraphStyleRange,original.paragraphStyleRange);
@@ -106,11 +106,11 @@ async function main(){
   assert.equal(successful.scene().row.textKey.textKey,'甲😀\r尾');
   assert.deepEqual(counts,{start:3,commit:3,rollback:0,make:1,protect:0,cleanup:0});
   const oldBounds=await tools.read(true);successful.changeBounds();
-  await assert.rejects(tools.replace(request(oldBounds,{...geometry,text_kind:'box',box_size:[120,45]})),/边界已改变/);
+  await assert.rejects(tools.replace(request(oldBounds,{...geometry,text_kind:'box',box_size:[60,22.5]})),/边界已改变/);
   assert.equal(counts.start,3);
   const beforeKindFault=successful.scene();successful.change('kind');
   const editable=await tools.read(true);
-  await assert.rejects(tools.replace(request(editable,{...geometry,text_kind:'box',box_size:[120,45]})),/读回不一致/);
+  await assert.rejects(tools.replace(request(editable,{...geometry,text_kind:'box',box_size:[60,22.5]})),/读回不一致/);
   assert.deepEqual(successful.scene(),beforeKindFault);
   assert.equal(counts.rollback,1);
 

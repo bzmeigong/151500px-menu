@@ -386,7 +386,7 @@ class Panel {
         ImGui::PushID(key);
         const auto current=text(field(key,binding));
         auto edited=current;
-        std::array<char,8193> buffer{};
+        std::array<char,256> buffer{};
         edited.copy(buffer.data(),buffer.size()-1);
         MenuControls::input("##setting","",buffer.data(),buffer.size());
         if(ImGui::IsItemEdited()){
@@ -450,29 +450,6 @@ class Panel {
         }
         ImGui::SameLine();
         line(t(label),MenuTextRole::Control);
-        ImGui::PopID();
-    }
-    void instantSwitchRow(const char* key,Label label,Label hint={"",""}){
-        const bool on=flag({"settings",key});
-        ImGui::TableNextRow();
-        ImGui::PushID(key);
-        ImGui::TableSetColumnIndex(0);
-        line(t(label),MenuTextRole::Control);
-        if(t(hint)[0])line(t(hint),MenuTextRole::Secondary);
-        ImGui::TableSetColumnIndex(1);
-        if(on){
-            primaryAction({"已开启","On"},"settings.patch",draft.empty(),{{"settings",{{key,false}}}});
-        }else{
-            action({"已关闭","Off"},"settings.patch",draft.empty(),{{"settings",{{key,true}}}});
-        }
-        ImGui::PopID();
-    }
-    void editToggle(const char* key,Label label){
-        ImGui::PushID(key);
-        line(t(label),MenuTextRole::Control);
-        const Label choices[]={{"关闭","Off"},{"开启","On"}};
-        int selected=yes(field(key))?1:0;
-        if(tabs("##toggle",choices,selected))draft[key]=selected!=0;
         ImGui::PopID();
     }
     void editNumber(const char* key,Label label,int fallback,double low,double high){

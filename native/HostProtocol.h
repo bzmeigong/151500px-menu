@@ -326,6 +326,7 @@ static void accept(const Json& event) {
             if(action=="extendAbove")taskName="向上扩展图层多选";
             if(action=="extendBelow")taskName="向下扩展图层多选";
             if(action=="convertSmartObject")taskName="转换为智能对象";
+            if(action=="renameLayer")taskName="重命名图层";
             notice.clear();taskError.clear();taskRecovery.clear();taskFailed=false;taskHasResult=false;completionStarted=0;
         }
         updateBusy(event.value("busy",false),event.value("queue_ready",false),event.value("queue_count",0));
