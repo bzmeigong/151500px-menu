@@ -161,9 +161,8 @@ class FontSampleRaster {
         face.weight=font->GetWeight();face.style=font->GetStyle();face.stretch=font->GetStretch();
         return face;
     }
-    IDWriteTextFormat* draftFormat(float em,DWRITE_TEXT_ALIGNMENT align,bool wrap,float leading,float autoLeadingRatio=1.2f){
-        const float ratio=(std::isfinite(autoLeadingRatio) && autoLeadingRatio>=.5f && autoLeadingRatio<=5.f)?autoLeadingRatio:1.2f;
-        const float effectiveLeading=leading>0.f?leading:em*ratio;
+    IDWriteTextFormat* draftFormat(float em,DWRITE_TEXT_ALIGNMENT align,bool wrap,float leading){
+        const float effectiveLeading=leading>0.f?leading:em*1.2f;
         const auto key=std::make_tuple(em,align,wrap,effectiveLeading);
         if(const auto known=draftFormats.find(key);known!=draftFormats.end())return known->second.Get();
         Ptr<IDWriteTextFormat> format;
@@ -284,13 +283,15 @@ public:
         UINT32 start=0;
         const auto fragment=[&](const DraftParagraph& paragraph,UINT32 from,UINT32 to,bool marker,float layoutWidth){
             DraftFragment result;
-            float runEm=0.f;
+            float firstRunEm=0.f;
             for(const auto& run:paragraph.runs){
-                if(std::max(from,run.range.startPosition)<std::min(to,run.range.startPosition+run.range.length))
-                    runEm=std::max(runEm,run.em);
+                if(std::max(from,run.range.startPosition)<std::min(to,run.range.startPosition+run.range.length)){
+                    firstRunEm=run.em;
+                    break;
+                }
             }
-            const float formatEm=runEm>0.f?runEm:em;
-            const auto format=draftFormat(formatEm,marker?DWRITE_TEXT_ALIGNMENT_LEADING:paragraph.align,wrap&&!marker,paragraph.leading,paragraph.autoLeadingRatio);
+            const float formatEm=firstRunEm>0.f?firstRunEm:em;
+            const auto format=draftFormat(formatEm,marker?DWRITE_TEXT_ALIGNMENT_LEADING:paragraph.align,wrap&&!marker,paragraph.leading);
             if(!format)return result;
             Ptr<IDWriteTextLayout> layout;
             auto text=paragraph.text.substr(from,to-from);
