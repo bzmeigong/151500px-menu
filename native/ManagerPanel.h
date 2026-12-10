@@ -420,6 +420,18 @@ class Panel {
         else if(issue=="incomplete")shortcutIssueLine({"请选择触发键","Choose a trigger key"});
         else if(issue=="invalid")shortcutIssueLine({"快捷键包含不支持的按键或组合","Unsupported shortcut key or combination"});
     }
+    void compactSwitchCell(const char* key,Label label){
+        const bool on=flag({"settings",key});
+        ImGui::PushID(key);
+        if(on){
+            primaryAction({"开","On"},"settings.patch",draft.empty(),{{"settings",{{key,false}}}});
+        }else{
+            action({"关","Off"},"settings.patch",draft.empty(),{{"settings",{{key,true}}}});
+        }
+        ImGui::SameLine();
+        line(t(label),MenuTextRole::Control);
+        ImGui::PopID();
+    }
     void instantSwitchRow(const char* key,Label label,Label hint={"",""}){
         const bool on=flag({"settings",key});
         ImGui::TableNextRow();
@@ -556,69 +568,60 @@ class Panel {
         const auto phase=s({"photoshop_start","phase"});
         const bool starting=flag({"photoshop_start","active"}) && (phase=="starting" || phase=="waiting-uxp");
 
-        // 1. Photoshop 运行状态卡片
-        extensionCard("##card-ps",{"Photoshop 运行状态","Photoshop Status"},connection,paused || !active || !uxpReady,
+        // 1. Photoshop 运行状态卡片（紧凑 2 行信息 + 单行操作栏）
+        extensionCard("##card-ps",{"Photoshop 状态","Photoshop Status"},connection,paused || !active || !uxpReady,
             !connected()?Label{"正在连接后台服务…","Connecting to background service…"}:
-                paused?Label{"已暂停热键、输入法 Hook 与自动安装；后台保持运行，随时可一键恢复","Hotkeys, IME hook, and auto-installs are paused while the background service stays running."}:
-                Label{"后台服务运行中，所有操作实时响应","Background service is online and ready."},
+                paused?Label{"扩展已暂停，后台保持运行","Extension paused while service stays running."}:Label{"",""},
             [&]{
                 if(ImGui::BeginTable("##ps-grid",2,ImGuiTableFlags_SizingStretchSame)){
                     const auto doc=s({"photoshop","document"});
                     const auto psVer=s({"photoshop","photoshop_version"});
                     const auto uxpVer=s({"photoshop","uxp_version"});
                     const auto toggleKey=s({"settings","shortcuts","toggle"});
-                    const auto menuState=t(paused?Label{"已暂停","Paused"}:
-                        flag({"menu","ready"})?Label{"已启用","Enabled"}:Label{"准备中","Starting"});
+                    std::string versions=psVer.empty()?std::string("-"):("PS "+psVer);
+                    if(!uxpVer.empty())versions+=" · UXP "+uxpVer;
                     ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0);fieldLine({"当前文档","Document"},doc.empty()?t({"Photoshop 首页","Photoshop home"}):doc,MenuTextRole::Control);
-                    ImGui::TableSetColumnIndex(1);fieldLine({"唤出菜单","Open menu"},toggleKey,MenuTextRole::Control);
+                    ImGui::TableSetColumnIndex(0);fieldLine({"文档","Doc"},doc.empty()?t({"首页","Home"}):doc,MenuTextRole::Control);
+                    ImGui::TableSetColumnIndex(1);fieldLine({"唤出键","Trigger"},toggleKey,MenuTextRole::Control);
                     ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0);fieldLine({"Photoshop","Photoshop"},psVer,MenuTextRole::Control);
-                    ImGui::TableSetColumnIndex(1);fieldLine({"执行插件","UXP plugin"},uxpVer,MenuTextRole::Control);
-                    ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0);fieldLine({"操作菜单","Action menu"},menuState,MenuTextRole::Control);
-                    ImGui::TableSetColumnIndex(1);fieldLine({"后台服务","Service"},t(connected()?Label{"在线","Online"}:Label{"连接中","Connecting"}),MenuTextRole::Control);
+                    ImGui::TableSetColumnIndex(0);fieldLine({"版本","Version"},versions,MenuTextRole::Control);
+                    ImGui::TableSetColumnIndex(1);fieldLine({"服务","Service"},t(connected()?Label{"在线","Online"}:Label{"连接中","Connecting"}),MenuTextRole::Control);
                     ImGui::EndTable();
                 }
                 if(s({"settings","shortcuts","toggle"})=="capslock"){
                     ImGui::Spacing();
-                    shortcutIssueLine({"提示：当前唤出键为旧版配置 capslock，新版默认已改为 tab（CapsLock 用于组合快捷键）。",
-                        "Note: Open key is still legacy 'capslock'. New default is 'tab' (CapsLock is for combo shortcuts)."});
-                    primaryAction({"一键改为默认 Tab","Switch to default Tab"},"settings.patch",draft.empty(),
+                    shortcutIssueLine({"提示：当前唤出键为旧版 capslock，新版默认为 tab。",
+                        "Note: Open key is legacy 'capslock' (default is 'tab')."});
+                    primaryAction({"一键改为 Tab","Switch to Tab"},"settings.patch",draft.empty(),
                         {{"settings",{{"shortcuts.toggle","tab"}}}});
                 }
                 ImGui::Spacing();
                 primaryAction(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
                     Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
                 ImGui::SameLine();
-                action({"刷新状态","Refresh"},"status",true,{{"refresh",true}});
+                action({"刷新","Refresh"},"status",true,{{"refresh",true}});
                 ImGui::SameLine();
                 action({"重启后台","Restart"},"service.restart",idle());
                 ImGui::SameLine();
-                action({"完全退出后台","Quit service"},"service.quit",canQuit());
+                action({"退出后台","Quit"},"service.quit",canQuit());
             });
 
-        // 2. 常用开关卡片（点击即生效，无需保存）
+        // 2. 常用开关（2x2 紧凑网格，点击即生效）
         extensionCard("##card-toggles",{"常用开关","Quick Toggles"},
-            t(paused?Label{"已暂停","Paused"}:Label{"运行中","Active"}),paused,
-            {"点击开关即时生效，无需额外保存","Changes take effect immediately."},
+            t(paused?Label{"已暂停","Paused"}:Label{"已启用","Active"}),paused,{"",""},
             [&]{
-                if(ImGui::BeginTable("##toggles-grid",2,ImGuiTableFlags_SizingStretchProp)){
-                    ImGui::TableSetupColumn("label",ImGuiTableColumnFlags_WidthStretch);
-                    ImGui::TableSetupColumn("switch",ImGuiTableColumnFlags_WidthFixed,84*scale);
-                    instantSwitchRow("enabled",{"操作菜单与快捷键","Menu & shortcuts"},
-                        {"关闭后暂停所有热键与菜单，后台保持运行","Pause hotkeys & menu while service stays running"});
-                    instantSwitchRow("ime_hook",{"输入法防干扰","IME hook"},
-                        {"在画布操作时自动切换英文，防止快捷键被输入法拦截","Keep shortcuts responsive in Chinese IME"});
-                    instantSwitchRow("remote_compatibility",{"远程操作兼容","Remote control compatibility"},
-                        {"通过向日葵、ToDesk 或远程桌面操作 PS 时开启","Enable when using Sunlogin, ToDesk, or RDP"});
-                    instantSwitchRow("shortcut_corner_tip",{"CapsLock 角落提示","CapsLock corner tip"},
-                        {"按住 CapsLock 时在屏幕角落显示组合键提示","Show combo shortcut hint while holding CapsLock"});
+                if(ImGui::BeginTable("##toggles-grid",2,ImGuiTableFlags_SizingStretchSame)){
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);compactSwitchCell("enabled",{"菜单与快捷键","Menu & shortcuts"});
+                    ImGui::TableSetColumnIndex(1);compactSwitchCell("ime_hook",{"输入法防干扰","IME hook"});
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);compactSwitchCell("remote_compatibility",{"远程操作兼容","Remote compatibility"});
+                    ImGui::TableSetColumnIndex(1);compactSwitchCell("shortcut_corner_tip",{"CapsLock 提示","CapsLock tip"});
                     ImGui::EndTable();
                 }
             });
 
-        // 2. 扩展组件一览卡片
+        // 3. 扩展组件一览卡片
         const auto uxpInst=s({"uxp","installation"});
         const auto filterInst=s({"filter_install","installation"});
         const auto filterPhase=s({"filter_install","phase"});
@@ -627,11 +630,10 @@ class Panel {
         const bool allReady=(!uxp() || (uxpInst=="installed" && flag({"uxp","enabled"}))) &&
             filterInst=="installed" && canvasInst=="installed" && !flag({"photoshop","uxp_recovery","active"});
         extensionCard("##card-ext",{"扩展组件","Extensions"},
-            t(allReady?Label{"全部就绪","All ready"}:Label{"有组件待处理","Action needed"}),!allReady,
-            {"查看核心插件与辅助组件状态，需要授权时可直接点击处理","Overview of core plugin and companion extensions."},
+            t(allReady?Label{"全部就绪","All ready"}:Label{"待处理","Action needed"}),!allReady,{"",""},
             [&]{
                 uxpRecovery();
-                if(ImGui::BeginTable("##ext-grid",3,ImGuiTableFlags_SizingStretchProp)){
+                if(ImGui::BeginTable("##ext-grid",3,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH)){
                     ImGui::TableSetupColumn("name",ImGuiTableColumnFlags_WidthFixed,130*scale);
                     ImGui::TableSetupColumn("status",ImGuiTableColumnFlags_WidthStretch);
                     ImGui::TableSetupColumn("act",ImGuiTableColumnFlags_WidthFixed,100*scale);
@@ -769,7 +771,7 @@ class Panel {
                 t(flag({"settings","enabled"})?Label{"已启用","Enabled"}:Label{"已暂停","Paused"}),!flag({"settings","enabled"}),
                 {"点击开关即时生效","Changes apply immediately."},
                 [&]{
-                    if(ImGui::BeginTable("##beh-core",2,ImGuiTableFlags_SizingStretchProp)){
+                    if(ImGui::BeginTable("##beh-core",2,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH)){
                         ImGui::TableSetupColumn("label",ImGuiTableColumnFlags_WidthStretch);
                         ImGui::TableSetupColumn("switch",ImGuiTableColumnFlags_WidthFixed,84*scale);
                         instantSwitchRow("enabled",{"操作菜单与快捷键","Menu & shortcuts"});
@@ -783,7 +785,7 @@ class Panel {
                 t({"即时生效","Instant"}),false,
                 {"控制菜单收起方式与后台启动行为","Menu dismissal and startup preferences."},
                 [&]{
-                    if(ImGui::BeginTable("##beh-win",2,ImGuiTableFlags_SizingStretchProp)){
+                    if(ImGui::BeginTable("##beh-win",2,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH)){
                         ImGui::TableSetupColumn("label",ImGuiTableColumnFlags_WidthStretch);
                         ImGui::TableSetupColumn("switch",ImGuiTableColumnFlags_WidthFixed,84*scale);
                         instantSwitchRow("right_click_hide",{"在菜单内右键收起","Right-click to dismiss menu"});
