@@ -199,7 +199,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         else if(scale)target[key]=Math.fround(value/100)*100;
         else if(auto){target.autoLeading=true;delete target.leading;delete target.impliedLeading;}
         else{
-          const unit=target[key]?._unit==='pointsUnit'?'pointsUnit':'pixelsUnit';
+          const inheritedUnit=target[key]?._unit||target.baseParentStyle?.[key]?._unit||text.textStyleRange?.[0]?.textStyle?.baseParentStyle?.[key]?._unit;
+          const unit=inheritedUnit==='pointsUnit'?'pointsUnit':'pixelsUnit';
           // Photoshop stores these distances as single-precision values.
           target[key]={_unit:unit,_value:Math.fround(unit==='pixelsUnit'?value*resolution/72:value)};
           if(key==='leading')target.autoLeading=false;
@@ -411,6 +412,11 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         const offset=baseline===undefined||baseline===0?0:pixels(baseline,resolution);
         if(field==='textStyle'&&Number.isFinite(offset))delete style.baselineShift;
         if(field==='textStyle'&&style.autoLeading===true)delete style.leading;
+        if(field==='textStyle')for(const k of ['size','leading'])if(style[k]&&typeof style[k]==='object'&&'_unit' in style[k]&&'_value' in style[k]){
+          if(style[k]._unit==='pointsUnit'&&resolution===undefined)resolution=ps.app.activeDocument.resolution;
+          const px=pixels(style[k],resolution);
+          if(Number.isFinite(px))style[k]=Math.fround(px);
+        }
         if(field==='paragraphStyle'&&style.hyphenate===true)
           for(const [key,value] of Object.entries(hyphenationDefaults))if(style[key]===undefined)style[key]=value;
         // Photoshop omits the mojikumi descriptor when the selected set is Off.
@@ -1463,33 +1469,36 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     }
     const scale=Math.min(1,1024/Math.max(w,h));
     const width=Math.max(1,Math.round(w*scale)),height=Math.max(1,Math.round(h*scale));
-    const image=await ps.imaging.getPixels({documentID:doc.id,historyStateID:expected.history,
-      sourceBounds:{left:0,top:0,right:w,bottom:h},targetSize:{width,height},
-      componentSize:8,colorSpace:'RGB',colorProfile:'sRGB IEC61966-2.1',applyAlpha:false});
-    try{
-      const data=image.imageData,b=image.sourceBounds,level=image.level??0;
-      if(!Number.isInteger(level)||level<0||level>30||!data||data.componentSize!==8||
-         ![3,4].includes(data.components)||![data.width,data.height].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=1024))
-        throw Error('原画布像素格式无效');
-      const rgba=new Uint8Array(width*height*4);
-      if(data.width && data.height){
-        const raw=await data.getData({chunky:true}),step=2**level;
-        if(raw.length!==data.width*data.height*data.components || !b || ![b.left,b.top,b.right,b.bottom].every(Number.isFinite) ||
-           b.left<0||b.top<0||b.right<=b.left||b.bottom<=b.top||b.right>Math.ceil(w/step)||b.bottom>Math.ceil(h/step))
-          throw Error('原画布像素边界无效');
-        const left=Math.min(width-1,Math.round(b.left*step*width/w)),top=Math.min(height-1,Math.round(b.top*step*height/h));
-        const right=Math.max(left+1,Math.min(width,Math.round(b.right*step*width/w)));
-        const bottom=Math.max(top+1,Math.min(height,Math.round(b.bottom*step*height/h)));
-        for(let y=top;y<bottom;++y)for(let x=left;x<right;++x){
-          const i=(Math.floor((y-top)*data.height/(bottom-top))*data.width+Math.floor((x-left)*data.width/(right-left)))*data.components;
-          const j=(y*width+x)*4;
-          rgba[j]=raw[i];rgba[j+1]=raw[i+1];rgba[j+2]=raw[i+2];rgba[j+3]=data.components===4?raw[i+3]:255;
-        }
-      }
+    return ps.core.executeAsModal(async()=>{
       if(!await current())return {stale:true};
-      await writePixels(rgba);
-      return {...frame,width,height,encoding:'rgba'};
-    }finally{image.imageData?.dispose();}
+      const image=await ps.imaging.getPixels({documentID:doc.id,historyStateID:expected.history,
+        sourceBounds:{left:0,top:0,right:w,bottom:h},targetSize:{width,height},
+        componentSize:8,colorSpace:'RGB',colorProfile:'sRGB IEC61966-2.1',applyAlpha:false});
+      try{
+        const data=image.imageData,b=image.sourceBounds,level=image.level??0;
+        if(!Number.isInteger(level)||level<0||level>30||!data||data.componentSize!==8||
+           ![3,4].includes(data.components)||![data.width,data.height].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=1024))
+          throw Error('原画布像素格式无效');
+        const rgba=new Uint8Array(width*height*4);
+        if(data.width && data.height){
+          const raw=await data.getData({chunky:true}),step=2**level;
+          if(raw.length!==data.width*data.height*data.components || !b || ![b.left,b.top,b.right,b.bottom].every(Number.isFinite) ||
+             b.left<0||b.top<0||b.right<=b.left||b.bottom<=b.top||b.right>Math.ceil(w/step)||b.bottom>Math.ceil(h/step))
+            throw Error('原画布像素边界无效');
+          const left=Math.min(width-1,Math.round(b.left*step*width/w)),top=Math.min(height-1,Math.round(b.top*step*height/h));
+          const right=Math.max(left+1,Math.min(width,Math.round(b.right*step*width/w)));
+          const bottom=Math.max(top+1,Math.min(height,Math.round(b.bottom*step*height/h)));
+          for(let y=top;y<bottom;++y)for(let x=left;x<right;++x){
+            const i=(Math.floor((y-top)*data.height/(bottom-top))*data.width+Math.floor((x-left)*data.width/(right-left)))*data.components;
+            const j=(y*width+x)*4;
+            rgba[j]=raw[i];rgba[j+1]=raw[i+1];rgba[j+2]=raw[i+2];rgba[j+3]=data.components===4?raw[i+3]:255;
+          }
+        }
+        if(!await current())return {stale:true};
+        await writePixels(rgba);
+        return {...frame,width,height,encoding:'rgba'};
+      }finally{image.imageData?.dispose();}
+    },{commandName:'读取原画布',timeOut:0});
   }
   return {read,canvas,replace,split,prepareObject,finishObject,menuSource,fonts:availableFonts};
 }

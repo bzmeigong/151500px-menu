@@ -11,9 +11,11 @@ static ImU32 photoshopPasteboardColor() {
     return IM_COL32(gray,gray,gray,255);
 }
 static void theme() {
-    // Menu controls use the next brighter palette, wrapping light to dark.
+    // Menu controls use the next brighter palette; when PS is on its lightest skin,
+    // use light-gray instead of wrapping to dark.
     // Pasteboard and layer label colors still follow the actual host theme.
-    const int i=managerAppearance?photoshopThemeIndex():(photoshopThemeIndex()+3)%4;
+    const int psIdx=photoshopThemeIndex();
+    const int i=managerAppearance?psIdx:(psIdx==0?1:psIdx-1);
     auto& style=ImGui::GetStyle();style=ImGuiStyle();
     if (i<2) ImGui::StyleColorsLight();else ImGui::StyleColorsDark();
     auto gray=[](int v){float f=v/255.f;return ImVec4(f,f,f,1);};

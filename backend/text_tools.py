@@ -531,6 +531,25 @@ class TextTools:
                     doc_px_per_pt=(float(resolution)/72.0)*transform_scale if (type(resolution) in (int,float) and math.isfinite(resolution) and resolution>0) else 0.0
                     if math.isfinite(doc_px_per_pt) and doc_px_per_pt>0:
                         public['doc_px_per_pt']=doc_px_per_pt
+                    auto_leading_ratio=0.0
+                    para_runs=raw.get('paragraphStyleRange') if isinstance(raw,dict) else None
+                    if isinstance(para_runs,list) and para_runs:
+                        first_ps=para_runs[0].get('paragraphStyle') if isinstance(para_runs[0],dict) else None
+                        root_para=first_ps.get('baseParentStyle') if isinstance(first_ps,dict) and isinstance(first_ps.get('baseParentStyle'),dict) else {}
+                        for pr in para_runs:
+                            ps=pr.get('paragraphStyle') if isinstance(pr,dict) else None
+                            if not isinstance(ps,dict):continue
+                            chain=[ps]
+                            while isinstance(chain[-1].get('baseParentStyle'),dict):chain.append(chain[-1]['baseParentStyle'])
+                            chain.append(root_para)
+                            val=next((s['autoLeadingPercentage'] for s in chain if 'autoLeadingPercentage' in s),None)
+                            if type(val) in (int,float) and math.isfinite(val) and val>0:
+                                ratio=float(val)/100.0 if val>10 else float(val)
+                                if 0.5<=ratio<=5.0:
+                                    auto_leading_ratio=ratio
+                                    break
+                    if auto_leading_ratio>0:
+                        public['auto_leading_ratio']=auto_leading_ratio
                     if public.get('box_size') and doc_px_per_pt>0:
                         em=0.0
                         for entry in ranges.get('textStyle',[]):

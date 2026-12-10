@@ -452,6 +452,7 @@ inline bool MenuToolsPanel::shapeDraftRange(std::string_view text,int start,cons
         paragraph.first=number(at("firstLineIndent",first),0)*point;
         paragraph.before=number(at("spaceBefore",first),0)*point;paragraph.after=number(at("spaceAfter",first),0)*point;
         paragraph.leading=number(at("leading",first),0)*point;
+        paragraph.autoLeadingRatio=autoLeadingRatio;
         const auto align=at("align",first);
         if(align=="居中")paragraph.align=DWRITE_TEXT_ALIGNMENT_CENTER;
         else if(align=="右对齐")paragraph.align=DWRITE_TEXT_ALIGNMENT_TRAILING;

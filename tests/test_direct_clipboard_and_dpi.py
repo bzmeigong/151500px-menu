@@ -110,6 +110,74 @@ class DirectClipboardAndDpiTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(received['doc_px_per_pt'], expected_px_per_pt, places=5)
             self.assertAlmostEqual(received['box_font_pixels'], expected_box_em, places=4)
 
+    async def test_text_read_emits_auto_leading_ratio_from_paragraph_style(self):
+        for para_style, expected in (
+            ({'autoLeadingPercentage': 1.75}, 1.75),
+            ({'baseParentStyle': {'autoLeadingPercentage': 150}}, 1.5),
+            ({}, None),
+        ):
+            raw = {
+                'textStyleRange': [{'from': 0, 'to': 4, 'textStyle': {'size': {'_unit': 'pointsUnit', '_value': 20}}}],
+                'paragraphStyleRange': [{'from': 0, 'to': 4, 'paragraphStyle': para_style}],
+            }
+            snapshot = {
+                'text': 'abcd', 'name': 'body', 'revision': 'r1',
+                'typography_supported': True, 'resolution': 72,
+                'box_size': [400, 200], 'style_source': raw, 'target': TARGET,
+            }
+            bridge = SimpleNamespace(transport=SimpleNamespace(call=Mock(return_value={'session': 'sess-1', 'text': snapshot})))
+            tools = TextTools(SimpleNamespace(bridge=bridge))
+            tools.available = Mock()
+            received = await tools.read({})
+            if expected is None:
+                self.assertNotIn('auto_leading_ratio', received)
+            else:
+                self.assertAlmostEqual(received['auto_leading_ratio'], expected, places=5)
+
+    async def test_rename_layer_default_and_shortcut_export_import(self):
+        import json
+        from backend.manager_protocol import ManagerProtocol, SHORTCUTS
+        self.assertEqual(DEFAULTS['shortcuts']['renameLayer'], 'f2')
+        self.assertIn('renameLayer', SHORTCUTS)
+        with TemporaryDirectory() as folder:
+            cfg = Path(folder) / 'settings.json'
+            legacy = copy.deepcopy(DEFAULTS)
+            del legacy['shortcuts']['renameLayer']
+            cfg.write_text(json.dumps(legacy), 'utf-8')
+            prefs = Settings(cfg)
+            self.assertEqual(prefs.get()['shortcuts']['renameLayer'], 'f2')
+
+            saved = []
+            async def fake_dispatch(action, args):
+                if action == 'settings.save':
+                    res = prefs.save(args['settings'])
+                    saved.append(res)
+                    return {'settings': res}
+                raise AssertionError(action)
+
+            app = SimpleNamespace(preferences=prefs, dispatch=fake_dispatch, closing=False, updating=False)
+            proto = ManagerProtocol(app)
+            export_path = Path(folder) / 'my-shortcuts.json'
+            out = await proto.request('settings.shortcuts.export', {'path': str(export_path)})
+            self.assertIn('导出', out['message'])
+            exported = json.loads(export_path.read_text('utf-8'))
+            self.assertEqual(exported['format'], '151500px-menu-shortcuts')
+            self.assertEqual(exported['shortcuts']['renameLayer'], 'f2')
+
+            # Modify exported file and import it back
+            exported['shortcuts']['renameLayer'] = 'f3'
+            export_path.write_text(json.dumps(exported), 'utf-8')
+            imp = await proto.request('settings.shortcuts.import', {'path': str(export_path)})
+            self.assertIn('导入', imp['message'])
+            self.assertEqual(prefs.get()['shortcuts']['renameLayer'], 'f3')
+            self.assertEqual(len(saved), 1)
+
+            # Reject invalid/empty JSON
+            bad_path = Path(folder) / 'bad.json'
+            bad_path.write_text('{"unknown": "f2"}', 'utf-8')
+            with self.assertRaises(ValueError):
+                await proto.request('settings.shortcuts.import', {'path': str(bad_path)})
+
 
 if __name__ == '__main__':
     unittest.main()

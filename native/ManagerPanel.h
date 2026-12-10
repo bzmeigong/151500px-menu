@@ -15,11 +15,9 @@ struct Label {
     const char* english;
     const char* get(bool englishMode)const{return englishMode?english:chinese;}
 };
-enum class Page { Overview, Shortcuts, Behavior, Advanced, Plugins, Packages, Com, Updates, Diagnostics, Stability, Tasks, Logs };
-inline constexpr Label groups[]={{"概览","Overview"},{"菜单设置","Menu settings"},{"插件管理","Plugins"},{"维护","Maintenance"}};
-inline constexpr Label settingsTabs[]={{"快捷键","Shortcuts"},{"菜单行为","Menu behavior"},{"高级设置","Advanced"}};
-inline constexpr Label pluginTabs[]={{"组件安装","Components"},{"离线安装包","Offline packages"},{"Photoshop COM 默认版本","Default Photoshop COM version"}};
-inline constexpr Label maintenanceTabs[]={{"应用更新","App updates"},{"诊断","Diagnostics"},{"自动稳定性测试","Stability tests"},{"最近任务","Recent tasks"},{"日志","Logs"}};
+enum class Page { Overview, Shortcuts, Settings, Updates, Logs, Diagnostics, Tasks, Stability };
+inline constexpr Label groups[]={{"概览","Overview"},{"快捷键","Shortcuts"},{"设置","Settings"},{"更新","Updates"},{"日志","Logs"}};
+inline constexpr Label logTabs[]={{"日志","Logs"},{"诊断","Diagnostics"},{"最近任务","Tasks"},{"稳定性测试","Stability"}};
 
 inline IFileDialog* activeDialog=nullptr;
 inline void cancelDialog(){if(activeDialog)activeDialog->Close(HRESULT_FROM_WIN32(ERROR_CANCELLED));}
@@ -126,7 +124,7 @@ class Panel {
     Json requestedShortcuts,checkedShortcuts,shortcutRowIssues;
     int group=0,tab=0,diagnosticScope=0,testProfile=0;
     std::string pending,notice,photoshopPath,logText,packageToken,packageKind,packageDescription,taskId,comId,comDetails,comDefaultName,comDefaultPath;
-    std::string releaseNotesVersion,lastUpdatePhase,queuedAction;
+    std::string releaseNotesVersion,lastUpdatePhase,queuedAction,shortcutFilter;
     Json queuedArgs=Json::object();
     Rows comVersions;
     Clock::time_point refresh{},sent{},shortcutCheckAfter{};
@@ -156,18 +154,21 @@ class Panel {
     }
     bool uxp()const{return value({"photoshop","execution_backend"})=="uxp-local-files";}
     Page page()const{
-        return group==0?Page::Overview:group==1?static_cast<Page>(int(Page::Shortcuts)+tab):
-            group==2?static_cast<Page>(int(Page::Plugins)+tab):static_cast<Page>(int(Page::Updates)+tab);
+        if(group==0)return Page::Overview;
+        if(group==1)return Page::Shortcuts;
+        if(group==2)return Page::Settings;
+        if(group==3)return Page::Updates;
+        return static_cast<Page>(int(Page::Logs)+tab);
     }
     bool navigation(Label name,int toGroup,int toTab){
         if(!button(name))return false;
         group=toGroup;tab=toTab;return true;
     }
-    template<size_t N> bool tabs(const char* id,const Label (&labels)[N],int& selected){
+    template<size_t N> bool tabs(const char* id,const Label (&labels)[N],int& selected,bool inlineGroup=false){
         const char* names[N];
         for(size_t i=0;i<N;++i)names[i]=t(labels[i]);
         for(const char* name:names)requireText(name);
-        return MenuControls::segments(id,names,selected,scale);
+        return MenuControls::segments(id,names,selected,scale,inlineGroup);
     }
     bool button(Label label,bool enabled=true){
         const char* name=t(label);requireText(name);
@@ -317,7 +318,10 @@ class Panel {
             }
         }
         if(notice.empty())notice=t({"操作完成","Done"});
-        if(action=="settings.patch")draft.clear();
+        if(action=="settings.patch" || action=="settings.shortcuts.import"){
+            draft.clear();
+            checkedShortcuts=requestedShortcuts=Json{};
+        }
         if(action=="package.preview" || action=="plugin.download")rememberPackage(data);
         if(action=="logs.read")logText=text(valueAt(data,{"text"}));
         if(action=="service.quit" || action=="service.restart" || action=="service.restart.desktop" || action=="application.update.install")
@@ -378,6 +382,22 @@ class Panel {
         MenuControls::input(id,"",buffer.data(),buffer.size());
         if(ImGui::IsItemEdited())value=buffer.data();
     }
+    void editInline(const char* key,const char* binding=nullptr){
+        ImGui::PushID(key);
+        const auto current=text(field(key,binding));
+        auto edited=current;
+        std::array<char,8193> buffer{};
+        edited.copy(buffer.data(),buffer.size()-1);
+        MenuControls::input("##setting","",buffer.data(),buffer.size());
+        if(ImGui::IsItemEdited()){
+            edited=buffer.data();
+            if(current!=edited){
+                draft[key]=std::move(edited);
+                if(binding)shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(180);
+            }
+        }
+        ImGui::PopID();
+    }
     void edit(const char* key,Label label,const char* binding=nullptr){
         ImGui::PushID(key);
         const auto current=text(field(key,binding));
@@ -419,6 +439,33 @@ class Panel {
         else if(issue=="required")shortcutIssueLine({"唤出与收起快捷键不能为空","Open and close shortcuts are required"});
         else if(issue=="incomplete")shortcutIssueLine({"请选择触发键","Choose a trigger key"});
         else if(issue=="invalid")shortcutIssueLine({"快捷键包含不支持的按键或组合","Unsupported shortcut key or combination"});
+    }
+    void compactSwitchCell(const char* key,Label label){
+        const bool on=flag({"settings",key});
+        ImGui::PushID(key);
+        if(on){
+            primaryAction({"开","On"},"settings.patch",draft.empty(),{{"settings",{{key,false}}}});
+        }else{
+            action({"关","Off"},"settings.patch",draft.empty(),{{"settings",{{key,true}}}});
+        }
+        ImGui::SameLine();
+        line(t(label),MenuTextRole::Control);
+        ImGui::PopID();
+    }
+    void instantSwitchRow(const char* key,Label label,Label hint={"",""}){
+        const bool on=flag({"settings",key});
+        ImGui::TableNextRow();
+        ImGui::PushID(key);
+        ImGui::TableSetColumnIndex(0);
+        line(t(label),MenuTextRole::Control);
+        if(t(hint)[0])line(t(hint),MenuTextRole::Secondary);
+        ImGui::TableSetColumnIndex(1);
+        if(on){
+            primaryAction({"已开启","On"},"settings.patch",draft.empty(),{{"settings",{{key,false}}}});
+        }else{
+            action({"已关闭","Off"},"settings.patch",draft.empty(),{{"settings",{{key,true}}}});
+        }
+        ImGui::PopID();
     }
     void editToggle(const char* key,Label label){
         ImGui::PushID(key);
@@ -541,158 +588,211 @@ class Panel {
         const auto phase=s({"photoshop_start","phase"});
         const bool starting=flag({"photoshop_start","active"}) && (phase=="starting" || phase=="waiting-uxp");
 
-        // 1. Photoshop 运行状态卡片
-        extensionCard("##card-ps",{"Photoshop 运行状态","Photoshop Status"},connection,paused || !active || !uxpReady,
+        // 1. Photoshop 运行状态卡片（紧凑 2 行信息 + 单行操作栏）
+        extensionCard("##card-ps",{"Photoshop 状态","Photoshop Status"},connection,paused || !active || !uxpReady,
             !connected()?Label{"正在连接后台服务…","Connecting to background service…"}:
-                paused?Label{"已暂停热键、输入法 Hook 与自动安装；后台保持运行，随时可一键恢复","Hotkeys, IME hook, and auto-installs are paused while the background service stays running."}:
-                Label{"后台服务运行中，所有操作实时响应","Background service is online and ready."},
+                paused?Label{"扩展已暂停，后台保持运行","Extension paused while service stays running."}:Label{"",""},
             [&]{
                 if(ImGui::BeginTable("##ps-grid",2,ImGuiTableFlags_SizingStretchSame)){
                     const auto doc=s({"photoshop","document"});
                     const auto psVer=s({"photoshop","photoshop_version"});
                     const auto uxpVer=s({"photoshop","uxp_version"});
                     const auto toggleKey=s({"settings","shortcuts","toggle"});
-                    const auto menuState=t(paused?Label{"已暂停","Paused"}:
-                        flag({"menu","ready"})?Label{"已启用","Enabled"}:Label{"准备中","Starting"});
+                    std::string versions=psVer.empty()?std::string("-"):("PS "+psVer);
+                    if(!uxpVer.empty())versions+=" · UXP "+uxpVer;
                     ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0);fieldLine({"当前文档","Document"},doc.empty()?t({"Photoshop 首页","Photoshop home"}):doc,MenuTextRole::Control);
-                    ImGui::TableSetColumnIndex(1);fieldLine({"唤出菜单","Open menu"},toggleKey,MenuTextRole::Control);
+                    ImGui::TableSetColumnIndex(0);fieldLine({"文档","Doc"},doc.empty()?t({"首页","Home"}):doc,MenuTextRole::Control);
+                    ImGui::TableSetColumnIndex(1);fieldLine({"唤出键","Trigger"},toggleKey,MenuTextRole::Control);
                     ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0);fieldLine({"Photoshop","Photoshop"},psVer,MenuTextRole::Control);
-                    ImGui::TableSetColumnIndex(1);fieldLine({"执行插件","UXP plugin"},uxpVer,MenuTextRole::Control);
-                    ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0);fieldLine({"操作菜单","Action menu"},menuState,MenuTextRole::Control);
-                    ImGui::TableSetColumnIndex(1);fieldLine({"后台服务","Service"},t(connected()?Label{"在线","Online"}:Label{"连接中","Connecting"}),MenuTextRole::Control);
+                    ImGui::TableSetColumnIndex(0);fieldLine({"版本","Version"},versions,MenuTextRole::Control);
+                    ImGui::TableSetColumnIndex(1);fieldLine({"服务","Service"},t(connected()?Label{"在线","Online"}:Label{"连接中","Connecting"}),MenuTextRole::Control);
                     ImGui::EndTable();
                 }
                 if(s({"settings","shortcuts","toggle"})=="capslock"){
                     ImGui::Spacing();
-                    shortcutIssueLine({"提示：当前唤出键为旧版配置 capslock，新版默认已改为 tab（CapsLock 用于组合快捷键）。",
-                        "Note: Open key is still legacy 'capslock'. New default is 'tab' (CapsLock is for combo shortcuts)."});
-                    primaryAction({"一键改为默认 Tab","Switch to default Tab"},"settings.patch",draft.empty(),
+                    shortcutIssueLine({"提示：当前唤出键为旧版 capslock，新版默认为 tab。",
+                        "Note: Open key is legacy 'capslock' (default is 'tab')."});
+                    primaryAction({"一键改为 Tab","Switch to Tab"},"settings.patch",draft.empty(),
                         {{"settings",{{"shortcuts.toggle","tab"}}}});
                 }
                 ImGui::Spacing();
-                if(paused){
-                    primaryAction({"恢复扩展","Resume extension"},"settings.patch",draft.empty(),
-                        {{"settings",{{"enabled",true}}}});
-                    ImGui::SameLine();
-                    action(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
-                        Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
-                }else{
-                    primaryAction(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
-                        Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
-                    ImGui::SameLine();
-                    action({"暂停扩展","Pause extension"},"settings.patch",draft.empty(),
-                        {{"settings",{{"enabled",false}}}});
-                }
+                primaryAction(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
+                    Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
                 ImGui::SameLine();
-                action({"刷新状态","Refresh"},"status",true,{{"refresh",true}});
+                if(paused)primaryAction({"恢复扩展","Resume"},"settings.patch",draft.empty(),{{"settings",{{"enabled",true}}}});
+                else action({"暂停扩展","Pause"},"settings.patch",draft.empty(),{{"settings",{{"enabled",false}}}});
+                ImGui::SameLine();
+                action({"刷新","Refresh"},"status",true,{{"refresh",true}});
                 ImGui::SameLine();
                 action({"重启后台","Restart"},"service.restart",idle());
                 ImGui::SameLine();
-                action({"完全退出后台","Quit service"},"service.quit",canQuit());
+                action({"退出后台","Quit"},"service.quit",canQuit());
             });
 
-        // 2. 扩展组件一览卡片
+        // 2. 扩展组件卡片（直接就地操作，无需跳页）
         const auto uxpInst=s({"uxp","installation"});
+        const bool uxpInstalled=flag({"uxp","installed"});
+        const bool uxpEnabled=flag({"uxp","enabled"});
+        const bool uxpMatchesBuiltin=flag({"uxp","matches_builtin"});
+        const bool autoUxp=flag({"uxp_auto_update","enabled"});
+        const bool needsRepair=flag({"uxp","registration","needs_repair"});
+        const bool langPending=flag({"uxp","language_pending"});
         const auto filterInst=s({"filter_install","installation"});
         const auto filterPhase=s({"filter_install","phase"});
+        const bool autoFilter=flag({"filter_install","enabled"});
+        const bool filterNeedAuth=autoFilter && filterPhase=="permission";
         const auto canvasInst=s({"canvas_install","installation"});
         const auto canvasPhase=s({"canvas_install","phase"});
-        const bool allReady=(!uxp() || (uxpInst=="installed" && flag({"uxp","enabled"}))) &&
+        const bool autoCanvas=flag({"canvas_install","enabled"});
+        const bool canvasNeedAuth=canvasPhase=="permission";
+        const bool allReady=(!uxp() || (uxpInst=="installed" && uxpEnabled && !needsRepair)) &&
             filterInst=="installed" && canvasInst=="installed" && !flag({"photoshop","uxp_recovery","active"});
         extensionCard("##card-ext",{"扩展组件","Extensions"},
-            t(allReady?Label{"全部就绪","All ready"}:Label{"有组件待处理","Action needed"}),!allReady,
-            {"查看核心插件与辅助组件状态，需要授权时可直接点击处理","Overview of core plugin and companion extensions."},
+            t(allReady?Label{"全部就绪","All ready"}:Label{"待处理","Action needed"}),!allReady,{"",""},
             [&]{
                 uxpRecovery();
-                if(ImGui::BeginTable("##ext-grid",3,ImGuiTableFlags_SizingStretchProp)){
-                    ImGui::TableSetupColumn("name",ImGuiTableColumnFlags_WidthFixed,130*scale);
+                if(ImGui::BeginTable("##ext-grid",3,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH)){
+                    ImGui::TableSetupColumn("name",ImGuiTableColumnFlags_WidthFixed,120*scale);
                     ImGui::TableSetupColumn("status",ImGuiTableColumnFlags_WidthStretch);
-                    ImGui::TableSetupColumn("act",ImGuiTableColumnFlags_WidthFixed,100*scale);
+                    ImGui::TableSetupColumn("act",ImGuiTableColumnFlags_WidthFixed,255*scale);
                     if(uxp()){
                         ImGui::TableNextRow();
-                        ImGui::TableSetColumnIndex(0);line(t({"UXP 执行插件","UXP Plugin"}),MenuTextRole::Control);
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::AlignTextToFramePadding();
+                        line(t({"UXP 执行插件","UXP Plugin"}),MenuTextRole::Control);
                         ImGui::TableSetColumnIndex(1);
+                        ImGui::AlignTextToFramePadding();
                         std::string st=t(installationStatus(uxpInst));
-                        if(uxpInst=="installed"){
+                        if(uxpInstalled){
                             const auto v=s({"uxp","version"});
                             if(!v.empty())st+=" · v"+v;
-                            st+=" · ";st+=t(flag({"uxp","enabled"})?Label{"已启用","Enabled"}:Label{"已暂停","Paused"});
+                            st+=" · ";st+=t(uxpEnabled?Label{"已启用","Enabled"}:Label{"已暂停","Paused"});
                         }
                         line(st,MenuTextRole::Secondary);
                         ImGui::TableSetColumnIndex(2);
                         ImGui::PushID("ov-uxp");
-                        navigation({"管理","Manage"},2,0);
+                        if(!uxpInstalled || !uxpMatchesBuiltin)
+                            primaryAction(uxpInstalled?Label{"更新","Update"}:Label{"安装","Install"},
+                                "uxp.install",idle(),{{"photoshop_exe",photoshopPath}});
+                        else
+                            action({"重装","Reinstall"},"uxp.install",idle(),{{"photoshop_exe",photoshopPath}});
+                        ImGui::SameLine();
+                        action(uxpEnabled?Label{"暂停","Pause"}:Label{"启用","Enable"},
+                            uxpEnabled?"uxp.disable":"uxp.enable",idle() && uxpInstalled);
+                        ImGui::SameLine();
+                        if(button(showUxpDetails?Label{"收起","Less"}:Label{"更多","More"}))
+                            showUxpDetails=!showUxpDetails;
                         ImGui::PopID();
                     }
                     {
                         ImGui::TableNextRow();
-                        ImGui::TableSetColumnIndex(0);line(t({"诊断滤镜","Diagnostic Filter"}),MenuTextRole::Control);
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::AlignTextToFramePadding();
+                        line(t({"诊断滤镜","Diagnostic Filter"}),MenuTextRole::Control);
                         ImGui::TableSetColumnIndex(1);
+                        ImGui::AlignTextToFramePadding();
                         std::string st=t(installationStatus(filterInst));
-                        if(filterPhase=="permission")st+=" · "+std::string(t({"需要管理员授权","Approval needed"}));
+                        if(filterPhase=="permission")st+=" · "+std::string(t({"需要授权","Approval needed"}));
                         else if(filterPhase=="waiting")st+=" · "+std::string(t({"关闭 PS 后完成","Close PS to finish"}));
+                        else if(filterPhase=="authorizing")st+=" · "+std::string(t({"等待确认","Authorizing"}));
                         line(st,MenuTextRole::Secondary);
                         ImGui::TableSetColumnIndex(2);
                         ImGui::PushID("ov-filter");
-                        if(flag({"filter_install","enabled"}) && filterPhase=="permission")
-                            primaryAction({"授权安装","Authorize"},"filter.authorize",idle());
-                        else navigation({"查看","View"},2,0);
+                        if(filterInst!="installed" || filterPhase=="error" || filterNeedAuth)
+                            primaryAction(filterNeedAuth?Label{"授权安装","Authorize"}:Label{"安装","Install"},
+                                "filter.authorize",idle());
+                        else
+                            action({"检查 / 重装","Reinstall"},"filter.authorize",idle());
+                        ImGui::SameLine();
+                        if(button(showFilterDetails?Label{"收起","Less"}:Label{"详情","Details"}))
+                            showFilterDetails=!showFilterDetails;
                         ImGui::PopID();
                     }
                     {
                         ImGui::TableNextRow();
-                        ImGui::TableSetColumnIndex(0);line(t({"画布背景组件","Canvas Background"}),MenuTextRole::Control);
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::AlignTextToFramePadding();
+                        line(t({"画布背景组件","Canvas Background"}),MenuTextRole::Control);
                         ImGui::TableSetColumnIndex(1);
+                        ImGui::AlignTextToFramePadding();
                         std::string st=t(installationStatus(canvasInst));
-                        if(canvasPhase=="permission")st+=" · "+std::string(t({"需要管理员授权","Approval needed"}));
+                        if(canvasPhase=="permission")st+=" · "+std::string(t({"需要授权","Approval needed"}));
                         else if(canvasPhase=="waiting")st+=" · "+std::string(t({"关闭 PS 后完成","Close PS to finish"}));
+                        else if(canvasPhase=="authorizing")st+=" · "+std::string(t({"等待确认","Authorizing"}));
                         line(st,MenuTextRole::Secondary);
                         ImGui::TableSetColumnIndex(2);
                         ImGui::PushID("ov-canvas");
-                        if(canvasPhase=="permission")
-                            primaryAction({"授权安装","Authorize"},"canvas.authorize",idle());
-                        else navigation({"查看","View"},2,0);
+                        if(canvasInst!="installed" || canvasPhase=="error" || canvasNeedAuth)
+                            primaryAction(canvasNeedAuth?Label{"授权安装","Authorize"}:Label{"安装","Install"},
+                                "canvas.authorize",idle());
+                        else
+                            action({"检查 / 重装","Reinstall"},"canvas.authorize",idle());
+                        ImGui::SameLine();
+                        if(button(showCanvasDetails?Label{"收起","Less"}:Label{"详情","Details"}))
+                            showCanvasDetails=!showCanvasDetails;
                         ImGui::PopID();
                     }
                     ImGui::EndTable();
                 }
+                if(uxp() && showUxpDetails){
+                    ImGui::Spacing();
+                    const auto error=s({"uxp","error"});
+                    if(!error.empty())line(error,MenuTextRole::Secondary);
+                    const auto dir=s({"uxp","plugin_dir"});
+                    if(!dir.empty())fieldLine({"UXP 目录","UXP dir"},dir,MenuTextRole::Secondary);
+                    action(autoUxp?Label{"UXP 自动更新：开","UXP Auto-update: On"}:Label{"UXP 自动更新：关","UXP Auto-update: Off"},
+                        "uxp.auto",true,{{"enabled",!autoUxp}});
+                    if(needsRepair){
+                        ImGui::SameLine();
+                        primaryAction({"修复登记","Repair registration"},"uxp.repair-registration",idle());
+                    }
+                    if(langPending){
+                        ImGui::SameLine();
+                        action({"应用语言","Apply language"},"uxp.apply-language",idle());
+                    }
+                    ImGui::SameLine();
+                    action({"回退版本","Roll back"},"uxp.rollback",idle() && flag({"uxp","can_rollback"}));
+                    ImGui::SameLine();
+                    action({"卸载 UXP","Uninstall"},"uxp.uninstall",idle() && uxpInstalled);
+                    editField("##photoshop-path",{"自定义 Photoshop.exe 路径（留空自动检测）","Custom Photoshop.exe path (optional)"},photoshopPath);
+                    packages();
+                }
+                if(showFilterDetails){
+                    ImGui::Spacing();
+                    action(autoFilter?Label{"滤镜自动安装：开","Filter auto-install: On"}:Label{"滤镜自动安装：关","Filter auto-install: Off"},
+                        "filter.auto",true,{{"enabled",!autoFilter}});
+                    hostList("filter_install");
+                }
+                if(showCanvasDetails){
+                    ImGui::Spacing();
+                    action(autoCanvas?Label{"画布组件自动安装：开","Canvas auto-install: On"}:Label{"画布组件自动安装：关","Canvas auto-install: Off"},
+                        "canvas.auto",true,{{"enabled",!autoCanvas}});
+                    hostList("canvas_install");
+                }
+                if(flag({"input_service","registered"})){
+                    ImGui::Spacing();
+                    action({"移除旧版服务（管理员）","Remove legacy service (admin)"},"input.service.remove",idle());
+                }
             });
-
-        // 3. 快捷入口（单行横排）
-        navigation({"设置快捷键","Shortcuts"},1,0);ImGui::SameLine();
-        navigation({"切换 Photoshop 版本","Switch PS Version"},2,2);ImGui::SameLine();
-        navigation({"应用更新","Updates"},3,0);ImGui::SameLine();
-        navigation({"查看日志","Logs"},3,4);
     }
     void settings(Page selected){
         const auto shortcuts=shortcutDraft();
         const bool checked=!shortcuts.is_null() && shortcuts==checkedShortcuts;
-        const bool save=button({"保存","Save"},!draft.empty() && canAct() && shortcutDraftAllowsSave(shortcuts));
         const bool editingAllowed=pending.empty() || pending=="status" || pending==shortcutCheckAction;
-        ImGui::SameLine();
-        if(button({"取消","Cancel"},!draft.empty() && editingAllowed)){
-            draft.clear();
-            checkedShortcuts=requestedShortcuts=Json{};
-        }
-        if(!draft.empty() && !shortcutDraftAllowsSave(shortcuts)){
-            if(checked)shortcutIssueLine({"保存前请修正快捷键","Fix the shortcuts before saving"});
-            else if(shortcuts==requestedShortcuts && pending!=shortcutCheckAction){
-                shortcutIssueLine({"未能检查快捷键，请缩短或修正后重试","Could not check shortcuts. Shorten or fix them and retry."});
-                if(button({"重试检查","Retry check"},canAct()))requestedShortcuts=Json{};
-            }else line(t({"正在检查快捷键…","Checking shortcuts…"}),MenuTextRole::Secondary);
-        }
-        ImGui::BeginDisabled(!connected() || !editingAllowed);
+        const bool canSave=!draft.empty() && canAct() && shortcutDraftAllowsSave(shortcuts);
+        bool save=false;
         if(selected==Page::Shortcuts){
             const auto currentToggle=text(field("shortcuts.toggle","toggle"));
-            if(currentToggle=="capslock"){
-                shortcutIssueLine({"当前唤出键仍为旧版配置 capslock，新版默认已调整为 tab（CapsLock 仅作组合快捷键前缀）。",
-                    "Open key is still legacy 'capslock'. New default is 'tab' (CapsLock is used as combo prefix)."});
+            save=canSave?primaryButton({"保存","Save"},true):button({"保存","Save"},false);
+            ImGui::SameLine();
+            if(button({"取消","Cancel"},!draft.empty() && editingAllowed)){
+                draft.clear();
+                checkedShortcuts=requestedShortcuts=Json{};
             }
+            ImGui::BeginDisabled(!connected() || !editingAllowed);
+            ImGui::SameLine();
             if(currentToggle=="capslock"){
-                if(primaryButton({"设为默认 Tab","Use default Tab"})){
+                if(primaryButton({"设为 Tab","Use Tab"})){
                     draft["shortcuts.toggle"]="tab";
                     shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(50);
                 }
@@ -708,7 +808,7 @@ class Panel {
                 shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(50);
             }
             ImGui::SameLine();
-            if(button({"恢复全部默认快捷键","Reset shortcuts to defaults"})){
+            if(button({"恢复默认","Reset defaults"})){
                 static constexpr std::pair<const char*,const char*> defaults[]={
                     {"shortcuts.toggle","tab"},{"shortcuts.hide","esc"},{"shortcuts.select","capslock+a"},
                     {"shortcuts.color",""},{"shortcuts.moveToTop",""},{"shortcuts.moveToBottom",""},
@@ -717,186 +817,180 @@ class Panel {
                     {"shortcuts.copyShapeFill","capslock+d"},{"shortcuts.copyStyle","capslock+c"},
                     {"shortcuts.pasteStyle","capslock+v"},{"shortcuts.editStyle","capslock+f"},
                     {"shortcuts.convertSmartObject","f5"},{"shortcuts.cutMove","capslock+x"},
+                    {"shortcuts.renameLayer","f2"},
                 };
                 for(const auto& item:defaults)draft[item.first]=item.second;
                 shortcutCheckAfter=Clock::now()+std::chrono::milliseconds(50);
             }
+            ImGui::SameLine();
+            if(button({"导出","Export"},canAct())){
+                const auto path=chooseFile(owner,true,L"json",L"shortcuts.json");
+                if(!path.empty())submit("settings.shortcuts.export",{{"path",path}});
+            }
+            ImGui::SameLine();
+            if(button({"导入","Import"},canAct())){
+                const auto path=chooseFile(owner,false,L"json",nullptr);
+                if(!path.empty())submit("settings.shortcuts.import",{{"path",path}});
+            }
+            if(currentToggle=="capslock"){
+                shortcutIssueLine({"当前唤出键为旧版 capslock，建议切换为默认 tab（CapsLock 作为组合前缀）。",
+                    "Open key is legacy 'capslock'. Recommended default is 'tab' (CapsLock as combo prefix)."});
+            }
+            if(!draft.empty() && !shortcutDraftAllowsSave(shortcuts)){
+                if(checked)shortcutIssueLine({"保存前请修正标黄快捷键","Fix highlighted shortcuts before saving"});
+                else if(shortcuts==requestedShortcuts && pending!=shortcutCheckAction){
+                    shortcutIssueLine({"未能检查快捷键，请缩短或修正后重试","Could not check shortcuts. Shorten or fix them and retry."});
+                    if(button({"重试检查","Retry check"},canAct()))requestedShortcuts=Json{};
+                }else line(t({"正在检查快捷键…","Checking shortcuts…"}),MenuTextRole::Secondary);
+            }
+            ImGui::Spacing();
+            {
+                std::array<char,256> filterBuf{};
+                shortcutFilter.copy(filterBuf.data(),filterBuf.size()-1);
+                const char* clearText=t({"清空","Clear"});
+                const float clearW=shortcutFilter.empty()?0.f:(ImGui::CalcTextSize(clearText).x+2*ImGui::GetStyle().FramePadding.x+ImGui::GetStyle().ItemSpacing.x);
+                const float avail=ImGui::GetContentRegionAvail().x;
+                const char* hint=t({"快速过滤：输入功能名或按键（如 f2 / 图层 / capslock）…","Quick filter: name or key (e.g. f2 / layer)…"});
+                requireText(hint);
+                MenuControls::input("##shortcut-filter",hint,filterBuf.data(),filterBuf.size(),MenuControls::Emphasis::Accent,clearW>0?std::max(120*scale,avail-clearW):-1);
+                if(ImGui::IsItemEdited())shortcutFilter=filterBuf.data();
+                if(!shortcutFilter.empty()){
+                    ImGui::SameLine();
+                    if(button({"清空","Clear"}))shortcutFilter.clear();
+                }
+            }
             ImGui::Spacing();
             struct Shortcut{const char* key;Label caption;};
-            constexpr Shortcut shortcuts[]={
-                {"toggle",{"按住唤出 / 松开执行","Hold to open / release to run"}},{"hide",{"收起菜单","Close menu"}},
-                {"select",{"选择组内图层","Select layers in group"}},{"color",{"橙色图层标签","Orange layer label"}},
-                {"moveToTop",{"移到顶部","Move to top"}},{"moveToBottom",{"移到底部","Move to bottom"}},
-                {"selectAbove",{"单选上一个图层","Select previous layer"}},{"selectBelow",{"单选下一个图层","Select next layer"}},
-                {"extendAbove",{"向上扩展多选","Extend selection up"}},{"extendBelow",{"向下扩展多选","Extend selection down"}},
+            constexpr Shortcut items[]={
+                {"toggle",{"按住唤出 / 松开执行","Hold to open / release"}},
+                {"hide",{"收起菜单","Close menu"}},
+                {"renameLayer",{"重命名图层","Rename layer"}},
+                {"convertSmartObject",{"转换为智能对象","Convert to smart object"}},
+                {"selectAbove",{"单选上一个图层","Select previous layer"}},
+                {"selectBelow",{"单选下一个图层","Select next layer"}},
+                {"extendAbove",{"向上扩展多选","Extend selection up"}},
+                {"extendBelow",{"向下扩展多选","Extend selection down"}},
+                {"moveToTop",{"移到顶部","Move to top"}},
+                {"moveToBottom",{"移到底部","Move to bottom"}},
+                {"select",{"选择组内图层","Select layers in group"}},
+                {"color",{"橙色图层标签","Orange layer label"}},
+                {"copyStyle",{"复制图层样式","Copy layer style"}},
+                {"pasteStyle",{"粘贴样式 / 填充","Paste style / fill"}},
+                {"editStyle",{"打开图层样式","Open layer style"}},
                 {"copyShapeFill",{"复制形状填充","Copy shape fill"}},
-                {"copyStyle",{"复制图层样式","Copy layer style"}},{"pasteStyle",{"粘贴样式 / 填充","Paste style / fill"}},
-                {"editStyle",{"打开图层样式","Open layer style"}},{"convertSmartObject",{"转换为智能对象","Convert to smart object"}},
                 {"cutMove",{"剪切移动图层","Cut and move layers"}},
             };
-            for(const auto& item:shortcuts){
-                edit((std::string("shortcuts.")+item.key).c_str(),item.caption,item.key);
-                if(checked && !draft.empty())shortcutRowIssue(item.key);
+            auto lowerAscii=[](std::string v){
+                for(char& ch:v)if(ch>='A' && ch<='Z')ch=char(ch-'A'+'a');
+                return v;
+            };
+            const std::string needle=lowerAscii(shortcutFilter);
+            std::vector<const Shortcut*> visibleItems;
+            visibleItems.reserve(std::size(items));
+            for(const auto& item:items){
+                if(needle.empty()){visibleItems.push_back(&item);continue;}
+                const auto val=lowerAscii(text(field((std::string("shortcuts.")+item.key).c_str(),item.key)));
+                const auto zh=lowerAscii(item.caption.chinese);
+                const auto en=lowerAscii(item.caption.english);
+                const auto k=lowerAscii(item.key);
+                if(zh.find(needle)!=std::string::npos || en.find(needle)!=std::string::npos ||
+                   k.find(needle)!=std::string::npos || val.find(needle)!=std::string::npos)
+                    visibleItems.push_back(&item);
             }
-        }else if(selected==Page::Behavior){
-            editToggle("enabled",{"启用菜单与快捷键","Enable menu and shortcuts"});
-            editToggle("shortcut_corner_tip",{"按住 CapsLock 显示角落快捷键提示","Show corner shortcut tip on CapsLock"});
-            editToggle("ime_hook",{"启用输入法钩子","Enable IME hook"});
-            editToggle("right_click_hide",{"在菜单内右键收起","Right-click to dismiss menu"});
-            editToggle("remote_compatibility",{"远程操作兼容","Remote control compatibility"});
-            editToggle("open_control_on_start",{"启动时打开后台管理","Open management on launch"});
+            if(visibleItems.empty()){
+                line(t({"未找到匹配的快捷键","No matching shortcuts"}),MenuTextRole::Secondary);
+            }else if(ImGui::GetContentRegionAvail().x>=640*scale){
+                if(ImGui::BeginTable("##shortcuts-grid",4,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH)){
+                    ImGui::TableSetupColumn("lbl-l",ImGuiTableColumnFlags_WidthStretch,1.1f);
+                    ImGui::TableSetupColumn("in-l",ImGuiTableColumnFlags_WidthFixed,165*scale);
+                    ImGui::TableSetupColumn("lbl-r",ImGuiTableColumnFlags_WidthStretch,1.1f);
+                    ImGui::TableSetupColumn("in-r",ImGuiTableColumnFlags_WidthFixed,165*scale);
+                    for(size_t i=0;i<visibleItems.size();i+=2){
+                        ImGui::TableNextRow();
+                        for(size_t side=0;side<2 && i+side<visibleItems.size();++side){
+                            const auto& item=*visibleItems[i+side];
+                            ImGui::TableSetColumnIndex(int(side*2));
+                            ImGui::AlignTextToFramePadding();
+                            line(t(item.caption),MenuTextRole::Control);
+                            ImGui::TableSetColumnIndex(int(side*2+1));
+                            editInline((std::string("shortcuts.")+item.key).c_str(),item.key);
+                            if(checked && !draft.empty())shortcutRowIssue(item.key);
+                        }
+                    }
+                    ImGui::EndTable();
+                }
+            }else{
+                if(ImGui::BeginTable("##shortcuts-list",2,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH)){
+                    ImGui::TableSetupColumn("lbl",ImGuiTableColumnFlags_WidthStretch,1.f);
+                    ImGui::TableSetupColumn("in",ImGuiTableColumnFlags_WidthFixed,185*scale);
+                    for(const auto* itemPtr:visibleItems){
+                        const auto& item=*itemPtr;
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::AlignTextToFramePadding();
+                        line(t(item.caption),MenuTextRole::Control);
+                        ImGui::TableSetColumnIndex(1);
+                        editInline((std::string("shortcuts.")+item.key).c_str(),item.key);
+                        if(checked && !draft.empty())shortcutRowIssue(item.key);
+                    }
+                    ImGui::EndTable();
+                }
+            }
+            ImGui::EndDisabled();
         }else{
-            line(t({"菜单渲染","Menu rendering"}),MenuTextRole::Control);
-            const Label modes[]={{"CPU","CPU"},{"自动","Automatic"},{"GPU","GPU"}};
-            const char* values[]={"cpu","auto","gpu"};
-            const auto& mode=field("render_mode");
-            int selectedMode=mode=="gpu"?2:mode=="auto"?1:0;
-            if(tabs("##render",modes,selectedMode))draft["render_mode"]=values[selectedMode];
-            edit("gradient_layer_tint",{"渐变图层高亮颜色","Gradient layer highlight"});
-            edit("update_url",{"更新清单 HTTPS 地址","HTTPS update manifest address"});
-            editNumber("menu_width",{"菜单宽度","Menu width"},360,300,1200);
-            editNumber("menu_height",{"菜单高度","Menu height"},300,240,1000);
+            if(!draft.empty()){
+                save=canSave?primaryButton({"保存","Save"},true):button({"保存","Save"},false);
+                ImGui::SameLine();
+                if(button({"取消","Cancel"},editingAllowed)){
+                    draft.clear();
+                    checkedShortcuts=requestedShortcuts=Json{};
+                }
+                ImGui::Spacing();
+            }
+            ImGui::BeginDisabled(!connected() || !editingAllowed);
+            extensionCard("##card-behavior-core",{"功能开关","Toggles"},
+                t({"点击即生效","Applies immediately"}),false,{"",""},
+                [&]{
+                    if(ImGui::BeginTable("##beh-core",2,ImGuiTableFlags_SizingStretchSame)){
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);compactSwitchCell("enabled",{"操作菜单与快捷键","Menu & shortcuts"});
+                        ImGui::TableSetColumnIndex(1);compactSwitchCell("ime_hook",{"输入法防干扰","IME hook"});
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);compactSwitchCell("remote_compatibility",{"远程操作兼容","Remote compatibility"});
+                        ImGui::TableSetColumnIndex(1);compactSwitchCell("shortcut_corner_tip",{"CapsLock 角落提示","CapsLock corner tip"});
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);compactSwitchCell("right_click_hide",{"在菜单内右键收起","Right-click to dismiss"});
+                        ImGui::TableSetColumnIndex(1);compactSwitchCell("open_control_on_start",{"启动时打开后台管理","Open manager on launch"});
+                        ImGui::EndTable();
+                    }
+                });
+            extensionCard("##card-advanced",{"显示与高级","Display & Advanced"},
+                t({"修改后点保存","Save after editing"}),!draft.empty(),{"",""},
+                [&]{
+                    line(t({"菜单渲染","Menu rendering"}),MenuTextRole::Control);
+                    const Label modes[]={{"CPU","CPU"},{"自动","Automatic"},{"GPU","GPU"}};
+                    const char* values[]={"cpu","auto","gpu"};
+                    const auto& mode=field("render_mode");
+                    int selectedMode=mode=="gpu"?2:mode=="auto"?1:0;
+                    if(tabs("##render",modes,selectedMode))draft["render_mode"]=values[selectedMode];
+                    edit("gradient_layer_tint",{"渐变图层高亮颜色","Gradient layer highlight"});
+                    edit("update_url",{"更新清单 HTTPS 地址","HTTPS update manifest address"});
+                    if(ImGui::BeginTable("##menu-dims",2,ImGuiTableFlags_SizingStretchSame)){
+                        ImGui::TableNextRow();
+                        ImGui::TableSetColumnIndex(0);
+                        editNumber("menu_width",{"菜单宽度","Menu width"},360,300,1200);
+                        ImGui::TableSetColumnIndex(1);
+                        editNumber("menu_height",{"菜单高度","Menu height"},300,240,1000);
+                        ImGui::EndTable();
+                    }
+                });
+            extensionCard("##card-com",{"Photoshop 默认版本 (COM)","Default Photoshop (COM)"},
+                comDefaultName.empty()?std::string(t({"读取中","Loading"})):comDefaultName,false,{"",""},
+                [&]{ com(); });
+            ImGui::EndDisabled();
         }
-        ImGui::EndDisabled();
         if(save && !draft.empty() && canAct() && shortcutDraftAllowsSave(shortcutDraft()))
             submit("settings.patch",{{"settings",draft}});
-    }
-    void plugins(){
-        // 1. UXP 执行插件卡片
-        if(uxp()){
-            const auto installation=s({"uxp","installation"});
-            const bool installed=flag({"uxp","installed"});
-            const bool enabled=flag({"uxp","enabled"});
-            const bool matchesBuiltin=flag({"uxp","matches_builtin"});
-            const bool autoUxp=flag({"uxp_auto_update","enabled"});
-            const bool needsRepair=flag({"uxp","registration","needs_repair"});
-            const bool langPending=flag({"uxp","language_pending"});
-            std::string badge=t(installationStatus(installation));
-            if(installed){
-                const auto version=s({"uxp","version"});
-                if(!version.empty())badge+=" · v"+version;
-                badge+=" · ";
-                badge+=t(enabled?Label{"已启用","Enabled"}:Label{"已暂停","Paused"});
-            }
-            const bool warn=!installed || !enabled || needsRepair || flag({"photoshop","uxp_recovery","active"});
-            extensionCard("##card-uxp",{"UXP 执行插件","UXP Execution Plugin"},badge,warn,
-                {"负责菜单命令执行、图层读取与样式操作（核心扩展）","Handles menu commands, layer reading, and style actions (core extension)."},
-                [&]{
-                    uxpRecovery();
-                    const auto error=s({"uxp","error"});
-                    if(!error.empty())line(error,MenuTextRole::Secondary);
-                    if(installation=="missing" || installation=="invalid")
-                        line(t({"请先关闭 Photoshop，再点击安装。","Close Photoshop before installing."}),MenuTextRole::Secondary);
-                    if(!installed || !matchesBuiltin)
-                        primaryAction(installed?Label{"更新至内置版本","Update to built-in"}:Label{"安装插件","Install plugin"},
-                            "uxp.install",idle(),{{"photoshop_exe",photoshopPath}});
-                    else
-                        action({"重新安装","Reinstall"},"uxp.install",idle(),{{"photoshop_exe",photoshopPath}});
-                    ImGui::SameLine();
-                    action(enabled?Label{"暂停使用","Pause"}:Label{"启用插件","Enable"},
-                        enabled?"uxp.disable":"uxp.enable",idle() && installed);
-                    ImGui::SameLine();
-                    action(autoUxp?Label{"自动更新：开","Auto-update: On"}:Label{"自动更新：关","Auto-update: Off"},
-                        "uxp.auto",true,{{"enabled",!autoUxp}});
-                    if(needsRepair){
-                        ImGui::SameLine();
-                        primaryAction({"修复登记","Repair registration"},"uxp.repair-registration",idle());
-                    }
-                    if(langPending){
-                        ImGui::SameLine();
-                        action({"应用语言","Apply language"},"uxp.apply-language",idle());
-                    }
-                    ImGui::SameLine();
-                    if(button(showUxpDetails?Label{"收起更多","Less"}:Label{"更多","More"}))
-                        showUxpDetails=!showUxpDetails;
-                    if(showUxpDetails){
-                        ImGui::Spacing();
-                        const auto dir=s({"uxp","plugin_dir"});
-                        if(!dir.empty())fieldLine({"安装目录","Directory"},dir,MenuTextRole::Secondary);
-                        editField("##photoshop-path",{"自定义 Photoshop.exe 路径（留空自动检测）","Custom Photoshop.exe path (optional)"},photoshopPath);
-                        action({"回退上次安装","Roll back"},"uxp.rollback",idle() && flag({"uxp","can_rollback"}));
-                        ImGui::SameLine();
-                        action({"卸载插件","Uninstall"},"uxp.uninstall",idle() && installed);
-                    }
-                });
-        }
-
-        // 2. 诊断滤镜卡片
-        {
-            const auto installation=s({"filter_install","installation"});
-            const auto phase=s({"filter_install","phase"});
-            const bool autoFilter=flag({"filter_install","enabled"});
-            const bool needAuth=autoFilter && phase=="permission";
-            std::string badge=t(installationStatus(installation));
-            if(phase=="waiting")badge+=" · "+std::string(t({"等待关闭 PS","Close PS to finish"}));
-            else if(phase=="permission")badge+=" · "+std::string(t({"需要管理员授权","Approval needed"}));
-            else if(phase=="authorizing")badge+=" · "+std::string(t({"等待授权确认","Authorizing"}));
-            extensionCard("##card-filter",{"诊断滤镜","Diagnostic Filter"},badge,
-                installation!="installed" || phase=="error" || needAuth,
-                {"辅助读取图层像素与画布状态，安装后自动静默工作","Assists with pixel and canvas sampling silently once installed."},
-                [&]{
-                    if(phase=="waiting")line(t({"保存并关闭 Photoshop 后将自动完成安装。","Save and close Photoshop to complete installation."}),MenuTextRole::Secondary);
-                    else if(phase=="permission")line(t({"需要一次 Windows 管理员授权写入插件目录。","Requires Windows administrator approval to install."}),MenuTextRole::Secondary);
-                    else if(phase=="authorizing")line(t({"请在弹出的 Windows 授权窗口中确认。","Confirm in the Windows approval dialog."}),MenuTextRole::Secondary);
-                    else if(phase=="error")line(t({"安装未完成，可展开详情查看原因。","Installation did not complete. Open details to inspect."}),MenuTextRole::Secondary);
-                    if(needAuth){
-                        primaryAction({"授权安装","Authorize install"},"filter.authorize",idle());
-                        ImGui::SameLine();
-                    }
-                    action(autoFilter?Label{"自动安装：开","Auto-install: On"}:Label{"自动安装：关","Auto-install: Off"},
-                        "filter.auto",true,{{"enabled",!autoFilter}});
-                    ImGui::SameLine();
-                    if(button(showFilterDetails?Label{"收起详情","Hide details"}:Label{"详情","Details"}))
-                        showFilterDetails=!showFilterDetails;
-                    if(showFilterDetails){
-                        ImGui::Spacing();
-                        hostList("filter_install");
-                    }
-                });
-        }
-
-        // 3. 画布背景组件卡片
-        {
-            const auto installation=s({"canvas_install","installation"});
-            const auto phase=s({"canvas_install","phase"});
-            const bool autoCanvas=flag({"canvas_install","enabled"});
-            const bool needAuth=phase=="permission";
-            std::string badge=t(installationStatus(installation));
-            if(phase=="waiting")badge+=" · "+std::string(t({"等待关闭 PS","Close PS to finish"}));
-            else if(phase=="permission")badge+=" · "+std::string(t({"需要管理员授权","Approval needed"}));
-            else if(phase=="authorizing")badge+=" · "+std::string(t({"等待授权确认","Authorizing"}));
-            extensionCard("##card-canvas",{"画布背景组件","Canvas Background"},badge,
-                installation!="installed" || phase=="error" || needAuth,
-                {"提供实时画布背景图与缩略图预览支持（Generator 扩展）","Provides live canvas background and preview support (Generator)."},
-                [&]{
-                    if(phase=="waiting")line(t({"保存并关闭 Photoshop 后将自动完成安装。","Save and close Photoshop to complete installation."}),MenuTextRole::Secondary);
-                    else if(phase=="permission")line(t({"需要一次 Windows 管理员授权写入 Generator 目录。","Requires Windows administrator approval to install."}),MenuTextRole::Secondary);
-                    else if(phase=="authorizing")line(t({"请在弹出的 Windows 授权窗口中确认。","Confirm in the Windows approval dialog."}),MenuTextRole::Secondary);
-                    else if(phase=="error")line(t({"安装未完成，可展开详情查看原因。","Installation did not complete. Open details to inspect."}),MenuTextRole::Secondary);
-                    if(needAuth){
-                        primaryAction({"授权安装","Authorize install"},"canvas.authorize",idle());
-                        ImGui::SameLine();
-                    }
-                    action(autoCanvas?Label{"自动安装：开","Auto-install: On"}:Label{"自动安装：关","Auto-install: Off"},
-                        "canvas.auto",true,{{"enabled",!autoCanvas}});
-                    ImGui::SameLine();
-                    if(button(showCanvasDetails?Label{"收起详情","Hide details"}:Label{"详情","Details"}))
-                        showCanvasDetails=!showCanvasDetails;
-                    if(showCanvasDetails){
-                        ImGui::Spacing();
-                        hostList("canvas_install");
-                    }
-                });
-        }
-
-        // 4. 旧版输入法服务（仅残留注册时显示）
-        if(flag({"input_service","registered"})){
-            extensionCard("##card-input-service",{"旧版输入法服务","Legacy Input Service"},t({"可清理","Removable"}),true,
-                {"检测到旧版遗留的系统输入法服务，建议移除以保持环境整洁","A legacy system input service registration was found and can be removed."},
-                [&]{
-                    action({"移除旧版服务（管理员）","Remove legacy service (admin)"},"input.service.remove",idle());
-                });
-        }
     }
     void packages(){
         if(button({"导入离线包","Import offline package"},canAct())){
@@ -1221,7 +1315,7 @@ public:
                 submit(act.c_str(),args);
                 changed=true;
             }else if(now>=refresh)submit("status");
-            else if(connected() && page()==Page::Com && !comLoaded){
+            else if(connected() && page()==Page::Settings && !comLoaded){
                 comLoaded=true;
                 submit("photoshop.com.status");
                 changed=true;
@@ -1248,8 +1342,8 @@ public:
         ImGui::SetNextWindowSize(size);
         MenuControls::PanelStyle controls(scale);
         ImGui::Begin("##manager",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoScrollbar);
-        if(tabs("##manager-groups",groups,group))tab=0;
-        const char* languageButton=isEnglish?"简体中文":"English";
+        if(tabs("##manager-groups",groups,group,true))tab=0;
+        const char* languageButton=isEnglish?"中文":"EN";
         const std::string version=s({"version"});
         const std::string verLabel=version.empty()?std::string{}:("v"+version);
         {
@@ -1267,9 +1361,7 @@ public:
             }
             action({languageButton,languageButton},"language.set",draft.empty(),{{"language",isEnglish?"zh-CN":"en"}});
         }
-        if(group==1)tabs("##manager-settings",settingsTabs,tab);
-        else if(group==2)tabs("##manager-plugins",pluginTabs,tab);
-        else if(group==3)tabs("##manager-maintenance",maintenanceTabs,tab);
+        if(group==4)tabs("##manager-logs",logTabs,tab);
         float footer=0;
         if(!notice.empty()){
             MenuTextStyle typography(MenuTextRole::Secondary);
@@ -1280,15 +1372,12 @@ public:
         ImGui::BeginChild("##management-page",{0,footer>0?-footer:0},ImGuiChildFlags_Borders|ImGuiChildFlags_AlwaysUseWindowPadding);
         switch(selected){
         case Page::Overview: overview();break;
-        case Page::Shortcuts:case Page::Behavior:case Page::Advanced: settings(selected);break;
-        case Page::Plugins: plugins();break;
-        case Page::Packages: packages();break;
-        case Page::Com: com();break;
+        case Page::Shortcuts:case Page::Settings: settings(selected);break;
         case Page::Updates: updates();break;
-        case Page::Diagnostics: diagnostics();break;
-        case Page::Stability: stability();break;
-        case Page::Tasks: tasks();break;
         case Page::Logs: logs();break;
+        case Page::Diagnostics: diagnostics();break;
+        case Page::Tasks: tasks();break;
+        case Page::Stability: stability();break;
         }
         ImGui::EndChild();
         ImGui::PopID();
