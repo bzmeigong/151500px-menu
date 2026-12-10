@@ -111,6 +111,7 @@ struct MenuToolsPanel {
     std::array<float,2> sourceBoxSize{},draftBoxSize{};
     float boxFontPixels=0;
     float docPxPerPt=0;
+    float autoLeadingRatio=1.2f;
     float draftBoxOffset=0;
     Json objectTextFrame=nullptr;
     int resizeHandle=0;
@@ -863,6 +864,8 @@ struct MenuToolsPanel {
             sourceBoxSize=draftBoxSize=boxSize.is_array()?boxSize.get<std::array<float,2>>():std::array<float,2>{};draftBoxOffset=0;
             boxFontPixels=result.value("box_font_pixels",0.f);
             docPxPerPt=result.value("doc_px_per_pt",0.f);
+            const float rawAutoLeading=result.value("auto_leading_ratio",1.2f);
+            autoLeadingRatio=(std::isfinite(rawAutoLeading) && rawAutoLeading>=.5f && rawAutoLeading<=5.f)?rawAutoLeading:1.2f;
             boxShiftSupported=result.value("box_shift_supported",false);
             objectTextFrame=result.value("object_text_frame",Json(nullptr));resizeHandle=0;
             const bool savedTable=result.contains("table");
