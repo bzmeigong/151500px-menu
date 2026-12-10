@@ -29,6 +29,7 @@ CAPS_ACTIONS = {
     "editStyle":{"label":"打开图层样式"},
     "convertSmartObject":{"label":"转换为智能对象"},
     "convertSmartObjectsIndividually":{"label":"逐层转智能对象"},
+    "renameLayer":{"label":"重命名图层"},
 }
 SHAPE_TOOLS = {
     'tool.rectangle': {'label': '矩形工具'},

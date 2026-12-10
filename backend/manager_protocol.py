@@ -15,7 +15,7 @@ MAX_REQUEST = 32 * 1024
 MAX_RESPONSE = 8 * 1024 * 1024
 SHORTCUTS = {'toggle', 'hide', 'select', 'color', 'moveToTop', 'moveToBottom', 'selectAbove',
              'selectBelow', 'extendAbove', 'extendBelow', 'copyShapeFill', 'copyStyle', 'pasteStyle', 'editStyle',
-             'convertSmartObject', 'cutMove'}
+             'convertSmartObject', 'cutMove', 'renameLayer'}
 SETTINGS = dict.fromkeys(('enabled', 'ime_hook', 'shortcut_corner_tip', 'right_click_hide', 'remote_compatibility', 'open_control_on_start'), bool)
 SETTINGS.update(dict.fromkeys(('render_mode', 'gradient_layer_tint', 'update_url'), str))
 SETTINGS.update(dict.fromkeys(('menu_width', 'menu_height'), int))
@@ -114,6 +114,48 @@ class ManagerProtocol:
                     settings[key] = value
             settings['shortcuts'] = shortcuts
             return await app.dispatch('settings.save', {'settings': settings})
+        if action == 'settings.shortcuts.export':
+            path = file_path(args.get('path'), '.json')
+            stamp = await asyncio.to_thread(file_stamp, path)
+            current = app.preferences.get()['shortcuts']
+            exported = {key: current.get(key, '') for key in sorted(SHORTCUTS)}
+            payload = {'format': '151500px-menu-shortcuts', 'version': 1, 'shortcuts': exported}
+            content = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
+            await asyncio.to_thread(write_export, path, stamp, content)
+            return {'message': '已导出快捷键配置'}
+        if action == 'settings.shortcuts.import':
+            path = file_path(args.get('path'), '.json')
+            def _read_shortcuts():
+                file_stamp(path)
+                raw = path.read_bytes()
+                if len(raw) > 256 * 1024:
+                    raise ValueError('快捷键文件过大')
+                try:
+                    parsed = json.loads(raw.decode('utf-8-sig'))
+                except Exception as exc:
+                    raise ValueError('快捷键文件不是有效的 JSON') from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError('快捷键文件格式无效')
+                source = parsed.get('shortcuts') if isinstance(parsed.get('shortcuts'), dict) else parsed
+                updates = {}
+                for key, val in source.items():
+                    if key in ('moveUp', 'moveDown'):
+                        continue
+                    if key not in SHORTCUTS:
+                        continue
+                    if not isinstance(val, str):
+                        raise ValueError(f'快捷键 {key} 的值必须为文本')
+                    updates[key] = val.strip().lower()
+                if not updates:
+                    raise ValueError('文件中未包含可识别的快捷键配置')
+                return updates
+            updates = await asyncio.to_thread(_read_shortcuts)
+            settings = app.preferences.get()
+            merged = settings['shortcuts'].copy()
+            merged.update(updates)
+            settings['shortcuts'] = merged
+            await app.dispatch('settings.save', {'settings': settings})
+            return {'message': f'已导入并应用 {len(updates)} 项快捷键'}
         if action in ('package.preview', 'package.export'):
             kind = args.get('kind')
             if kind not in ('uxp', 'plugins'):

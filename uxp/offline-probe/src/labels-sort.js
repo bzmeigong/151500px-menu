@@ -243,7 +243,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
   let styleClipboard=false;
   // The native strategy prepares fresh feedback after modal exit; its DOM copy is discarded.
   const readFeedback=()=>nativeSelection?null:selectionContext();
-  const commands=['moveDocumentTop','moveDocumentBottom','selectAbove','selectBelow','extendAbove','extendBelow','moveUp','moveDown','copyStyle','pasteStyle','editStyle','convertSmartObject','convertSmartObjectsIndividually'];
+  const commands=['moveDocumentTop','moveDocumentBottom','selectAbove','selectBelow','extendAbove','extendBelow','moveUp','moveDown','copyStyle','pasteStyle','editStyle','convertSmartObject','convertSmartObjectsIndividually','renameLayer'];
   async function readOrder(doc,minimum=32,includeParents=false) {
     // Photoshop's AM count includes nested layers and section markers.
     try {
@@ -656,7 +656,12 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       const selected=Array.from(doc.activeLayers),active=selected.find(l=>l.id===actual.active_layer_id);
       if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
       if(!active || selected.length!==actual.layer_ids.length || selected.some(l=>!actual.layer_ids.includes(l.id) || !membership.has(l.id)))throw Error('Caps target missing');
-      if(command==='editStyle' && selected.length!==1)throw Error('此操作需要单选图层');
+      if((command==='editStyle' || command==='renameLayer') && selected.length!==1)throw Error('此操作需要单选图层');
+      if(command==='renameLayer') {
+        if(active.isBackgroundLayer)throw Error('背景图层无法直接重命名');
+        if(!await ps.core.performMenuCommand({commandID:2983}))throw Error('当前图层无法重命名');
+        return {verified:true,count:1,command,selection_context:readFeedback()};
+      }
       if(selected.some(l=>l.isBackgroundLayer || l.allLocked || l.positionLocked))throw Error('请先解锁目标图层');
       async function batch(descriptors){const values=await ps.action.batchPlay(descriptors,{});if(values.some(v=>v._obj==='error')){const v=values.find(v=>v._obj==='error');const e=Error(v.message || 'Photoshop rejected command');e.cancelled=v.result===-128;throw e;}return values;}
       async function effects(){return (await readLayerEffects(ps,doc,[active.id]))[0].layerEffects;}
@@ -715,7 +720,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
         if(error.cancelled)return {verified:true,cancelled:true,count:0,command,selection_context:readFeedback()};
         throw error;
       }
-    },{commandName:'Menu '+command,interactive:command==='editStyle',timeOut:0});
+    },{commandName:'Menu '+command,interactive:command==='editStyle' || command==='renameLayer',timeOut:0});
   }
   return {commands,execute,styleClipboard:()=>styleClipboard};
 }

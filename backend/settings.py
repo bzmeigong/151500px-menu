@@ -19,7 +19,7 @@ DEFAULTS = {"enabled": True, "menu_width": 360, "menu_height": 300, "render_mode
                           "extendAbove":"shift+capslock+w", "extendBelow":"shift+capslock+s",
                           "moveUp":"", "moveDown":"",
                           "copyShapeFill":"capslock+d", "copyStyle":"capslock+c", "pasteStyle":"capslock+v", "editStyle":"capslock+f",
-                          "convertSmartObject":"f5", "cutMove":"capslock+x"}}
+                          "convertSmartObject":"f5", "cutMove":"capslock+x", "renameLayer":"f2"}}
 KEYS = {"tab": 9, "esc": 27, "space": 32, "capslock": 20, "ctrl": 17, "shift": 16, "alt": 18,
         **{f"f{i}": 111+i for i in range(1, 13)},
         **{chr(i).lower(): i for i in range(65, 91)}, **{str(i): 48+i for i in range(10)}}
@@ -108,6 +108,9 @@ def validate(data):
     if isinstance(shortcuts,dict) and 'copyShapeFill' not in shortcuts:
         occupied={value.strip().lower() for value in shortcuts.values() if isinstance(value,str)}
         shortcuts['copyShapeFill']='' if 'capslock+d' in occupied else 'capslock+d'
+    if isinstance(shortcuts,dict) and 'renameLayer' not in shortcuts:
+        occupied={value.strip().lower() for value in shortcuts.values() if isinstance(value,str)}
+        shortcuts['renameLayer']='' if 'f2' in occupied else 'f2'
     if not isinstance(shortcuts, dict) or set(shortcuts) != set(DEFAULTS["shortcuts"]):
         raise ValueError("快捷键设置不完整")
     # User removed step movement shortcuts; these remain menu-only commands.
