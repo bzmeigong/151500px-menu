@@ -9,7 +9,7 @@ from .paths import resource_root,runtime_dir
 
 class NativeImeContext:
     def __init__(self,user,frame_host=None):
-        self.user=user;self.hooks={};self.controls={};self.library=None
+        self.user=user;self.hooks={};self.extra_hooks={};self.controls={};self.library=None
         self.frame_host=frame_host;self.frame_bindings={};self.frame_rejected={}
         self.user.RegisterWindowMessageW.argtypes=[W.LPCWSTR];self.user.RegisterWindowMessageW.restype=W.UINT
         self.user.GetPropW.argtypes=[W.HWND,W.LPCWSTR];self.user.GetPropW.restype=W.HANDLE
@@ -30,8 +30,36 @@ class NativeImeContext:
                 self.hooks[identity]=tuple(remaining)
             else:
                 del self.hooks[identity]
+                for extra in self.extra_hooks.pop(identity,{}).values():
+                    self.user.UnhookWindowsHookEx(extra)
                 window=self.controls.pop(identity,None)
                 self.frame_bindings.pop(window,None);self.frame_rejected.pop(window,None)
+
+    def sync_extra_threads(self, identity):
+        """D-6: Attach read-only queue hook to additional visible PS UI threads."""
+        if self.library is None:return 0
+        import win32gui,win32process
+        main_thread,pid=identity[3],identity[1]
+        attached=self.extra_hooks.setdefault(identity,{})
+        threads=set()
+        def _collect(hwnd,_):
+            try:
+                if not win32gui.IsWindowVisible(hwnd):return True
+                tid,wpid=win32process.GetWindowThreadProcessId(hwnd)
+                if wpid==pid and tid and tid!=main_thread:threads.add(tid)
+            except Exception:
+                pass
+            return True
+        try:win32gui.EnumWindows(_collect,None)
+        except Exception:return len(attached)
+        for tid in tuple(attached):
+            if tid not in threads:
+                self.user.UnhookWindowsHookEx(attached.pop(tid))
+        for tid in threads:
+            if tid in attached:continue
+            q=self.user.SetWindowsHookExW(3,ctypes.cast(self.library.InputContextQueueHook,ctypes.c_void_p),self.library._handle,tid)
+            if q:attached[tid]=q
+        return len(attached)
 
     def control(self,sample):
         import win32gui,win32process
@@ -62,7 +90,9 @@ class NativeImeContext:
         win32gui.SendMessageTimeout(root,self.attach,os.getpid(),nonce,2,200)
         window=self.user.GetPropW(root,'PhotoshopMenu.InputContext.Window.v1')
         if not window or not win32gui.IsWindow(window) or win32gui.GetClassName(window)!='PhotoshopMenu.InputContext.v1' or list(win32process.GetWindowThreadProcessId(window))!=[thread,pid] or self.user.GetPropW(window,'PhotoshopMenu.InputContext.Owner.v1')!=os.getpid():raise RuntimeError('PS线程内输入保护未就绪或由另一服务持有')
-        self.controls[identity]=window;return window
+        self.controls[identity]=window
+        self.sync_extra_threads(identity)
+        return window
 
     def command(self,window,operation,focus,timeout=1000):
         import win32gui
@@ -98,6 +128,8 @@ class NativeImeContext:
         if not window:return value
         if getattr(self,'frame_host',None):
             value['frame_binding']=self.sync_frame_binding(window)
+        identity=tuple(sample['identity'])
+        value['second_channel_threads']=1+len(self.extra_hooks.get(identity,{}))
         status=self.command(window,1,sample['focus'])
         if not status&1 or status&8:raise RuntimeError('PS输入上下文恢复待核对')
         tick=self.user.GetPropW(window,'PhotoshopMenu.InputContext.PolicyTick.v1') or 0

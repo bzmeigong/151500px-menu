@@ -21,15 +21,64 @@ static constexpr wchar_t frameReleaseName[]=L"PhotoshopMenu.FrameKey.Release.v1"
 static constexpr wchar_t frameReleasedProp[]=L"PhotoshopMenu.FrameKey.Released.v1";
 static constexpr wchar_t frameReleaseTimeProp[]=L"PhotoshopMenu.FrameKey.ReleaseTime.v1";
 static constexpr wchar_t frameActiveRootProp[]=L"PhotoshopMenu.FrameKey.ActiveRoot.v1";
-// H-10 Step 1: Observe-only missed CapsLock notification from PS UI thread.
+// H-10 / D-1: Shared-memory event claim ring + observe-only missed key notifications from PS UI threads.
 static constexpr wchar_t capsClaimTickProp[]=L"PhotoshopMenu.Caps.ClaimTick.v1";
 static constexpr wchar_t capsMissedName[]=L"PhotoshopMenu.Caps.Missed.v1";
+static constexpr wchar_t keyMissedName[]=L"PhotoshopMenu.Key.Missed.v1";
 static constexpr wchar_t capsClaimMapPrefix[]=L"Local\\PhotoshopMenu.CapsClaim.v1.";
+static constexpr std::size_t claimRingCapacity = 64;
+struct ClaimEntry {
+    std::atomic<std::uint64_t> seq;        // odd = write in progress, even > 0 = committed
+    std::atomic<std::uint64_t> tickMs;
+    std::atomic<std::uint32_t> vk;
+    std::atomic<std::uint32_t> messageTime;
+    std::atomic<std::uint32_t> decision;   // 1 = consumed/blocked, 2 = passed
+    std::atomic<std::uint32_t> reserved;
+};
 struct CapsClaimShared {
     std::atomic<std::uint64_t> claimTickMs;
     std::atomic<std::uint64_t> claimSeq;
     std::atomic<std::uint32_t> capsTimeMs;
     std::atomic<std::uint32_t> reserved;
+    std::atomic<std::uint64_t> claimHead;
+    ClaimEntry ring[claimRingCapacity];
 };
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free, "CapsClaimShared must be lock-free");
 static_assert(std::atomic<std::uint32_t>::is_always_lock_free, "CapsClaimShared must be lock-free");
+
+// Single-producer (hook thread) lock-free write into the shared claim ring.
+static inline void recordKeyClaim(CapsClaimShared* shared, std::uint32_t vk, std::uint32_t messageTime, std::uint64_t tickMs, std::uint32_t decision) {
+    if (!shared) return;
+    const std::uint64_t idx = shared->claimHead.fetch_add(1, std::memory_order_relaxed);
+    ClaimEntry& slot = shared->ring[idx % claimRingCapacity];
+    const std::uint64_t prevSeq = slot.seq.load(std::memory_order_relaxed);
+    slot.seq.store(prevSeq + 1, std::memory_order_release);
+    slot.vk.store(vk, std::memory_order_relaxed);
+    slot.messageTime.store(messageTime, std::memory_order_relaxed);
+    slot.tickMs.store(tickMs, std::memory_order_relaxed);
+    slot.decision.store(decision, std::memory_order_relaxed);
+    slot.seq.store(prevSeq + 2, std::memory_order_release);
+}
+
+// Lock-free reader (PS UI thread or MenuHost). Returns 0=unclaimed, 1=consumed, 2=passed.
+static inline std::uint32_t lookupKeyClaim(const CapsClaimShared* shared, std::uint32_t vk, std::uint32_t messageTime, std::uint64_t nowMs) {
+    if (!shared) return 0;
+    const std::uint64_t head = shared->claimHead.load(std::memory_order_acquire);
+    const std::uint64_t count = head < claimRingCapacity ? head : claimRingCapacity;
+    for (std::uint64_t back = 1; back <= count; ++back) {
+        const ClaimEntry& slot = shared->ring[(head - back) % claimRingCapacity];
+        const std::uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+        if (s1 == 0 || (s1 & 1u) != 0) continue;
+        const std::uint32_t svk = slot.vk.load(std::memory_order_relaxed);
+        const std::uint32_t stime = slot.messageTime.load(std::memory_order_relaxed);
+        const std::uint64_t stick = slot.tickMs.load(std::memory_order_relaxed);
+        const std::uint32_t sdec = slot.decision.load(std::memory_order_relaxed);
+        const std::uint64_t s2 = slot.seq.load(std::memory_order_acquire);
+        if (s1 != s2 || svk != vk) continue;
+        const bool timeMatch = (stime != 0 && static_cast<std::uint32_t>(messageTime - stime) <= 80u) ||
+                               (stime != 0 && static_cast<std::uint32_t>(stime - messageTime) <= 80u);
+        const bool tickMatch = (stick > 0 && nowMs >= stick && (nowMs - stick) <= 250u);
+        if (timeMatch || tickMatch) return sdec;
+    }
+    return 0;
+}

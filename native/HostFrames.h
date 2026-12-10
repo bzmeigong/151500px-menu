@@ -28,6 +28,7 @@ static void stopSharedMapPipe();
 
 static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) {
     int frames=0;
+    LPARAM presentedEpoch=0;
     std::string scannedDocument,scannedNotice,scannedTask,scannedSearch,scannedGradientMessage;
     decltype(shortcuts) scannedShortcuts{};
     const auto requireChangedText=[](std::string& previous,const std::string& current){
@@ -43,7 +44,9 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
     };
     try {
         while (running) {
+            const ULONGLONG frameT0=GetTickCount64();
             if(!pumpMessages())break;
+            const ULONGLONG frameT1=GetTickCount64();
             sharedGradientOffer.poll();
             if(queuedTypesetResize.cx){
                 const auto size=queuedTypesetResize;queuedTypesetResize={};
@@ -64,6 +67,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 uiFontSize=frames==1?"large":frames==2?"medium":"small";
                 if (frames==2) requireText("\xE9\xBE\x98"); // Rare document-name glyph U+9F98.
             }
+            const ULONGLONG frameT2=GetTickCount64();
             if (fabsf(dpi-scale)>.01f || fontDirty) {
                 stopSharedMapPipe();
                 sharedGradientOffer.invalidateGraphics();
@@ -85,6 +89,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                         throw std::runtime_error("Dynamic Chinese glyph missing from a cached size");
             }
             // Prepare pending fonts while hidden, on receipt of PS status.
+            const ULONGLONG frameT3=GetTickCount64();
             if(rendererDirty && !IsWindowVisible(window)) {
                 stopSharedMapPipe();
                 sharedGradientOffer.invalidateGraphics();
@@ -160,6 +165,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 io.AddKeyEvent(ImGuiMod_Ctrl,(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0);
                 io.AddKeyEvent(ImGuiMod_Shift,(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0);
             }
+            const ULONGLONG drawT0=GetTickCount64();
             ImGui::NewFrame();
             if(gradientWindow){
                 drawGradientWindowFrame();
@@ -255,7 +261,8 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 finishPlatformFrame();
                 SetWindowPos(window,nullptr,testOrigin.x,testOrigin.y,static_cast<int>(820*scale),static_cast<int>(440*scale),SWP_NOZORDER|SWP_NOACTIVATE);
                 ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();
-                ImGui::NewFrame();drawMenu();ImGui::Render();
+                const ULONGLONG drawT0=GetTickCount64();
+            ImGui::NewFrame();drawMenu();ImGui::Render();
                 if(recentRows.size()!=9)throw std::runtime_error("Recent preset grid count failed");
                 HoverTipState timed;
                 if(timed.update(13,12,1000,false,true)!=-1 || timed.update(14,12,1080,false,true)!=-1 ||
@@ -330,7 +337,8 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 if(holdActionAt(recentPoint)!=-1)throw std::runtime_error("Unavailable clipboard preset became selectable");
                 auto redrawPresets=[&] {
                     finishPlatformFrame();ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();
-                    ImGui::NewFrame();drawMenu();ImGui::Render();
+                    const ULONGLONG drawT0=GetTickCount64();
+            ImGui::NewFrame();drawMenu();ImGui::Render();
                 };
                 redrawPresets();
                 if(!IsRectEmpty(&recentRows[0]) || holdActionAt(recentPoint)!=-1)
@@ -524,16 +532,37 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                         {"square_bounds",{perceptualPicker.squareBounds.left,perceptualPicker.squareBounds.top,perceptualPicker.squareBounds.right,perceptualPicker.squareBounds.bottom}}}.dump();}
                 if (!previewLive) break;
             }
+            const ULONGLONG presentT0=GetTickCount64();
             if (hostSurface.swapChain->Present(1,0)==S_OK){
                 if(!gradientWindow && (holdMode || busyFeedback))
                     setOpacity(IsWindowVisible(window) && !holdFinished?pieFrameOpacity:0.f);
                 renderedHit=holdFinished?-1:pendingHit;
+                if(!selfTest && !gradientWindow && menuEpoch && menuEpoch!=presentedEpoch && IsWindowVisible(window)){
+                    presentedEpoch=menuEpoch;
+                    std::cout<<Json{{"type","menu.first_frame"},{"epoch",menuEpoch},{"tick_ms",GetTickCount64()}}.dump()<<std::endl;
+                }
                 if(gradientWindow && (gradientPanel.docked() && gradientDockRegion==2 || gradientLoadingEpoch && gradientDockRegion==1)){
                     gradientFramePresented=true;
                     setOpacity(1.f);
                 }
             }
             finishPlatformFrame();
+            const ULONGLONG frameEnd=GetTickCount64();
+            const ULONGLONG pumpMs=frameT1>=frameT0?frameT1-frameT0:0;
+            const ULONGLONG fontMs=frameT3>=frameT2?frameT3-frameT2:0;
+            const ULONGLONG drawMs=presentT0>=drawT0?presentT0-drawT0:0;
+            const ULONGLONG presentMs=frameEnd>=presentT0?frameEnd-presentT0:0;
+            const ULONGLONG activeMs=pumpMs+fontMs+drawMs+presentMs;
+            if(!selfTest && activeMs>200){
+                const char* phase=(drawMs>=presentMs && drawMs>=fontMs && drawMs>=pumpMs)?
+                    (gradientWindow?"gradient":menuToolsVisible()?"typeset":"draw"):
+                    (presentMs>=fontMs && presentMs>=pumpMs?"present":(fontMs>=pumpMs?"font":"pump"));
+                std::cerr<<"MenuHost UI stall: total="<<activeMs<<"ms pump="<<pumpMs<<"ms font="<<fontMs
+                         <<"ms draw="<<drawMs<<"ms present="<<presentMs<<"ms phase="<<phase<<"\n";
+                std::cout<<Json{{"type","menu.stall"},{"total_ms",activeMs},{"pump_ms",pumpMs},
+                                {"font_ms",fontMs},{"draw_ms",drawMs},{"present_ms",presentMs},
+                                {"phase",phase}}.dump()<<std::endl;
+            }
         }
     } catch (const std::exception& error) {std::cerr<<error.what()<<"\n";return 1;}
     return 0;

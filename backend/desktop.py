@@ -251,6 +251,11 @@ class Desktop:
         self.hook_last_reconciled=None
         self.hook_last_missed_in_ps=None
         self.hook_integrity=None
+        self._activation_log_sig=None
+        self._activation_log_suppressed=0
+        self._activation_log_at=0.0
+        self._last_trigger_tick_ms=0
+        self._open_e2e_by_epoch={}
         self.slow_next_hook_streak=0
         self.slow_next_hook_peak_ms=0
         self.slow_next_hook_clear_streak=0
@@ -579,6 +584,8 @@ class Desktop:
                     if self.input_focus:self.input_focus.edit_end(event.get('input_epoch'))
                 elif event.get("type") == "action":
                     logging.info('Native hook action: %s cursor=%s', event['action'], event.get('cursor'))
+                    if event.get('action') in ('hold_begin', 'toggle') and event.get('event_tick_ms'):
+                        self._last_trigger_tick_ms = int(event['event_tick_ms'])
                     if event.get('action') in ('layer.frame','view.screenMode') and event.get('native_non_input') is True:
                         with self.frame_grant_lock:
                             self.frame_grants[event.get('frame_id')]=dict(event.get('input_guard') or {})
@@ -614,11 +621,11 @@ class Desktop:
                     logging.warning('Native hook deafness detected: %s', event)
                 elif event.get('type') == 'hook.missed_in_ps':
                     self.hook_last_missed_in_ps = self.hook_event_log.append(
-                        'hook.missed_in_ps', key_time_ms=event.get('key_time_ms'),
+                        'hook.missed_in_ps', vk=event.get('vk', 20), key_time_ms=event.get('key_time_ms'),
                         pid=event.get('pid'), window_class=event.get('window_class', ''),
                         next_hook_peak_us=event.get('next_hook_peak_us'),
                         renew_requested=event.get('renew_requested'))
-                    logging.warning('Photoshop UI thread observed unclaimed CapsLock (H-10): %s', event)
+                    logging.warning('Photoshop UI thread observed unclaimed key (H-10/D-1): %s', event)
                     if callable(self.status_changed):
                         self.status_changed()
                 elif event.get('type') == 'caps.tip':
@@ -630,7 +637,18 @@ class Desktop:
                         self.hook_event_log.append('hook.caps_leaked', pid=event.get('pid'),
                                                    toggle_on=event.get('toggle_on'), tracked_down=event.get('tracked_down'))
                 elif event.get('type') == 'activation.trace':
-                    logging.info('Photoshop activation click: %s', event)
+                    sig = (event.get('allowed'), event.get('active'), event.get('taskbar_switching'), event.get('window_class'))
+                    now_m = time.monotonic()
+                    if sig != self._activation_log_sig or now_m - self._activation_log_at >= 60.0:
+                        if self._activation_log_suppressed:
+                            logging.info('Photoshop activation click (suppressed=%d): %s', self._activation_log_suppressed, event)
+                        else:
+                            logging.info('Photoshop activation click: %s', event)
+                        self._activation_log_sig = sig
+                        self._activation_log_suppressed = 0
+                        self._activation_log_at = now_m
+                    else:
+                        self._activation_log_suppressed += 1
                 elif event.get('type') == 'activation.foreground':
                     self.activation_snapshot=event
                     # A click can activate Photoshop before its IME activity
@@ -712,6 +730,8 @@ class Desktop:
                                        callback_peak_us=cb_peak,
                                        next_hook_peak_us=next_peak,
                                        hook_thread_gap_ms=hook_gap,
+                                       hook_gap_in_next_ms=int(event.get('hook_gap_in_next_ms') or 0),
+                                       hook_gap_other_ms=int(event.get('hook_gap_other_ms') or 0),
                                        control_thread_gap_ms=ctrl_gap)
         if dropped_inc:
             self.hook_event_log.append('hook.dropped', dropped_total=dropped, delta=dropped - self.hook_health_reported_drops)
@@ -834,6 +854,24 @@ class Desktop:
             for line in process.stdout:
                 event = json.loads(line)
                 if shared_map and shared_map.ingest(process, event):
+                    continue
+                if event.get('type') == 'menu.stall':
+                    self.hook_event_log.append(
+                        'menu.stall', total_ms=event.get('total_ms'), pump_ms=event.get('pump_ms'),
+                        font_ms=event.get('font_ms'), draw_ms=event.get('draw_ms'),
+                        present_ms=event.get('present_ms'), phase=event.get('phase', ''))
+                    logging.warning('MenuHost UI stall: %s', event)
+                    continue
+                if event.get('type') == 'menu.first_frame':
+                    ep = event.get('epoch')
+                    frame_tick = int(event.get('tick_ms') or 0)
+                    rec = self._open_e2e_by_epoch.pop(ep, None)
+                    if rec and frame_tick:
+                        hook_tick = rec.get('hook_tick_ms') or 0
+                        e2e_ms = (frame_tick - hook_tick) if (hook_tick and 0 <= frame_tick - hook_tick < 60000) else None
+                        self.hook_event_log.append(
+                            'menu.e2e', epoch=ep, e2e_ms=e2e_ms,
+                            setup_ms=rec.get('setup_ms'), show_ms=rec.get('show_ms'))
                     continue
                 if event.get('type') == 'ready':
                     if self.process is not process:
@@ -1314,8 +1352,19 @@ class Desktop:
                     logging.exception('Dear ImGui menu update failed')
             return False
 
-    def _menu_message(self, hwnd, message, wparam, lparam):
-        return self.gui.SendMessageTimeout(hwnd,message,wparam,lparam,2,500)[1]
+    def _menu_message(self, hwnd, message, wparam, lparam, *, tolerant=False):
+        started = time.perf_counter()
+        try:
+            return self.gui.SendMessageTimeout(hwnd,message,wparam,lparam,2,500)[1]
+        except Exception as exc:
+            winerr = getattr(exc, 'winerror', None) or (exc.args[0] if exc.args and isinstance(exc.args[0], int) else None)
+            if winerr == 1460:
+                elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+                self.hook_event_log.append('menu.unresponsive', message=hex(message), duration_ms=elapsed_ms)
+                logging.warning('MenuHost SendMessageTimeout timed out: msg=%s duration_ms=%.1f', hex(message), elapsed_ms)
+                if tolerant:
+                    return 0
+            raise
 
     def _menu_packet(self, tag, payload):
         class CopyData(ctypes.Structure):
@@ -1883,6 +1932,8 @@ class Desktop:
         if self.restore_pending and self._is_menu_window(hwnd) and self._is_photoshop(self.target):
             hwnd = self.target
         if not self.settings["enabled"] or not self._is_photoshop(hwnd):
+            self.hook_event_log.append('menu.show_blocked', reason='unscoped' if self.settings["enabled"] else 'disabled',
+                                       foreground=hwnd, hold=hold)
             raise RuntimeError("请先让 Photoshop 主窗口获得焦点，再唤出操作菜单")
         from .photoshop_windows import workspace_root
         cursor = _inspection["cursor"] if _inspection else tuple(origin) if hold and origin is not None else win32api.GetCursorPos()
@@ -2017,9 +2068,17 @@ class Desktop:
         logging.info('Menu shown: hwnd=%s foreground=%s target=%s', self.hwnd, self.gui.GetForegroundWindow(), hwnd)
         if hold:logging.info('Caps placement: cursor=%s centre=%s work=%s bounds=%s dpi=%s editor_right=%s',
                              cursor,self.preview_hint_anchor,work,bounds,round(scale*96),editor_right)
+        setup_ms = round((context_ready-open_started)*1000, 1)
+        show_ms = round((time.perf_counter()-context_ready)*1000, 1)
+        self._open_e2e_by_epoch[self.menu_epoch] = {
+            'hook_tick_ms': self._last_trigger_tick_ms,
+            'setup_ms': setup_ms,
+            'show_ms': show_ms,
+        }
+        while len(self._open_e2e_by_epoch) > 8:
+            self._open_e2e_by_epoch.pop(next(iter(self._open_e2e_by_epoch)))
         logging.info('Menu open timing: setup/context=%.1fms show=%.1fms total=%.1fms',
-                     (context_ready-open_started)*1000, (time.perf_counter()-context_ready)*1000,
-                     (time.perf_counter()-open_started)*1000)
+                     setup_ms, show_ms, (time.perf_counter()-open_started)*1000)
         return {"message": "操作菜单已打开", "panel_context": panel,'layer_context':self.menu_layer_context}
 
     @window_transition
@@ -2030,8 +2089,8 @@ class Desktop:
         if getattr(self,'clipboard_epoch',None)==self.menu_epoch:return
         preview=getattr(self,'mask_preview',None)
         if preview and not preview.closed:return
-        if self._menu_message(self.hwnd,0x8018,0,0)!=1:return
-        return_mode=self._menu_message(self.hwnd,0x801c,0,0)
+        if self._menu_message(self.hwnd,0x8018,0,0,tolerant=True)!=1:return
+        return_mode=self._menu_message(self.hwnd,0x801c,0,0,tolerant=True)
         if return_mode in (1,2):
             if not self._scope():self.hide(restore=False);return
             panel=self.panel_context.current if self.panel_context else {}

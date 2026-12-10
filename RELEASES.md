@@ -1,5 +1,18 @@
 # 发行记录
 
+## 0.4.632（UXP 0.3.217，目录版）
+
+落地按键 Hook 第三版计划批次 3（H-14、H-15、H-16、E-1 实验工具）与批次 4 基础双通道（D-1、D-6、D-3），并修复 `F2` 重命名图层与中文输入法恢复冲突：
+- **H-14 进程电源节流禁用与高精度计时**：[HotkeyHost.cpp](native/HotkeyHost.cpp) 启动时调用 `SetProcessInformation(ProcessPowerThrottling)` 关闭执行速度与定时器精度节能节流（无需管理员权限）；钩子线程间隔改用高精度可等待定时器（`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`）配合 `QueryPerformanceCounter` 测量，并拆分上报 `hook_gap_in_next_ms`（在 `CallNextHookEx` 中等待外部慢钩子）与 `hook_gap_other_ms`（非外部钩子停顿），在 [ManagerPanel.h](native/ManagerPanel.h) 诊断页直接展示。
+- **H-15 MenuHost 卡顿监测与超时容错**：[HostFrames.h](native/HostFrames.h) 为 `MenuHost.exe` 界面线程新增 >200 ms 卡顿看门狗，记录 `pump/font/draw/present` 分段耗时并上报 `menu.stall`；[desktop.py](backend/desktop.py) 为窗口监控中的 `_close_completed_menu` 同步消息增加 `ERROR_TIMEOUT`（1460）容错并记录 `menu.unresponsive` 事件，消除 `Window monitor failed` 异常刷屏；同步修正 [MenuHost.cpp](native/MenuHost.cpp) 自测对最浅 PS 主题灰底的断言。
+- **H-16 诊断补齐与 `F2` 重命名输入法联动**：
+  - [HotkeyHost.cpp](native/HotkeyHost.cpp) 修复默认唤出键改为 `Tab` 后非诊断模式下缺少触发记录的盲区（在 PS 进程范围内始终记录 `trigger.trace`），并修复按下 `F2` 触发 `RenameLayer` 时因 `blocked=true` 跳过 `LanguageProtect` 导致重命名无法自动恢复中文输入法的问题。
+  - [desktop.py](backend/desktop.py) 与 [HostFrames.h](native/HostFrames.h) 对 `Photoshop activation click` 改为状态变化或 60 s 聚合输出（避免日志一天轮换 3 次），新增按键到菜单首帧端到端事件 `menu.e2e` 与 `menu.show_blocked`。
+- **批次 4 双通道观测基础（D-1 / D-6 / D-3）与 E-1 实验工具**：
+  - [FrameKeyProtocol.h](native/FrameKeyProtocol.h)、[HotkeyHost.cpp](native/HotkeyHost.cpp) 与 [InputContextFrame.h](native/InputContextFrame.h) 升级共享内存为 64 槽无锁事件认领环（`ClaimEntry`），扩展 PS 线程内只读漏键观测至 `CapsLock / Tab / Esc / F5 / F2` 全插件快捷键并上报具体 `vk`；[InputContext.cpp](native/InputContext.cpp) 与 [input_context.py](backend/input_context.py) 扩展只读队列钩子附着至 Photoshop 全部可见 UI 线程（主线程外仅做无锁只读观测）。
+  - [HostWindow.h](native/HostWindow.h) 为本程序菜单窗口增加 `WM_KEYDOWN VK_ESCAPE` 自处理（非输入态按 `Esc` 直接收起，不依赖低级钩子）。
+  - 新增独立 E-1 慢钩子实验工具 [test-slow-ll-hook.cpp](tools/test-slow-ll-hook.cpp)（仅延迟测试键 `VK_F23`，不影响日常键盘）。
+
 ## 0.4.631（UXP 0.3.217，目录版）
 
 合入非 72 DPI 文字排版与自动行距预览修复、后台管理窗精简重构、一键暂停/恢复扩展及 `F2` 图层重命名快捷键，并修复代码核查发现的热键接线与预览生效问题：

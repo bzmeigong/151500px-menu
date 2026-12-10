@@ -6,10 +6,12 @@ static ULONGLONG frameInputEpoch=1,framePressId=0,framePressTick=0;
 static bool frameKeyOwned=false,frameDrainUp=false;
 static ULONGLONG frameTypeUntil=0;
 static bool frameTypePending() {return GetTickCount64()<frameTypeUntil;}
-static UINT frameBeginMessage=0,frameCommitMessage=0,frameRestoreMessage=0,frameReleaseMessage=0,capsMissedMessage=0;
+static UINT frameBeginMessage=0,frameCommitMessage=0,frameRestoreMessage=0,frameReleaseMessage=0,capsMissedMessage=0,keyMissedMessage=0;
 static HANDLE capsClaimMapping=nullptr;
 static const CapsClaimShared* capsClaimView=nullptr;
-static ULONGLONG capsClaimRetryTick=0,lastCapsMissedTick=0;
+static ULONGLONG capsClaimRetryTick=0;
+static std::atomic<ULONGLONG> lastMissedNotifyTick{0};
+static std::atomic<DWORD> mainAttachThread{0};
 static void closeCapsClaimView() {
     if(capsClaimView){UnmapViewOfFile(capsClaimView);capsClaimView=nullptr;}
     if(capsClaimMapping){CloseHandle(capsClaimMapping);capsClaimMapping=nullptr;}
@@ -27,41 +29,62 @@ static void openCapsClaimView() {
     capsClaimMapping=mapping;
     capsClaimView=view;
 }
-static bool capsClaimedRecently(ULONGLONG now,DWORD messageTime) {
-    if(!capsClaimView && ownerId && (!capsClaimRetryTick || now-capsClaimRetryTick>=1000)) {
+static bool keyClaimedRecently(UINT vk,ULONGLONG now,DWORD messageTime,bool allowReopen) {
+    if(allowReopen && !capsClaimView && ownerId && (!capsClaimRetryTick || now-capsClaimRetryTick>=1000)) {
         capsClaimRetryTick=now;
         openCapsClaimView();
     }
-    if(capsClaimView) {
-        const auto claimTick=capsClaimView->claimTickMs.load(std::memory_order_acquire);
-        if(claimTick>0 && now>=claimTick && (now-claimTick)<=250)return true;
-        const auto capsTime=capsClaimView->capsTimeMs.load(std::memory_order_acquire);
-        if(capsTime!=0 && DWORD(messageTime-capsTime)<=250)return true;
+    const auto* view=capsClaimView;
+    if(view) {
+        if(lookupKeyClaim(view,vk,messageTime,now)!=0)return true;
+        if(vk==VK_CAPITAL) {
+            const auto claimTick=view->claimTickMs.load(std::memory_order_acquire);
+            if(claimTick>0 && now>=claimTick && (now-claimTick)<=250)return true;
+            const auto capsTime=view->capsTimeMs.load(std::memory_order_acquire);
+            if(capsTime!=0 && DWORD(messageTime-capsTime)<=250)return true;
+        }
     }
-    if(frameHost) {
+    if(vk==VK_CAPITAL && frameHost) {
         const auto propTick=static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(GetPropW(frameHost,capsClaimTickProp)));
         if(propTick!=0 && DWORD(DWORD(now)-propTick)<=250)return true;
     }
     return false;
 }
-static void observeMissedCaps(const MSG& message) {
-    if(message.message!=WM_KEYDOWN || message.wParam!=VK_CAPITAL)return;
+static void observeMissedKey(const MSG& message,bool isMainThread) {
+    if(message.message!=WM_KEYDOWN)return;
+    const UINT vk=static_cast<UINT>(message.wParam);
+    if(vk!=VK_CAPITAL && vk!=VK_TAB && vk!=VK_ESCAPE && vk!=VK_F5 && vk!=VK_F2)return;
     if((message.lParam&0x40000000L)!=0)return;
     // Ctrl+Alt+CapsLock always passes through to Windows/Photoshop.
-    if((GetKeyState(VK_CONTROL)&0x8000) && (GetKeyState(VK_MENU)&0x8000))return;
-    if(!frameHost || !control || !capsMissedMessage || !IsWindow(frameHost))return;
-    if(!policyForeground() || canvasTextEditing || entryPending || compositionActive || candidateLists)return;
+    if(vk==VK_CAPITAL && (GetKeyState(VK_CONTROL)&0x8000) && (GetKeyState(VK_MENU)&0x8000))return;
+    if(vk==VK_TAB && ((GetKeyState(VK_CONTROL)&0x8000) || (GetKeyState(VK_MENU)&0x8000) || (GetKeyState(VK_SHIFT)&0x8000)))return;
+    const HWND host=frameHost,ctrl=control;
+    const UINT capsMsg=capsMissedMessage,keyMsg=keyMissedMessage;
+    if(!host || !ctrl || !capsMsg || !IsWindow(host))return;
+    if(isMainThread) {
+        if(!policyForeground() || canvasTextEditing || entryPending || compositionActive || candidateLists)return;
+    } else {
+        DWORD fgPid=0;
+        GetWindowThreadProcessId(GetForegroundWindow(),&fgPid);
+        if(fgPid!=GetCurrentProcessId())return;
+    }
     GUITHREADINFO info{};info.cbSize=sizeof(info);
     if(!GetGUIThreadInfo(0,&info) || !info.hwndFocus || info.hwndCaret || info.hwndMenuOwner || info.hwndMoveSize)return;
-    if(!ownFocus(info.hwndFocus))return;
+    if(isMainThread && !ownFocus(info.hwndFocus))return;
     wchar_t name[32]{};GetClassNameW(info.hwndFocus,name,32);
     if(wcscmp(name,L"Edit")==0 || wcscmp(name,L"RichEdit20W")==0 || wcscmp(name,L"RichEdit50W")==0 || wcscmp(name,L"ComboBox")==0)return;
-    if(compositionBusy(info.hwndFocus))return;
+    if(isMainThread && compositionBusy(info.hwndFocus))return;
     const auto now=GetTickCount64();
-    if(capsClaimedRecently(now,message.time))return;
-    if(lastCapsMissedTick && now>=lastCapsMissedTick && now-lastCapsMissedTick<200)return;
-    lastCapsMissedTick=now;
-    PostMessageW(frameHost,capsMissedMessage,WPARAM(message.time),reinterpret_cast<LPARAM>(control));
+    if(keyClaimedRecently(vk,now,message.time,isMainThread))return;
+    const auto prev=lastMissedNotifyTick.load(std::memory_order_relaxed);
+    if(prev && now>=prev && now-prev<200)return;
+    lastMissedNotifyTick.store(now,std::memory_order_relaxed);
+    if(vk==VK_CAPITAL || !keyMsg) {
+        PostMessageW(host,capsMsg,WPARAM(message.time),reinterpret_cast<LPARAM>(ctrl));
+    } else {
+        const WPARAM packed=(WPARAM(vk&0xFFu)<<24)|WPARAM(message.time&0xFFFFFFu);
+        PostMessageW(host,keyMsg,packed,reinterpret_cast<LPARAM>(ctrl));
+    }
 }
 static bool identifyFrameLayerList(HWND window) {
     if(!window || !IsWindowVisible(window) || GetAncestor(window,GA_ROOTOWNER)!=root)return false;
@@ -178,6 +201,7 @@ static bool configureFrameHost(HWND host) {
     if(wcscmp(name,frameEndpointClass)!=0 || reinterpret_cast<ULONG_PTR>(GetPropW(host,frameOwnerProp))!=ownerId)return false;
     frameBeginMessage=RegisterWindowMessageW(frameBeginName);frameCommitMessage=RegisterWindowMessageW(frameCommitName);frameRestoreMessage=RegisterWindowMessageW(frameRestoreName);frameReleaseMessage=RegisterWindowMessageW(frameReleaseName);
     capsMissedMessage=RegisterWindowMessageW(capsMissedName);
+    keyMissedMessage=RegisterWindowMessageW(keyMissedName);
     if(!frameBeginMessage || !frameCommitMessage || !frameRestoreMessage)return false;
     frameHost=host;openCapsClaimView();SetPropW(control,frameRootProp,root);SetPropW(control,frameHostProp,host);SetPropW(control,frameCurrentProp,reinterpret_cast<HANDLE>(frameInputEpoch));return true;
 }

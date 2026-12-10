@@ -604,7 +604,7 @@ int main() {
                 throw std::runtime_error("Blender pie animation timing failed");
             const float savedScale=scale;const float padding=ImGui::GetStyle().WindowPadding.x;
             const struct { const char* name; int fill; } themeCases[]={
-                {"dark",83},{"dark-gray",184},{"light-gray",240},{"light",50},
+                {"dark",83},{"dark-gray",184},{"light-gray",240},{"light",184},
             };
             for (const auto& preset:themeCases) {
                 const char* name=preset.name;
@@ -637,7 +637,7 @@ int main() {
                 if(contrast(c[MenuControls::warningText],c[ImGuiCol_WindowBg])<4.5f ||
                    ImGui::GetStyle().ScrollbarSize!=std::floor(menuScrollbarSize*scale))
                     throw std::runtime_error("Warning contrast or scrollbar DPI metric failed");
-                const bool light=uiTheme=="dark-gray" || uiTheme=="light-gray";
+                const bool light=uiTheme=="dark-gray" || uiTheme=="light-gray" || uiTheme=="light";
                 if (uiTheme!=name || (c[ImGuiCol_Text].x<c[ImGuiCol_WindowBg].x)!=light ||
                     scale!=savedScale || ImGui::GetStyle().WindowPadding.x!=padding)
                     throw std::runtime_error("Theme update lost contrast or accumulated DPI scale");

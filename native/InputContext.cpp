@@ -705,7 +705,7 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
         return 0;
     }
     if(message==WM_DESTROY) {
-        frameEnd(true);closeCapsClaimView();frameHost=nullptr;lastCapsMissedTick=0;
+        frameEnd(true);closeCapsClaimView();frameHost=nullptr;lastMissedNotifyTick.store(0,std::memory_order_relaxed);
         focusPolicy=false;
         clearCanvasState(CanvasNone);
         typeToolActive=false;typeToolKnown=false;
@@ -893,6 +893,7 @@ static bool attach(HWND rootWindow,DWORD ownerProcess,ULONG_PTR nonceValue) {
                        reinterpret_cast<LPCWSTR>(&attach),&pinned);
     WNDCLASSW wc{};wc.lpfnWndProc=procedure;wc.hInstance=module;wc.lpszClassName=controlClass;RegisterClassW(&wc);
     root=rootWindow;ownerId=ownerProcess;owner=candidate;nonce=nonceValue;revision=1;tsf.notify=contextChanged;
+    mainAttachThread.store(GetCurrentThreadId(),std::memory_order_release);
     restored=false;restoreFailed=false;menuHandoff=false;frameHost=nullptr;frameLayerClick=nullptr;frameInputEpoch=1;
     frameKeyOwned=false;frameDrainUp=false;framePressId=framePressTick=0;
     focusCount=0;focusPolicy=false;policyRestoreFailed=false;contextChangeQueued=false;policyReason=0;policyTick=0;
@@ -934,13 +935,20 @@ extern "C" __declspec(dllexport) DWORD WINAPI InputContextOwner() {
 extern "C" __declspec(dllexport) LRESULT CALLBACK InputContextQueueHook(int code,WPARAM wParam,LPARAM lParam) {
     if(code>=0 && wParam==PM_REMOVE) {
         auto& message=*reinterpret_cast<MSG*>(lParam);
+        const DWORD mainTid=mainAttachThread.load(std::memory_order_acquire);
+        const bool isMain=(mainTid==0 || GetCurrentThreadId()==mainTid);
+        if(!isMain) {
+            // D-6: Extra PS UI threads only run lock-free, read-only missed-key observation.
+            if(message.message==WM_KEYDOWN) observeMissedKey(message,false);
+            return CallNextHookEx(nullptr,code,wParam,lParam);
+        }
         if(message.wParam=='F' && (message.message==WM_KEYDOWN || message.message==WM_KEYUP || message.message==WM_SYSKEYDOWN || message.message==WM_SYSKEYUP) &&
            frameKeyboard(HC_ACTION,message.wParam,message.lParam,message.time)) {
             message.message=WM_NULL;message.wParam=message.lParam=0;
         }
-        // H-10 Step 1: Observe-only detection of VK_CAPITAL that reached PS UI thread unclaimed.
-        if(message.message==WM_KEYDOWN && message.wParam==VK_CAPITAL) {
-            observeMissedCaps(message);
+        // H-10 / D-1: Observe-only detection of plugin keys that reached PS UI thread unclaimed.
+        if(message.message==WM_KEYDOWN) {
+            observeMissedKey(message,true);
         }
         const CWPSTRUCT event{message.lParam,message.wParam,message.message,message.hwnd};
         observeMessage(event);

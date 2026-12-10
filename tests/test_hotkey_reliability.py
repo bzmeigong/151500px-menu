@@ -240,6 +240,59 @@ class HookReliabilityTests(unittest.TestCase):
             self.assertNotIn('Caps:', desktop._shortcut_tip_text())
             self.assertIn(' | ', desktop._shortcut_tip_text())
 
+    def test_h14_h15_h16_health_stall_and_timeout_handling(self):
+        from backend.desktop import Desktop
+        from backend.process_integrity import HookEventLog
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop = Desktop.__new__(Desktop)
+            desktop.hook_health = (0, {})
+            desktop.hook_health_logged_at = 0
+            desktop.hook_health_reported_drops = 0
+            desktop.input_focus = None
+            desktop.slow_next_hook_streak = 0
+            desktop.slow_next_hook_peak_ms = 0
+            desktop.slow_next_hook_clear_streak = 0
+            desktop.slow_external_hook = {
+                'active': False, 'peak_ms': 0, 'streak': 0,
+                'foreground_pid': None, 'foreground_class': '', 'foreground_process': '', 'message': '',
+            }
+            desktop.on_tray_warning = None
+            desktop.status_changed = None
+            desktop.hook_event_log = HookEventLog(Path(tmp) / 'hook-events.jsonl', max_events=50)
+            # H-14: slow callback records hook_gap_in_next_ms and hook_gap_other_ms
+            desktop._process_hook_health({
+                'dedicated_hook_thread': True,
+                'power_throttling_disabled': True,
+                'hook_thread_gap_ms': 85,
+                'hook_gap_in_next_ms': 70,
+                'hook_gap_other_ms': 15,
+                'control_thread_gap_ms': 12,
+                'callback_peak_us': 400,
+                'next_hook_peak_us': 72000,
+                'dropped_total': 0,
+                'renew_ok': True,
+            }, now_mono=10.0)
+            events = desktop.hook_event_log.recent(10)
+            slow = [e for e in events if e['type'] == 'hook.slow_callback']
+            self.assertEqual(len(slow), 1)
+            self.assertEqual(slow[0]['hook_gap_in_next_ms'], 70)
+            self.assertEqual(slow[0]['hook_gap_other_ms'], 15)
+
+            # H-15: tolerant _menu_message absorbs Win32 error 1460 and logs menu.unresponsive
+            class FakeTimeoutErr(OSError):
+                def __init__(self):
+                    super().__init__(1460, 'Timeout')
+                    self.winerror = 1460
+            class FakeGui:
+                def SendMessageTimeout(self, *args):
+                    raise FakeTimeoutErr()
+            desktop.gui = FakeGui()
+            res = desktop._menu_message(123, 0x8018, 0, 0, tolerant=True)
+            self.assertEqual(res, 0)
+            unresponsive = [e for e in desktop.hook_event_log.recent(10) if e['type'] == 'menu.unresponsive']
+            self.assertEqual(len(unresponsive), 1)
+            self.assertEqual(unresponsive[0]['message'], '0x8018')
+
 
 if __name__ == '__main__':
     unittest.main()

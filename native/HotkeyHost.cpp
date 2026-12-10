@@ -345,7 +345,9 @@ static std::array<ULONGLONG,256> rawKeyDownTick{};
 static std::array<std::atomic<uint64_t>,256> hookDownCount{};
 static std::array<std::atomic<uint64_t>,256> rawDownCount{};
 static std::atomic<uint64_t> hookAnySeq{0};
-static std::atomic<ULONGLONG> hookThreadGapPeakMs{0};
+static std::atomic<ULONGLONG> hookThreadGapPeakMs{0},hookGapInNextPeakMs{0},hookGapOtherPeakMs{0};
+static std::atomic<ULONGLONG> nextHookIntervalUs{0};
+static std::atomic<bool> powerThrottlingDisabled{false};
 static ULONGLONG controlThreadGapPeakMs=0;
 static std::atomic<ULONGLONG> lastRenewTickMs{0};
 static std::atomic<ULONGLONG> lastRenewUs{0};
@@ -355,7 +357,27 @@ static std::atomic<unsigned> renewalFailures{0};
 static int exitCodeOverride=0;
 static HANDLE capsClaimMapping=nullptr;
 static CapsClaimShared* capsClaimShared=nullptr;
-static UINT capsMissedMessage=0;
+static UINT capsMissedMessage=0,keyMissedMessage=0;
+
+static void disableProcessPowerThrottling() {
+    struct PowerThrottlingState { ULONG Version; ULONG ControlMask; ULONG StateMask; };
+    constexpr ULONG kVersion = 1;
+    constexpr ULONG kExecSpeed = 0x1;
+    constexpr ULONG kIgnoreTimerRes = 0x4;
+    constexpr int kProcessPowerThrottling = 4;
+    using SetProcInfoFn = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+    auto fn = reinterpret_cast<SetProcInfoFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation"));
+    if (!fn) return;
+    PowerThrottlingState state{kVersion, kExecSpeed | kIgnoreTimerRes, 0};
+    if (fn(GetCurrentProcess(), kProcessPowerThrottling, &state, sizeof(state))) {
+        powerThrottlingDisabled.store(true, std::memory_order_release);
+        return;
+    }
+    state.ControlMask = kExecSpeed;
+    if (fn(GetCurrentProcess(), kProcessPowerThrottling, &state, sizeof(state))) {
+        powerThrottlingDisabled.store(true, std::memory_order_release);
+    }
+}
 
 static void updateAtomicMax(std::atomic<ULONGLONG>& targetMax,ULONGLONG value) {
     ULONGLONG prev=targetMax.load(std::memory_order_relaxed);
@@ -637,6 +659,7 @@ struct CallbackTiming {
         const auto duration=microseconds()-before;
         if(!terminal)forwardedUs+=duration;
         updateAtomicMax(nextHookPeakUs,duration);
+        nextHookIntervalUs.fetch_add(duration,std::memory_order_relaxed);
         return result;
     }
     ~CallbackTiming() {if(!finished)finish(microseconds());}
@@ -647,7 +670,7 @@ struct HookEvent {
     DWORD pid=0,flags=0,time=0;UINT message=0; int key=0,modifiers=0,matched=0,unmatchedCount=0;
     bool command=false,process=false,enabled=false,repeat=false,owned=false,blocked=false;
     ULONGLONG decisionUs=0,scanUs=0,renewUs=0,gapMs=0,dropped=0;
-    ULONGLONG keyboardPeakUs=0,pointerPeakUs=0,nextHookPeakUs=0,threadGapMs=0,controlThreadGapMs=0,sinceLastRenewMs=0;
+    ULONGLONG keyboardPeakUs=0,pointerPeakUs=0,nextHookPeakUs=0,threadGapMs=0,threadGapInNextMs=0,threadGapOtherMs=0,controlThreadGapMs=0,sinceLastRenewMs=0;
     DWORD ageMs=0;
     bool attempted=false,toggleOn=false,previousToggle=false;
     bool activationAllowed=false,activationActive=false,taskbarSwitching=false,directSwitching=false;
@@ -1173,8 +1196,8 @@ static LRESULT CALLBACK frameProcedure(HWND window,UINT message,WPARAM wParam,LP
         }
         return DefWindowProcW(window,message,wParam,lParam);
     }
-    // H-10 Step 1: Observe-only missed CapsLock notification from Photoshop UI thread.
-    if(capsMissedMessage && message==capsMissedMessage) {
+    // H-10 / D-1: Observe-only missed key notification from Photoshop UI threads.
+    if((capsMissedMessage && message==capsMissedMessage) || (keyMissedMessage && message==keyMissedMessage)) {
         const HWND control=reinterpret_cast<HWND>(lParam);
         wchar_t name[64]{};GetClassNameW(control,name,64);
         if(controlConfig.enabled && wcscmp(name,L"PhotoshopMenu.InputContext.v1")==0 &&
@@ -1184,7 +1207,13 @@ static LRESULT CALLBACK frameProcedure(HWND window,UINT message,WPARAM wParam,LP
             HookEvent ev{};
             ev.action=HookMissedInPs;
             ev.hwnd=fg;
-            ev.time=static_cast<DWORD>(wParam);
+            if(message==keyMissedMessage) {
+                ev.key=static_cast<int>((wParam>>24)&0xFFu);
+                ev.time=static_cast<DWORD>(wParam&0xFFFFFFu);
+            } else {
+                ev.key=VK_CAPITAL;
+                ev.time=static_cast<DWORD>(wParam);
+            }
             GetWindowThreadProcessId(fg,&ev.pid);
             GetClassNameW(fg,ev.windowClass,64);
             ev.nextHookPeakUs=nextHookPeakUs.load(std::memory_order_relaxed);
@@ -1477,19 +1506,32 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         const bool inputEvent=input.vkCode=='F' || input.vkCode==VK_RETURN || input.vkCode==VK_ESCAPE || input.vkCode==VK_TAB || input.vkCode==VK_F2;
         const bool psInput=inputEvent && photoshopInputFocus(foreground);
         if(inputEvent && !psInput)pendingEditEnd=0;
-        if(psInput && !blocked && (!down || !repeat)) {
-            if(languageEditEndEvent(input.vkCode,down,keys,pendingEditEnd)){advanceInput();emit(LanguageEditEnd);}
-            else if(down && textLanguageIntent(input.vkCode,keys)){advanceInput();emit(LanguageProtect);}
-            else if(down && languageActivityKey(input.vkCode,keys)){
-                advanceInput();emit(LanguageActivity);
+        if(psInput && (!down || !repeat)) {
+            if(!blocked) {
+                if(languageEditEndEvent(input.vkCode,down,keys,pendingEditEnd)){advanceInput();emit(LanguageEditEnd);}
+                else if(down && textLanguageIntent(input.vkCode,keys)){advanceInput();emit(LanguageProtect);}
+                else if(down && languageActivityKey(input.vkCode,keys)){
+                    advanceInput();emit(LanguageActivity);
+                }
+                else if(down && input.vkCode=='F' && !keys.modified())emit(LanguageActivity,foreground);
+            } else if(down && action==RenameLayer && textLanguageIntent(input.vkCode,keys)) {
+                // F2 triggers Photoshop inline layer rename; also notify IME so Chinese input is restored.
+                advanceInput();emit(LanguageProtect);
             }
-            else if(down && input.vkCode=='F' && !keys.modified())emit(LanguageActivity,foreground);
+        }
+        // D-1: Record every plugin-relevant keydown decision in lock-free shared claim ring.
+        if(down && processScope && capsClaimShared) {
+            const bool pluginKey=(input.vkCode==VK_CAPITAL || input.vkCode==VK_TAB || input.vkCode==VK_ESCAPE ||
+                                  input.vkCode==VK_F2 || input.vkCode==VK_F5 || input.vkCode=='F' ||
+                                  keys.held[VK_CAPITAL] || blocked);
+            if(pluginKey) recordKeyClaim(capsClaimShared,input.vkCode,input.time,GetTickCount64(),blocked?1u:2u);
         }
         bool traceConfigured=false;
         const auto diagUntil=diagnosticUntil.load(std::memory_order_relaxed);
         if(config.diagnostic && GetTickCount64()<diagUntil && input.vkCode=='F')traceConfigured=true;
-        if(config.diagnostic && GetTickCount64()<diagUntil) for(const auto& b:config.bindings)
-            if(b.action==Toggle && b.count && b.keys[b.count-1]==alias(input.vkCode))traceConfigured=true;
+        for(const auto& b:config.bindings)
+            if(b.action==Toggle && b.count && b.keys[b.count-1]==alias(input.vkCode) &&
+               (processScope || (config.diagnostic && GetTickCount64()<diagUntil)))traceConfigured=true;
         if (input.vkCode==VK_CAPITAL || traceConfigured) {
             HookEvent event{};event.action=traceConfigured?(input.vkCode=='F'?SearchTrace:TriggerTrace):CapsTrace;event.hwnd=foreground;
             event.key=alias(input.vkCode);event.matched=action;
@@ -1861,12 +1903,15 @@ static void writeActions() {
                 line="{\"type\":\"hook.health\",\"scan_us\":"+std::to_string(event.scanUs)+
                     ",\"renew_us\":"+std::to_string(event.renewUs)+",\"timer_gap_ms\":"+std::to_string(event.gapMs)+
                     ",\"hook_thread_gap_ms\":"+std::to_string(event.threadGapMs)+
+                    ",\"hook_gap_in_next_ms\":"+std::to_string(event.threadGapInNextMs)+
+                    ",\"hook_gap_other_ms\":"+std::to_string(event.threadGapOtherMs)+
                     ",\"control_thread_gap_ms\":"+std::to_string(event.controlThreadGapMs)+
                     ",\"since_last_renew_ms\":"+std::to_string(event.sinceLastRenewMs)+
                     ",\"callback_peak_us\":"+std::to_string((std::max)(event.keyboardPeakUs,event.pointerPeakUs))+
                     ",\"keyboard_peak_us\":"+std::to_string(event.keyboardPeakUs)+",\"pointer_peak_us\":"+std::to_string(event.pointerPeakUs)+
                     ",\"next_hook_peak_us\":"+std::to_string(event.nextHookPeakUs)+",\"dropped_total\":"+std::to_string(event.dropped)+
                     ",\"renew_ok\":"+(event.blocked?"true":"false")+",\"renew_attempted\":"+(event.attempted?"true":"false")+
+                    ",\"power_throttling_disabled\":"+(powerThrottlingDisabled.load(std::memory_order_relaxed)?"true":"false")+
                     ",\"input_epoch\":"+std::to_string(event.inputEpoch)+",\"frame_id\":"+std::to_string(event.frameId)+",\"frame_phase\":"+std::to_string(event.framePhase)+",\"scan_on_worker\":true,\"dedicated_hook_thread\":true}\n";
                 DWORD written=0;
                 if (!WriteFile(output,line.data(),static_cast<DWORD>(line.size()),&written,nullptr) || written!=line.size()) {stop();return;}
@@ -1907,7 +1952,8 @@ static void writeActions() {
                     if (c==L'"' || c==L'\\') windowClass+='\\';
                     windowClass+=c>=32 && c<=126?static_cast<char>(c):'?';
                 }
-                line="{\"type\":\"hook.missed_in_ps\",\"key_time_ms\":"+std::to_string(event.time)+
+                line="{\"type\":\"hook.missed_in_ps\",\"vk\":"+std::to_string(event.key)+
+                    ",\"key_time_ms\":"+std::to_string(event.time)+
                     ",\"hwnd\":"+std::to_string(reinterpret_cast<uintptr_t>(event.hwnd))+
                     ",\"pid\":"+std::to_string(event.pid)+
                     ",\"window_class\":\""+windowClass+
@@ -1965,6 +2011,7 @@ static void writeActions() {
                 if(action==FrameLayers && event.frameSolo)line+=",\"frame_solo\":true";
                 if(action==FrameLayers || action==FrameCommit || action==FrameRestore || (action==CycleScreenMode && event.guardAllowed))line+=",\"frame_id\":"+std::to_string(event.frameId);
                 if (action==HoldRelease || action==HoldBegin) line+=",\"cursor\":["+std::to_string(event.cursor.x)+","+std::to_string(event.cursor.y)+"]";
+                if (action==HoldBegin || action==Toggle) line+=",\"event_tick_ms\":"+std::to_string(GetTickCount64());
                 line+="}\n";
             }
             DWORD written=0;
@@ -2347,7 +2394,16 @@ static int selfTest() {
         check(state.event(VK_F5,true,true,c,false,a,1000) && a==ConvertSmartObject);
         check(state.event(VK_F5,false,true,c,false,a,1020) && a==None);
         check(state.event(VK_F2,true,true,c,false,a,1040) && a==RenameLayer);
+        check(textLanguageIntent(VK_F2,state));
         check(state.event(VK_F2,false,true,c,false,a,1060) && a==None);
+        CapsClaimShared claimTest{};
+        recordKeyClaim(&claimTest,VK_TAB,12345,5000,1);
+        recordKeyClaim(&claimTest,VK_F2,12400,5020,1);
+        recordKeyClaim(&claimTest,VK_ESCAPE,12450,5040,2);
+        check(lookupKeyClaim(&claimTest,VK_TAB,12345,5050)==1);
+        check(lookupKeyClaim(&claimTest,VK_F2,12405,5060)==1);
+        check(lookupKeyClaim(&claimTest,VK_ESCAPE,12450,5070)==2);
+        check(lookupKeyClaim(&claimTest,VK_F5,12450,5070)==0);
         check(state.event(VK_F5,true,true,c,false,a,1010) && a==None);
         check(state.event(VK_F5,false,true,c,false,a,1020) && a==None);
         c.textInput=true;check(!state.event(VK_F5,true,true,c,false,a,1030) && a==None);
@@ -2944,10 +3000,19 @@ static void hookThreadMain(HookThreadStart* start) {
     }
     lastRenewTickMs.store(bootTick,std::memory_order_release);
     lastRenewOk.store(true,std::memory_order_release);
-    UINT_PTR hookGapTimer=SetTimer(nullptr,0,100,nullptr);
+    // H-14: High-resolution waitable timer + QPC measurement separating CallNextHookEx wait from OS stall.
+    constexpr DWORD kHighResFlag = 0x00000002;
+    HANDLE gapTimer = CreateWaitableTimerExW(nullptr, nullptr, kHighResFlag, TIMER_ALL_ACCESS);
+    if (!gapTimer) gapTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    if (gapTimer) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -1000000LL; // 100 ms
+        SetWaitableTimer(gapTimer, &due, 100, nullptr, nullptr, FALSE);
+    }
+    UINT_PTR hookGapTimer = gapTimer ? 0 : SetTimer(nullptr, 0, 100, nullptr);
     start->ok.store(true,std::memory_order_release);
     SetEvent(start->readyEvent);
-    ULONGLONG prevTick=bootTick;
+    ULONGLONG prevQpcUs=microseconds();
     bool deferredRenewPending=false;
     ULONGLONG deferredRenewDeadline=0;
     auto doRenew=[&]() {
@@ -2966,25 +3031,35 @@ static void hookThreadMain(HookThreadStart* start) {
         }
         deferredRenewPending=false;
     };
-    while(GetMessageW(&msg,nullptr,0,0)>0) {
-        if(msg.message==WM_TIMER && msg.wParam==hookGapTimer) {
-            const auto now=GetTickCount64();
-            const auto elapsed=now>=prevTick?now-prevTick:0;
-            const auto stall=elapsed>100?(elapsed-100):0;
-            updateAtomicMax(hookThreadGapPeakMs,stall);
-            prevTick=now;
-            if(deferredRenewPending && (!anyHookInputHeld() || now>=deferredRenewDeadline)) {
-                doRenew();
-            }
-        } else if(msg.message==applyHookConfigMessage) {
-            std::unique_ptr<Config> next(reinterpret_cast<Config*>(msg.lParam));
+    auto onGapTick=[&]() {
+        const auto nowUs=microseconds();
+        const auto elapsedUs=nowUs>=prevQpcUs?(nowUs-prevQpcUs):0;
+        prevQpcUs=nowUs;
+        const auto stallMs=elapsedUs>100000?(elapsedUs-100000)/1000:0;
+        const auto nextUs=nextHookIntervalUs.exchange(0,std::memory_order_acq_rel);
+        const auto inNextMs=(std::min)(stallMs,nextUs/1000);
+        const auto otherMs=stallMs>inNextMs?(stallMs-inNextMs):0;
+        updateAtomicMax(hookThreadGapPeakMs,stallMs);
+        updateAtomicMax(hookGapInNextPeakMs,inNextMs);
+        updateAtomicMax(hookGapOtherPeakMs,otherMs);
+        const auto now=GetTickCount64();
+        if(deferredRenewPending && (!anyHookInputHeld() || now>=deferredRenewDeadline)) {
+            doRenew();
+        }
+    };
+    auto handleThreadMsg=[&](const MSG& m) -> bool {
+        if(m.message==WM_QUIT) return false;
+        if(hookGapTimer && m.message==WM_TIMER && m.wParam==hookGapTimer) {
+            onGapTick();
+        } else if(m.message==applyHookConfigMessage) {
+            std::unique_ptr<Config> next(reinterpret_cast<Config*>(m.lParam));
             if(next) {
                 if(!next->enabled || !next->remoteCompatibility) remoteClick.workspace=0;
                 config=*next;
                 if(!IsWindowVisible(config.overlay)) dismissPending=false;
             }
-        } else if(msg.message==reconcileKeysMessage) {
-            std::unique_ptr<ReconcileRequest> req(reinterpret_cast<ReconcileRequest*>(msg.lParam));
+        } else if(m.message==reconcileKeysMessage) {
+            std::unique_ptr<ReconcileRequest> req(reinterpret_cast<ReconcileRequest*>(m.lParam));
             if(req) {
                 const auto now=GetTickCount64();
                 auto cleared=keys.reconcileTracked(now,req->rawDown,req->rawUpTick,req->asyncDown,req->idleLong);
@@ -3014,17 +3089,17 @@ static void hookThreadMain(HookThreadStart* start) {
                     else { deferredRenewPending=true; deferredRenewDeadline=now+300; }
                 }
             }
-        } else if(msg.message==renewHooksMessage) {
+        } else if(m.message==renewHooksMessage) {
             const auto now=GetTickCount64();
-            if(msg.wParam==RenewDeaf && anyHookInputHeld()) {
+            if(m.wParam==RenewDeaf && anyHookInputHeld()) {
                 deferredRenewPending=true;
                 deferredRenewDeadline=now+300;
             } else {
                 doRenew();
             }
-        } else if(msg.message==resetAndRenewMessage) {
+        } else if(m.message==resetAndRenewMessage) {
             const auto now=GetTickCount64();
-            const char* reason=msg.wParam==1?"session":msg.wParam==2?"power":"desktop";
+            const char* reason=m.wParam==1?"session":m.wParam==2?"power":"desktop";
             auto cleared=keys.resetAll(now);
             gradientBlocked.fill(false);keyPressed.fill(false);
             if(winRight.physical || winRight.mapped) {
@@ -3036,8 +3111,8 @@ static void hookThreadMain(HookThreadStart* start) {
             syncKeyAtomics();
             emitReconciledEvent(cleared,reason);
             doRenew();
-        } else if(msg.message==frameActionMessage) {
-            std::unique_ptr<FrameAction> act(reinterpret_cast<FrameAction*>(msg.lParam));
+        } else if(m.message==frameActionMessage) {
+            std::unique_ptr<FrameAction> act(reinterpret_cast<FrameAction*>(m.lParam));
             if(act) {
                 if(act->kind==FrameAction::ObservedRelease) {
                     observedFrameReleaseOnHook();
@@ -3062,13 +3137,32 @@ static void hookThreadMain(HookThreadStart* start) {
                     }
                 }
             }
-        } else if(msg.message==activationSyncMessage) {
-            observeActivation(reinterpret_cast<HWND>(msg.lParam),msg.wParam!=0,GetTickCount64());
+        } else if(m.message==activationSyncMessage) {
+            observeActivation(reinterpret_cast<HWND>(m.lParam),m.wParam!=0,GetTickCount64());
         } else {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        return true;
+    };
+    bool hookRunning=true;
+    while(hookRunning) {
+        if(gapTimer) {
+            const DWORD wait=MsgWaitForMultipleObjectsEx(1,&gapTimer,INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            if(wait==WAIT_OBJECT_0) {
+                onGapTick();
+            } else if(wait==WAIT_FAILED) {
+                break;
+            }
+            while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)) {
+                if(!handleThreadMsg(msg)) { hookRunning=false; break; }
+            }
+        } else {
+            if(GetMessageW(&msg,nullptr,0,0)<=0) break;
+            if(!handleThreadMsg(msg)) break;
         }
     }
+    if(gapTimer) CloseHandle(gapTimer);
     if(hookGapTimer) KillTimer(nullptr,hookGapTimer);
     UnhookWindowsHookEx(keyHook);
     UnhookWindowsHookEx(mouseHook);
@@ -3085,6 +3179,15 @@ static void openCapsClaimMapping(DWORD ownerPid) {
     view->claimSeq.store(0,std::memory_order_relaxed);
     view->capsTimeMs.store(0,std::memory_order_relaxed);
     view->reserved.store(0,std::memory_order_relaxed);
+    view->claimHead.store(0,std::memory_order_relaxed);
+    for(auto& slot:view->ring) {
+        slot.seq.store(0,std::memory_order_relaxed);
+        slot.tickMs.store(0,std::memory_order_relaxed);
+        slot.vk.store(0,std::memory_order_relaxed);
+        slot.messageTime.store(0,std::memory_order_relaxed);
+        slot.decision.store(0,std::memory_order_relaxed);
+        slot.reserved.store(0,std::memory_order_relaxed);
+    }
     capsClaimMapping=mapping;
     capsClaimShared=view;
 }
@@ -3101,6 +3204,7 @@ static int runRuntimeEntry(DWORD parent) {
     frameRestoreMessage=RegisterWindowMessageW(frameRestoreName);
     frameReleaseMessage=RegisterWindowMessageW(frameReleaseName);
     capsMissedMessage=RegisterWindowMessageW(capsMissedName);
+    keyMissedMessage=RegisterWindowMessageW(keyMissedName);
     openCapsClaimMapping(parent);
     WNDCLASSW frameClass{};frameClass.lpfnWndProc=frameProcedure;frameClass.hInstance=GetModuleHandleW(nullptr);frameClass.lpszClassName=frameEndpointClass;RegisterClassW(&frameClass);
     frameEndpoint=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,frameEndpointClass,L"",WS_POPUP,0,0,0,0,nullptr,nullptr,frameClass.hInstance,nullptr);
@@ -3267,6 +3371,8 @@ static int runRuntimeEntry(DWORD parent) {
                 event.framePhase=activeFramePhase.load(std::memory_order_relaxed);
                 event.gapMs=now-previousMaintenance;
                 event.threadGapMs=hookThreadGapPeakMs.exchange(0,std::memory_order_acq_rel);
+                event.threadGapInNextMs=hookGapInNextPeakMs.exchange(0,std::memory_order_acq_rel);
+                event.threadGapOtherMs=hookGapOtherPeakMs.exchange(0,std::memory_order_acq_rel);
                 event.controlThreadGapMs=std::exchange(controlThreadGapPeakMs,0);
                 event.sinceLastRenewMs=sinceLastRenew;
                 event.keyboardPeakUs=keyboardPeakUs.exchange(0,std::memory_order_acq_rel);
@@ -3320,6 +3426,7 @@ static int runRuntimeEntry(DWORD parent) {
 }
 int main(int argc,char** argv) {
     LARGE_INTEGER frequency{};QueryPerformanceFrequency(&frequency);counterFrequency=frequency.QuadPart;
+    disableProcessPowerThrottling();
     bool selfTestLow=false;
     int kept=1;
     for(int i=1;i<argc;++i) {

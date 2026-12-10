@@ -518,6 +518,13 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         }
     }
     if(!gradientWindow && (msg==WM_LBUTTONDOWN || msg==WM_LBUTTONDBLCLK))publishCapsMenuKeys(false);
+    // D-3: Handle Esc directly on our own menu window when pinned & not editing text (resilient if LL hook drops).
+    if(!gradientWindow && msg==WM_KEYDOWN && wp==VK_ESCAPE && (lp&0x40000000L)==0 &&
+       IsWindowVisible(hwnd) && !menuTools.active &&
+       (!ImGui::GetCurrentContext() || (!ImGui::GetIO().WantTextInput && !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId)))) {
+        send("hide");
+        return 0;
+    }
     if (ImGui_ImplWin32_WndProcHandler(hwnd,msg,wp,lp)) return true;
     switch (msg) {
     case WM_SIZE:

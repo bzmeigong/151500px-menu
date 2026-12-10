@@ -1194,7 +1194,15 @@ class Panel {
         if(hookHealth.is_object() && hookHealth.contains("hook_thread_gap_ms")){
             const auto hookGap=text(valueAt(hookHealth,{"hook_thread_gap_ms"}));
             const auto ctrlGap=hookHealth.contains("control_thread_gap_ms")?text(valueAt(hookHealth,{"control_thread_gap_ms"})):"-";
-            fieldLine({"钩子 / 控制线程间隔","Hook / Control thread gap"},hookGap+" ms / "+ctrlGap+" ms",MenuTextRole::Secondary);
+            std::string gapText=hookGap+" ms / "+ctrlGap+" ms";
+            if(hookHealth.contains("hook_gap_in_next_ms") && hookHealth.contains("hook_gap_other_ms")){
+                gapText+=" (next "+text(valueAt(hookHealth,{"hook_gap_in_next_ms"}))+" / other "+text(valueAt(hookHealth,{"hook_gap_other_ms"}))+")";
+            }
+            fieldLine({"钩子 / 控制线程间隔","Hook / Control thread gap"},gapText,MenuTextRole::Secondary);
+            if(hookHealth.contains("power_throttling_disabled"))
+                fieldLine({"电源节流保护","Power throttling off"},
+                    t(flag({"input_diagnostics","health","power_throttling_disabled"})?Label{"已关闭节能节流","Disabled"}:Label{"未关闭","Active"}),
+                    MenuTextRole::Secondary);
         }
         if(value({"input_diagnostics","second_channel_attached"}).is_boolean())
             fieldLine({"PS 第二通道","PS second channel"},
