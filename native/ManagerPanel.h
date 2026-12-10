@@ -15,11 +15,9 @@ struct Label {
     const char* english;
     const char* get(bool englishMode)const{return englishMode?english:chinese;}
 };
-enum class Page { Overview, Shortcuts, Behavior, Advanced, Plugins, Packages, Com, Updates, Diagnostics, Stability, Tasks, Logs };
-inline constexpr Label groups[]={{"概览","Overview"},{"菜单设置","Menu settings"},{"插件管理","Plugins"},{"维护","Maintenance"}};
-inline constexpr Label settingsTabs[]={{"快捷键","Shortcuts"},{"菜单行为","Menu behavior"},{"高级设置","Advanced"}};
-inline constexpr Label pluginTabs[]={{"组件安装","Components"},{"离线安装包","Offline packages"},{"Photoshop COM 默认版本","Default Photoshop COM version"}};
-inline constexpr Label maintenanceTabs[]={{"应用更新","App updates"},{"诊断","Diagnostics"},{"自动稳定性测试","Stability tests"},{"最近任务","Recent tasks"},{"日志","Logs"}};
+enum class Page { Overview, Shortcuts, Plugins, Settings, Updates, Logs, Diagnostics, Tasks, Stability };
+inline constexpr Label groups[]={{"概览","Overview"},{"快捷键","Shortcuts"},{"插件","Plugins"},{"设置","Settings"},{"更新","Updates"},{"日志","Logs"}};
+inline constexpr Label logTabs[]={{"日志","Logs"},{"诊断","Diagnostics"},{"最近任务","Tasks"},{"稳定性测试","Stability"}};
 
 inline IFileDialog* activeDialog=nullptr;
 inline void cancelDialog(){if(activeDialog)activeDialog->Close(HRESULT_FROM_WIN32(ERROR_CANCELLED));}
@@ -156,8 +154,12 @@ class Panel {
     }
     bool uxp()const{return value({"photoshop","execution_backend"})=="uxp-local-files";}
     Page page()const{
-        return group==0?Page::Overview:group==1?static_cast<Page>(int(Page::Shortcuts)+tab):
-            group==2?static_cast<Page>(int(Page::Plugins)+tab):static_cast<Page>(int(Page::Updates)+tab);
+        if(group==0)return Page::Overview;
+        if(group==1)return Page::Shortcuts;
+        if(group==2)return Page::Plugins;
+        if(group==3)return Page::Settings;
+        if(group==4)return Page::Updates;
+        return static_cast<Page>(int(Page::Logs)+tab);
     }
     bool navigation(Label name,int toGroup,int toTab){
         if(!button(name))return false;
@@ -686,19 +688,14 @@ class Panel {
                     ImGui::EndTable();
                 }
             });
-
-        // 3. 快捷入口（单行横排）
-        navigation({"设置快捷键","Shortcuts"},1,0);ImGui::SameLine();
-        navigation({"切换 Photoshop 版本","Switch PS Version"},2,2);ImGui::SameLine();
-        navigation({"应用更新","Updates"},3,0);ImGui::SameLine();
-        navigation({"查看日志","Logs"},3,4);
     }
     void settings(Page selected){
         const auto shortcuts=shortcutDraft();
         const bool checked=!shortcuts.is_null() && shortcuts==checkedShortcuts;
-        const bool save=selected!=Page::Behavior && button({"保存","Save"},!draft.empty() && canAct() && shortcutDraftAllowsSave(shortcuts));
+        const bool showSave=selected==Page::Shortcuts || !draft.empty();
+        const bool save=showSave && button({"保存","Save"},!draft.empty() && canAct() && shortcutDraftAllowsSave(shortcuts));
         const bool editingAllowed=pending.empty() || pending=="status" || pending==shortcutCheckAction;
-        if(selected!=Page::Behavior){
+        if(showSave){
             ImGui::SameLine();
             if(button({"取消","Cancel"},!draft.empty() && editingAllowed)){
                 draft.clear();
@@ -766,7 +763,7 @@ class Panel {
                 edit((std::string("shortcuts.")+item.key).c_str(),item.caption,item.key);
                 if(checked && !draft.empty())shortcutRowIssue(item.key);
             }
-        }else if(selected==Page::Behavior){
+        }else{
             extensionCard("##card-behavior-core",{"核心开关","Core Toggles"},
                 t(flag({"settings","enabled"})?Label{"已启用","Enabled"}:Label{"已暂停","Paused"}),!flag({"settings","enabled"}),
                 {"点击开关即时生效","Changes apply immediately."},
@@ -778,32 +775,25 @@ class Panel {
                         instantSwitchRow("ime_hook",{"输入法防干扰","IME hook"});
                         instantSwitchRow("remote_compatibility",{"远程操作兼容","Remote control compatibility"});
                         instantSwitchRow("shortcut_corner_tip",{"CapsLock 角落提示","CapsLock corner tip"});
-                        ImGui::EndTable();
-                    }
-                });
-            extensionCard("##card-behavior-window",{"窗口与启动","Window & Startup"},
-                t({"即时生效","Instant"}),false,
-                {"控制菜单收起方式与后台启动行为","Menu dismissal and startup preferences."},
-                [&]{
-                    if(ImGui::BeginTable("##beh-win",2,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH)){
-                        ImGui::TableSetupColumn("label",ImGuiTableColumnFlags_WidthStretch);
-                        ImGui::TableSetupColumn("switch",ImGuiTableColumnFlags_WidthFixed,84*scale);
                         instantSwitchRow("right_click_hide",{"在菜单内右键收起","Right-click to dismiss menu"});
                         instantSwitchRow("open_control_on_start",{"启动时打开后台管理","Open management on launch"});
                         ImGui::EndTable();
                     }
                 });
-        }else{
-            line(t({"菜单渲染","Menu rendering"}),MenuTextRole::Control);
-            const Label modes[]={{"CPU","CPU"},{"自动","Automatic"},{"GPU","GPU"}};
-            const char* values[]={"cpu","auto","gpu"};
-            const auto& mode=field("render_mode");
-            int selectedMode=mode=="gpu"?2:mode=="auto"?1:0;
-            if(tabs("##render",modes,selectedMode))draft["render_mode"]=values[selectedMode];
-            edit("gradient_layer_tint",{"渐变图层高亮颜色","Gradient layer highlight"});
-            edit("update_url",{"更新清单 HTTPS 地址","HTTPS update manifest address"});
-            editNumber("menu_width",{"菜单宽度","Menu width"},360,300,1200);
-            editNumber("menu_height",{"菜单高度","Menu height"},300,240,1000);
+            extensionCard("##card-advanced",{"显示与高级","Display & Advanced"},
+                t({"修改后点保存","Save after editing"}),!draft.empty(),{"",""},
+                [&]{
+                    line(t({"菜单渲染","Menu rendering"}),MenuTextRole::Control);
+                    const Label modes[]={{"CPU","CPU"},{"自动","Automatic"},{"GPU","GPU"}};
+                    const char* values[]={"cpu","auto","gpu"};
+                    const auto& mode=field("render_mode");
+                    int selectedMode=mode=="gpu"?2:mode=="auto"?1:0;
+                    if(tabs("##render",modes,selectedMode))draft["render_mode"]=values[selectedMode];
+                    edit("gradient_layer_tint",{"渐变图层高亮颜色","Gradient layer highlight"});
+                    edit("update_url",{"更新清单 HTTPS 地址","HTTPS update manifest address"});
+                    editNumber("menu_width",{"菜单宽度","Menu width"},360,300,1200);
+                    editNumber("menu_height",{"菜单高度","Menu height"},300,240,1000);
+                });
         }
         ImGui::EndDisabled();
         if(save && !draft.empty() && canAct() && shortcutDraftAllowsSave(shortcutDraft()))
@@ -943,7 +933,17 @@ class Panel {
                 });
         }
 
-        // 4. 旧版输入法服务（仅残留注册时显示）
+        // 4. Photoshop COM 默认版本卡片（同级展示）
+        extensionCard("##card-com",{"Photoshop 默认版本 (COM)","Default Photoshop (COM)"},
+            comDefaultName.empty()?std::string(t({"读取中","Loading"})):comDefaultName,false,{"",""},
+            [&]{ com(); });
+
+        // 5. 离线安装包卡片（同级展示）
+        extensionCard("##card-packages",{"离线安装包","Offline Packages"},
+            s({"uxp","bundled_version"}).empty()?std::string{}:("v"+s({"uxp","bundled_version"})),false,{"",""},
+            [&]{ packages(); });
+
+        // 6. 旧版输入法服务（仅残留注册时显示）
         if(flag({"input_service","registered"})){
             extensionCard("##card-input-service",{"旧版输入法服务","Legacy Input Service"},t({"可清理","Removable"}),true,
                 {"检测到旧版遗留的系统输入法服务，建议移除以保持环境整洁","A legacy system input service registration was found and can be removed."},
@@ -1275,7 +1275,7 @@ public:
                 submit(act.c_str(),args);
                 changed=true;
             }else if(now>=refresh)submit("status");
-            else if(connected() && page()==Page::Com && !comLoaded){
+            else if(connected() && page()==Page::Plugins && !comLoaded){
                 comLoaded=true;
                 submit("photoshop.com.status");
                 changed=true;
@@ -1316,14 +1316,12 @@ public:
                 ImGui::SameLine(targetX);
             else ImGui::SameLine();
             if(!verLabel.empty()){
-                navigation({verLabel.c_str(),verLabel.c_str()},3,0);
+                navigation({verLabel.c_str(),verLabel.c_str()},4,0);
                 ImGui::SameLine();
             }
             action({languageButton,languageButton},"language.set",draft.empty(),{{"language",isEnglish?"zh-CN":"en"}});
         }
-        if(group==1)tabs("##manager-settings",settingsTabs,tab);
-        else if(group==2)tabs("##manager-plugins",pluginTabs,tab);
-        else if(group==3)tabs("##manager-maintenance",maintenanceTabs,tab);
+        if(group==5)tabs("##manager-logs",logTabs,tab);
         float footer=0;
         if(!notice.empty()){
             MenuTextStyle typography(MenuTextRole::Secondary);
@@ -1334,15 +1332,13 @@ public:
         ImGui::BeginChild("##management-page",{0,footer>0?-footer:0},ImGuiChildFlags_Borders|ImGuiChildFlags_AlwaysUseWindowPadding);
         switch(selected){
         case Page::Overview: overview();break;
-        case Page::Shortcuts:case Page::Behavior:case Page::Advanced: settings(selected);break;
+        case Page::Shortcuts:case Page::Settings: settings(selected);break;
         case Page::Plugins: plugins();break;
-        case Page::Packages: packages();break;
-        case Page::Com: com();break;
         case Page::Updates: updates();break;
-        case Page::Diagnostics: diagnostics();break;
-        case Page::Stability: stability();break;
-        case Page::Tasks: tasks();break;
         case Page::Logs: logs();break;
+        case Page::Diagnostics: diagnostics();break;
+        case Page::Tasks: tasks();break;
+        case Page::Stability: stability();break;
         }
         ImGui::EndChild();
         ImGui::PopID();
