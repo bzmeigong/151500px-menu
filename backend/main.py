@@ -1042,6 +1042,8 @@ class Application(web.Application):
                 self.plugins.update = None
             if self.desktop:
                 self.desktop.apply_settings(data)
+            if self.tray:
+                self.tray.set_paused(not data.get("enabled", True))
             await self.broadcast({"type": "status", "data": await self.dispatch("status", {})})
             return {"message": "设置已保存并生效", "settings": data}
         if action == "logs.read":
@@ -1233,6 +1235,10 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 else:
                     await app.gradient_editor.open(event_args)
                 return
+            if action == "toggle_pause":
+                next_enabled = not app.preferences.data.get("enabled", True)
+                await app.dispatch("settings.save", {"settings": {**app.preferences.data, "enabled": next_enabled}})
+                return
             mapping.update({name:name for name in ('mask.preview.update','mask.preview.commit')})
             mapping.update({name:name for name in ('layer.frame.commit','layer.frame.restore')})
             if action.startswith('document.recent.'):
@@ -1267,10 +1273,11 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
         loop.call_soon_threadsafe(lambda: asyncio.create_task(notification(action)))
     async def poll_filter():
         while not app.stop_event.is_set():
-            try:await app.sync_filter()
-            except Exception:logging.exception('Filter installation check failed')
-            try:await app.sync_canvas()
-            except Exception:logging.exception('Canvas installation check failed')
+            if app.preferences.data.get("enabled", True):
+                try:await app.sync_filter()
+                except Exception:logging.exception('Filter installation check failed')
+                try:await app.sync_canvas()
+                except Exception:logging.exception('Canvas installation check failed')
             try:await asyncio.wait_for(app.stop_event.wait(),10)
             except asyncio.TimeoutError:pass
     async def poll_status():
@@ -1278,8 +1285,9 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
         started_at = _time.monotonic()
         while not app.stop_event.is_set():
             app.status_wake.clear()
-            try:await app.sync_uxp_auto()
-            except Exception:logging.exception('UXP follow update check failed')
+            if app.preferences.data.get("enabled", True):
+                try:await app.sync_uxp_auto()
+                except Exception:logging.exception('UXP follow update check failed')
             try:
                 status=await app.dispatch("status", {})
                 await app.broadcast({"type": "status", "data": status})
@@ -1302,6 +1310,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
     try:
         if os.name == "nt" and not no_desktop:
             app.desktop, app.tray = Desktop(f"http://127.0.0.1:{port}", notify, app.preferences.get(), app.runtime), Tray(notify)
+            app.tray.set_paused(not app.preferences.data.get("enabled", True))
             app.tray.set_update_version(app.application_updates.snapshot()['available_version'])
             app.application_updates.on_checked = app.tray.set_update_version
             app.desktop.on_tray_warning = app.tray.set_warning

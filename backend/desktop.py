@@ -1792,7 +1792,8 @@ class Desktop:
 
     @window_transition
     def apply_settings(self, settings):
-        ime_changed=self.settings.get('ime_hook',True)!=settings.get('ime_hook',True)
+        ime_changed=(self.settings.get('enabled',True)!=settings.get('enabled',True) or
+            self.settings.get('ime_hook',True)!=settings.get('ime_hook',True))
         self.settings = settings
         if not settings["enabled"]:
             self.hide(restore=False)
@@ -2411,6 +2412,21 @@ class Tray:
         self.error = ""
         self.update_version = ""
         self.warning = ""
+        self.paused = False
+
+    def set_paused(self, paused):
+        paused = bool(paused)
+        if self.paused == paused:
+            return
+        self.paused = paused
+        hwnd = self.hwnd
+        if hwnd:
+            import win32gui
+            try:
+                win32gui.PostMessage(hwnd, self.UPDATE_MESSAGE, 0, 0)
+            except win32gui.error:
+                if win32gui.IsWindow(hwnd):
+                    logging.exception("Tray pause notification failed")
 
     def set_warning(self, message):
         message = str(message or "")
@@ -2463,6 +2479,8 @@ class Tray:
                 version = self.update_version
                 tray_icon = icons.load(max(16, round(16 * tray_dpi / 96)), TRAY_UPDATE_ICON_PATH if version else TRAY_ICON_PATH)
                 tip = f"151500px-menu v{APP_VERSION}"
+                if self.paused:
+                    tip += "\n扩展已暂停（后台运行中）"
                 if version:
                     tip += f"\n可更新至 v{version}"
                 if self.warning:
@@ -2503,11 +2521,15 @@ class Tray:
                         if self.update_version:
                             label += f"（可更新至 v{self.update_version}）"
                         g.AppendMenu(menu, c.MF_STRING, 1, label)
-                        g.AppendMenu(menu, c.MF_STRING, 2, "退出服务")
+                        g.AppendMenu(menu, c.MF_STRING, 3, "恢复扩展" if self.paused else "暂停扩展（保持后台运行）")
+                        g.AppendMenu(menu, c.MF_SEPARATOR, 0, "")
+                        g.AppendMenu(menu, c.MF_STRING, 2, "完全退出后台")
                         g.SetForegroundWindow(hwnd)
                         selected = g.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON, *win32api.GetCursorPos(), 0, hwnd, None)
                         if selected:
-                            self.notify("control" if selected == 1 else "quit")
+                            action_map = {1: "control", 2: "quit", 3: "toggle_pause"}
+                            if selected in action_map:
+                                self.notify(action_map[selected])
                         g.PostMessage(hwnd, c.WM_NULL, 0, 0)
                     finally:
                         g.DestroyMenu(menu)
