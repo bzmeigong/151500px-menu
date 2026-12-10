@@ -162,14 +162,15 @@ class FontSampleRaster {
         return face;
     }
     IDWriteTextFormat* draftFormat(float em,DWRITE_TEXT_ALIGNMENT align,bool wrap,float leading){
-        const auto key=std::make_tuple(em,align,wrap,leading);
+        const float effectiveLeading=leading>0.f?leading:em*1.2f;
+        const auto key=std::make_tuple(em,align,wrap,effectiveLeading);
         if(const auto known=draftFormats.find(key);known!=draftFormats.end())return known->second.Get();
         Ptr<IDWriteTextFormat> format;
         if(FAILED(write->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STYLE_NORMAL,
                                           DWRITE_FONT_STRETCH_NORMAL,em,L"",format.GetAddressOf())) ||
            FAILED(format->SetTextAlignment(align)) ||
            FAILED(format->SetWordWrapping(wrap?DWRITE_WORD_WRAPPING_WRAP:DWRITE_WORD_WRAPPING_NO_WRAP)) ||
-           (leading>0 && FAILED(format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,leading,std::min(leading,em*.85f)))))return nullptr;
+           (effectiveLeading>0.f && FAILED(format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,effectiveLeading,std::min(effectiveLeading,em*.85f)))))return nullptr;
         if(draftFormats.size()>=128)draftFormats.clear();
         return draftFormats.emplace(key,std::move(format)).first->second.Get();
     }
@@ -282,7 +283,13 @@ public:
         UINT32 start=0;
         const auto fragment=[&](const DraftParagraph& paragraph,UINT32 from,UINT32 to,bool marker,float layoutWidth){
             DraftFragment result;
-            const auto format=draftFormat(em,marker?DWRITE_TEXT_ALIGNMENT_LEADING:paragraph.align,wrap&&!marker,paragraph.leading);
+            float runEm=0.f;
+            for(const auto& run:paragraph.runs){
+                if(std::max(from,run.range.startPosition)<std::min(to,run.range.startPosition+run.range.length))
+                    runEm=std::max(runEm,run.em);
+            }
+            const float formatEm=runEm>0.f?runEm:em;
+            const auto format=draftFormat(formatEm,marker?DWRITE_TEXT_ALIGNMENT_LEADING:paragraph.align,wrap&&!marker,paragraph.leading);
             if(!format)return result;
             Ptr<IDWriteTextLayout> layout;
             auto text=paragraph.text.substr(from,to-from);
