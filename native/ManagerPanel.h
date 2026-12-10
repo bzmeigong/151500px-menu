@@ -885,10 +885,13 @@ class Panel {
                     else if(phase=="permission")line(t({"需要一次 Windows 管理员授权写入插件目录。","Requires Windows administrator approval to install."}),MenuTextRole::Secondary);
                     else if(phase=="authorizing")line(t({"请在弹出的 Windows 授权窗口中确认。","Confirm in the Windows approval dialog."}),MenuTextRole::Secondary);
                     else if(phase=="error")line(t({"安装未完成，可展开详情查看原因。","Installation did not complete. Open details to inspect."}),MenuTextRole::Secondary);
-                    if(needAuth){
-                        primaryAction({"授权安装","Authorize install"},"filter.authorize",idle());
-                        ImGui::SameLine();
+                    if(installation!="installed" || phase=="error" || needAuth){
+                        primaryAction(needAuth?Label{"授权安装","Authorize install"}:Label{"立即安装","Install now"},
+                            "filter.authorize",idle());
+                    }else{
+                        action({"检查 / 重装","Check / Reinstall"},"filter.authorize",idle());
                     }
+                    ImGui::SameLine();
                     action(autoFilter?Label{"自动安装：开","Auto-install: On"}:Label{"自动安装：关","Auto-install: Off"},
                         "filter.auto",true,{{"enabled",!autoFilter}});
                     ImGui::SameLine();
@@ -919,10 +922,13 @@ class Panel {
                     else if(phase=="permission")line(t({"需要一次 Windows 管理员授权写入 Generator 目录。","Requires Windows administrator approval to install."}),MenuTextRole::Secondary);
                     else if(phase=="authorizing")line(t({"请在弹出的 Windows 授权窗口中确认。","Confirm in the Windows approval dialog."}),MenuTextRole::Secondary);
                     else if(phase=="error")line(t({"安装未完成，可展开详情查看原因。","Installation did not complete. Open details to inspect."}),MenuTextRole::Secondary);
-                    if(needAuth){
-                        primaryAction({"授权安装","Authorize install"},"canvas.authorize",idle());
-                        ImGui::SameLine();
+                    if(installation!="installed" || phase=="error" || needAuth){
+                        primaryAction(needAuth?Label{"授权安装","Authorize install"}:Label{"立即安装","Install now"},
+                            "canvas.authorize",idle());
+                    }else{
+                        action({"检查 / 重装","Check / Reinstall"},"canvas.authorize",idle());
                     }
+                    ImGui::SameLine();
                     action(autoCanvas?Label{"自动安装：开","Auto-install: On"}:Label{"自动安装：关","Auto-install: Off"},
                         "canvas.auto",true,{{"enabled",!autoCanvas}});
                     ImGui::SameLine();
