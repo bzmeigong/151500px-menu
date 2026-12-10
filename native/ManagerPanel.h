@@ -420,6 +420,21 @@ class Panel {
         else if(issue=="incomplete")shortcutIssueLine({"请选择触发键","Choose a trigger key"});
         else if(issue=="invalid")shortcutIssueLine({"快捷键包含不支持的按键或组合","Unsupported shortcut key or combination"});
     }
+    void instantSwitchRow(const char* key,Label label,Label hint={"",""}){
+        const bool on=flag({"settings",key});
+        ImGui::TableNextRow();
+        ImGui::PushID(key);
+        ImGui::TableSetColumnIndex(0);
+        line(t(label),MenuTextRole::Control);
+        if(t(hint)[0])line(t(hint),MenuTextRole::Secondary);
+        ImGui::TableSetColumnIndex(1);
+        if(on){
+            primaryAction({"已开启","On"},"settings.patch",draft.empty(),{{"settings",{{key,false}}}});
+        }else{
+            action({"已关闭","Off"},"settings.patch",draft.empty(),{{"settings",{{key,true}}}});
+        }
+        ImGui::PopID();
+    }
     void editToggle(const char* key,Label label){
         ImGui::PushID(key);
         line(t(label),MenuTextRole::Control);
@@ -573,25 +588,34 @@ class Panel {
                         {{"settings",{{"shortcuts.toggle","tab"}}}});
                 }
                 ImGui::Spacing();
-                if(paused){
-                    primaryAction({"恢复扩展","Resume extension"},"settings.patch",draft.empty(),
-                        {{"settings",{{"enabled",true}}}});
-                    ImGui::SameLine();
-                    action(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
-                        Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
-                }else{
-                    primaryAction(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
-                        Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
-                    ImGui::SameLine();
-                    action({"暂停扩展","Pause extension"},"settings.patch",draft.empty(),
-                        {{"settings",{{"enabled",false}}}});
-                }
+                primaryAction(active?Label{"打开 Photoshop","Open Photoshop"}:starting?Label{"正在启动…","Starting…"}:
+                    Label{"启动 Photoshop","Start Photoshop"},"photoshop.start",canOpenOrStartPhotoshop());
                 ImGui::SameLine();
                 action({"刷新状态","Refresh"},"status",true,{{"refresh",true}});
                 ImGui::SameLine();
                 action({"重启后台","Restart"},"service.restart",idle());
                 ImGui::SameLine();
                 action({"完全退出后台","Quit service"},"service.quit",canQuit());
+            });
+
+        // 2. 常用开关卡片（点击即生效，无需保存）
+        extensionCard("##card-toggles",{"常用开关","Quick Toggles"},
+            t(paused?Label{"已暂停","Paused"}:Label{"运行中","Active"}),paused,
+            {"点击开关即时生效，无需额外保存","Changes take effect immediately."},
+            [&]{
+                if(ImGui::BeginTable("##toggles-grid",2,ImGuiTableFlags_SizingStretchProp)){
+                    ImGui::TableSetupColumn("label",ImGuiTableColumnFlags_WidthStretch);
+                    ImGui::TableSetupColumn("switch",ImGuiTableColumnFlags_WidthFixed,84*scale);
+                    instantSwitchRow("enabled",{"操作菜单与快捷键","Menu & shortcuts"},
+                        {"关闭后暂停所有热键与菜单，后台保持运行","Pause hotkeys & menu while service stays running"});
+                    instantSwitchRow("ime_hook",{"输入法防干扰","IME hook"},
+                        {"在画布操作时自动切换英文，防止快捷键被输入法拦截","Keep shortcuts responsive in Chinese IME"});
+                    instantSwitchRow("remote_compatibility",{"远程操作兼容","Remote control compatibility"},
+                        {"通过向日葵、ToDesk 或远程桌面操作 PS 时开启","Enable when using Sunlogin, ToDesk, or RDP"});
+                    instantSwitchRow("shortcut_corner_tip",{"CapsLock 角落提示","CapsLock corner tip"},
+                        {"按住 CapsLock 时在屏幕角落显示组合键提示","Show combo shortcut hint while holding CapsLock"});
+                    ImGui::EndTable();
+                }
             });
 
         // 2. 扩展组件一览卡片
@@ -670,12 +694,14 @@ class Panel {
     void settings(Page selected){
         const auto shortcuts=shortcutDraft();
         const bool checked=!shortcuts.is_null() && shortcuts==checkedShortcuts;
-        const bool save=button({"保存","Save"},!draft.empty() && canAct() && shortcutDraftAllowsSave(shortcuts));
+        const bool save=selected!=Page::Behavior && button({"保存","Save"},!draft.empty() && canAct() && shortcutDraftAllowsSave(shortcuts));
         const bool editingAllowed=pending.empty() || pending=="status" || pending==shortcutCheckAction;
-        ImGui::SameLine();
-        if(button({"取消","Cancel"},!draft.empty() && editingAllowed)){
-            draft.clear();
-            checkedShortcuts=requestedShortcuts=Json{};
+        if(selected!=Page::Behavior){
+            ImGui::SameLine();
+            if(button({"取消","Cancel"},!draft.empty() && editingAllowed)){
+                draft.clear();
+                checkedShortcuts=requestedShortcuts=Json{};
+            }
         }
         if(!draft.empty() && !shortcutDraftAllowsSave(shortcuts)){
             if(checked)shortcutIssueLine({"保存前请修正快捷键","Fix the shortcuts before saving"});
@@ -739,12 +765,32 @@ class Panel {
                 if(checked && !draft.empty())shortcutRowIssue(item.key);
             }
         }else if(selected==Page::Behavior){
-            editToggle("enabled",{"启用菜单与快捷键","Enable menu and shortcuts"});
-            editToggle("shortcut_corner_tip",{"按住 CapsLock 显示角落快捷键提示","Show corner shortcut tip on CapsLock"});
-            editToggle("ime_hook",{"启用输入法钩子","Enable IME hook"});
-            editToggle("right_click_hide",{"在菜单内右键收起","Right-click to dismiss menu"});
-            editToggle("remote_compatibility",{"远程操作兼容","Remote control compatibility"});
-            editToggle("open_control_on_start",{"启动时打开后台管理","Open management on launch"});
+            extensionCard("##card-behavior-core",{"核心开关","Core Toggles"},
+                t(flag({"settings","enabled"})?Label{"已启用","Enabled"}:Label{"已暂停","Paused"}),!flag({"settings","enabled"}),
+                {"点击开关即时生效","Changes apply immediately."},
+                [&]{
+                    if(ImGui::BeginTable("##beh-core",2,ImGuiTableFlags_SizingStretchProp)){
+                        ImGui::TableSetupColumn("label",ImGuiTableColumnFlags_WidthStretch);
+                        ImGui::TableSetupColumn("switch",ImGuiTableColumnFlags_WidthFixed,84*scale);
+                        instantSwitchRow("enabled",{"操作菜单与快捷键","Menu & shortcuts"});
+                        instantSwitchRow("ime_hook",{"输入法防干扰","IME hook"});
+                        instantSwitchRow("remote_compatibility",{"远程操作兼容","Remote control compatibility"});
+                        instantSwitchRow("shortcut_corner_tip",{"CapsLock 角落提示","CapsLock corner tip"});
+                        ImGui::EndTable();
+                    }
+                });
+            extensionCard("##card-behavior-window",{"窗口与启动","Window & Startup"},
+                t({"即时生效","Instant"}),false,
+                {"控制菜单收起方式与后台启动行为","Menu dismissal and startup preferences."},
+                [&]{
+                    if(ImGui::BeginTable("##beh-win",2,ImGuiTableFlags_SizingStretchProp)){
+                        ImGui::TableSetupColumn("label",ImGuiTableColumnFlags_WidthStretch);
+                        ImGui::TableSetupColumn("switch",ImGuiTableColumnFlags_WidthFixed,84*scale);
+                        instantSwitchRow("right_click_hide",{"在菜单内右键收起","Right-click to dismiss menu"});
+                        instantSwitchRow("open_control_on_start",{"启动时打开后台管理","Open management on launch"});
+                        ImGui::EndTable();
+                    }
+                });
         }else{
             line(t({"菜单渲染","Menu rendering"}),MenuTextRole::Control);
             const Label modes[]={{"CPU","CPU"},{"自动","Automatic"},{"GPU","GPU"}};
