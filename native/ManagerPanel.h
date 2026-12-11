@@ -4,6 +4,8 @@
 #include "ManagerDiagnosticClock.h"
 
 static std::string shortcut(const std::string& raw);
+static ImU32 healthToneColor(const std::string& tone);
+static ImU32 healthToneTextColor(const std::string& tone);
 
 namespace ManagerPanel {
 inline constexpr wchar_t title[]=L"151500px-menu — 后台管理";
@@ -17,7 +19,7 @@ struct Label {
 };
 enum class Page { Overview, Shortcuts, Settings, Updates, Logs, Diagnostics, Tasks, Stability };
 inline constexpr Label groups[]={{"概览","Overview"},{"快捷键","Shortcuts"},{"设置","Settings"},{"更新","Updates"},{"日志","Logs"}};
-inline constexpr Label logTabs[]={{"日志","Logs"},{"诊断","Diagnostics"},{"最近任务","Tasks"},{"稳定性测试","Stability"}};
+inline constexpr Label logTabs[]={{"日志","Logs"},{"体检与诊断","Health & Diagnostics"},{"最近任务","Tasks"},{"稳定性测试","Stability"}};
 
 inline IFileDialog* activeDialog=nullptr;
 inline void cancelDialog(){if(activeDialog)activeDialog->Close(HRESULT_FROM_WIN32(ERROR_CANCELLED));}
@@ -124,14 +126,14 @@ class Panel {
     Json requestedShortcuts,checkedShortcuts,shortcutRowIssues;
     int group=0,tab=0,diagnosticScope=0,testProfile=0;
     std::string pending,notice,photoshopPath,logText,packageToken,packageKind,packageDescription,taskId,comId,comDetails,comDefaultName,comDefaultPath;
-    std::string releaseNotesVersion,lastUpdatePhase,queuedAction,shortcutFilter;
+    std::string releaseNotesVersion,lastUpdatePhase,queuedAction,shortcutFilter,expandedAuditSection;
     Json queuedArgs=Json::object();
     Rows comVersions;
     Clock::time_point refresh{},sent{},shortcutCheckAfter{};
     ManagerDiagnosticClock diagnosticClock;
     int lastDiagnosticSeconds=0;
     bool isEnglish=false,taskSelectionInitialized=false,reportedTransportFailure=false,slow=false;
-    bool showDiagnosticDetails=false,showComDetails=false,showUxpDetails=false,showFilterDetails=false,showCanvasDetails=false;
+    bool showDiagnosticDetails=false,showComDetails=false,showUxpDetails=false,showFilterDetails=false,showCanvasDetails=false,showAllAuditChecks=false;
     bool comCanRestore=false,comLoaded=false,logsLoaded=false,expectingDisconnect=false;
 
     const char* t(Label label)const{return label.get(isEnglish);}
@@ -307,6 +309,9 @@ class Panel {
             updateDiagnosticClock(now);
             notice.clear();
             return;
+        }
+        if(action=="health.audit" && data.is_object()){
+            state["health_audit"]=data;
         }
         notice=text(valueAt(data,{"message"}));
         if(action=="photoshop.start"){
@@ -551,6 +556,212 @@ class Panel {
             action({"归档并解除锁定","Archive and unlock"},"tasks.reconcile.dismiss");
         }
     }
+    void healthDot(const std::string& tone,float radius=4.5f){
+        const float lineH=ImGui::GetTextLineHeight();
+        const float r=radius*scale;
+        const ImVec2 pos=ImGui::GetCursorScreenPos();
+        ImGui::Dummy({r*2.f+2.f*scale,lineH});
+        ImGui::GetWindowDrawList()->AddCircleFilled({pos.x+r+scale,pos.y+lineH*.5f},r,healthToneColor(tone),16);
+        ImGui::SameLine();
+    }
+    void healthBar(const Json& sections){
+        if(!sections.is_array() || sections.empty())return;
+        const float avail=std::max(120.f*scale,ImGui::GetContentRegionAvail().x);
+        const float barH=8.f*scale;
+        const float gap=4.f*scale;
+        const int count=int(sections.size());
+        const float segW=std::max(8.f*scale,(avail-gap*float(count-1))/float(count));
+        const ImVec2 origin=ImGui::GetCursorScreenPos();
+        ImGui::Dummy({avail,barH+4.f*scale});
+        auto* draw=ImGui::GetWindowDrawList();
+        const ImVec2 mouse=ImGui::GetIO().MousePos;
+        for(int i=0;i<count;++i){
+            const auto& sec=sections[size_t(i)];
+            const std::string st=text(valueAt(sec,{"status"}));
+            const float x0=origin.x+float(i)*(segW+gap);
+            const float y0=origin.y+2.f*scale;
+            const ImVec2 p0{x0,y0},p1{x0+segW,y0+barH};
+            draw->AddRectFilled(p0,p1,healthToneColor(st),3.f*scale);
+            if(ImGui::IsWindowHovered() && mouse.x>=p0.x && mouse.x<=p1.x && mouse.y>=p0.y-2.f*scale && mouse.y<=p1.y+2.f*scale){
+                const std::string secTitle=text(valueAt(sec,{isEnglish?"title_en":"title"}));
+                const std::string tip=secTitle+" · "+text(valueAt(sec,{"score"}))+"/"+text(valueAt(sec,{"max_score"}));
+                requireText(tip);
+                ImGui::SetTooltip("%s",tip.c_str());
+            }
+        }
+    }
+    void healthAuditOverviewCard(){
+        const auto& audit=value({"health_audit"});
+        if(!audit.is_object())return;
+        const std::string grade=text(valueAt(audit,{"grade"}));
+        const bool allGreen=yes(valueAt(audit,{"all_green"}));
+        const bool offlineGreen=yes(valueAt(audit,{"offline_all_green"}));
+        const bool psOnline=yes(valueAt(audit,{"ps_connected"}));
+        const int score=valueAt(audit,{"score"}).is_number_integer()?valueAt(audit,{"score"}).get<int>():0;
+        const int maxScore=valueAt(audit,{"max_score"}).is_number_integer()?valueAt(audit,{"max_score"}).get<int>():100;
+        const int appScore=valueAt(audit,{"applicable_score"}).is_number_integer()?valueAt(audit,{"applicable_score"}).get<int>():score;
+        const int appMax=valueAt(audit,{"applicable_max"}).is_number_integer()?valueAt(audit,{"applicable_max"}).get<int>():maxScore;
+        std::string badge;
+        if(allGreen)badge=std::to_string(score)+"/"+std::to_string(maxScore)+" · "+std::string(t({"全绿正常","All Green"}));
+        else if(!psOnline && offlineGreen)badge=std::string(t({"离线 ","Offline "}))+std::to_string(appScore)+"/"+std::to_string(appMax)+" · "+std::string(t({"全绿","All Green"}));
+        else badge=std::to_string(appScore)+"/"+std::to_string(appMax)+" · "+std::string(t(grade=="red"?Label{"存在异常","Issues Found"}:Label{"需关注","Attention"}));
+
+        ImGui::PushID("##card-health-ov");
+        if(ImGui::BeginChild("##card-health-ov",{0,0},ImGuiChildFlags_Borders|ImGuiChildFlags_AutoResizeY|ImGuiChildFlags_AlwaysUseWindowPadding)){
+            healthDot(grade);
+            {
+                const char* titleText=t({"系统健康体检","System Health Audit"});
+                requireText(titleText);
+                MenuTextStyle typography(MenuTextRole::Body);
+                ImGui::TextUnformatted(titleText);
+            }
+            {
+                requireText(badge);
+                MenuTextStyle typography(MenuTextRole::Control);
+                const float badgeWidth=ImGui::CalcTextSize(badge.c_str()).x;
+                if(ImGui::GetContentRegionAvail().x>badgeWidth+ImGui::GetStyle().ItemSpacing.x)
+                    ImGui::SameLine(ImGui::GetWindowContentRegionMax().x-badgeWidth);
+                ImGui::PushStyleColor(ImGuiCol_Text,healthToneTextColor(grade));
+                ImGui::TextUnformatted(badge.c_str());
+                ImGui::PopStyleColor();
+            }
+            healthBar(valueAt(audit,{"sections"}));
+            const std::string summary=text(valueAt(audit,{"summary"}));
+            if(!summary.empty())line(summary,MenuTextRole::Secondary);
+            ImGui::Spacing();
+            if(grade=="red")
+                primaryAction({"开始全面体检","Run Full Audit"},"health.audit",true);
+            else
+                action({"开始全面体检","Run Full Audit"},"health.audit",true);
+            ImGui::SameLine();
+            navigation({"查看 6 项评分详情","View 6-Section Scorecard"},4,1);
+        }
+        ImGui::EndChild();
+        ImGui::PopID();
+        ImGui::Spacing();
+    }
+    void healthAuditFullPanel(){
+        const auto& audit=value({"health_audit"});
+        if(!audit.is_object())return;
+        const std::string grade=text(valueAt(audit,{"grade"}));
+        const bool allGreen=yes(valueAt(audit,{"all_green"}));
+        const bool offlineGreen=yes(valueAt(audit,{"offline_all_green"}));
+        const bool psOnline=yes(valueAt(audit,{"ps_connected"}));
+        const int score=valueAt(audit,{"score"}).is_number_integer()?valueAt(audit,{"score"}).get<int>():0;
+        const int maxScore=valueAt(audit,{"max_score"}).is_number_integer()?valueAt(audit,{"max_score"}).get<int>():100;
+        const int appScore=valueAt(audit,{"applicable_score"}).is_number_integer()?valueAt(audit,{"applicable_score"}).get<int>():score;
+        const int appMax=valueAt(audit,{"applicable_max"}).is_number_integer()?valueAt(audit,{"applicable_max"}).get<int>():maxScore;
+        std::string scoreLabel;
+        if(allGreen)scoreLabel=std::to_string(score)+" / "+std::to_string(maxScore)+" · "+std::string(t({"全绿通过","All Green"}));
+        else if(!psOnline && offlineGreen)scoreLabel=std::string(t({"离线 ","Offline "}))+std::to_string(appScore)+" / "+std::to_string(appMax)+" · "+std::string(t({"已测项全绿","Offline Green"}));
+        else scoreLabel=std::to_string(appScore)+" / "+std::to_string(appMax)+(psOnline?std::string{}:std::string(t({"（PS 未启动）"," (PS offline)"})));
+
+        ImGui::PushID("##audit-banner");
+        if(ImGui::BeginChild("##audit-banner",{0,0},ImGuiChildFlags_Borders|ImGuiChildFlags_AutoResizeY|ImGuiChildFlags_AlwaysUseWindowPadding)){
+            healthDot(grade,5.5f);
+            {
+                const char* head=t({"自动化健康体检（6 项 100 分制）","Automated Health Audit (6 Sections / 100 pts)"});
+                requireText(head);
+                MenuTextStyle typography(MenuTextRole::Body);
+                ImGui::TextUnformatted(head);
+            }
+            {
+                requireText(scoreLabel);
+                MenuTextStyle typography(MenuTextRole::Control);
+                const float w=ImGui::CalcTextSize(scoreLabel.c_str()).x;
+                if(ImGui::GetContentRegionAvail().x>w+ImGui::GetStyle().ItemSpacing.x)
+                    ImGui::SameLine(ImGui::GetWindowContentRegionMax().x-w);
+                ImGui::PushStyleColor(ImGuiCol_Text,healthToneTextColor(grade));
+                ImGui::TextUnformatted(scoreLabel.c_str());
+                ImGui::PopStyleColor();
+            }
+            healthBar(valueAt(audit,{"sections"}));
+            line(text(valueAt(audit,{"summary"})),MenuTextRole::Secondary);
+            if(yes(valueAt(audit,{"hotkey_selftest_ran"})))
+                line(t({"已包含 HotkeyHost 实机自检（--self-test）结果。","Includes live HotkeyHost --self-test verification."}),MenuTextRole::Secondary);
+            else
+                line(t({"当前为即时快照，点击「开始全面体检」将额外运行 HotkeyHost 实机按键自检。","Live snapshot shown; click Run Full Audit to also run HotkeyHost --self-test."}),MenuTextRole::Secondary);
+            ImGui::Spacing();
+            primaryAction({"开始全面体检","Run Full Audit"},"health.audit",true);
+            ImGui::SameLine();
+            exportReport({"导出体检报告","Export Audit Report"},"health.audit.export",true);
+            ImGui::SameLine();
+            if(button(showAllAuditChecks?Label{"收起绿项细则","Collapse Green Details"}:Label{"展开全部细项","Expand All Checks"}))
+                showAllAuditChecks=!showAllAuditChecks;
+        }
+        ImGui::EndChild();
+        ImGui::PopID();
+        ImGui::Spacing();
+
+        const auto& sections=valueAt(audit,{"sections"});
+        if(!sections.is_array())return;
+        for(size_t i=0;i<sections.size();++i){
+            const auto& sec=sections[i];
+            const std::string secId=text(valueAt(sec,{"id"}));
+            const std::string st=text(valueAt(sec,{"status"}));
+            const std::string secTitle=text(valueAt(sec,{isEnglish?"title_en":"title"}));
+            const int sc=valueAt(sec,{"score"}).is_number_integer()?valueAt(sec,{"score"}).get<int>():0;
+            const int mx=valueAt(sec,{"max_score"}).is_number_integer()?valueAt(sec,{"max_score"}).get<int>():0;
+            const std::string scoreText=(st=="pending")?std::string(t({"待联机","Pending"})):(std::to_string(sc)+" / "+std::to_string(mx));
+            const std::string fixAct=text(valueAt(sec,{"fix_action"}));
+            const std::string fixLbl=text(valueAt(sec,{isEnglish?"fix_label_en":"fix_label"}));
+            const bool expanded=showAllAuditChecks || st!="green" || expandedAuditSection==secId;
+
+            ImGui::PushID(int(i));
+            if(ImGui::BeginChild("##audit-sec",{0,0},ImGuiChildFlags_Borders|ImGuiChildFlags_AutoResizeY|ImGuiChildFlags_AlwaysUseWindowPadding)){
+                healthDot(st);
+                {
+                    requireText(secTitle);
+                    MenuTextStyle typography(MenuTextRole::Control);
+                    ImGui::TextUnformatted(secTitle.c_str());
+                }
+                {
+                    requireText(scoreText);
+                    MenuTextStyle typography(MenuTextRole::Control);
+                    const float w=ImGui::CalcTextSize(scoreText.c_str()).x;
+                    if(ImGui::GetContentRegionAvail().x>w+ImGui::GetStyle().ItemSpacing.x)
+                        ImGui::SameLine(ImGui::GetWindowContentRegionMax().x-w);
+                    ImGui::PushStyleColor(ImGuiCol_Text,healthToneTextColor(st));
+                    ImGui::TextUnformatted(scoreText.c_str());
+                    ImGui::PopStyleColor();
+                }
+                line(text(valueAt(sec,{"summary"})),MenuTextRole::Secondary);
+                const bool hasFixBtn=!fixAct.empty() && !fixLbl.empty();
+                if(hasFixBtn){
+                    const Json& fixArgs=valueAt(sec,{"fix_args"});
+                    const Json sendArgs=fixArgs.is_object()?fixArgs:Json::object();
+                    if(st=="red")primaryAction({fixLbl.c_str(),fixLbl.c_str()},fixAct.c_str(),true,sendArgs);
+                    else action({fixLbl.c_str(),fixLbl.c_str()},fixAct.c_str(),true,sendArgs);
+                }
+                if(!showAllAuditChecks && st=="green"){
+                    if(hasFixBtn)ImGui::SameLine();
+                    if(button(expanded?Label{"收起细项","Hide Checks"}:Label{"查看细项","Show Checks"}))
+                        expandedAuditSection=(expanded?std::string{}:secId);
+                }
+                if(expanded){
+                    const auto& checks=valueAt(sec,{"checks"});
+                    if(checks.is_array() && !checks.empty()){
+                        ImGui::Spacing();
+                        for(const auto& chk:checks){
+                            const std::string sev=text(valueAt(chk,{"severity"}));
+                            const char* icon=sev=="ok"?"[✓]":sev=="warn"?"[!]":sev=="fail"?"[✕]":"[○]";
+                            const std::string chkName=text(valueAt(chk,{"name"}));
+                            const std::string chkDetail=text(valueAt(chk,{"detail"}));
+                            const std::string pts=text(valueAt(chk,{"earned"}))+"/"+text(valueAt(chk,{"points"}));
+                            const std::string row=std::string(icon)+" "+chkName+" ("+pts+")  "+chkDetail;
+                            requireText(row);
+                            ImGui::PushStyleColor(ImGuiCol_Text,healthToneTextColor(sev));
+                            line(row,MenuTextRole::Secondary);
+                            ImGui::PopStyleColor();
+                        }
+                    }
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopID();
+            ImGui::Spacing();
+        }
+    }
     void overview(){
         const bool active=flag({"photoshop","connected"});
         const bool uxpReady=flag({"photoshop","uxp_ready"});
@@ -606,6 +817,9 @@ class Panel {
                 action({"退出后台","Quit"},"service.quit",canQuit());
             });
 
+        // 1.5 系统健康体检摘要卡片
+        healthAuditOverviewCard();
+
         // 2. 扩展组件卡片（直接就地操作，无需跳页）
         const auto uxpInst=s({"uxp","installation"});
         const bool uxpInstalled=flag({"uxp","installed"});
@@ -628,6 +842,16 @@ class Panel {
             t(allReady?Label{"全部就绪","All ready"}:Label{"待处理","Action needed"}),!allReady,{"",""},
             [&]{
                 uxpRecovery();
+                if(uxp()){
+                    if(!allReady)
+                        primaryAction({"一键安装 / 修复全部扩展","Install / Repair All Extensions"},"extensions.install_all",idle(),{{"photoshop_exe",photoshopPath}});
+                    else
+                        action({"一键复检全部扩展","Verify All Extensions"},"extensions.install_all",idle(),{{"photoshop_exe",photoshopPath}});
+                    line(t({"如需管理员授权，将弹出带有 151500px-menu (PS MENU) 图标的提权窗口（滤镜与画布组件合并为最多一次确认）。",
+                        "When admin approval is required, Windows UAC displays the 151500px-menu (PS MENU) icon (batched into at most one prompt)."}),
+                        MenuTextRole::Secondary);
+                    ImGui::Spacing();
+                }
                 if(ImGui::BeginTable("##ext-grid",3,ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_BordersInnerH)){
                     ImGui::TableSetupColumn("name",ImGuiTableColumnFlags_WidthFixed,120*scale);
                     ImGui::TableSetupColumn("status",ImGuiTableColumnFlags_WidthStretch);
@@ -1130,6 +1354,10 @@ class Panel {
         return {"插件加载尚待核对，请查看报告","Plugin loading is unconfirmed. Review the report."};
     }
     void diagnostics(){
+        healthAuditFullPanel();
+        ImGui::Separator();
+        ImGui::Spacing();
+        line(t({"深度交互采样与只读诊断","Deep Interactive Sampling & Read-Only Diagnostics"}),MenuTextRole::Control);
         const Label scopes[]={{"综合检测","Full check"},{"菜单与快捷键","Menu and shortcuts"},{"UXP安装与加载","UXP installation and loading"},
             {"运行与图层读取","Runtime and layer reads"}};
         const char* scopeIds[]={"all","menu","uxp","runtime"};

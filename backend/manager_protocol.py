@@ -25,13 +25,13 @@ ACTIONS = {
     'status', 'photoshop.start', 'service.restart', 'service.restart.desktop', 'service.quit', 'language.set',
     'uxp.install', 'uxp.enable', 'uxp.disable', 'uxp.repair-registration', 'uxp.apply-language',
     'uxp.rollback', 'plugin.rollback', 'uxp.uninstall', 'plugin.uninstall', 'uxp.auto', 'filter.auto',
-    'filter.authorize', 'canvas.auto', 'canvas.authorize', 'input.service.remove', 'plugin.check', 'plugin.download', 'plugin.install',
+    'filter.authorize', 'canvas.auto', 'canvas.authorize', 'extensions.install_all', 'input.service.remove', 'plugin.check', 'plugin.download', 'plugin.install',
     'photoshop.com.status', 'photoshop.com.switch', 'photoshop.com.restore',
     'application.update.check', 'application.update.download', 'application.update.install',
-    'application.update.auto', 'diagnostics.start', 'version.health.acknowledge', 'stability.start',
+    'application.update.auto', 'diagnostics.start', 'health.audit', 'version.health.acknowledge', 'stability.start',
     'stability.stop', 'stability.cleanup', 'tasks.cancel', 'tasks.reconcile', 'tasks.reconcile.dismiss', 'logs.read',
 }
-REPORTS = {'diagnostics.export', 'version.health.export', 'stability.export', 'tasks.list'}
+REPORTS = {'diagnostics.export', 'health.audit.export', 'version.health.export', 'stability.export', 'tasks.list'}
 
 
 def file_path(value, suffix):

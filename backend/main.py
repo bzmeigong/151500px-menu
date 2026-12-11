@@ -226,6 +226,7 @@ class Application(web.Application):
         self.diagnostics=Diagnostics(self.runtime,ROOT/"tools/inspect-panels.ps1",port)
         self.stability=StabilityTest(self)
         self.version_health=VersionHealth(self.runtime)
+        self.health_audit_report=None
         self.updating = False
         self.closing = False
         self.restart_requested = False
@@ -391,6 +392,154 @@ class Application(web.Application):
                 finally:
                     self.canvas_installing = False
             manager.next_check = time.monotonic() + (10 if manager.state['phase'] == 'waiting' else 120)
+
+    async def install_all_extensions(self, photoshop_exe=None):
+        """Install/repair UXP, Diagnostic Filter, and Canvas Generator in one flow with at most one UAC prompt."""
+        import time
+        from . import canvas_install as canvas_mod, filter_install as filter_mod
+        from .elevated_install import authorize_batched_install, can_self_elevate
+        from .photoshop_version import installed_paths
+        from .settings import atomic_json
+
+        if not isinstance(self.bridge, UxpBridge):
+            raise RuntimeError('当前未启用 UXP 执行端')
+        if self.stability.report.get('original_restore_pending') or self.stability.report.get('normal_quit', {}).get('phase') in ('submitted', 'unknown'):
+            raise RuntimeError('原稿恢复或正常退出仍待核对，未修改扩展组件')
+        self.require_update_idle('一键安装或修复扩展组件')
+
+        uxp_st = await asyncio.to_thread(self.uxp.status)
+        await asyncio.to_thread(self.filter_install.check, inspect_only=True)
+        await asyncio.to_thread(self.canvas_install.check, inspect_only=True)
+
+        need_uxp_install = (not uxp_st.get('installed') or not uxp_st.get('matches_builtin') or bool(uxp_st.get('error')))
+        need_uxp_reg = (not need_uxp_install and bool((uxp_st.get('registration') or {}).get('needs_repair')))
+        need_uxp_enable = not uxp_st.get('enabled')
+        need_filter = self.filter_install.inspection.get('installation') not in ('installed', 'unsupported')
+        need_canvas = self.canvas_install.inspection.get('installation') not in ('installed', 'unsupported')
+
+        if not any((need_uxp_install, need_uxp_reg, need_uxp_enable, need_filter, need_canvas)):
+            self.health_audit_report = None
+            await self.broadcast({'type': 'status', 'data': await self.dispatch('status', {})})
+            return {'message': '全部扩展组件均已安装并核验一致', 'changed': False}
+
+        if await asyncio.to_thread(self.uxp.running):
+            raise RuntimeError('请先保存并正常关闭 Photoshop，再一键安装或修复全部扩展')
+
+        # Step A: UXP (user-profile write; short operation_lock, never held during UAC)
+        if need_uxp_install or need_uxp_reg or need_uxp_enable:
+            if self.filter_installing or self.canvas_installing or self.photoshop_launcher.active or self.operation_lock.locked() or self.bridge.busy:
+                raise RuntimeError('请等待当前操作结束后再安装扩展组件')
+            async with self.operation_lock:
+                if need_uxp_install:
+                    await asyncio.to_thread(self.uxp.install, None, photoshop_exe or None)
+                elif need_uxp_reg:
+                    await asyncio.to_thread(self.uxp.repair_registration)
+                if need_uxp_enable:
+                    await asyncio.to_thread(self.uxp.set_enabled, True)
+
+        # Step B: Filter + Canvas under dedicated locks only (never acquire operation_lock during UAC)
+        if need_filter or need_canvas:
+            async with self.filter_lock:
+                async with self.canvas_lock:
+                    if need_filter:
+                        self.filter_installing = True
+                    if need_canvas:
+                        self.canvas_installing = True
+                    try:
+                        def _run_batched():
+                            running = self.uxp.running
+                            if running():
+                                raise RuntimeError('请先保存并正常关闭 Photoshop，再安装扩展组件')
+                            paths = installed_paths()
+                            elevated_batches = []
+                            filter_ctx = None
+                            canvas_ctx = None
+
+                            if need_filter:
+                                f_folders = filter_mod.supported_folders(paths)
+                                if f_folders:
+                                    f_mgr = self.filter_install
+                                    if f_mgr.receiver.is_dir() and any(p.name not in filter_mod.RECEIVER for p in f_mgr.receiver.iterdir()):
+                                        raise ValueError(f'滤镜接收端目录含有其他文件，已保留：{f_mgr.receiver}')
+                                    f_native = filter_mod.native_plan(f_folders)
+                                    f_receiver = filter_mod.changes(f_mgr.receiver, filter_mod.RECEIVER, filter_mod.BUNDLE / 'uxp')
+                                    f_manifest = json.loads((filter_mod.BUNDLE / 'uxp/manifest.json').read_bytes())
+                                    f_index = f_mgr.registration.status(f_manifest)
+                                    if f_index['state'] in ('invalid', 'disabled'):
+                                        raise ValueError(f_index['error'] or '滤镜接收端在 Photoshop 中已禁用')
+                                    f_reg = f_mgr.registration.prepare(f_manifest)
+                                    if f_native or f_receiver or f_reg[1] is not None:
+                                        try:
+                                            filter_mod.install(f_native + f_receiver, running, lambda: f_mgr.registration.commit(f_reg))
+                                            f_mgr.consent_pending.unlink(missing_ok=True)
+                                        except filter_mod.FilterWriteDenied as err:
+                                            if Path(err.filename) not in {p for p, _, _ in f_native} or running():
+                                                raise
+                                            elevated_batches.append(('filter', filter_mod.native_plan(f_folders)))
+                                            filter_ctx = (f_folders, f_reg)
+
+                            if need_canvas:
+                                c_folders = canvas_mod.supported_folders(paths)
+                                if c_folders:
+                                    c_mgr = self.canvas_install
+                                    c_plan = [item for folder in c_folders for item in canvas_mod.changes(folder, c_mgr.runtime, c_mgr.source)]
+                                    if c_plan:
+                                        try:
+                                            canvas_mod.install(c_plan, running)
+                                            c_mgr.consent_pending.unlink(missing_ok=True)
+                                        except canvas_mod.CanvasWriteDenied:
+                                            if running():
+                                                raise
+                                            elevated_batches.append(('canvas', c_plan))
+                                            canvas_ctx = c_folders
+
+                            if elevated_batches:
+                                kinds = {k for k, _ in elevated_batches}
+                                if 'filter' in kinds:
+                                    atomic_json(self.filter_install.consent_pending, {'pending': True})
+                                    self.filter_install.state = {'phase': 'authorizing', 'message': '请在 Windows 授权窗口（151500px-menu）确认安装'}
+                                if 'canvas' in kinds:
+                                    atomic_json(self.canvas_install.consent_pending, {'pending': True})
+                                    self.canvas_install.state = {'phase': 'authorizing', 'message': '请在 Windows 授权窗口（151500px-menu）确认安装'}
+                                try:
+                                    if can_self_elevate():
+                                        authorize_batched_install(elevated_batches, running, runtime=self.runtime)
+                                    else:
+                                        for kind, batch_plan in elevated_batches:
+                                            if kind == 'filter':
+                                                filter_mod.authorize_machine_install(batch_plan, running)
+                                            else:
+                                                canvas_mod.authorize_machine_install(batch_plan, running)
+                                except Exception as cause:
+                                    if 'filter' in kinds:
+                                        self.filter_install.state = {'phase': 'permission', 'message': '未完成管理员授权，可重新点击「一键安装 / 修复全部」', 'detail': str(cause)}
+                                    if 'canvas' in kinds:
+                                        self.canvas_install.state = {'phase': 'permission', 'message': '未完成管理员授权，可重新点击「一键安装 / 修复全部」', 'detail': str(cause)}
+                                    raise RuntimeError(f'未完成管理员授权：{cause}') from cause
+
+                                if filter_ctx is not None:
+                                    f_folders, f_reg = filter_ctx
+                                    if filter_mod.native_plan(f_folders):
+                                        raise RuntimeError('授权后滤镜文件校验未通过')
+                                    f_receiver = filter_mod.changes(self.filter_install.receiver, filter_mod.RECEIVER, filter_mod.BUNDLE / 'uxp')
+                                    filter_mod.install(f_receiver, running, lambda: self.filter_install.registration.commit(f_reg))
+                                    self.filter_install.consent_pending.unlink(missing_ok=True)
+                                if canvas_ctx is not None:
+                                    self.canvas_install.consent_pending.unlink(missing_ok=True)
+
+                            self.filter_install.check(inspect_only=True)
+                            self.canvas_install.check(inspect_only=True)
+                            self.filter_install.next_check = time.monotonic() + 120
+                            self.canvas_install.next_check = time.monotonic() + 120
+
+                        await asyncio.to_thread(_run_batched)
+                    finally:
+                        self.filter_installing = False
+                        self.canvas_installing = False
+
+        self.health_audit_report = None
+        await self.broadcast({'type': 'status', 'data': await self.dispatch('status', {})})
+        return {'message': '全部扩展组件已安装并核验一致', 'changed': True}
 
     async def sync_uxp_auto(self, force=False):
         import time
@@ -647,6 +796,19 @@ class Application(web.Application):
             return result
         if action=='diagnostics.status':return self.diagnostics.snapshot()
         if action=='diagnostics.export':return self.diagnostics.export()
+        if action=='health.audit':
+            from .health_audit import run_health_audit
+            report = await run_health_audit(self, run_selftest=True)
+            self.health_audit_report = report
+            await self.broadcast({'type':'status','data':await self.dispatch('status',{})})
+            return {**report, 'message': report['summary']}
+        if action=='health.audit.export':
+            from .health_audit import run_health_audit
+            report = self.health_audit_report or await run_health_audit(self, run_selftest=True)
+            self.health_audit_report = report
+            return report
+        if action=='extensions.install_all':
+            return await self.install_all_extensions(args.get('photoshop_exe'))
         if action in ('filter.auto', 'filter.authorize'):
             if action == 'filter.auto' and type(args.get('enabled')) is not bool:
                 raise ValueError('滤镜自动安装选项无效')
@@ -805,6 +967,11 @@ class Application(web.Application):
             self.version_health.observe(value)
             value['version_health']=self.version_health.snapshot()
             value['stability']=self.stability.snapshot() if hasattr(self,'stability') else {}
+            if self.health_audit_report is not None:
+                value['health_audit'] = self.health_audit_report
+            else:
+                from .health_audit import evaluate_health_audit
+                value['health_audit'] = evaluate_health_audit(value, hotkey_selftest=None)
             if getattr(getattr(self,'stability',None),'active',False):value['photoshop']={**value['photoshop'],'busy':True}
             return value
         if action == 'document.new':

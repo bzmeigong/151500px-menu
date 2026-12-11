@@ -144,7 +144,11 @@ def native_plan(folders):
 
 
 def authorize_machine_install(plan, running):
-    """Let Windows handle the protected copy and its consent dialog."""
+    """Prefer self-elevated 151500px-menu.exe (shows PS MENU icon in UAC); fallback to IFileOperation."""
+    from .elevated_install import authorize_batched_install, can_self_elevate
+    if can_self_elevate():
+        authorize_batched_install([('filter', plan)], running)
+        return
     import pythoncom
     from win32com.shell import shell, shellcon
     pythoncom.CoInitialize()

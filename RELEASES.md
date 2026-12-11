@@ -1,5 +1,17 @@
 # 发行记录
 
+## 0.4.633（UXP 0.3.217，目录版）
+
+改进扩展插件提权安装体验并新增 6 项 100 分制后台自动化健康体检与可视化评分面板：
+- **自带应用图标的自提权安装与一键合并授权**：
+  - 新增 [elevated_install.py](backend/elevated_install.py) 并在 [main.py](main.py) 接入 `--elevated-install <job.json>` 受限提权模式；在打包版运行环境下，[filter_install.py](backend/filter_install.py) 与 [canvas_install.py](backend/canvas_install.py) 优先通过 `151500px-menu.exe` 自提权（`ShellExecuteExW("runas", ...)`）替代旧版无图标的 Windows 通用文件复制提权弹窗，使 Windows UAC 明确展示内嵌的 **PS MENU 应用图标**与产品名称（非打包开发模式自动回退 `IFileOperation`）。
+  - 提权进程强制复验版本号、Photoshop 未运行、独立重算受信任 Photoshop `Plug-ins` / `Plug-ins\Generator` 目标目录（拒绝符号链接与目录穿越）、逐文件校验内置 SHA-256 及 `connection.json` 结构，并在写入失败时自动回滚恢复。
+  - 在 [main.py](backend/main.py)、[manager_protocol.py](backend/manager_protocol.py) 与 [ManagerPanel.h](native/ManagerPanel.h) 新增「一键安装 / 修复全部扩展」（`extensions.install_all`），将 UXP、诊断滤镜与画布背景组件整合为单次操作，并把需管理员写入的滤镜与画布文件合并为**最多一次 UAC 确认**（沿用独立安装锁，不占用 Caps 操作锁），概览页附带清晰的 UAC 图标说明。
+- **6 项 100 分制自动化健康体检与全绿评分 UI**：
+  - 新增 [health_audit.py](backend/health_audit.py) 与 `health.audit` / `health.audit.export` 接口，自动按 6 大模块 100 分制打分：核心服务与权限（20 分）、扩展插件完整性（20 分）、按键 Hook 可靠性（20 分，含实时 `HotkeyHost.exe --self-test` 端到端验证）、菜单渲染与响应（15 分）、Photoshop 联机与版本（15 分）、输入法防干扰保护（10 分）。
+  - 严格区分**离线已测全绿**（Photoshop 未启动时联机项如实标为「待联机」，不伪造通过）与**全绿 100/100**（全部 6 项满分），并针对每项异常自动附带一键修复入口（一键安装/修复全部扩展、桌面重启后台、启动 Photoshop）。
+  - 在 [HostTheme.h](native/HostTheme.h) 与 [ManagerPanel.h](native/ManagerPanel.h) 中新增主题自适应的绿/黄/红/灰状态色、概览页健康体检摘要卡（含 6 段色条与评分）以及「体检与诊断」页 6 模块展开卡片、逐项 `[✓] / [!] / [✕] / [○]` 明细与体检报告导出；同时将 `hook_gap_in_next_ms`、`hook_gap_other_ms`、`power_throttling_disabled` 透传至 [diagnostics.py](backend/diagnostics.py) 供体检与诊断共享。
+
 ## 0.4.632（UXP 0.3.217，目录版）
 
 落地按键 Hook 第三版计划批次 3（H-14、H-15、H-16、E-1 实验工具）与批次 4 基础双通道（D-1、D-6、D-3），并修复 `F2` 重命名图层与中文输入法恢复冲突：

@@ -10,6 +10,22 @@ static ImU32 photoshopPasteboardColor() {
     const int gray=values[photoshopThemeIndex()];
     return IM_COL32(gray,gray,gray,255);
 }
+static ImU32 healthToneColor(const std::string& tone) {
+    const int idx=photoshopThemeIndex();
+    const bool dark=(managerAppearance?idx:(idx==0?1:idx-1))>=2;
+    if(tone=="green" || tone=="ok")return dark?IM_COL32(76,209,122,255):IM_COL32(34,158,82,255);
+    if(tone=="yellow" || tone=="warn")return dark?IM_COL32(238,186,62,255):IM_COL32(196,132,12,255);
+    if(tone=="red" || tone=="fail")return dark?IM_COL32(242,102,102,255):IM_COL32(198,48,58,255);
+    return dark?IM_COL32(138,144,154,255):IM_COL32(132,138,148,255);
+}
+static ImU32 healthToneTextColor(const std::string& tone) {
+    const int idx=photoshopThemeIndex();
+    const bool dark=(managerAppearance?idx:(idx==0?1:idx-1))>=2;
+    if(tone=="green" || tone=="ok")return dark?IM_COL32(108,224,148,255):IM_COL32(20,126,62,255);
+    if(tone=="yellow" || tone=="warn")return dark?IM_COL32(245,204,96,255):IM_COL32(158,98,8,255);
+    if(tone=="red" || tone=="fail")return dark?IM_COL32(255,156,156,255):IM_COL32(168,34,44,255);
+    return ImGui::GetColorU32(ImGuiCol_PlotLines);
+}
 static void theme() {
     // Menu controls use the next brighter palette; when PS is on its lightest skin,
     // use light-gray instead of wrapping to dark.

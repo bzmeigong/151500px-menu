@@ -32,7 +32,7 @@ def input_report(desktop):
         'slow_external_hook':dict(getattr(desktop,'slow_external_hook',None) or {}),
         'second_channel_attached':bool(ime.get('focus_policy') or ime.get('state') in ('native-attached','disabled','active','policy-active')),
         'hook_events':event_log.recent(30) if event_log else [],
-        'health':pick(health[1] if health else {},('scan_us','renew_us','timer_gap_ms','hook_thread_gap_ms','control_thread_gap_ms','since_last_renew_ms','dedicated_hook_thread','callback_peak_us','keyboard_peak_us','pointer_peak_us','next_hook_peak_us','dropped_total','renew_ok','renew_attempted','input_epoch')),
+        'health':pick(health[1] if health else {},('scan_us','renew_us','timer_gap_ms','hook_thread_gap_ms','hook_gap_in_next_ms','hook_gap_other_ms','control_thread_gap_ms','since_last_renew_ms','dedicated_hook_thread','power_throttling_disabled','callback_peak_us','keyboard_peak_us','pointer_peak_us','next_hook_peak_us','dropped_total','renew_ok','renew_attempted','input_epoch')),
         'configuration':{'sent':desktop.native_sequence,'applied':desktop.native_applied_sequence,
                          'acknowledged':running and desktop.native_sequence>0 and desktop.native_applied_sequence>=desktop.native_sequence},
         'trace_active':bool(getattr(desktop,'diagnostic_trace',False)),

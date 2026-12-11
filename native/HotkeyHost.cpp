@@ -2392,10 +2392,14 @@ static int selfTest() {
     {
         Config c;c.bindings[0]={ConvertSmartObject,{VK_F5},1};c.bindings[1]={RenameLayer,{VK_F2},1};KeyMachine state;Action a;
         check(state.event(VK_F5,true,true,c,false,a,1000) && a==ConvertSmartObject);
+        check(state.event(VK_F5,true,true,c,false,a,1010) && a==None);
         check(state.event(VK_F5,false,true,c,false,a,1020) && a==None);
-        check(state.event(VK_F2,true,true,c,false,a,1040) && a==RenameLayer);
+        c.textInput=true;check(!state.event(VK_F5,true,true,c,false,a,1030) && a==None);
+        state.event(VK_F5,false,true,c,false,a,1040);c.textInput=false;
+        check(!routeKey(state,VK_F5,true,false,true,c,false,a,1050) && a==None);
+        check(state.event(VK_F2,true,true,c,false,a,1060) && a==RenameLayer);
         check(textLanguageIntent(VK_F2,state));
-        check(state.event(VK_F2,false,true,c,false,a,1060) && a==None);
+        check(state.event(VK_F2,false,true,c,false,a,1080) && a==None);
         CapsClaimShared claimTest{};
         recordKeyClaim(&claimTest,VK_TAB,12345,5000,1);
         recordKeyClaim(&claimTest,VK_F2,12400,5020,1);
@@ -2404,11 +2408,6 @@ static int selfTest() {
         check(lookupKeyClaim(&claimTest,VK_F2,12405,5060)==1);
         check(lookupKeyClaim(&claimTest,VK_ESCAPE,12450,5070)==2);
         check(lookupKeyClaim(&claimTest,VK_F5,12450,5070)==0);
-        check(state.event(VK_F5,true,true,c,false,a,1010) && a==None);
-        check(state.event(VK_F5,false,true,c,false,a,1020) && a==None);
-        c.textInput=true;check(!state.event(VK_F5,true,true,c,false,a,1030) && a==None);
-        state.event(VK_F5,false,true,c,false,a,1040);c.textInput=false;
-        check(!routeKey(state,VK_F5,true,false,true,c,false,a,1050) && a==None);
     }
     {
         Config c;c.searchAllowed=true;c.bindings[0]={Toggle,{VK_CAPITAL},1};c.bindings[1]={EditStyle,{VK_CAPITAL,'F'},2};Action action;
