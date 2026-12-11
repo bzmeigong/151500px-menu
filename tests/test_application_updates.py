@@ -383,3 +383,55 @@ class UpdateAsyncTests(unittest.IsolatedAsyncioTestCase):
                 if setting=='lock':app.operation_lock.release()
             app.application_updates.prepare_install.assert_not_called()
             self.assertFalse(app.updating);self.assertFalse(app.stop_event.is_set())
+
+    async def test_check_and_fetch_fallback_to_mirrors_with_strict_sha256_and_redirect_guards(self):
+        from urllib.error import URLError
+        from backend.application_updates import MIRRORS, mirror_host
+        handler = ReleaseRedirects(extra_hosts=(mirror_host(MIRRORS[0]),))
+        req = Request(API)
+        self.assertEqual(
+            handler.redirect_request(req, None, 302, '', {}, f'https://{mirror_host(MIRRORS[0])}/test').full_url,
+            f'https://{mirror_host(MIRRORS[0])}/test',
+        )
+        with self.assertRaises(ValueError):
+            handler.redirect_request(req, None, 302, '', {}, 'https://evil-mirror.example/test')
+
+        with tempfile.TemporaryDirectory() as directory:
+            updater = ApplicationUpdates(directory, '0.4.119')
+            good_manifest = io.BytesIO(json.dumps(release()).encode())
+            good_manifest.headers = {}
+            called_urls = []
+
+            def fake_open(request, timeout=0):
+                called_urls.append(request.full_url)
+                if len(called_urls) <= 2:
+                    raise URLError('blocked direct')
+                return good_manifest
+
+            with patch('backend.application_updates.opener', return_value=SimpleNamespace(open=fake_open)):
+                updater.check()
+            self.assertEqual(updater.snapshot()['phase'], 'available')
+            self.assertTrue(called_urls[-1].startswith(MIRRORS[0]))
+
+            # Asset fetch falls back when direct fails and skips a corrupted mirror
+            payload = b'verified-zip-bytes'
+            expected_digest = 'sha256:' + hashlib.sha256(payload).hexdigest()
+            item = {'url': release_url('v0.4.120', 'package.zip'), 'size': len(payload), 'digest': expected_digest}
+            fetch_urls = []
+
+            def fake_fetch_open(request, timeout=0):
+                fetch_urls.append(request.full_url)
+                if len(fetch_urls) == 1:
+                    raise TimeoutError('direct stalled')
+                if len(fetch_urls) == 2:
+                    return io.BytesIO(b'tampered-zip-bytes')
+                return io.BytesIO(payload)
+
+            dest = Path(directory) / 'pkg.zip'
+            with patch('backend.application_updates.opener', return_value=SimpleNamespace(open=fake_fetch_open)):
+                got_sha = updater.fetch(item, dest)
+            self.assertEqual(got_sha, hashlib.sha256(payload).hexdigest())
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertTrue(fetch_urls[1].startswith(MIRRORS[0]))
+            self.assertTrue(fetch_urls[2].startswith(MIRRORS[1]))
+

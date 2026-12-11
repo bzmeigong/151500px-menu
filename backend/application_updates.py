@@ -21,7 +21,7 @@ import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, getproxies
 import uuid
 import zipfile
 
@@ -33,6 +33,14 @@ REPO = 'mianxiu/151500px-menu'
 API = 'https://api.github.com/repos/' + REPO + '/releases/latest'
 RELEASES = 'https://github.com/' + REPO + '/releases'
 MANIFEST = RELEASES+'/latest/download/151500px-menu-update.json'
+MIRRORS = (
+    'https://gh-proxy.com/',
+    'https://gh-proxy.org/',
+    'https://ghfast.top/',
+)
+TRUSTED_GITHUB_HOSTS = ('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com')
+STALL_CHECK_SECONDS = 5.0
+STALL_MIN_BPS = 150 * 1024
 MAX_DOWNLOAD = 128 * 1024 * 1024
 CHECK_INTERVAL = 24 * 60 * 60
 HASH = re.compile(r'[0-9a-f]{64}')
@@ -75,19 +83,120 @@ def release_url(tag, name):
 
 
 class ReleaseRedirects(HTTPRedirectHandler):
+    def __init__(self, extra_hosts=()):
+        super().__init__()
+        self.allowed_hosts = set(TRUSTED_GITHUB_HOSTS) | {h.lower() for h in extra_hosts if h}
+
     def redirect_request(self, request, fp, code, msg, headers, newurl):
         parsed = urlsplit(newurl)
-        if (parsed.scheme != 'https' or parsed.hostname not in
-            ('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com') or
+        if (parsed.scheme != 'https' or (parsed.hostname or '').lower() not in self.allowed_hosts or
             parsed.username or parsed.password or parsed.port not in (None,443)):
             raise ValueError('更新下载重定向地址不受信任')
         return super().redirect_request(request, fp, code, msg, headers, newurl)
 
 
-def opener():
-    # urllib uses the configured system/environment proxy, never a bundled proxy
-    # or Git credential. All endpoints are public and no token is requested.
-    return build_opener(ReleaseRedirects())
+def _resolve_windows_pac_proxy(url):
+    """Resolve Windows PAC (AutoConfigURL) proxy via WinHTTP when static proxies are unset."""
+    if os.name != 'nt':
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _IEProxyConfig(ctypes.Structure):
+            _fields_ = [
+                ('fAutoDetect', wintypes.BOOL),
+                ('lpszAutoConfigUrl', wintypes.LPWSTR),
+                ('lpszProxy', wintypes.LPWSTR),
+                ('lpszProxyBypass', wintypes.LPWSTR),
+            ]
+
+        class _AutoProxyOptions(ctypes.Structure):
+            _fields_ = [
+                ('dwFlags', wintypes.DWORD),
+                ('dwAutoDetectFlags', wintypes.DWORD),
+                ('lpszAutoConfigUrl', wintypes.LPWSTR),
+                ('lpvReserved', ctypes.c_void_p),
+                ('dwReserved', wintypes.DWORD),
+                ('fAutoLogonIfChallenged', wintypes.BOOL),
+            ]
+
+        class _ProxyInfo(ctypes.Structure):
+            _fields_ = [
+                ('dwAccessType', wintypes.DWORD),
+                ('lpszProxy', wintypes.LPWSTR),
+                ('lpszProxyBypass', wintypes.LPWSTR),
+            ]
+
+        winhttp = ctypes.windll.winhttp
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+        cfg = _IEProxyConfig()
+        if not winhttp.WinHttpGetIEProxyConfigForCurrentUser(ctypes.byref(cfg)):
+            return None
+        try:
+            pac_url = cfg.lpszAutoConfigUrl
+            if not pac_url and not cfg.fAutoDetect:
+                return None
+            session = winhttp.WinHttpOpen('PhotoshopMenu/1.0', 0, None, None, 0)
+            if not session:
+                return None
+            try:
+                opts = _AutoProxyOptions()
+                if pac_url:
+                    opts.dwFlags = 0x00000002  # WINHTTP_AUTOPROXY_CONFIG_URL
+                    opts.lpszAutoConfigUrl = pac_url
+                else:
+                    opts.dwFlags = 0x00000001  # WINHTTP_AUTOPROXY_AUTO_DETECT
+                    opts.dwAutoDetectFlags = 0x00000003
+                info = _ProxyInfo()
+                if not winhttp.WinHttpGetProxyForUrl(session, url, ctypes.byref(opts), ctypes.byref(info)):
+                    return None
+                try:
+                    if info.dwAccessType != 3 or not info.lpszProxy:
+                        return None
+                    raw = info.lpszProxy.split(';')[0].strip()
+                    if '=' in raw:
+                        raw = raw.split('=', 1)[1].strip()
+                    if raw and '://' not in raw:
+                        raw = 'http://' + raw
+                    return {'http': raw, 'https': raw} if raw else None
+                finally:
+                    if info.lpszProxy:
+                        kernel32.GlobalFree(ctypes.cast(info.lpszProxy, ctypes.c_void_p))
+                    if info.lpszProxyBypass:
+                        kernel32.GlobalFree(ctypes.cast(info.lpszProxyBypass, ctypes.c_void_p))
+            finally:
+                winhttp.WinHttpCloseHandle(session)
+        finally:
+            for ptr in (cfg.lpszAutoConfigUrl, cfg.lpszProxy, cfg.lpszProxyBypass):
+                if ptr:
+                    kernel32.GlobalFree(ctypes.cast(ptr, ctypes.c_void_p))
+    except Exception:
+        return None
+
+
+def opener(extra_hosts=(), target_url=None, bypass_proxy=False):
+    # urllib uses the configured system/environment proxy (and Windows PAC when static
+    # proxy is unset), never a bundled proxy or Git credential.
+    handlers = []
+    if bypass_proxy:
+        handlers.append(ProxyHandler({}))
+    elif not getproxies():
+        pac = _resolve_windows_pac_proxy(target_url or API)
+        if pac:
+            handlers.append(ProxyHandler(pac))
+    handlers.append(ReleaseRedirects(extra_hosts))
+    return build_opener(*handlers)
+
+
+def mirror_url(mirror, target):
+    base = mirror.rstrip('/') + '/'
+    return base + target
+
+
+def mirror_host(mirror):
+    return (urlsplit(mirror).hostname or '').lower()
 
 
 def update_error(error):
@@ -193,9 +302,13 @@ def unpack_package(package, folder, expected_version, expected_sha):
             raise ValueError('应用大小无效')
         if bundle.getinfo('151500px-menu.exe.sha256').file_size>4096:raise ValueError('应用摘要文件过大')
         exe_sha=parse_checksum(bundle.read('151500px-menu.exe.sha256'),'151500px-menu.exe')
+        internal_hashes=[]
+        exe_digest=hashlib.sha256()
         try:
             with bundle.open(exe_entry) as source, destination.open('xb') as target:
-                shutil.copyfileobj(source,target,1024*1024)
+                for chunk in iter(lambda:source.read(1024*1024), b''):
+                    target.write(chunk)
+                    exe_digest.update(chunk)
             if onedir:
                 internal_root.mkdir(parents=True,exist_ok=False)
                 for item in internal_entries:
@@ -206,20 +319,30 @@ def unpack_package(package, folder, expected_version, expected_sha):
                     if not dest.is_relative_to(internal_root):
                         raise ValueError('安装包包含不安全路径或文件')
                     dest.parent.mkdir(parents=True,exist_ok=True)
+                    file_digest=hashlib.sha256()
                     with bundle.open(item) as source, dest.open('xb') as target:
-                        shutil.copyfileobj(source,target,1024*1024)
+                        for chunk in iter(lambda:source.read(1024*1024), b''):
+                            target.write(chunk)
+                            file_digest.update(chunk)
+                    internal_hashes.append((dest, dest.relative_to(internal_root).as_posix(), file_digest.hexdigest()))
         except Exception:
             destination.unlink(missing_ok=True)
             if internal_root.exists():shutil.rmtree(internal_root,ignore_errors=True)
             raise
-    if sha256(destination)!=exe_sha or executable_version(destination)!=expected_version:
+    if exe_digest.hexdigest()!=exe_sha or executable_version(destination)!=expected_version:
         destination.unlink(missing_ok=True)
         if internal_root.exists():shutil.rmtree(internal_root,ignore_errors=True)
         raise ValueError('应用文件校验或版本不匹配')
     result={'version':expected_version,'sha256':exe_sha,'folder':str(folder_path)}
     if onedir:
         result['layout']='onedir'
-        result['internal_sha256']=directory_sha256(internal_root)
+        dir_digest=hashlib.sha256()
+        for _, rel_posix, file_hex in sorted(internal_hashes, key=lambda entry: entry[0]):
+            dir_digest.update(rel_posix.encode('utf-8'))
+            dir_digest.update(b'\0')
+            dir_digest.update(file_hex.encode('ascii'))
+            dir_digest.update(b'\n')
+        result['internal_sha256']=dir_digest.hexdigest()
     return result
 
 
@@ -240,6 +363,8 @@ class ApplicationUpdates:
         self.data.setdefault('phase','idle')
         self.data.setdefault('message','尚未检查 GitHub 正式版本')
         self.progress=0
+        self.speed_bps=0
+        self.download_source=''
         self.closing=threading.Event()
         self.on_checked = None
 
@@ -250,6 +375,7 @@ class ApplicationUpdates:
     def snapshot(self):
         with self.lock:result=copy.deepcopy(self.data)
         result.update(source=RELEASES,current=self.current,progress=self.progress,
+                      speed_bps=self.speed_bps,download_source=self.download_source,
                       supported=os.name=='nt' and bool(getattr(sys,'frozen',False)))
         release=result.get('release')
         verified = None
@@ -303,18 +429,48 @@ class ApplicationUpdates:
         if self.snapshot()['phase']=='installing':raise RuntimeError('应用更新正在安装')
         self.change(phase='checking' if operation=='check' else 'downloading',message='正在检查 GitHub 正式版本' if operation=='check' else '正在下载统一安装包')
         self.progress=0
+        self.speed_bps=0
+        self.download_source=''
         async def work():
             try:await asyncio.to_thread(self.check if operation=='check' else self.download)
             except Exception as error:
+                self.speed_bps=0
                 self.change(phase='error',message='更新检查或下载失败；当前应用未更改',error=update_error(error))
         self.worker=asyncio.create_task(work())
         return {'message':self.data['message']}
+
+    def _open_url(self, req, timeout, extra_hosts=()):
+        if not extra_hosts:
+            return opener().open(req, timeout=timeout)
+        return opener(extra_hosts, req.full_url, bypass_proxy=bool(getproxies())).open(req, timeout=timeout)
+
+    def _fetch_manifest_release(self):
+        headers={'User-Agent':'PhotoshopMenu/'+self.current,'Accept':'application/json'}
+        candidates=[(MANIFEST, ())] + [(mirror_url(m, MANIFEST), (mirror_host(m),)) for m in MIRRORS]
+        last_error=None
+        for idx, (url, hosts) in enumerate(candidates):
+            try:
+                with self._open_url(Request(url,headers=headers), timeout=12 if idx==0 else 10, extra_hosts=hosts) as response:
+                    body=response.read(65537)
+                    if len(body)>65536:raise ValueError('更新清单过大')
+                    return select_release(json.loads(body),self.current)
+            except (URLError, HTTPError, TimeoutError, OSError) as error:
+                last_error=error
+                continue
+            except Exception:
+                # Reject tampered/invalid manifest from official source immediately;
+                # only continue if an untrusted mirror returned bad JSON.
+                if idx==0:
+                    raise
+                last_error=ValueError('镜像更新清单校验失败')
+                continue
+        raise last_error or RuntimeError('无法读取更新清单')
 
     def check(self):
         headers={'User-Agent':'PhotoshopMenu/'+self.current,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'}
         if self.data.get('etag') and self.data.get('release'):headers['If-None-Match']=self.data['etag']
         try:
-            with opener().open(Request(API,headers=headers),timeout=20) as response:
+            with self._open_url(Request(API,headers=headers),timeout=12) as response:
                 body=response.read(1024*1024+1)
                 if len(body)>1024*1024:raise ValueError('发行记录过大')
                 release=select_release(json.loads(body),self.current)
@@ -326,14 +482,16 @@ class ApplicationUpdates:
                 # This small public Release asset does not use the REST API.
                 # Validate the same repo/version/asset identities as API data.
                 try:
-                    with opener().open(Request(MANIFEST,headers={'User-Agent':'PhotoshopMenu/'+self.current,'Accept':'application/json'}),timeout=20) as response:
-                        body=response.read(65537)
-                        if len(body)>65536:raise ValueError('更新清单过大')
-                        release=select_release(json.loads(body),self.current);etag=''
+                    release=self._fetch_manifest_release();etag=''
                 except Exception as fallback:
                     detail=update_error(fallback)
                     raise RuntimeError('GitHub API请求受限，Release备用清单也未能读取：'+detail) from None
             else:raise
+        except (URLError, TimeoutError, OSError) as primary_error:
+            try:
+                release=self._fetch_manifest_release();etag=''
+            except Exception:
+                raise primary_error from None
         available = release['available']
         message = '发现新版，可以下载更新' if available else current_message(self.current, release['version'])
         self.change(release=release,etag=etag,last_checked=time.time(),phase='available' if available else 'current',
@@ -341,24 +499,68 @@ class ApplicationUpdates:
         if self.on_checked:
             self.on_checked(release['version'] if release['available'] else '')
 
-    def fetch(self, item, destination=None):
+    def _fetch_once(self, url, item, destination, extra_hosts, label, allow_stall_switch):
         headers={'User-Agent':'PhotoshopMenu/'+self.current,'Accept':'application/octet-stream'}
-        with opener().open(Request(item['url'],headers=headers),timeout=30) as response:
+        req=Request(url,headers=headers)
+        if destination:
+            self.download_source=label
+            self.speed_bps=0
+            self.change(phase='downloading',message=f'正在下载更新包（{label}）')
+        with self._open_url(req, timeout=12 if allow_stall_switch else 30, extra_hosts=extra_hosts) as response:
             chunks=[];total=0;digest=hashlib.sha256();started=time.monotonic()
-            with (Path(destination).open('xb') if destination else nullcontext()) as file:
+            dest_path=Path(destination) if destination else None
+            if dest_path and dest_path.exists():
+                dest_path.unlink(missing_ok=True)
+            with (dest_path.open('xb') if dest_path else nullcontext()) as file:
                 while True:
                     if self.closing.is_set():raise RuntimeError('后台正在退出，下载已停止；当前应用未更改')
-                    if time.monotonic()-started>600:raise TimeoutError('下载超时，可重新下载；当前应用未更改')
-                    chunk=response.read(256*1024)
+                    elapsed=time.monotonic()-started
+                    if elapsed>600:raise TimeoutError('下载超时，可重新下载；当前应用未更改')
+                    chunk=response.read(512*1024)
                     if not chunk:break
                     total+=len(chunk)
                     if total>item['size']:raise ValueError('下载内容超过发行附件大小')
                     digest.update(chunk)
-                    if file:file.write(chunk);self.progress=round(100*total/item['size'])
-                    else:chunks.append(chunk)
+                    if file:
+                        file.write(chunk)
+                        self.progress=min(99, round(100*total/item['size']))
+                        if elapsed>=0.15:
+                            self.speed_bps=int(total/elapsed)
+                        if (allow_stall_switch and item['size']>=1024*1024 and
+                                elapsed>=STALL_CHECK_SECONDS and total<item['size']*0.5 and
+                                total/elapsed<STALL_MIN_BPS):
+                            raise TimeoutError(f'{label} 下载过慢，切换镜像')
+                    else:
+                        chunks.append(chunk)
         if total!=item['size']:raise ValueError('下载不完整')
         if item.get('digest') and item['digest']!='sha256:'+digest.hexdigest():raise ValueError('发行附件 SHA256 不匹配')
         return b''.join(chunks) if not destination else digest.hexdigest()
+
+    def fetch(self, item, destination=None):
+        candidates=[('GitHub 直连', item['url'], ())] + [
+            (f'镜像 {mirror_host(m)}', mirror_url(m, item['url']), (mirror_host(m),)) for m in MIRRORS
+        ]
+        last_error=None
+        for idx, (label, url, hosts) in enumerate(candidates):
+            has_next=idx+1<len(candidates)
+            try:
+                return self._fetch_once(url, item, destination, hosts, label, allow_stall_switch=has_next)
+            except (URLError, HTTPError, TimeoutError, OSError) as error:
+                if destination:
+                    Path(destination).unlink(missing_ok=True)
+                if self.closing.is_set():
+                    raise
+                last_error=error
+                continue
+            except ValueError:
+                if destination:
+                    Path(destination).unlink(missing_ok=True)
+                # Direct GitHub corruption/truncation must fail loudly without hiding behind mirrors;
+                # if a mirror returned tampered/corrupt bytes, fall back to the next mirror.
+                if idx==0 or not has_next:
+                    raise
+                continue
+        raise last_error or RuntimeError('下载失败')
 
     def download(self):
         cached=copy.deepcopy(self.data.get('release'))
@@ -372,10 +574,14 @@ class ApplicationUpdates:
         package=folder/'package.zip'
         try:
             if self.fetch(release['asset'],package)!=expected:raise ValueError('统一安装包 SHA256 不匹配')
+            self.progress=100
+            self.speed_bps=0
+            self.change(phase='downloading',message='下载完成，正在解压并校验文件…')
             staged=unpack_package(package,folder,release['version'],expected)
             atomic_json(folder/'verified.json',staged)
             self.change(staged=staged,phase='ready',message='更新包已下载并校验，空闲时可安装并重启后台',error='')
         except Exception:
+            self.speed_bps=0
             # Only files created in this unique stage; retain other stages/backups.
             for name in ('package.zip','151500px-menu.exe'):(folder/name).unlink(missing_ok=True)
             if (folder/'_internal').exists():shutil.rmtree(folder/'_internal',ignore_errors=True)

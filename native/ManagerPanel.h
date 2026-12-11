@@ -301,6 +301,8 @@ class Panel {
             updateDiagnosticClock(now);
             if(page()==Page::Diagnostics && value({"diagnostics","phase"})=="collecting")
                 refresh=now+std::chrono::milliseconds(500);
+            else if(updatePhase=="checking" || updatePhase=="downloading")
+                refresh=now+std::chrono::milliseconds(400);
             if(draft.empty())isEnglish=value({"language"})=="en";
             return;
         }
@@ -1259,8 +1261,17 @@ class Panel {
             message.empty()?t(updateStatus(phase)):message=="当前版本高于最新正式版"?
             t({"当前版本高于最新正式版","The current version is newer than the latest stable release"}):message;
         const auto& progress=value({"application_update","progress"});
-        if(phase=="downloading" && progress.is_number_integer() && progress>=0 && progress<=100)
+        if(phase=="downloading" && progress.is_number_integer() && progress>=0 && progress<=100){
             status+="  "+progress.dump()+"%";
+            const auto& speed=value({"application_update","speed_bps"});
+            if(speed.is_number_integer() && speed.get<long long>()>0){
+                const double bps=double(speed.get<long long>());
+                char buf[32]{};
+                if(bps>=1048576.0)std::snprintf(buf,sizeof(buf)," · %.1f MB/s",bps/1048576.0);
+                else std::snprintf(buf,sizeof(buf)," · %.0f KB/s",bps/1024.0);
+                status+=buf;
+            }
+        }
         const bool hasAvailable=flag({"application_update","available"});
         const bool daily=flag({"application_update","auto_check"});
 
