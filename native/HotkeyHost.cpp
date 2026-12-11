@@ -26,7 +26,7 @@ enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, 
 static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyShapeFill", "copyStyle", "copyFillStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace", "cutMove", "layer.move.cancel", "caps.tip.show", "caps.tip.hide", "hook.reconciled", "hook.deaf", "hook.missed_in_ps", "renameLayer"};
 static_assert(std::size(names) == static_cast<size_t>(RenameLayer) + 1, "Action enum and names[] must stay aligned");
 struct Binding { Action action=None; std::array<int,6> keys{}; int count=0; };
-struct Config { bool enabled=false, textInput=false,colorEditor=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true,shortcutCornerTip=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0; std::array<Binding,19> bindings{}; bool layerMoveActive=false; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
+struct Config { bool enabled=false, textInput=false,colorEditor=false,menuTools=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true,shortcutCornerTip=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0; std::array<Binding,19> bindings{}; bool layerMoveActive=false; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
 static TextThumbnailGesture::Clicks thumbnailClicks;
 static TextThumbnailObserver::Observer thumbnailObserver;
 // Opt-in remote clicks qualify only on a matching release in the same verified
@@ -230,7 +230,7 @@ struct KeyMachine {
         bool tabPrefix=false;
         for (const auto& b:cfg.bindings) {
             if (b.action==Toggle && b.count==1 && b.keys[0]==VK_TAB &&
-                (cfg.editorInput || (cfg.colorEditor && visible))) continue;
+                ((!visible && cfg.editorInput) || (visible && cfg.menuTools))) continue;
             bool hasCapsPrefix=false;
             for (int i=0;i<b.count;++i) if (b.keys[i]==VK_CAPITAL) hasCapsPrefix=true;
             if (!menuKeys && ((hasCapsPrefix ? cfg.editorInput : cfg.textInput) || (cfg.colorEditor && visible)) &&
@@ -1374,9 +1374,15 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
             if(localEdit==GradientNavigation::CompareDown){compareEditor=config.gradient;compareOwner=config.gradientOwner;}
             gradientBlocked[key]=true;return 1;
         }
-        if(down && !keys.consumed[logical] && (GradientNavigation::applyKey(logical,keys.modified()) || (logical==VK_DELETE && !keys.modified())) &&
+        int configuredToggleKey=VK_CAPITAL;
+        for(const auto& b:config.bindings){
+            if(b.action==Toggle && b.count==1){configuredToggleKey=b.keys[0];break;}
+        }
+        const bool gradientTabApply=configuredToggleKey==VK_TAB && logical==VK_TAB &&
+            foreground==config.gradient && GetPropW(foreground,GradientNavigation::editorIdleProperty)==config.gradientOwner;
+        if(down && !keys.consumed[logical] && (GradientNavigation::applyKey(logical,keys.modified(),configuredToggleKey) || (logical==VK_DELETE && !keys.modified())) &&
            config.gradient && gradientNavigationLocked(config) &&
-           (gradientWorkspace(foreground,config) || (foreground==config.gradient && logical==VK_CAPITAL))){
+           (gradientWorkspace(foreground,config) || (foreground==config.gradient && logical==VK_CAPITAL) || gradientTabApply)){
             if(!repeated)PostMessageW(config.gradient,logical==VK_DELETE?GradientNavigation::deleteStops:GradientNavigation::applyOverlay,
                 reinterpret_cast<WPARAM>(config.gradientOwner),reinterpret_cast<LPARAM>(foreground));
             gradientBlocked[key]=true;
@@ -1441,7 +1447,9 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         AcquireSRWLockShared(&inputEvidenceLock);evidence=inputEvidence;ReleaseSRWLockShared(&inputEvidenceLock);
         localConfig.textInput=evidence.textInput;localConfig.editorInput=evidence.editorInput;
         localConfig.searchAllowed=evidence.searchAllowed;localConfig.searchRoot=evidence.searchRoot;localConfig.searchFocus=evidence.searchFocus;localConfig.searchEpoch=evidence.searchEpoch;
-        localConfig.colorEditor=evidence.colorEditor && menuWindow(foreground);
+        const bool visible=IsWindowVisible(config.overlay);
+        localConfig.colorEditor=evidence.colorEditor && (menuWindow(foreground) || visible);
+        localConfig.menuTools=evidence.menuTools && visible;
         localConfig.capsMenuKeys=down && commandScope && foreground==config.overlay &&
             GetPropW(foreground,capsMenuKeysProperty)!=nullptr;
         // The hook never waits for the host. A publication authorises a
@@ -1450,7 +1458,6 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         // passed through and no command runs. Explicit Caps chords are not
         // gated by staleness (holding Caps is not typing).
         localConfig.evidenceFresh=false;
-        const bool visible=IsWindowVisible(config.overlay);
         const ULONGLONG currentEpoch=inputEpoch.load(std::memory_order_acquire);
         // Only menu-letter aliases use this focus snapshot. Physical Caps
         // chords have their own guards; F validates its own exact focus below.
@@ -1782,6 +1789,7 @@ static Config parse(const std::string& line) {
     next.searchAllowed = data.value("search_non_input",false);
     next.editorInput = data.value("editor_input",false);
     next.colorEditor = data.value("color_editor",false);
+    next.menuTools = data.value("menu_tools",false);
     next.diagnostic = data.value("diagnostic_trace",false);
     next.remoteCompatibility = data.value("remote_compatibility",false);
     next.typesetOpen = data.value("typeset_open",false);
@@ -2262,10 +2270,21 @@ static int selfTest() {
         check(m.event(VK_TAB,false,true,tabCfg,true,a,310) && a==HoldPin);
         check(m.event(VK_TAB,true,true,tabCfg,true,a,312) && a==Hide);
         check(m.event(VK_TAB,false,true,tabCfg,false,a,314) && a==None);
-        // Confirmed text/editor input (editorInput=true) always passes Tab through.
+        // Confirmed text/editor input (editorInput=true) passes Tab through when menu is closed.
         tabCfg.editorInput=true;
         check(!m.event(VK_TAB,true,true,tabCfg,false,a,320) && a==None);
-        tabCfg.textInput=false;tabCfg.editorInput=false;
+        check(!m.event(VK_TAB,false,true,tabCfg,false,a,322) && a==None);
+        // When shape fill/stroke color editor is open (colorEditor=true, menuTools=false), Tab MUST emit Toggle to apply & close!
+        tabCfg.colorEditor=true;tabCfg.menuTools=false;
+        check(m.event(VK_TAB,true,true,tabCfg,true,a,325) && a==Toggle);
+        check(m.event(VK_TAB,false,true,tabCfg,false,a,330) && a==None);
+        // When MenuTools (Typeset/Table/Search) is open (menuTools=true), Tab passes through for list indent / field navigation.
+        tabCfg.menuTools=true;
+        check(!m.event(VK_TAB,true,true,tabCfg,true,a,335) && a==None);
+        check(!m.event(VK_TAB,false,true,tabCfg,true,a,338) && a==None);
+        check(GradientNavigation::applyKey(VK_TAB,false,VK_TAB));
+        check(!GradientNavigation::applyKey(VK_TAB,false,VK_CAPITAL));
+        tabCfg.textInput=false;tabCfg.editorInput=false;tabCfg.colorEditor=false;tabCfg.menuTools=false;
         // CapsLock is a pure prefix: holding shows corner tip, never fires HoldBegin.
         check(m.event(VK_CAPITAL,true,true,tabCfg,false,a,400) && a==CapsTipShow);
         check(m.event('D',true,true,tabCfg,false,a,410) && a==CopyShapeFill);

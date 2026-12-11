@@ -1,5 +1,11 @@
 # 发行记录
 
+## 0.4.634（UXP 0.3.217，目录版）
+
+修复调整形状填充、描边、颜色、蒙版或叠加渐变后按 `Tab` 键未应用修改的问题：
+- **修复填充/描边/蒙版面板按 `Tab` 不应用**：[desktop.py](backend/desktop.py) 将 `menu_tools`（文字排版/表格/图层搜索/拆分面板）与 `color_editor`（形状填充/描边/蒙版调色面板）独立上报；[HotkeyHost.cpp](native/HotkeyHost.cpp) 仅在 `menu_tools` 打开（保留 `Tab / Shift+Tab` 列表缩进与输入框切换）或菜单未打开且处于 PS 文本/重命名输入态时放行 `Tab`，而在形状填充/描边面板打开时按 `Tab` 正常触发 `Toggle` → `WM_APP+22` → `commitShapeDraft()` 立即应用修改并收起；同时修复菜单以无焦点状态显示（前景仍停留在 PS 窗口）时 `localConfig.colorEditor` 为假而误发 `Hide` 丢弃改动的问题。
+- **修复叠加渐变编辑器按 `Tab` 不应用**：[GradientNavigation.h](native/GradientNavigation.h) 与 [HotkeyHost.cpp](native/HotkeyHost.cpp) 在默认唤出键为 `Tab` 时，将 `Tab` 纳入叠加渐变应用热键（画布区或渐变停靠窗非文本输入态按 `Tab` 立即应用渐变并关闭，文本输入框内仍保留原 `Tab` 行为）。
+
 ## 0.4.633（UXP 0.3.217，目录版）
 
 改进扩展插件提权安装体验并新增 6 项 100 分制后台自动化健康体检与可视化评分面板：

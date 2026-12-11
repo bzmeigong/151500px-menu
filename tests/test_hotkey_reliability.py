@@ -293,6 +293,24 @@ class HookReliabilityTests(unittest.TestCase):
             self.assertEqual(len(unresponsive), 1)
             self.assertEqual(unresponsive[0]['message'], '0x8018')
 
+    def test_tab_toggle_commits_color_editor_and_separates_menu_tools(self):
+        from backend.desktop import Desktop
+        desktop = Desktop.__new__(Desktop)
+        desktop.visible = True
+        desktop.color_editor_active = True
+        desktop.menu_tools_active = False
+        desktop.hwnd = 999
+        sent = []
+        desktop._scope = lambda: True
+        desktop._menu_message = lambda hwnd, msg, wp, lp: sent.append((hwnd, msg, wp, lp))
+        desktop.window_lock = __import__('threading').RLock()
+        res = desktop.toggle()
+        self.assertEqual(sent, [(999, 0x8016, 0, 0)])
+        self.assertIn('结束形状颜色调整', res['message'])
+        # Confirm backend config publishes color_editor and menu_tools independently
+        src = Path(__file__).resolve().parents[1].joinpath('backend/desktop.py').read_text('utf-8')
+        self.assertIn('"menu_tools": bool(self.visible and getattr(self,\'menu_tools_active\',False))', src)
+
 
 if __name__ == '__main__':
     unittest.main()
