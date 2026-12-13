@@ -30,6 +30,27 @@ BASE = {
 }
 
 class GradientEditorTests(unittest.TestCase):
+    def test_preview_handoff_never_grants_focus_to_a_foreign_window_or_expired_target(self):
+        gui=Mock()
+        editor=GradientEditor(SimpleNamespace(desktop=SimpleNamespace(gui=gui)))
+        editor.owner,editor.hwnd,editor.legacy_preview=12,24,True
+        editor.in_scope=Mock(side_effect=[False,True])
+        editor.require_focus=Mock()
+        gui.GetForegroundWindow.side_effect=[0,12]
+        with patch('backend.gradient_editor.time.sleep'):
+            editor.require_preview_focus()
+        editor.require_focus.assert_called_once_with()
+        editor.in_scope=Mock(return_value=False)
+        gui.GetForegroundWindow.side_effect=[0,99]
+        with self.assertRaises(RuntimeError):editor.require_preview_focus()
+        gui.GetForegroundWindow.side_effect=None
+        gui.GetForegroundWindow.return_value=0
+        with patch('backend.gradient_editor.time.monotonic',side_effect=[1.,1.09]):
+            with self.assertRaises(RuntimeError):editor.require_preview_focus()
+        editor.cancel_requested=True
+        with self.assertRaises(RuntimeError):editor.require_preview_focus()
+        editor.require_focus.assert_called_once_with()
+
     def test_tint_setting_migrates_and_only_accepts_rgb_or_off(self):
         old = {key:value for key,value in DEFAULTS.items() if key != 'gradient_layer_tint'}
         self.assertEqual(validate(old)['gradient_layer_tint'],DEFAULT_GRADIENT_TINT)
@@ -883,6 +904,29 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         editor.prewarm(desktop, 11)
         await editor.standby[1]
         editor.prepare_window.assert_awaited_once_with(desktop, 11)
+
+    async def test_slow_gradient_frame_keeps_pending_view_and_next_edit(self):
+        editor = GradientEditor(SimpleNamespace())
+        window = self.bind_window(editor, SimpleNamespace(stdin=Mock()))
+        editor.phase = 'preview'
+        editor.preview = Mock()
+        editor.compare_original = AsyncMock()
+        pending = asyncio.get_running_loop().create_future()
+        try:
+            with self.assertLogs(level='WARNING') as logs:
+                same = await editor.dispatch_window_event(window, {
+                    'type':'menu.stall', 'total_ms':219, 'pump_ms':219}, pending)
+            self.assertIn('pump_ms=219', logs.output[0])
+            self.assertIs(same, pending)
+            for event in ({'type':'graphics'}, {'type':'gradient.compare', 'active':True}):
+                self.assertIs(await editor.dispatch_window_event(window, event, pending), pending)
+            editor.compare_original.assert_awaited_once_with(True)
+            self.assertFalse(pending.done())
+            editor.preview.cancel.assert_not_called()
+            with self.assertRaises(ValueError):
+                await editor.dispatch_window_event(window, {'type':'menu.invalid'}, None)
+        finally:
+            pending.cancel()
 
     async def test_window_exit_preserves_pending_close_and_apply(self):
         for phase in ('closing', 'applying'):

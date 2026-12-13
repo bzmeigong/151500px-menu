@@ -191,7 +191,7 @@
                 if(typeof a!=='number')return false;
                 var delta=Math.abs(a-b);
                 if(key==='angle'){delta=delta%360;delta=Math.min(delta,360-delta);}
-                if(delta>.01)return false;
+                if(delta>(key==='angle'?0.0001:0.01))return false;
             }else if(a!==b)return false;
         }
         if(wanted.opacity_stops){

@@ -60,6 +60,7 @@ function fixture(historyIds=[88,89,90]) {
     events.push('set');native.layerEffects=clone(d.to);
     if(Object.hasOwn(originalEffects,'_obj'))native.layerEffects._obj=originalEffects._obj;
     else delete native.layerEffects._obj;
+    if(flags.storedAngle!==undefined)native.layerEffects.gradientFill.angle._value=flags.storedAngle;
     if(flags.styleChanged)native.layerEffects.gradientFill.mode._value='normal';
     if(flags.shadowsChanged) {
       native.layerEffects.dropShadow.color.red+=0.0000001;
@@ -199,6 +200,36 @@ async function verifyDurableReceipt(rollbackLost) {
 }
 
 async function main() {
+  for(const mismatch of [false,true]){
+    const f=fixture(),fx=f.native().layerEffects;
+    fx.gradientFillMulti=[clone(fx.gradientFill),clone(fx.gradientFill)];delete fx.gradientFill;
+    const first=clone(fx.gradientFillMulti[0]);
+    const obs=await f.read();assert.equal(obs.overlays.length,2);
+    const gradient=clone(obs.overlays[1]);gradient.options.angle=27.01;
+    const write=()=>f.write(obs,gradient,{effect_gradient:{revision:obs.revision,index:1,gradient}});
+    if(mismatch){
+      fx.gradientFillMulti[0].mode._value='normal';
+      await assert.rejects(write,/已改变/);assert.ok(!f.events.includes('set'));
+    }else{
+      await write();
+      assert.deepEqual(f.native().layerEffects.gradientFillMulti[0],first);
+      assert.equal(f.native().layerEffects.gradientFillMulti[1].angle._value,27.01);
+      assert.equal(f.events.filter(x=>x==='commit').length,1);
+    }
+  }
+  for(const [stored,accept] of [[15.009994506835938,true],[15,false]]) {
+    const fine=fixture(),initial=await fine.read();
+    const wanted={...initial.gradient,options:{...initial.gradient.options,angle:15.01}};
+    fine.flags.storedAngle=stored;
+    if(accept){
+      await fine.write(initial,wanted);
+      assert.deepEqual(fine.events,['suspend','set','commit']);
+      assert.equal(fine.native().layerEffects.gradientFill.angle._value,stored);
+    }else{
+      await assert.rejects(fine.write(initial,wanted));
+      assert.deepEqual(fine.events,['suspend','set','rollback']);
+    }
+  }
   const edit=observed=>({...observed.gradient,
     stops:observed.gradient.stops.map((s,i)=>i?{...s,rgb:[23,44,66]}:s),
     opacity_stops:observed.gradient.opacity_stops.map((s,i)=>i?{...s,opacity:36}:s),

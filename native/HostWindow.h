@@ -169,6 +169,30 @@ static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp
     if(msg==GradientNavigation::editKeyFirst+GradientNavigation::CompareUp && gradientOwner.hwnd==reinterpret_cast<HWND>(wp)){
         gradientPanel.compare(false);return 0;
     }
+    if(msg==GradientNavigation::liveDrag){
+        static POINT origin{};
+        static int tool=0;
+        static unsigned gestureId=0;
+        POINT p{short(LOWORD(lp)),short(HIWORD(lp))};
+        if(GetPropW(hwnd,GradientNavigation::liveProperty)!=gradientOwner.hwnd ||
+           (GetForegroundWindow()!=hwnd && !gradientOwner.foreground(GetForegroundWindow())) || !gradientCanvas.view.current() ||
+           !gradientPanel.overlay || !gradientPanel.editable() || gradientViewDirty || gradientPanel.viewWaiting){
+            tool=0;return 0;
+        }
+        if(wp=='F'){
+            tool=0;
+            std::cout<<Json{{"type","gradient.navigate"},{"gesture",++gestureId},{"fit",true},{"zoom",false},
+                {"dx",0},{"dy",0},{"end",true},{"dpi",gradientCanvas.view.dpi}}.dump()<<std::endl;
+        }else if(wp==VK_SPACE || wp=='Z'){
+            origin=p;tool=int(wp);++gestureId;gradientCanvas.suspendPointer();
+        }else if(tool && wp<=1){
+            const auto& view=gradientCanvas.view;
+            std::cout<<Json{{"type","gradient.navigate"},{"gesture",gestureId},{"zoom",tool=='Z'},
+                {"dx",p.x-origin.x},{"dy",p.y-origin.y},{"end",wp==1},{"dpi",view.dpi}}.dump()<<std::endl;
+            if(wp)tool=0;
+        }
+        return 0;
+    }
     const bool navigation=msg==GradientNavigation::navigationDown;
     if(localKey || navigation || msg==GradientNavigation::applyOverlay || msg==GradientNavigation::deleteStops){
         const HWND front=GetForegroundWindow();
@@ -183,12 +207,19 @@ static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp
                 // The hook can notify us before GetAsyncKeyState reflects
                 // the down. Give the first drag directly to Photoshop.
                 gradientCanvas.suspendPointer();
+                // A held rotation key alone has not changed the view. In a live
+                // session the first real canvas gesture sends WM_APP+33.
+                if(GetPropW(hwnd,GradientNavigation::liveProperty)==gradientOwner.hwnd)return 0;
                 if(gradientCanvas.legacyPreview && (gradientPanel.phase=="preview" ||
-                   (gradientPanel.phase=="editing" && gradientPanel.pending)) && !gradientFocusing &&
+                   gradientPanel.phase=="editing") && !gradientFocusing &&
                    GetPropW(hwnd,GradientNavigation::editorIdleProperty)==gradientOwner.hwnd &&
                    GetAncestor(GradientNavigation::keyboardCanvas(hwnd,gradientOwner.hwnd),GA_ROOT)==front){
+                    // After a previous gesture has ended the preview, a bare
+                    // R can change tools without changing any canvas geometry.
+                    // Schedule the release read even in that idle interval.
                     invalidateGradientView();
-                    startGradientTracking();
+                    if(gradientPanel.phase=="preview" || gradientPanel.pending)
+                        startGradientTracking();
                 }
             }else if(localKey && gradientPanel.editable()){
                 switch(msg-GradientNavigation::editKeyFirst){

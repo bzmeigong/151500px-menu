@@ -63,7 +63,7 @@ inline std::string MenuToolsPanel::displayStyle(std::string_view key,const Json&
 
 inline std::string MenuToolsPanel::currentStyle(const char* key)const {
     if(!scopedStyles)return sourceStyles.value(key,std::string("沿用原值"));
-    const auto range=activeStyleRange(paragraphProperty(key));
+    const auto range=propertyRange(key);
     if(range[0]==range[1] && nextCharacterAt==range[0]){
         const auto it=nextCharacterStyles.find(key);
         if(it!=nextCharacterStyles.end())return displayStyle(key,it->second);
@@ -72,7 +72,7 @@ inline std::string MenuToolsPanel::currentStyle(const char* key)const {
 }
 
 inline Json MenuToolsPanel::currentStyleOverride(const char* key)const {
-    const auto range=activeStyleRange(paragraphProperty(key));
+    const auto range=propertyRange(key);
     if(range[0]!=range[1])return styleDraft.overrideFor(key,range);
     const auto it=nextCharacterStyles.find(key);
     return nextCharacterAt==range[0] && it!=nextCharacterStyles.end()?it->second:Json(nullptr);
@@ -269,7 +269,7 @@ inline void MenuToolsPanel::loadStyleRanges(const Json& profiles) {
 
 inline void MenuToolsPanel::stageStyle(const char* key,Json value,bool remember) {
     if(!scopedStyles){changedStyle();return;}
-    const auto range=activeStyleRange(paragraphProperty(key));
+    const auto range=propertyRange(key);
     if(remember)checkpointDraft();
     if(range[0]==range[1]){
         if(nextCharacterAt!=range[0])nextCharacterStyles.clear();
@@ -884,7 +884,7 @@ inline void MenuToolsPanel::drawTypography(float scale,TypographyRegion region,i
             MenuControls::detailLine(original(styleKeys[0]).c_str(),scale);
             unavailableFace("沿用原值");
         }else field(0);
-        if(inBar){ImGui::TableNextColumn();MenuControls::sectionHeading("字号与颜色",scale,false);}
+        if(inBar){ImGui::TableNextColumn();MenuControls::sectionHeading("字号与间距",scale,false);}
         if(flat && !inBar && extendedTypography){field(1);field(2);}
         else pair("##size-leading",[&]{field(1);},[&]{field(2);},inBar?0.74f:1.f,inBar?1.26f:1.f);
         pair("##kerning-tracking",[&]{
@@ -893,26 +893,9 @@ inline void MenuToolsPanel::drawTypography(float scale,TypographyRegion region,i
                 select("字偶间距",enumKeys[0],kern,styleEnums[0],62);
             }
         },[&]{field(3);});
-        if(advancedTypography && textRgb){
+        if(!inBar && advancedTypography && textRgb){
             icon("文字颜色",71);
-            const auto shown=currentStyle("color");
-            const char* hint=(!textColorChanged && !shown.empty() && shown[0]!='#')?shown.c_str():nullptr;
-            const float colorResetReserve=inBar?menuControlHeight*scale+menuCompactGap*scale:0.f;
-            const float maxHexWidth=std::max(1.f,ImGui::GetContentRegionAvail().x-ImGui::GetFrameHeight()-ImGui::GetStyle().ItemSpacing.x-colorResetReserve);
-            const float compactHexWidth=inBar?std::min(maxHexWidth,editorColors.hexWidth()+12.f*scale):0.f;
-            if(editorColor("##文字颜色",textRgbDraft,true,hint,compactHexWidth)){
-                textColorChanged=true;
-                stageStyle("color",Json::array({int(std::lround(textRgbDraft[0]*255)),int(std::lround(textRgbDraft[1]*255)),int(std::lround(textRgbDraft[2]*255))}));
-            }
-            if(inBar || textColorChanged){
-                ImGui::SameLine(0,inBar?menuCompactGap*scale:-1.f);
-                ImGui::BeginDisabled(!textColorChanged);
-                if(MenuControls::iconButton("沿用原文字颜色",88,scale) && textColorChanged){
-                    std::copy_n(textRgbOriginal,3,textRgbDraft);textColorChanged=false;stageStyle("color",nullptr);
-                    editorStyleRange={-1,-1,-1,-1};
-                }
-                ImGui::EndDisabled();
-            }
+            drawTextColor(scale,0.f);
         }
     }
     if(paragraphs && section("段落",false,true)){
@@ -1059,11 +1042,54 @@ inline void MenuToolsPanel::drawTypography(float scale,TypographyRegion region,i
     }
 }
 
+inline void MenuToolsPanel::drawTextColor(float scale,float dockWidth){
+    ImGui::BeginDisabled(textTab==3 || textTab==6);
+    const auto shown=currentStyle("color");
+    const char* hint=(!textColorChanged && !shown.empty() && shown[0]!='#')?shown.c_str():nullptr;
+    const auto gap=ImGui::GetStyle().ItemSpacing.x;
+    const float reserve=ImGui::GetFrameHeight()+2*menuControlHeight*scale+3*gap;
+    const float hexWidth=dockWidth>0?std::max(1.f,ImGui::GetContentRegionAvail().x-reserve):0.f;
+    if(editorColor("##文字颜色",textRgbDraft,true,hint,hexWidth,dockWidth)){
+        textColorChanged=true;
+        stageStyle("color",EditorColorPicker::fromFloat(textRgbDraft));
+    }
+    if(dockWidth>0 || textColorChanged){
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!textColorChanged);
+        if(MenuControls::iconButton("沿用原文字颜色",88,scale) && textColorChanged){
+            std::copy_n(textRgbOriginal,3,textRgbDraft);textColorChanged=false;stageStyle("color",nullptr);
+            editorStyleRange={-1,-1,-1,-1};
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::EndDisabled();
+}
+
 inline void MenuToolsPanel::drawParagraphInspector(float scale,ImVec2 extent) {
     MenuControls::PropertyRowSpacing spacing(scale);
-    ImGui::BeginChild("##layout-typography",extent,ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
+    const float row=std::max(ImGui::GetFrameHeight(),menuControlHeight*scale);
+    const auto gap=ImGui::GetStyle().ItemSpacing;
+    const bool showInk=!tableObject && advancedTypography && textRgb && !revision.empty() && sourceStyles.is_object();
+    const float extra=extent.x-perceptualSquareSide(extent.x);
+    // The hex input sets the line baseline before the two square icon buttons.
+    // Include that offset and the separator in the child, even at high DPI.
+    const float fixed=row+2*gap.y+ImGui::GetStyle().FramePadding.y+menuControlBorder*scale;
+    const float recentRow=ImGui::GetFrameHeight()+gap.y;
+    const float width=std::floor(std::min(extent.x,extra+std::max(40.f*scale,extent.y*.42f-fixed-recentRow)));
+    const float height=std::ceil(perceptualSquareSide(width)+fixed+(editorColors.recentCount?recentRow:0.f));
+    const bool dock=showInk && height+row+gap.y<extent.y;
+    ImGui::BeginGroup();
+    ImGui::BeginChild("##layout-typography",{extent.x,dock?extent.y-height-gap.y:extent.y},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar);
     if(tablePlaced || tableInspector || tableObject)drawTableTypography(scale);
     drawTypography(scale,TypographyRegion::paragraph);
     if(!tableObject && !revision.empty())drawListStyle(scale,true);
+    if(showInk && !dock)drawTextColor(scale,ImGui::GetContentRegionAvail().x);
     ImGui::EndChild();
+    if(dock){
+        ImGui::BeginChild("##layout-ink",{extent.x,height},ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::Separator();
+        drawTextColor(scale,width);
+        ImGui::EndChild();
+    }
+    ImGui::EndGroup();
 }

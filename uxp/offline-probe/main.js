@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.218';
+const probeVersion = '0.3.224';
 let moveGuard=null;
 const smartPasteCommand = 'clipboard.smartPaste';
 const mapWriteCommand = 'gradient.mapDiagnostic';
@@ -797,6 +797,9 @@ async function probe(reason) {
       if(progressRestoring && stage==='verify')stage='restore-verify';
       if(progressRestoring && stage==='redraw')stage='restore-redraw';
       if(stage==='restore')progressRestoring=true;
+      // The paired frame receipt already reports the verified write. Do
+      // not serialize two extra progress files ahead of each live update.
+      if(request.gradient_view_v1 && !progressRestoring && (stage==='verify' || stage==='write'))return;
       const now=Date.now(),key=stage+':'+progressFrame;
       if(key===progressLast && now-progressAt<100 && done!==total)return;
       progressLast=key;progressAt=now;
@@ -861,7 +864,8 @@ async function probe(reason) {
       else if(request.operation==='inspect'&&request.gradient_view_target!==undefined)
         response.gradient_view=await labels.inspectGradientView(request.gradient_view_target);
       else if(request.operation==='inspect'&&request.effect_gradient_target!==undefined)
-        response.effect_gradient=await labels.observeEffectGradient(request.effect_gradient_target);
+        response.effect_gradient={...await labels.observeEffectGradient(request.effect_gradient_target),
+          native_preview:hostVersion==='24.0.1' && legacyPreview};
       else if(request.operation==='inspect'&&request.gradient_map_target!==undefined)
         response.gradient_map=await labels.gradientMap.observe(request.gradient_map_target);
       else if(request.operation==='inspect'&&request.gradient_map_probe!==undefined)
@@ -978,6 +982,7 @@ async function probe(reason) {
       }else if (request.operation === 'set_label' && !['shape.legacy.preview','text.object'].includes(request.command)) response.result = await labels.setLabel(request,
         (request.command==='shape.preview'||request.command==='layer.frame'&&request.frame_preview===true)?{
           stage:async(name,seq)=>{await executionStage(name,seq);const stage=progressStage(name);if(stage)await previewProgress(stage,0,0,seq);},
+          gradientView:request.gradient_view_v1===true && hostVersion==='24.0.1' && legacyPreview,
           progress:previewProgress,
           read:boundedPreviewRead(async()=>{
             await publishHeartbeat(folder,'mask-preview',1000,{phase:'preview'});

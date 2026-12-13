@@ -121,6 +121,9 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         if(!gradientPanel.acceptsState(event))return;
         const bool dismissed=gradientPanel.dismissRequested;
         gradientPanel.receive(event);
+        if(event.value("live_view",false) && gradientPanel.phase=="preview")
+            SetPropW(window,GradientNavigation::liveProperty,gradientOwner.hwnd);
+        else RemovePropW(window,GradientNavigation::liveProperty);
         if(!gradientPanel.editable())gradientLayerTint.hide();
         if(gradientPanel.phase=="error")gradientRefreshAt=gradientNavigationUntil=gradientViewRetryUntil=0;
         if(gradientPanel.phase=="closed" || gradientPanel.phase=="closing")DestroyWindow(window);
@@ -146,6 +149,11 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
             gradientNavigationUntil=0;
             requestGradientView(true);
         }
+    }else if(type=="gradient.navigation"){
+        GradientCanvasPanel::View next;
+        if(gradientPanel.phase=="preview" && gradientPanel.overlay && !gradientViewDirty &&
+           !gradientPanel.viewWaiting && gradientCanvas.view.current() && next.bind(event.at("view"),gradientOwner.hwnd))
+            gradientCanvas.updateView(next);
     }else if(type=="gradient.view" && event.at("serial")==gradientViewSerial){
         gradientPanel.viewWaiting=false;
         const bool passive=std::exchange(gradientPassiveView,false);

@@ -3,6 +3,9 @@
 #include "PIActions.h"
 #include "PIUXPSuite.h"
 #include "SPInterf.h"
+#ifdef FILTER_PROBE_REPLY
+#include "GradientView.h"
+#endif
 
 namespace {
 constexpr char receiver[] = "com.15100px.menu.filter-probe";
@@ -55,6 +58,34 @@ struct MessageSuites {
 };
 
 #ifdef FILTER_PROBE_REPLY
+// Only the synchronous Actions entry point touches the view. No SDK command
+// is left queued when the modal owner receives its descriptor or shuts down.
+void refreshGradient(PIActionDescriptor message) {
+    using namespace GradientView;
+    const auto token=integer(message,"pxViewToken"),seq=integer(message,"pxViewSequence"),
+        doc=integer(message,"pxViewDocument"),layer=integer(message,"pxViewLayer"),
+        mode=integer(message,"pxViewPhase");
+    static int32 owner=0,previous=0,document=0,selected=0;
+    require(token>0 && seq>0 && doc>0 && layer>0 && (mode==0||mode==1));
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    auto now=((ULONGLONG(ft.dwHighDateTime)<<32)|ft.dwLowDateTime)/10000-11644473600000ULL;
+    auto stamp=1000LL*integer(message,"pxViewSeconds")+integer(message,"pxViewMillis");
+    require(std::abs(static_cast<long long>(now)-stamp)<3000);
+    if(mode)require(token==owner && document==doc && selected==layer && seq>previous);
+    else require(seq==1 && token!=owner);
+    D activeDoc,activeLayer;
+    getTarget("document","documentID",activeDoc);
+    require(integer(activeDoc.p,"documentID")==doc);
+    getTarget("layer","layerID",activeLayer);
+    require(integer(activeLayer.p,"layerID")==layer);
+    auto zoom=zoomValue();
+    owner=token;document=doc;selected=layer;previous=seq;
+    if(mode)pulse(zoom);
+    check(desc->PutInteger(message,id("pxViewReceipt"),seq));
+    check(desc->PutInteger(message,id("pxViewVersion"),1));
+}
+
 MessageSuites session;
 bool listening = false;
 
@@ -73,7 +104,10 @@ extern "C" __declspec(dllexport) SPErr SPAPI AutoPluginMain(
     const char* caller, const char* selector, void* message) {
     if (!message || !caller || !selector) return paramErr;
     const auto* input = static_cast<const SPMessageData*>(message);
-    if (!input->basic || !input->self || !input->basic->IsEqual(caller, kSPInterfaceCaller)) return kSPNoError;
+    if (!input->basic || !input->self) return paramErr;
+    if (input->basic->IsEqual(caller, kPSPhotoshopCaller) && input->basic->IsEqual(selector, kPSDoIt))
+        return GradientView::run(static_cast<PSActionsPlugInMessage*>(message),refreshGradient);
+    if (!input->basic->IsEqual(caller, kSPInterfaceCaller)) return kSPNoError;
 
     if (input->basic->IsEqual(selector, kSPInterfaceStartupSelector) && !listening) {
         auto status = session.open(input->basic, input->self);

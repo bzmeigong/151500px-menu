@@ -1,0 +1,10 @@
+{
+  "manifestVersion": 5,
+  "id": "com.15100px.menu.gradient-lab",
+  "name": "151500px Gradient Lab",
+  "version": "0.1.0",
+  "main": "main.js",
+  "host": {"app": "PS", "minVersion": "24.0.0", "data": {"apiVersion": 2, "loadEvent": "startup"}},
+  "entrypoints": [{"type":"command","id":"status","label":{"default":"Gradient Lab Status"}}],
+  "requiredPermissions": {"localFileSystem":"plugin"}
+}

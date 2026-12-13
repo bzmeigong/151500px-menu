@@ -87,7 +87,10 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                 <<(finish.QuadPart-middle.QuadPart)*1000000/frequency.QuadPart<<"\n";
         }
         if(GradientPanel::rulerStep(4096,560,48)!=10 || GradientPanel::rulerStep(4096,220,48)!=25 ||
-           GradientPanel::rulerStep(1024,560,48)!=5 || GradientPanel::angleAt({0,0},{5,-3},true)!=30)
+           GradientPanel::rulerStep(1024,560,48)!=5 || GradientPanel::angleAt({0,0},{5,-3},true)!=30 ||
+           GradientPanel::angleAt({0,0},{5,-3},false)!=30.96 ||
+           GradientPanel::editedAngle(-.011)!=-.01 || GradientPanel::editedAngle(15.0099945)!=15.01 ||
+           std::signbit(GradientPanel::editedAngle(-.001)))
             throw std::runtime_error("Gradient ruler spacing or direction snapping was invalid");
         enum {tracks,picker,opacityPicker,angle,viewport,type} part=tracks;
         ImVec2 from{},to{},opacityAt{};float radialX=0;
@@ -362,6 +365,21 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             range.resizeOverview(GradientPanel::viewportRight,3072);
             if(range.start!=1024 || range.span!=2048)
                 throw std::runtime_error("Gradient overview grips moved the opposite edge");
+            for(float point:{100.f,1024.f,2000.f,3072.f,3800.f}){
+                range.beginOverview(point,point==1024?GradientPanel::viewportLeft:GradientPanel::viewportRight,ImGuiMouseButton_Right);
+                range.dragOverview(point);
+                if(range.start!=1024)throw std::runtime_error("Right click jumped to the pointer");
+                range.dragOverview(point+150.5f);
+                if(range.start!=1174.5f || range.span!=2048)throw std::runtime_error("Right drag resized the overview");
+                range.dragOverview(point-5000);
+                if(range.start!=0)throw std::runtime_error("Overview panned past the left boundary");
+                range.dragOverview(point+5000);
+                if(range.start!=2048)throw std::runtime_error("Overview panned past the right boundary");
+                range.dragOverview(point);
+            }
+            range.beginOverview(1024,GradientPanel::viewportLeft,ImGuiMouseButton_Left);
+            range.dragOverview(1100);
+            if(range.start!=1100 || range.span!=1972)throw std::runtime_error("Left grip lost resize after right drag");
             range.resizeOverview(GradientPanel::viewportLeft,4000);
             if(range.start+range.span!=3072 || range.span!=GradientPanel::minSpan)
                 throw std::runtime_error("Gradient overview allowed its grips to cross");
@@ -511,6 +529,14 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                 Json compact=PaintHistory::portable(paint);compact.erase("options");compact.erase("opacity_stops");
                 for(auto& stop:compact["stops"])stop.erase("midpoint");
                 const auto full=PaintHistory::adapt(compact,paint),reduced=PaintHistory::adapt(paint,compact);
+                {
+                    auto a=paint,b=paint;
+                    a["options"]={{"style","radial"},{"angle",15},{"scale",100},{"smoothness",2048}};
+                    b["options"]={{"style","linear"},{"angle",98},{"scale",72},{"smoothness",4096}};
+                    const auto adapted=PaintHistory::adapt(PaintHistory::transition(a),b);
+                    if(adapted.contains("preset") || adapted.at("options")!=Json{{"style","radial"},{"angle",98},{"scale",72},{"smoothness",2048}})
+                        throw std::runtime_error("Gradient transition overwrote the target geometry");
+                }
                 if(!PaintHistory::compatible(compact,paint) || !PaintHistory::compatible(paint,compact) ||
                     full.at("stops")[0].at("midpoint")!=50 || full.at("opacity_stops").size()!=2 ||
                     full.at("opacity_stops")[0].at("opacity")!=100 || reduced.contains("options") ||
@@ -561,11 +587,26 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                         drawPopupTest(timeline);
                         for(int attempt=0;attempt<3;++attempt){
                             io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);
-                            io.AddMousePosEvent(item.x+20*scale,item.y+8*scale);drawPopupTest(timeline);
+                            if(timeline){
+                                io.AddMousePosEvent(item.x+20*scale,item.y+8*scale);drawPopupTest(true);
+                                io.AddMouseButtonEvent(1,true);drawPopupTest(true);
+                                io.AddMouseButtonEvent(1,false);drawPopupTest(true);
+                                if(!GImGui->OpenPopupStack.empty())throw std::runtime_error("Ruler opened the marker menu");
+                                testPanel.span=2048;testPanel.start=1024;
+                                io.AddMousePosEvent(item.x+180*scale,item.y+(8+attempt*22)*scale);drawPopupTest(true);
+                                io.AddMouseButtonEvent(1,true);drawPopupTest(true);
+                                io.AddMousePosEvent(item.x+220*scale,item.y+(8+attempt*22)*scale);drawPopupTest(true);
+                                io.AddMouseButtonEvent(1,false);drawPopupTest(true);
+                                if(!GImGui->OpenPopupStack.empty() || testPanel.start>=1024 || testPaint!=paint)
+                                    throw std::runtime_error("Timeline right drag changed paint or failed to pan");
+                                testPanel.span=4096;testPanel.start=0;
+                                io.AddMousePosEvent(item.x+menuGradientHandleSize*scale,item.y+(attempt%2?63:27)*scale);
+                            }else io.AddMousePosEvent(item.x+20*scale,item.y+8*scale);
+                            drawPopupTest(timeline);
                             io.AddMouseButtonEvent(1,true);drawPopupTest(timeline);
                             io.AddMouseButtonEvent(1,false);drawPopupTest(timeline);
                             if(GImGui->OpenPopupStack.empty() || testPaint!=paint)
-                                throw std::runtime_error("Gradient context menu failed to open without changing the draft");
+                                throw std::runtime_error(timeline?"Marker popup failed or changed the draft":"Preset popup failed or changed the draft");
                             ImGui::ClosePopupToLevel(0,true);
                         }
                     }
@@ -713,6 +754,21 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         GradientPanel overlay;
         overlay.open({{"phase","editing"},{"vector",true},{"draft",{{"fill",gradient},{"stroke",gradient}}}});
         overlay.overlay=true;
+        {
+            ImGuiContext probe(nullptr);
+            probe.ActiveId=probe.TempInputId=123;
+            ImGuiInputEvent event;event.Type=ImGuiInputEventType_Key;
+            if(overlay.queuedNumericInput(probe))throw std::runtime_error("Deferred an empty numeric queue");
+            probe.InputEventsQueue.push_back(event);
+            if(!overlay.queuedNumericInput(probe))throw std::runtime_error("Sent a partially typed angle");
+            probe.InputEventsQueue.front().Type=ImGuiInputEventType_Text;
+            if(!overlay.queuedNumericInput(probe))throw std::runtime_error("Dropped queued angle input");
+            probe.InputEventsQueue.front().Type=ImGuiInputEventType_MouseButton;
+            if(overlay.queuedNumericInput(probe))throw std::runtime_error("Deferred a pointer release");
+            probe.InputEventsQueue.front().Type=ImGuiInputEventType_Key;
+            probe.ActiveId=0;
+            if(overlay.queuedNumericInput(probe))throw std::runtime_error("Stale numeric input blocked an update");
+        }
         overlay.cursor=GradientPanel::end;overlay.select(0,1,false,false);
         const Json alphaBefore=overlay.track(0),first=overlay.track(1).front(),sample=Json::array({12,34,56});
         if(overlay.colorTarget()!=1)throw std::runtime_error("Opacity-only selection disabled the docked color target");
@@ -1258,6 +1314,24 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                 if(strstr(child->Name,"##text-options"))options=child;
                 if(strstr(child->Name,"##layout-canvas") && !strstr(child->Name,"##draft"))canvas=child;
             }
+            editor.textRgb=true;
+            for(const auto size:{ImVec2{1920,1080},ImVec2{780,420}}){
+                windowWidth=size.x;windowHeight=size.y;
+                boxFrame();boxFrame();
+                ImGuiWindow* dock=nullptr;
+                for(auto* child:GImGui->Windows)if(child->Active && strstr(child->Name,"##resize-text-test/") &&
+                   strstr(child->Name,"##layout-ink"))dock=child;
+                if(!dock || !properties || !body || !canvas || dock->Pos.y<properties->Rect().Max.y ||
+                   dock->Rect().Max.x>=canvas->Pos.x || std::abs(dock->Rect().Max.y-body->Rect().Max.y)>2*scale ||
+                   dock->ScrollMax.y>1 || dock->ScrollMax.x>1 || editorColors.dockWheel.squareBounds.bottom<=editorColors.dockWheel.squareBounds.top)
+                {
+                    std::cerr<<"picker viewport "<<windowWidth<<"x"<<windowHeight<<" scale "<<scale<<" square "<<editorColors.dockWheel.squareBounds.bottom<<"\n";
+                    for(auto* w:{properties,dock,body,canvas})if(w)
+                        std::cerr<<w->Name<<" pos "<<w->Pos.x<<","<<w->Pos.y<<" end "<<w->Rect().Max.x<<","<<w->Rect().Max.y<<" scroll "<<w->ScrollMax.x<<","<<w->ScrollMax.y<<"\n";
+                    throw std::runtime_error("Text picker must fit under scrolling paragraph controls at bottom left");
+                }
+            }
+            editor.textRgb=false;boxFrame();boxFrame();
             // The compact list controls may fit without a scrollbar. Exercise
             // actual overflow in a shorter viewport, then restore the fixture.
             const auto scrollableProperties=[&](){
@@ -1899,6 +1973,42 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                     throw std::runtime_error("Undo did not restore split group text, ranges and character styles");
             }
             editor.selectionStart=0;editor.selectionEnd=1;
+            {
+                MenuToolsPanel sample;
+                sample.mode="typeset";sample.scopedStyles=true;sample.setDraft("A甲B");
+                sample.cursorPos=1;
+                const Json rgb=Json::array({36,148,209});
+                sample.stageStyle("color",rgb);
+                const auto runs=sample.textParams().at("typography_runs");
+                const auto colourAt=[&](UINT32 i){
+                    Microsoft::WRL::ComPtr<IUnknown> fx;
+                    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+                    if(!sample.layoutLocalDraft(300,100,18) || sample.localLayout.empty() ||
+                       FAILED(sample.localLayout.front().text->GetDrawingEffect(i,fx.GetAddressOf())) || !fx || FAILED(fx.As(&brush)))
+                        throw std::runtime_error("Missing text colour preview brush");
+                    return brush->GetColor();
+                };
+                const auto history=sample.undoDrafts.size();
+                sample.setInkPreview(EditorColorPicker::RGB{255,0,0},{1,4});
+                if(colourAt(0).r>.2f || colourAt(1).r<.99f || colourAt(2).r>.2f)
+                    throw std::runtime_error("Colour preview escaped UTF-8 selection");
+                const int serial=sample.localLayoutSerial;
+                sample.setInkPreview(EditorColorPicker::RGB{0,255,0},{1,4});
+                if(colourAt(1).g<.99f || sample.localLayoutSerial!=serial || sample.textParams().at("typography_runs")!=runs)
+                    throw std::runtime_error("Dragging colour reflowed or committed text");
+                sample.setInkPreview(std::nullopt,{});
+                if(colourAt(1).r>.2f || sample.undoDrafts.size()!=history)
+                    throw std::runtime_error("Cancelling colour did not restore previous draft");
+                if(runs.size()!=1 || runs[0].at("range")!=Json::array({0,4}) || runs[0].at("color")!=rgb)
+                    throw std::runtime_error("Automatic text colour did not reach the complete layer");
+                sample.selectionStart=1;sample.selectionEnd=4;
+                sample.stageStyle("color",Json::array({50,60,70}));
+                if(sample.styleDraft.overrideFor("color",{0,1})!=rgb || sample.styleDraft.overrideFor("color",{4,6})!=rgb ||
+                   sample.currentStyleOverride("color")!=Json::array({50,60,70}))
+                    throw std::runtime_error("Selected colour changed adjacent characters");
+                sample.restoreDraft(false);
+                if(sample.currentStyleOverride("color")!=rgb)throw std::runtime_error("Colour undo lost initial range");
+            }
             editor.setFont("FirstFont");
             editor.selectionStart=3;editor.selectionEnd=4;
             editor.stageStyle("spaceAfter",8);

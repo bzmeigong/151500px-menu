@@ -14,7 +14,8 @@ struct GradientPanel {
     static constexpr float fieldWidth=76,minSpan=64;
     Json draft;
     Json clipboard;
-    Json offeredPaint,openedDraft,baseDraft;
+    Json offeredPaint,openedDraft,baseDraft,overlays;
+    int overlayIndex=0;
     std::vector<Json> history;
     size_t historyIndex=0;
     bool historyDirty=false,comparing=false,fitArmed=false;
@@ -189,7 +190,9 @@ struct GradientPanel {
     int pressLane=-1;
     bool dragged=false;
     float panStart=0,overviewOffset=0;
+    int panButton=ImGuiMouseButton_Middle,panLane=-1,panStop=-1,panMidpoint=-1;
     enum OverviewDrag { viewportPan, viewportLeft, viewportRight } overviewDrag=viewportPan;
+    ImGuiMouseButton overviewButton=ImGuiMouseButton_Left;
     std::array<uint32_t,2> boxBase{};
     ULONGLONG lastSent=0,noticeUntil=0;
     std::string noticeText,handleHint;
@@ -251,6 +254,7 @@ struct GradientPanel {
     }
     void open(const Json& state){
         draft=state.at("draft");live=state.value("live",false);
+        overlays=state.value("overlays",Json::array());overlayIndex=state.value("overlay_index",0);
         legacyCssToken.clear();
         offeredPaint=nullptr;refreshBar=true;++paintRevision;
         clipboard=state.value("clipboard",Json());
@@ -361,7 +365,14 @@ struct GradientPanel {
             if(!PaintHistory::save(paint(),true))showNotice("收藏保存失败或已满");
             else showNotice("已收藏到渐变历史");
         }
-        if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("收藏当前渐变到下方历史栏",scale);
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("收藏当前渐变 · 右键仅收藏类型与过渡",scale);
+        if(ImGui::BeginPopupContextItem("##gradient-save-options")){
+            if(MenuControls::button("收藏类型与过渡",scale,true)){
+                showNotice(PaintHistory::save(PaintHistory::transition(paint()),true)?"已收藏类型与过渡":"收藏保存失败或已满");
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
         return pinLeft;
     }
     void receive(const Json& state){
@@ -394,6 +405,15 @@ struct GradientPanel {
         terminal=true;gesture=none;
         phase=apply?"applying":"closing";
         emit(apply?"gradient.apply":"gradient.cancel");
+    }
+    // ImGui preserves successive key-down/up pairs by spreading a typed
+    // number over several logical frames. Never send a prefix from that
+    // queue to Photoshop. Do not delay a pointer sample or a terminal edit.
+    bool queuedNumericInput(const ImGuiContext& ctx)const{
+        if(!overlay || mapMode() || !editable() || !ctx.TempInputId ||
+           ctx.ActiveId!=ctx.TempInputId || ctx.InputEventsQueue.empty())return false;
+        const auto type=ctx.InputEventsQueue.front().Type;
+        return type==ImGuiInputEventType_Key || type==ImGuiInputEventType_Text;
     }
     void flush(bool pointerReleased=false){
         if(pointerReleased)checkpoint();
@@ -624,23 +644,8 @@ struct GradientPanel {
         const float laneCenter[]={rows[0]+height*.5f,rows[1]+height*.5f};
         const ImVec2 bottom={at.x+width,at.y+height*4};
         if(interactive){
-            ImGui::InvisibleButton("##gradient-timeline",{width,height*4},ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonMiddle);
+            ImGui::InvisibleButton("##gradient-timeline",{width,height*4},ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonMiddle|ImGuiButtonFlags_MouseButtonRight);
             ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
-            if(ImGui::BeginPopupContextItem("##gradient-timeline-actions")){
-                {
-                    MenuControls::PanelStyle popup(scale,true);
-                    ImGui::BeginDisabled(!canDistributeStops());
-                    if(MenuControls::button("等距分布",scale,true)){distributeStops();ImGui::CloseCurrentPopup();}
-                    ImGui::EndDisabled();
-                    if(MenuControls::button("反转色标",scale,true)){reverseStops();ImGui::CloseCurrentPopup();}
-                    if(MenuControls::button("透明淡出",scale,true)){fadeOpacity();ImGui::CloseCurrentPopup();}
-                    ImGui::BeginDisabled(!hasCustomMidpoint());
-                    if(MenuControls::button("重置中点",scale,true)){resetMidpoints();ImGui::CloseCurrentPopup();}
-                    ImGui::EndDisabled();
-                    if(canSwapChannels() && MenuControls::button("互换填充与描边",scale,true)){swapChannels();ImGui::CloseCurrentPopup();}
-                }
-                ImGui::EndPopup();
-            }
         }else ImGui::Dummy({width,height*4});
         const bool hovered=interactive && ImGui::IsItemHovered();
         const auto mouse=io.MousePos;
@@ -655,6 +660,23 @@ struct GradientPanel {
         if(hovered && gesture==none && io.MouseWheel!=0){
             if(io.KeyShift)start=std::clamp(start-io.MouseWheel*span*.1f,0.f,end-span);
             else zoom(std::pow(1.2f,io.MouseWheel),std::clamp((mouse.x-left)/trackWidth,0.f,1.f));
+        }
+        if(interactive){
+            if(ImGui::BeginPopup("##gradient-timeline-actions")){
+                {
+                    MenuControls::PanelStyle popup(scale,true);
+                    ImGui::BeginDisabled(!canDistributeStops());
+                    if(MenuControls::button("等距分布",scale,true)){distributeStops();ImGui::CloseCurrentPopup();}
+                    ImGui::EndDisabled();
+                    if(MenuControls::button("反转色标",scale,true)){reverseStops();ImGui::CloseCurrentPopup();}
+                    if(MenuControls::button("透明淡出",scale,true)){fadeOpacity();ImGui::CloseCurrentPopup();}
+                    ImGui::BeginDisabled(!hasCustomMidpoint());
+                    if(MenuControls::button("重置中点",scale,true)){resetMidpoints();ImGui::CloseCurrentPopup();}
+                    ImGui::EndDisabled();
+                    if(canSwapChannels() && MenuControls::button("互换填充与描边",scale,true)){swapChannels();ImGui::CloseCurrentPopup();}
+                }
+                ImGui::EndPopup();
+            }
         }
         const float diamondRadius=marker*.32f;
         const auto midpointX=[&](int lane,int i,float& px){
@@ -675,18 +697,20 @@ struct GradientPanel {
                 if(midpointX(hotLane,i,px) && std::abs(mouse.x-px)<=diamondRadius+2*scale){hotMidpoint=i;break;}
             }
         }
-        if(hovered && gesture==none && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)){
-            gesture=pan;press=mouse;panStart=start;
+        int hit=-1;float distance=marker*.55f+3.5f*scale;
+        if(hovered && hotLane>=0)for(int i=0;i<int(track(hotLane).size());++i){
+            const float px=stopX(track(hotLane)[i].at("location").get<int>());
+            if(px<left-.1f || px>trackRight+.1f)continue;
+            const float offset=std::abs(mouse.x-px);
+            if(offset<=distance){hit=i;distance=offset;}
+        }
+        if(hovered && gesture==none && (ImGui::IsMouseClicked(ImGuiMouseButton_Middle) || ImGui::IsMouseClicked(ImGuiMouseButton_Right))){
+            gesture=pan;press=mouse;panStart=start;dragged=false;
+            panButton=ImGui::IsMouseClicked(ImGuiMouseButton_Right)?ImGuiMouseButton_Right:ImGuiMouseButton_Middle;
+            panLane=hotLane;panStop=hit;panMidpoint=hotMidpoint;
         }else if(hovered && gesture==none && ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
             press=mouse;cursor=location(mouse.x);pressLane=laneAt(mouse.y);dragged=false;
             if(pressLane>=0)activeLane=pressLane;
-            int hit=-1;float distance=marker*.55f+3.5f*scale;
-            if(pressLane>=0)for(int i=0;i<int(track(pressLane).size());++i){
-                const float px=stopX(track(pressLane)[i].at("location").get<int>());
-                if(px<left-.1f || px>trackRight+.1f)continue;
-                const float offset=std::abs(mouse.x-px);
-                if(offset<=distance){hit=i;distance=offset;}
-            }
             if(hit>=0){
                 select(pressLane,hit,io.KeyCtrl,io.KeyShift);
                 gesture=move;beginStopDrag(pressLane,hit,io.KeyAlt);
@@ -702,8 +726,17 @@ struct GradientPanel {
             }else {gesture=box;boxBase=io.KeyCtrl?selection:std::array<uint32_t,2>{};}
         }
         if(interactive && gesture==pan){
-            if(ImGui::IsMouseDown(ImGuiMouseButton_Middle))start=std::clamp(panStart-(mouse.x-press.x)*span/trackWidth,0.f,end-span);
-            else gesture=none;
+            const bool right=panButton==ImGuiMouseButton_Right;
+            dragged|=ImGui::IsMouseDragPastThreshold(panButton,2*scale);
+            if(!ImGui::IsMousePosValid(&mouse) || !ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))gesture=none;
+            else if(ImGui::IsMouseDown(panButton)){
+                if(!right || dragged)start=std::clamp(panStart-(mouse.x-press.x)*span/trackWidth,0.f,end-span);
+            }else{
+                if(right && !dragged && hovered && ImGui::IsMouseReleased(panButton) && panLane==hotLane &&
+                   ((hit>=0 && hit==panStop) || (hotMidpoint>=0 && hotMidpoint==panMidpoint)))
+                    ImGui::OpenPopup("##gradient-timeline-actions");
+                gesture=none;
+            }
         }else if(interactive && gesture==dragMidpoint){
             auto& stops=track(pressLane);
             const bool down=ImGui::IsMouseDown(ImGuiMouseButton_Left);
@@ -831,11 +864,24 @@ struct GradientPanel {
         draw->PopClipRect();
     }
 
+    void beginOverview(float point,OverviewDrag edge,ImGuiMouseButton button){
+        overviewButton=button;
+        // Right drag translates the range from anywhere, including either grip.
+        overviewDrag=button==ImGuiMouseButton_Right?viewportPan:edge;
+        if(overviewDrag==viewportPan)
+            overviewOffset=button==ImGuiMouseButton_Right || (point>=start && point<=start+span)?point-start:span*.5f;
+        else overviewOffset=point-(overviewDrag==viewportLeft?start:start+span);
+    }
+    void dragOverview(float point){
+        if(overviewDrag==viewportPan)start=std::clamp(point-overviewOffset,0.f,std::max(0.f,end-span));
+        else resizeOverview(overviewDrag,point-overviewOffset);
+    }
     void overview(float reserve=0){
         const auto at=ImGui::GetCursorScreenPos();
         const float inset=(menuGradientHandleSize+(overlay?menuPanelGap*2:0))*scale,height=menuShortcutHeight*.6f*scale;
         const float fullWidth=std::max(inset*3,ImGui::GetContentRegionAvail().x-reserve),width=fullWidth-inset*2,left=at.x+inset;
-        ImGui::InvisibleButton("##gradient-viewport",{fullWidth,height});
+        ImGui::InvisibleButton("##gradient-viewport",{fullWidth,height},
+            ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonRight);
         ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);
         const auto& io=ImGui::GetIO();
         const float point=(io.MousePos.x-left)*end/width;
@@ -849,21 +895,15 @@ struct GradientPanel {
         const float grip=std::min(7*scale*end/width,span*.32f);
         const auto hoveredEdge=std::abs(point-start)<=grip?viewportLeft:
             std::abs(point-start-span)<=grip?viewportRight:viewportPan;
-        if(ImGui::IsItemActivated()){
-            overviewDrag=hoveredEdge;
-            if(overviewDrag==viewportPan)
-                overviewOffset=point>=start && point<=start+span?point-start:span*.5f;
-            else overviewOffset=point-(overviewDrag==viewportLeft?start:start+span);
-        }
-        if(ImGui::IsItemActive() && ImGui::IsMouseDown(0)){
-            if(overviewDrag==viewportPan)start=std::clamp(point-overviewOffset,0.f,std::max(0.f,end-span));
-            else resizeOverview(overviewDrag,point-overviewOffset);
-        }
-        if((ImGui::IsItemHovered() && hoveredEdge!=viewportPan) || (ImGui::IsItemActive() && overviewDrag!=viewportPan))
+        if(ImGui::IsItemActivated())
+            beginOverview(point,hoveredEdge,ImGui::IsMouseClicked(ImGuiMouseButton_Right)?ImGuiMouseButton_Right:ImGuiMouseButton_Left);
+        const bool active=ImGui::IsItemActive();
+        if(active && ImGui::IsMouseDown(overviewButton))dragOverview(point);
+        if(active?overviewDrag!=viewportPan:ImGui::IsItemHovered() && hoveredEdge!=viewportPan)
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-        else if(ImGui::IsItemHovered() && span<end)ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
-        if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-            MenuControls::tip("滚轮缩放 · 拖动平移时间轴",scale);
+        else if((active || ImGui::IsItemHovered()) && span<end)ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+        if(!active && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+            MenuControls::tip("滚轮缩放 · 右键拖动平移 · 左键拖动两端缩放",scale);
         auto* draw=ImGui::GetWindowDrawList();
         const float railHeight=menuGradientOverviewRailHeight*scale,rounding=railHeight*.5f;
         const ImVec2 railA={left,at.y+(height-railHeight)*.5f},railB={left+width,railA.y+railHeight};
@@ -905,10 +945,14 @@ struct GradientPanel {
             [](Json& stop,double value){stop["opacity"]=value;});
     }
 
+    static double editedAngle(double angle,bool snap=false){
+        const double rounded=snap?std::round(angle/15.)*15.:std::round(angle*100.)/100.;
+        return rounded==0?0.:rounded;
+    }
     static double angleAt(ImVec2 center,ImVec2 point,bool snap){
         constexpr double degrees=180./3.14159265358979323846;
         const double angle=std::atan2(center.y-point.y,point.x-center.x)*degrees;
-        return snap?std::round(angle/15.)*15.:std::round(angle*4.)/4.;
+        return editedAngle(angle,snap);
     }
     void direction(){
         const auto at=ImGui::GetCursorScreenPos();
@@ -959,7 +1003,8 @@ struct GradientPanel {
         ImGui::PushID(label);
         if(label[0]!='#')MenuControls::fieldLabel(label,ImGui::CalcTextSize("起始角度").x+menuDenseGap*scale);
         if(MenuControls::number("##value",value,fieldWidth*scale,step,low,high,format)){
-            option=value;paintChanged();
+            if(std::strcmp(key,"angle")==0)value=editedAngle(value);
+            if(value!=option){option=value;paintChanged(false);}
         }
         ImGui::PopID();
     }
@@ -1002,7 +1047,7 @@ struct GradientPanel {
             const std::string type=paint()["options"]["style"];
             const bool radial=type=="radial",angular=type=="angle";
             ImGui::TableSetColumnIndex(1);
-            if(!radial){optionValue(angular?"起始角度":"方向","angle",-360,360,.25f,"%.1f°");ImGui::SameLine();direction();}
+            if(!radial){optionValue(angular?"起始角度":"方向","angle",-360,360,.01f,"%.2f°");ImGui::SameLine();direction();}
             ImGui::TableSetColumnIndex(2);
             if(!angular)optionValue(radial?"半径缩放":"缩放","scale",1,1000,.25f,"%.1f%%");
             ImGui::TableNextRow();ImGui::TableSetColumnIndex(0);
@@ -1334,13 +1379,27 @@ struct GradientPanel {
                 ImGui::BeginDisabled(!hasCustomMidpoint());
                 if(MenuControls::button("重置中点",scale,true))resetMidpoints();
                 ImGui::EndDisabled();
+                if(overlays.size()>1){
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(!canEdit || pending || draft!=baseDraft || phase!="editing");
+                    const auto label="叠加 "+std::to_string(overlayIndex+1)+"/"+std::to_string(overlays.size());
+                    if(MenuControls::button(label.c_str(),scale,true)){
+                        do {overlayIndex=(overlayIndex+1)%int(overlays.size());}while(overlays[overlayIndex].is_null());
+                        baseDraft["fill"]=overlays[overlayIndex];openedDraft=baseDraft;
+                        replaceDraft(baseDraft);history={draft};historyIndex=0;dirty=historyDirty=false;
+                        std::cout<<Json{{"type","gradient.slot"},{"index",overlayIndex}}.dump()<<std::endl;
+                    }
+                    ImGui::EndDisabled();
+                    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip|ImGuiHoveredFlags_AllowWhenDisabled))
+                        MenuControls::tip("点击切换可编辑的渐变叠加，修改后请先应用或还原",scale);
+                }
                 if(paint().at("options").at("style")!="radial"){
                     const float angleX=closeX-fieldWidth*scale-ImGui::GetStyle().ItemSpacing.x;
                     if(checkLayout && ImGui::GetItemRectMax().x+menuPanelGap*scale>angleX)
                         throw std::runtime_error("Gradient stop actions overlap the angle control");
                     ImGui::SameLine(0,std::max(menuPanelGap*scale,angleX-ImGui::GetItemRectMax().x));
                     direction();ImGui::SameLine();
-                    optionValue("##timeline-angle","angle",-360,360,.25f,"%.1f°");
+                    optionValue("##timeline-angle","angle",-360,360,.01f,"%.2f°");
                     if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
                         MenuControls::tip("双击输入角度，按 Enter 确认",scale);
                 }
@@ -1368,7 +1427,7 @@ struct GradientPanel {
             {
                 const ImRect dockArea{at,{at.x+size.x,at.y+size.y}};
                 ImGui::BeginDisabled(!canEdit);
-                if(PaintHistory::drawInlineStrip(paint(),scale,rampColor,10,2,16.f,&dockArea,true)){
+                if(PaintHistory::drawInlineStrip(paint(),scale,rampColor,10,2,16.f,&dockArea,true,(menuGradientHandleSize+menuPanelGap*2)*scale)){
                     selection={};primaryColor=anchorLane=anchorIndex=-1;gesture=none;picker.key.clear();
                     released=true;paintChanged();checkpoint();flush(true);
                 }
@@ -1439,7 +1498,8 @@ struct GradientPanel {
         if(comparing && !(GetAsyncKeyState(VK_OEM_5)&0x8000) && !(GetAsyncKeyState(VK_LBUTTON)&0x8000))compare(false);
         if(canEdit){
             if(!(GetAsyncKeyState(VK_LBUTTON)&0x8000) && !ImGui::IsAnyItemActive())checkpoint();
-            flush(ImGui::IsMouseReleased(ImGuiMouseButton_Left));
+            const bool up=ImGui::IsMouseReleased(ImGuiMouseButton_Left);
+            if(up || !queuedNumericInput(*GImGui))flush(up);
         }
     }
 };

@@ -404,7 +404,7 @@ function createTextTools(ps,session,capture,readTree,options={}) {
     const keys=Object.keys(left);
     return keys.length===Object.keys(right).length&&keys.every(key=>Object.prototype.hasOwnProperty.call(right,key)&&reconstructedEqual(left[key],right[key]));
   }
-  function stylesMatch(actual,wanted,resolution,original,origins,listFormatting=false,reconstructed=false) {
+  function stylesMatch(actual,wanted,resolution,original,origins,listFormatting=false,reconstructed=false,edits=[]) {
     if(!same(Array.from(kernings(actual).values()),Array.from(kernings(wanted).values())))return false;
     for(const [key,field] of [['textStyleRange','textStyle'],['paragraphStyleRange','paragraphStyle']]) {
       const a=styleRuns(actual,key),b=styleRuns(wanted,key);let ai=0,bi=0;
@@ -465,7 +465,21 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         const paragraphDefaults=field==='paragraphStyle'&&listFormatting&&(!scopedRows||scopedRows[scopedRow].apply)&&Object.entries(JSON.parse(right.style)).every(([key,value])=>{
           const actual=JSON.parse(left.style)[key];return indents.includes(key)&&Number.isFinite(actual)&&Number.isFinite(value)?Math.abs(actual-value)<.001:same(actual,value);
         });
-        if(left.style!==right.style&&!fallback&&!terminalKern&&!paragraphDefaults || Number.isFinite(left.offset)&&Number.isFinite(right.offset)&&Math.abs(left.offset-right.offset)>.0001)return false;
+        // PS 24 may merge the nonprinting end marker with the last edited
+        // glyph. Only accept inherited fields explicitly set on that glyph.
+        let inheritedEnd=false;
+        if(field==='textStyle' && offset===pos.length && offset>0 && !pos.endsWith('\r') &&
+           left.style!==right.style && a[ai].from<offset && b[bi].from===offset && bi>0){
+          const expected=JSON.parse(right.style),last=JSON.parse(signaturesB[bi-1].style);
+          for(const key of ['fontPostScriptName','color']){
+            const editsKey=edits.filter(edit=>Object.prototype.hasOwnProperty.call(edit,key));
+            if(editsKey.some(edit=>edit.range?.[1]===offset) &&
+               !editsKey.some(edit=>!edit.range || edit.range[1]>offset) && last[key]!==undefined)
+              expected[key]=last[key];
+          }
+          inheritedEnd=left.style===stable(expected);
+        }
+        if(left.style!==right.style&&!fallback&&!terminalKern&&!paragraphDefaults&&!inheritedEnd || Number.isFinite(left.offset)&&Number.isFinite(right.offset)&&Math.abs(left.offset-right.offset)>.0001)return false;
       }
     }
     return true;
@@ -1187,7 +1201,8 @@ function createTextTools(ps,session,capture,readTree,options={}) {
         const rows=await batch([...writes,...descriptorCommands(request.target)]);
         if(!proof)context.reportProgress?.({commandName:'核对文字和样式'});
         const after=await checkedDescriptor(request.target,rows[writes.length],rows[writes.length+1]);
-        if(after.textKey.textKey!==wanted.value.textKey||!stylesMatch(after.textKey,wanted.value,undefined,styles.some(style=>style.fontPostScriptName)?undefined:before.textKey,wanted.origins,params.list_layout)||!same(layout(after.textKey),layout({...before.textKey,...wanted.value})))throw Error('文本或样式读回不一致');
+        if(after.textKey.textKey!==wanted.value.textKey||!stylesMatch(after.textKey,wanted.value,undefined,styles.some(style=>style.fontPostScriptName)?undefined:before.textKey,wanted.origins,params.list_layout,false,styles))throw Error('文本或样式读回不一致');
+        if(!same(layout(after.textKey),layout({...before.textKey,...wanted.value})))throw Error('文字框位置或尺寸读回不一致');
         if((after.XMPMetadataAsUTF8||'')!==(tagging?params.list_xmp:(before.XMPMetadataAsUTF8||'')))throw Error('列表标记读回不一致');
         if(proof){
           if(context.isCancelled || !sameTarget(await capture(),request.target))throw Error('草稿预览目标已改变');

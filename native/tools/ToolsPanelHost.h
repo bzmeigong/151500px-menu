@@ -295,9 +295,12 @@ struct MenuToolsPanel {
     std::string tableEditOriginal,tablePasteStatus;
 
     void captureTable();
-    bool editorColor(const char* id,float* rgb,bool character=false,const char* mixed=nullptr,float hexWidthOverride=0.f){
-        const EditorColorPicker::Target target{0,menuEpoch,revision,character?activeStyleRange(false):std::array<int,2>{}};
-        return editorColors.draw(id,rgb,target,mixed,hexWidthOverride);
+    bool editorColor(const char* id,float* rgb,bool character=false,const char* mixed=nullptr,float hexWidthOverride=0.f,float dockWidth=0.f){
+        const EditorColorPicker::Target target{0,menuEpoch,revision,character?propertyRange("color"):std::array<int,2>{}};
+        std::optional<EditorColorPicker::RGB> preview;
+        const bool accepted=editorColors.draw(id,rgb,target,mixed,hexWidthOverride,character?&preview:nullptr,dockWidth);
+        if(character)setInkPreview(preview,target.range);
+        return accepted;
     }
     void tableChanged(std::optional<int> priorSelection={});
     void remapTableCellFillsForMove(bool rowAxis,int source,int destination);
@@ -466,6 +469,13 @@ struct MenuToolsPanel {
     static bool eastAsianParagraphProperty(std::string_view key);
     static bool paragraphProperty(std::string_view key);
     std::array<int,2> activeStyleRange(bool paragraph)const;
+    std::array<int,2> propertyRange(std::string_view key)const {
+        // With no selection the automatic swatch edits existing type, including
+        // the terminal insertion style. An explicit typing scope stays local.
+        if(key=="color" && !scopeExplicit && selectionStart==selectionEnd && draft[0])
+            return {0,int(std::strlen(draft))+1};
+        return activeStyleRange(paragraphProperty(key));
+    }
 
     static std::string displayStyle(std::string_view key,const Json& value);
     std::string currentStyle(const char* key)const;
@@ -599,6 +609,13 @@ struct MenuToolsPanel {
     ID3D11ShaderResourceView* proofImage=nullptr;
     ID3D11ShaderResourceView* sharpProofImage=nullptr;
     CanvasTransparency transparency;
+    // A separate brush can be recoloured without mutating shared font
+    // brushes, restyling the draft, or creating a history item per frame.
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> previewInk;
+    std::array<int,2> previewInkBytes{};
+    uint64_t previewInkDevice=0;
+    int previewInkFrame=-1;
+    void setInkPreview(std::optional<EditorColorPicker::RGB> color,std::array<int,2> range);
     int localDraftGeneration=-1;
     int localLayoutSerial=0,findRectsLayout=-1,findRectsMatches=-1;
     struct FindRect { ImRect bounds;int index; };
@@ -1120,6 +1137,7 @@ struct MenuToolsPanel {
     void drawManualKerning(float scale);
     static float propertyValue(const char* entry,const char* inherited);
     enum class TypographyRegion { all, paragraph, character };
+    void drawTextColor(float scale,float dockWidth);
     void drawParagraphInspector(float scale,ImVec2 extent);
     void drawTypography(float scale,TypographyRegion region=TypographyRegion::all,int ribbonColumns=0);
     bool canWriteTable(bool available)const;

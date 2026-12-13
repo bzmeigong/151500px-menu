@@ -21,6 +21,10 @@ class MaskPreview:
         self.return_to_menu = False
         self.seq = 1
         self.gradient_overlay = False
+        self.native_view = False
+        self.navigation = None
+        self.view_ack = 0
+        self.view_ready = False
         self.released_seq = 0
         self.binding = None
         self.lock = threading.Lock()
@@ -76,11 +80,56 @@ class MaskPreview:
         self.notify_publisher(notifier)
         return True
 
+    def navigate(self, event):
+        with self.lock:
+            if not self.view_ready or self.phase != 'preview' or self.closed or self.execution_exited:
+                return
+            if (any(type(event.get(k)) is not int for k in ('gesture','dx','dy')) or
+                    not 0 < event['gesture'] < 2**32 or max(abs(event['dx']),abs(event['dy'])) > 65535 or
+                    type(event.get('dpi')) not in (int,float) or not .5 <= event['dpi'] <= 8 or
+                    type(event.get('fit',False)) is not bool or
+                    any(type(event.get(k)) is not bool for k in ('zoom','end'))):
+                raise ValueError('无效渐变导航参数')
+            l,t,r,b = self.gradient_view['viewport']
+            nav = dict(w=r-l,h=b-t, **{k:event[k] for k in ('gesture','dx','dy','dpi','zoom','end')})
+            if event.get('fit'):
+                nav['fit'] = True
+            # The UXP gesture is absolute. A release at the last position
+            # only differs from motion for a Z click (which doubles zoom).
+            last = self.navigation
+            if last and not nav.get('fit') and not last.get('fit') and all(
+                    last[k] == nav[k] for k in ('gesture','dx','dy','dpi','zoom','w','h')):
+                if last['end'] or not nav['end'] or not nav['zoom'] or abs(nav['dx']) >= 3:
+                    return
+            self.seq += 1
+            self.navigation = dict(nav, serial=self.seq)
+            notifier = self.publish_notifier
+        self.notify_publisher(notifier)
+
+    def view_receipt(self):
+        with self.lock:
+            if not self.binding or not self.native_view or self.phase != 'preview':
+                return
+            if self.view_ready and (not self.navigation or self.view_ack >= self.navigation['serial']):
+                return
+            folder,identity = self.binding
+            seq = self.seq
+        try:
+            path = folder/('mask-preview-status-'+identity['id']+'.json')
+            if path.stat().st_size > 65536:return
+            value = json.loads(path.read_bytes())
+            if (value['id']==identity['id'] and value['session']==identity['session'] and
+                    value['phase']=='preview' and type(value['seq']) is int and 0<value['seq']<=seq and
+                    (self.view_ready or value.get('refresh_path')=='batch')):
+                return value
+        except (OSError,ValueError,KeyError,TypeError):
+            return
+
     def release_drag(self):
         # No new paint or sequence. A release just lets the legacy dock draw
         # its most recent validated sample without waiting for a quiet period.
         with self.lock:
-            if (not self.gradient_overlay or self.phase!='preview' or self.closed
+            if (not self.gradient_overlay or self.native_view or self.phase!='preview' or self.closed
                     or self.execution_exited or self.released_seq==self.seq):
                 return
             self.released_seq=self.seq
@@ -111,11 +160,14 @@ class MaskPreview:
             with self.lock:
                 if not self.binding or self.closed:return
                 folder, identity = self.binding
-                dragging=self.gradient_overlay and self.phase=='preview' and self.released_seq!=self.seq
+                # Only the legacy JSX renderer consumes the dragging hint.
+                dragging=self.gradient_overlay and not self.native_view and self.phase=='preview' and self.released_seq!=self.seq
                 key=(identity['id'],self.seq,dragging)
                 if key==self.published and time.monotonic()-self.published_at<.5:return
                 value = {**identity, 'seq': self.seq, 'phase': self.phase,
                          'lease_until_ms': int(time.time()*1000)+4000, 'paint': self.paint}
+                if self.navigation and self.phase=='preview':
+                    value['navigation']=self.navigation
                 if dragging:value['dragging']=True
             data = json.dumps(value, separators=(',', ':'))
             # The optional hint must never reduce the maximum accepted paint size.
@@ -234,7 +286,7 @@ async def _wait_for_frame(wake, stopped, preview, deadline):
         except asyncio.TimeoutError:
             return
         wake.clear()
-        if preview.phase != 'preview':
+        if preview.phase != 'preview' or getattr(preview,'native_view',False):
             return
 
 
@@ -246,12 +298,37 @@ async def run_preview(app, preview, target, editor=None):
     if set_notifier:set_notifier(lambda:loop.call_soon_threadsafe(publish_wake.set))
     menu_confirmed=False
     last_progress=None
+    focus_lost_at=None
     def publish_frame():
+        nonlocal focus_lost_at
         if preview.phase=='preview':
             if editor:alive=editor.in_scope()
             else:alive=app.desktop.visible and app.desktop.menu_epoch==preview.epoch and app.desktop._scope()
+            if not alive and editor and (getattr(preview,'native_view',False) or
+                                         getattr(preview,'gradient_overlay',False) and not preview.binding):
+                # GetForegroundWindow may be null between PS and a dock field.
+                # Never publish a new edit while the foreground is unknown.
+                now=time.monotonic()
+                if focus_lost_at is None:focus_lost_at=now
+                front=app.desktop.gui.GetForegroundWindow()
+                if now-focus_lost_at<.080 and (not front or front in (editor.hwnd,editor.owner)):
+                    return
+                logging.info('Gradient scope lost, cancelling preview (foreground=%s)',front)
             if not alive:preview.cancel()
+            else:focus_lost_at=None
         preview.publish()
+
+    def publish_and_read():
+        # Keep the publish and its optional observations on one worker.
+        # A progress read cannot invalidate or replay a published write.
+        publish_frame()
+        receipt=preview.view_receipt() if editor and getattr(preview,'native_view',False) else None
+        try:
+            progress=preview.progress()
+        except Exception:
+            logging.exception('Preview feedback unavailable; transaction unchanged')
+            progress=None
+        return receipt,progress
 
     async def pump():
         nonlocal last_progress
@@ -262,11 +339,11 @@ async def run_preview(app, preview, target, editor=None):
             deadline = time.perf_counter() + _FRAME_INTERVAL
             try:
                 if preview.execution_exited:return
-                await asyncio.to_thread(publish_frame)
+                receipt,progress=await asyncio.to_thread(publish_and_read)
+                if receipt:await editor.preview_view(preview,receipt)
                 feedback=getattr(app.desktop,'preview_pending_feedback',None)
                 if feedback:feedback()
                 try:
-                    progress=await asyncio.to_thread(preview.progress)
                     if progress:
                         progress['epoch']=app.desktop.menu_epoch
                         if editor:await editor.preview_progress(preview,progress)
@@ -285,7 +362,8 @@ async def run_preview(app, preview, target, editor=None):
     cancelled_before_preview=TaskCancelled('渐变编辑已取消，本次未开始预览')
     try:
         await app.broadcast({'type':'operation','busy':True,'action':'shape.paint'})
-        await asyncio.to_thread(editor.require_focus if editor else app.desktop.require_action_focus)
+        focus = getattr(editor,'require_preview_focus',editor.require_focus) if editor else app.desktop.require_action_focus
+        await asyncio.to_thread(focus)
         prepare_guard=getattr(app.desktop,'prepare_preview_input_guard',None)
         if prepare_guard:await asyncio.to_thread(prepare_guard,preview)
         async def before_dispatch(captured):
@@ -300,7 +378,7 @@ async def run_preview(app, preview, target, editor=None):
             await asyncio.to_thread(app.desktop.require_menu_layer_target,'shape.paint',captured)
         result=await app.bridge.execute_shape(preview.paint,before_dispatch=before_dispatch,
                                              frozen_target=target,preview=preview,
-                                             **({'focus_guard':editor.require_focus} if editor else {}))
+                                             **({'focus_guard':focus} if editor else {}))
         app.desktop.layer_context=dict(app.bridge.layer_context)
         if editor:
             await editor.finished(result)

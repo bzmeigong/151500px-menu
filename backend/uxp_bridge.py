@@ -68,6 +68,50 @@ def publish_request(temporary, destination):
         if temporary.exists():temporary.unlink()
         raise
 
+def gradient_view_candidate(heartbeat, preview, paint):
+    """Only opt into the measured host, target and viewport envelope."""
+    if (getattr(preview, 'gradient_overlay', False) is not True or paint.get('mask_batch')
+            or not any((paint.get(k) or {}).get('kind') == 'gradient' for k in ('fill','stroke'))
+            or not legacy_preview_available(heartbeat)):
+        return False
+    caps = UxpCapabilities.from_heartbeat(heartbeat)
+    view = getattr(preview, 'gradient_view', None) or {}
+    matrix, doc = view.get('matrix', ()), view.get('document', ())
+    return (caps.host == (24,0,1) and (caps.executor or ()) >= (0,3,220)
+            and len(matrix) == 6 and matrix[1] == matrix[2] == 0 and matrix[0] == matrix[3]
+            and matrix[0] in (0.5,1,2) and len(doc) == 2 and 0 < min(doc) <= max(doc) <= 2048)
+
+
+def loaded_gradient_view(owner):
+    # Verify the actual loaded module once per editor transaction. Never use
+    # the installer lock or the presence of an unloaded file as a capability.
+    if os.name != 'nt' or type(owner) is not int or not owner:
+        return False
+    import win32api, win32process
+    from pywintypes import error as WinError
+    from .filter_install import REVISIONS, digest
+    try:
+        pid = win32process.GetWindowThreadProcessId(owner)[1]
+        identity = photoshop_identity(pid)
+        if not identity:
+            return False
+        handle = win32api.OpenProcess(0x410, False, pid)
+        try:
+            name = '151500px-TextFilterReply.8li'
+            expected = Path(win32process.GetModuleFileNameEx(handle, 0)).parent / 'Plug-ins' / name
+            # The executable path can be resolved through a junction while
+            # the module list retains the spelling used at startup.
+            loaded = any(path.name.lower() == name.lower() and path.samefile(expected)
+                         for module in win32process.EnumProcessModules(handle)
+                         for path in (Path(win32process.GetModuleFileNameEx(handle, module)),))
+            return (loaded and digest(name, expected.read_bytes()) == REVISIONS[name][-1]
+                    and photoshop_identity(pid) == identity)
+        finally:
+            handle.Close()
+    except (OSError, RuntimeError, ValueError, WinError):
+        return False
+
+
 def single_photoshop_identity():
     from .uxp_management import photoshop_process_ids
     try:
@@ -302,7 +346,14 @@ class UxpTransport:
                     raise RuntimeError('请更新并重新加载 UXP 0.3.20，以支持形状羽化／密度；未提交操作')
                 if payload.get('command')=='shape.preview' and (preview is None or version(heartbeat.get('probe_version'))<(0,3,31)):
                     raise RuntimeError('请更新并重新加载 UXP 0.3.31，以支持颜色及蒙版实时预览；未提交操作')
-                if payload.get('command')=='shape.preview' and not UxpCapabilities.from_heartbeat(heartbeat).redraw_document:
+                if 'effect_index' in payload and (payload.get('gradient_view_v1') is not True or
+                        version(heartbeat.get('probe_version'))<(0,3,221) or not payload['paint']['revision'].startswith('effect-')):
+                    raise RuntimeError('叠加渐变预览协议不匹配')
+                if payload.get('gradient_view_v1') is True:
+                    if (payload.get('command')!='shape.preview' or not gradient_view_candidate(heartbeat,preview,payload['paint'])
+                            or payload.get('target',{}).get('session') != heartbeat.get('session')):
+                        raise RuntimeError('渐变预览会话已改变，未提交修改')
+                elif payload.get('command')=='shape.preview' and not UxpCapabilities.from_heartbeat(heartbeat).redraw_document:
                     raise RuntimeError('当前PS使用本地草稿，实时预览需要PS24.1及官方重绘API；未提交修改')
                 if (payload.get('command')=='text.proof' or 'proof_history' in payload) and version(heartbeat.get('probe_version'))<(0,3,121):
                     raise RuntimeError('草稿画布需要 UXP 0.3.121')
@@ -1333,10 +1384,15 @@ class UxpBridge(PhotoshopBridge):
         def write(action):
             self.transport.task_id=self._active_task_id;self._uxp_worker_active=True
             try:
+                sync_view=False
                 native=None;command='shape.preview' if preview else 'shape.paint'
                 if preview:
                     heartbeat=read_heartbeat(self.transport.folder)
-                    if legacy_preview_available(heartbeat):
+                    sync_view = (gradient_view_candidate(heartbeat,preview,params)
+                                 and loaded_gradient_view(getattr(preview,'owner_hwnd',None)))
+                    if getattr(preview,'effect_index',None) is not None and not sync_view:
+                        raise RuntimeError('叠加渐变视口不受支持，已保留草稿')
+                    if legacy_preview_available(heartbeat) and not sync_view:
                         # Bind the COM instance before the UXP preparation. A host
                         # restart can only invalidate this proxy, never attach a
                         # later process that might reuse document/layer IDs.
@@ -1360,6 +1416,11 @@ class UxpBridge(PhotoshopBridge):
                 # baseline check before history or writes. Old plugins ignore
                 # this field and retain their complete preparation.
                 native_contract={'native_batch_validation':2} if native and params.get('mask_batch') else {}
+                if sync_view:
+                    native_contract['gradient_view_v1']=True
+                    preview.native_view=True
+                    if getattr(preview,'effect_index',None) is not None:
+                        native_contract['effect_index']=preview.effect_index
                 response=self.transport.call('set_label',preview=preview,native_preview=native,command=command,target=self._captured_target,paint=params,**native_contract,**({'stability_run':_stability_run} if _stability_run else {}))
                 value=validate(response.get('layer_context'),self._captured_app)
                 self.layer_context=value if fresh(value) else unavailable()
@@ -1371,7 +1432,7 @@ class UxpBridge(PhotoshopBridge):
         if _stability_run:capture=lambda:self._capture_stability(_stability_run)
         return await self._execute_task('shape.paint',before_dispatch,capture=capture,execute=write,interactive=preview is not None)
 
-    async def execute_gradient_effect(self, revision, gradient, *, frozen_target, focus_guard, before_dispatch):
+    async def execute_gradient_effect(self, revision, gradient, *, frozen_target, focus_guard, before_dispatch, effect_index=0):
         from .shape_paint import paint
         gradient=paint(gradient)
         if (not isinstance(revision,str) or not revision.startswith('effect-') or len(revision)>128 or
@@ -1383,7 +1444,7 @@ class UxpBridge(PhotoshopBridge):
             self.transport.task_id=self._active_task_id;self._uxp_worker_active=True
             try:
                 response=self.transport.call('set_label',command=action,target=self._captured_target,
-                                             effect_gradient={'revision':revision,'gradient':gradient})
+                                             effect_gradient={'revision':revision,'gradient':gradient,**({'index':effect_index} if effect_index else {})})
                 value=validate(response.get('layer_context'),self._captured_app)
                 self.layer_context=value if fresh(value) else unavailable()
                 return json.dumps(response['result'])

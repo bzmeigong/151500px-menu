@@ -71,7 +71,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     } catch(error) {catalogInfo={error:String(error)};}
     return catalog;
   }
-  async function readCore(doc,id,checkpoint=null) {
+  async function readCore(doc,id,checkpoint=null,withMask=true) {
     const keys=['layerKind','hasVectorMask','adjustment','AGMStrokeStyleInfo'];
     const descriptors=keys.map(key=>({_obj:'get',_target:[{_ref:'property',_property:key},
       {_ref:'layer',_id:id},{_ref:'document',_id:doc.id}],_options:{dialogOptions:'dontDisplay'}}));
@@ -87,7 +87,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     if(actualStroke.strokeStyleLineWidth && !['pixelsUnit','pointsUnit'].includes(actualStroke.strokeStyleLineWidth._unit))return null;
     if(!paint(actualStroke.strokeStyleContent))return null;
     const raw={fill,stroke:actualStroke,vector,strokeMissing:vector && !stroke};
-    if(vector) {
+    if(vector && withMask) {
       // Read only while enriching an eligible shape, never on the basic
       // snapshot path or ordinary fill layers. Unknown values stay unavailable.
       const layer=doc.activeLayers[0];
@@ -204,7 +204,8 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       if(typeof v!=='number')return read!==v;
       if(typeof read!=='number' || !Number.isFinite(read))return true;
       const distance=Math.abs(read-v);
-      return (k==='angle'?Math.min(distance%360,360-distance%360):distance)>.01;
+      if(k==='angle')return Math.min(distance%360,360-distance%360)>.0001;
+      return distance>.01;
     })))return false;
     if(wanted.opacity_stops && (!actual.opacity_stops || actual.opacity_stops.length!==wanted.opacity_stops.length || actual.opacity_stops.some((s,i)=>{
       const other=wanted.opacity_stops[i],quantized=Math.round(other.opacity*255/100)*100/255;
@@ -385,7 +386,33 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     }
     return {status:'returned',properties:status,...effectRowDiagnostic(result)};
   }
-  async function readEffect(expected,diagnostic=null,{compareProperties=true}={}) {
+  // Keep the siblings and the position in the protected part of the
+  // descriptor. Only the selected slot is projected as an editable fill.
+  function effectSlot(fx,index) {
+    if(!fx || !Object.prototype.hasOwnProperty.call(fx,'gradientFillMulti'))return index===0?fx:null;
+    const {gradientFillMulti:list,...rest}=fx;
+    if('gradientFill' in rest || '__siblings' in rest || !Array.isArray(list) || !list.length ||
+       list.length>32 || !list[index] || !list.every(item=>item?._obj==='gradientFill'))return fx;
+    return {...rest,gradientFill:list[index],__siblings:list.map((item,i)=>i===index?null:item)};
+  }
+  function unpackEffect(value,index) {
+    if(!value.__siblings)return value;
+    const {gradientFill,__siblings,...rest}=value;
+    return {...rest,gradientFillMulti:__siblings.map((item,i)=>i===index?gradientFill:item)};
+  }
+  // Full layer reads include empty shadow slots. Serializing their default
+  // contour through batchPlay can change its name. Leave only absent, disabled
+  // singleton slots to Photoshop. Compare the complete readback including them.
+  function effectPayload(fx){
+      const payload={...fx,_obj:'layerEffects'};
+      for(const key of ['innerShadowMulti','dropShadowMulti']){
+          const list=fx[key],shadow=list?.[0],curve=shadow?.transferSpec;
+          if(Array.isArray(list)&&list.length===1&&shadow?.enabled===false&&shadow.present===false&&
+             ['Linear','$$/Contours/Defaults/Linear=Linear'].includes(curve?.name)&&Object.keys(curve).every(k=>k==='_obj'||k==='name'))delete payload[key];
+      }
+      return payload;
+  }
+  async function readEffect(expected,diagnostic=null,{compareProperties=true,index=0}={}) {
     const {doc,anchor,identity}=effectTarget(expected),history=effectHistory(doc);
     const [row]=await readLayerEffects(ps,doc,[anchor.id],true,false,false,['adjustment','layerFXVisible','layerLocking','layerKind'],
       diagnostic?route=>{diagnostic.route=route;}:null);
@@ -394,7 +421,9 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       if(effectHistory(doc)!==history)throw Error('读取期间叠加渐变历史已改变');
     };
     guard();
-    const {layerEffects:effects,...layer}=row;
+    const {layerEffects:raw,...layer}=row;
+    if(raw && Object.prototype.hasOwnProperty.call(raw,'__siblings'))throw Error('叠加渐变描述符存在冲突字段');
+    const effects=effectSlot(raw,index);
     // The get-layer fallback may include unrelated transient data. Compare
     // the same explicit fields it would return through multiGet.
     const protectedLayer=Object.fromEntries(['adjustment','layerFXVisible','layerLocking','layerKind',
@@ -409,16 +438,20 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
         diagnostic.property_get=await compareEffectProperties(doc,anchor,guard);
       }
     }
-    return {doc,anchor,effects,fields,identity,history,signature:valueKey([fields,effects]),gradient};
+    return {doc,anchor,effects,raw,fields,identity,history,signature:valueKey([fields,raw]),gradient};
   }
   async function observeEffect(expected) {
     const diagnostic={schema:1};
     const state=await readEffect(expected,diagnostic);
-    if(!state.gradient)return {available:false,diagnostic};
+    const overlays=state.effects?.__siblings && diagnostic.guard!=='layer_fx_hidden'?
+      state.raw.gradientFillMulti.map((_,i)=>overlayPaint(effectSlot(state.raw,i))):null;
+    const index=overlays?overlays.findIndex(Boolean):0;
+    if(index<0 || !overlays && !state.gradient)return {available:false,diagnostic};
     const revision='effect-'+(++effectRevision);
     effectObservation={revision,history:state.history,signature:state.signature,target:valueKey(expected)};
     let documentPath='';try {if(typeof state.doc.path==='string')documentPath=state.doc.path;}catch(_){}
-    return {available:true,revision,gradient:state.gradient,target:expected,
+    return {available:true,revision,gradient:overlays?overlays[index]:state.gradient,target:expected,
+      ...(overlays?{overlays,overlay_index:index}:{}),
       color:documentColor(state.doc),
       document_path:documentPath,document_name:state.doc.name,layer_name:state.anchor.name};
   }
@@ -581,69 +614,103 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     }
     return diagnostic;
   }
-  async function applyEffect(request,reportWriteMismatch) {
-    const value=request.effect_gradient,expected=request.target;
+  async function applyEffect(request,reportWriteMismatch,io=null) {
+    const preview=request.command==='shape.preview',expected=request.target;
+    if(preview && (!legacyPreview || !io?.gradientView || request.gradient_view_v1!==true ||
+       typeof ps.core.redrawDocument==='function' || request.paint.mask))throw Error('叠加渐变预览能力未确认');
+    const value=preview?{revision:request.paint.revision,gradient:request.paint.fill,index:request.effect_index}:request.effect_gradient;
+    const index=value?.index===undefined?0:value.index;
+    if(!Number.isInteger(index) || index<0 || index>=32)throw Error('叠加渐变位置无效');
     if(value?.gradient?.kind!=='gradient' || value.gradient.enabled!==true)throw Error('无效叠加渐变参数');
     validatePaint(value.gradient);
     let uncertain=false,writeDiagnostic=null;
     try {return await ps.core.executeAsModal(async context=>{
       const current=()=>!context.isCancelled && Date.now()<=request.expires_at_ms;
       if(!current())throw Error('叠加渐变请求已取消或过期');
-      const before=await readEffect(expected),cached=effectObservation;
+      const before=await readEffect(expected,null,{index}),cached=effectObservation;
       if(!before.gradient || cached?.revision!==value.revision || cached.history!==before.history ||
         cached.signature!==before.signature || cached.target!==valueKey(expected))throw Error('叠加渐变已改变，请重新打开编辑器');
       if(!current())throw Error('叠加渐变请求已取消或过期');
-      const next=patchEffect(before.effects,value.gradient,before.gradient);
-      if(valueKey(next)===valueKey(before.effects))return {verified:true,count:0,placement_moves:0,target:expected};
-      const verified=overlayPaint(next),expectedStyle=protectedEffect(next);
-      if(!samePaint(verified,value.gradient) || protectedEffect(before.effects)!==expectedStyle)
-        throw Error('叠加渐变含有无法保留的样式数据');
+      const identity={documentID:expected.document_id,layerID:expected.active_layer_id};
+      const refreshView=preview?gradientView(identity):null;
+      if(refreshView)await refreshView();
       const beforePath=effectHistoryPath(before.doc);
       if(beforePath.active!==before.history)throw Error('叠加渐变历史已改变，请重新打开编辑器');
       if(!current())throw Error('叠加渐变请求已取消或过期');
+      if(!preview && samePaint(before.gradient,value.gradient))return {verified:true,count:0,placement_moves:0,target:expected};
       const history=await context.hostControl.suspendHistory({documentID:expected.document_id,name:'Gradient Overlay'});
-      let historyOpen=true;
+      let historyOpen=true,live=before,stats;
       try {
-        if(!current() || effectTarget(expected).identity!==before.identity)
-          throw Error('叠加渐变目标已改变或请求已过期');
-        const [reply]=await ps.action.batchPlay([{_obj:'set',_target:[{_ref:'property',_property:'layerEffects'},
-          {_ref:'layer',_id:expected.active_layer_id},{_ref:'document',_id:expected.document_id}],
-          to:{...next,_obj:'layerEffects'},_options:{dialogOptions:'dontDisplay'}}],{});
-        if(!reply || reply._obj==='error')throw Error(reply?.message || 'Photoshop 未确认叠加渐变写入');
-        const read={};
-        const after=await readEffect(expected,read,{compareProperties:false});
-        const cancelled=!!context.isCancelled,expired=!(Date.now()<=request.expires_at_ms);
-        const paintMatches=samePaint(after.gradient,verified),fieldsMatch=after.fields===before.fields;
-        const actualStyle=after.gradient?protectedEffect(after.effects):null;
-        const styleMatches=actualStyle===null?null:actualStyle===expectedStyle;
-        if(cancelled || expired || !paintMatches || !fieldsMatch || !styleMatches) {
-          const checks={cancelled,expired,paint_matches:paintMatches,layer_fields_match:fieldsMatch,
-            protected_effect_matches:styleMatches};
-          writeDiagnostic={schema:1,route:read.route,...checks};
-          try {writeDiagnostic=writeEffectDiagnostic(read,before,after,verified,expectedStyle,actualStyle,checks);}
-          catch(_) {} // A diagnostic formatting error cannot replace the primary failure.
-          throw Error('叠加渐变或保留样式读回不符');
-        }
+        const frame=async (paint,nav)=>{
+          if(context.isCancelled || !preview && (!current() || effectTarget(expected).identity!==before.identity))
+            throw Error('叠加渐变目标已改变或请求已过期');
+          if(preview){
+            const actual=await readEffect(expected,null,{index});
+            if(actual.identity!==before.identity || actual.signature!==live.signature || actual.history!==live.history)throw Error('预览期间叠加渐变已改变');
+          }
+          if(paint.fill.kind!=='gradient' || paint.fill.enabled!==true)throw Error('叠加渐变类型已改变');
+          if(samePaint(live.gradient,paint.fill))return {changed:false};
+          const next=patchEffect(before.effects,paint.fill,before.gradient);
+          const verified=overlayPaint(next),expectedStyle=protectedEffect(next);
+          if(!samePaint(verified,paint.fill) || protectedEffect(before.effects)!==expectedStyle)
+            throw Error('叠加渐变含有无法保留的样式数据');
+          const command={_obj:'set',_target:[{_ref:'property',_property:'layerEffects'},
+            {_ref:'layer',_id:expected.active_layer_id},{_ref:'document',_id:expected.document_id}],
+            to:effectPayload(unpackEffect(next,index)),_options:{dialogOptions:'dontDisplay'}};
+          let receipt;
+          if(refreshView)receipt=await refreshView(command,nav);
+          else {
+            const [reply]=await ps.action.batchPlay([command],{});
+            if(!reply || reply._obj==='error')throw Error(reply?.message || 'Photoshop 未确认叠加渐变写入');
+          }
+          const read={};
+          const after=await readEffect(expected,read,{compareProperties:false,index});
+          const cancelled=!!context.isCancelled,expired=!preview && !(Date.now()<=request.expires_at_ms);
+          const paintMatches=samePaint(after.gradient,verified),fieldsMatch=after.fields===before.fields;
+          const actualStyle=after.gradient?protectedEffect(after.effects):null;
+          const styleMatches=actualStyle===null?null:actualStyle===expectedStyle;
+          if(cancelled || expired || !paintMatches || !fieldsMatch || !styleMatches) {
+            const checks={cancelled,expired,paint_matches:paintMatches,layer_fields_match:fieldsMatch,
+              protected_effect_matches:styleMatches};
+            writeDiagnostic={schema:1,route:read.route,...checks};
+            try {writeDiagnostic=writeEffectDiagnostic(read,before,after,verified,expectedStyle,actualStyle,checks);}
+            catch(_) {} // A diagnostic formatting error cannot replace the primary failure.
+            throw Error('叠加渐变或保留样式读回不符');
+          }
+          live=after;
+          return {changed:true,receipt,fill:live.gradient};
+        };
+        if(preview){
+          stats=await previewMask(context,request,{revision:value.revision},before.doc,before.anchor,identity,{...io,refreshView},frame);
+          if(stats.cancelled || live.signature===before.signature){
+            historyOpen=false;uncertain=true;
+            await context.hostControl.resumeHistory(history,false);
+            const restored=await readEffect(expected,null,{index});
+            if(restored.history!==before.history || restored.signature!==before.signature)throw Error('叠加渐变恢复未确认');
+            uncertain=false;
+            return {verified:true,cancelled:!!stats.cancelled,rollback_verified:true,count:0,placement_moves:0,target:expected,preview:stats};
+          }
+        }else await frame({fill:value.gradient});
         uncertain=true;historyOpen=false;effectObservation=null;
         await context.hostControl.resumeHistory(history,true);
         const committed=effectTarget(expected);
-        if(!current() || committed.identity!==before.identity ||
+        if(context.isCancelled || !preview && !current() || committed.identity!==before.identity ||
           !oneEffectHistoryStep(beforePath,effectHistoryPath(committed.doc)))
           throw Error('叠加渐变提交后无法确认一次撤销的历史状态');
         uncertain=false;
-        return {verified:true,count:1,placement_moves:0,target:expected};
+        return {verified:true,count:1,placement_moves:0,target:expected,...(preview?{preview:stats}:{})};
       } catch(error) {
         if(historyOpen) {
           uncertain=true;
           try {
             await context.hostControl.resumeHistory(history,false);
-            const restored=await readEffect(expected);
+            const restored=await readEffect(expected,null,{index});
             uncertain=restored.history!==before.history || restored.signature!==before.signature;
           } catch(_) {} // Keep uncertainty if rollback or readback is unavailable.
         }
         throw error;
       }
-    },{commandName:'Gradient Overlay',timeOut:0});}
+    },{commandName:'Gradient Overlay',timeOut:0,...(preview?{interactive:true}:{})});}
     catch(error) {
       // Photoshop may rethrow a non-extensible native Error across the modal
       // boundary. Publish the request-scoped diagnostic independently of it.
@@ -695,9 +762,82 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       typeof params.mask.feather!=='number' || !Number.isFinite(params.mask.feather) || params.mask.feather<0 || params.mask.feather>1000 ||
       typeof params.mask.density!=='number' || !Number.isFinite(params.mask.density) || params.mask.density<0 || params.mask.density>100))throw Error('Invalid vector mask');
   }
+  // The synchronous Actions descriptor is the receipt, not a queue acknowledgement.
+  // A failed call unwinds the same modal transaction. Never replay a paint.
+  function gradientView(identity) {
+    // PS 24.0.1: authenticate this exact native module/target once. Re-entering
+    // the plugin on every frame makes Photoshop drain its event queue twice.
+    const token=1+Math.floor(Math.random()*1000000000);
+    const get=k=>({_obj:'get',_target:[{_property:k},{_ref:'document',_id:identity.documentID}]});
+    const set=(k,to)=>({_obj:'set',_target:[{_ref:'property',_property:k},
+      {_ref:'document',_enum:'ordinal',_value:'targetEnum'}],to,_options:{dialogOptions:'dontDisplay'}});
+    const zoom=v=>set('zoom',{_obj:'zoom',zoom:{_unit:'percentUnit',_value:v}});
+    let seq=0,baseline,ratio,gesture,unit;
+    function matchesScale(m,z){
+      if(m[0]===m[3] && Math.abs(m[0]*z-unit)<=1e-4)return true;
+      // Fit rounds the displayed width and height independently to whole
+      // pixels. Compare both axes to their exact projected dimensions.
+      const doc=ps.app.activeDocument;
+      return doc.id===identity.documentID && [[doc.width,m[0]],[doc.height,m[3]]].every(([size,k])=>{
+        const rendered=size/k,expected=size*z/unit;
+        return Number.isFinite(rendered) && rendered>=1 && Math.abs(rendered-Math.round(rendered))<1e-5 &&
+          Math.abs(rendered-expected)<=.50001;
+      });
+    }
+    const invalid=()=>{throw Error('渐变视口回执或变换校验失败');};
+    return async function refresh(command=null,nav=null) {
+      const started=Date.now(),first=!seq,ops=[];
+      const expected={pxViewToken:token,pxViewSequence:++seq,pxViewDocument:identity.documentID,
+        pxViewLayer:identity.layerID,pxViewPhase:0,pxViewSeconds:Math.floor(started/1000),pxViewMillis:started%1000};
+      let wanted=ratio;
+      if(first)ops.push({_obj:'$MxPV',...expected,_options:{dialogOptions:'dontDisplay'}});
+      else {
+        if(command)ops.push(command);
+        if(nav){
+          if(!Number.isSafeInteger(nav.gesture) || nav.gesture<1 || typeof nav.zoom!=='boolean' ||
+             ![nav.dx,nav.dy,nav.w,nav.h,nav.dpi].every(Number.isFinite) || nav.dpi<.5 || nav.dpi>8 ||
+             Math.max(Math.abs(nav.dx),Math.abs(nav.dy),Math.abs(nav.w),Math.abs(nav.h))>65536)invalid();
+          if(gesture?.id!==nav.gesture)gesture={id:nav.gesture,ratio,m:baseline};
+          if(nav.fit===true){
+            // Fit inside the current suspended history. Do not publish the
+            // pending paint twice, even when the menu item is unavailable.
+            const [,fitted]=await ps.action.batchPlay([
+              {_obj:'select',_target:[{_ref:'menuItemClass',_enum:'menuItemType',_value:'fitLayersOnScreen'}],
+               _options:{dialogOptions:'dontDisplay'}},get('zoom')],{continueOnError:true});
+            if(fitted?.zoom && hasUnit(fitted.zoom,'percentUnit'))
+              wanted=Math.max(.5,Math.min(4,fitted.zoom._value));
+          }else if(nav.zoom){
+            const factor=nav.end && Math.abs(nav.dx)<3?2:2**(nav.dx/(140*nav.dpi));
+            wanted=Math.max(.5,Math.min(4,gesture.ratio*factor));
+          }else{
+            const m=gesture.m,pixel=n=>({_unit:'pixelsUnit',_value:n});
+            ops.push(set('center',{_obj:'paint',horizontal:pixel(m[4]+m[0]*(nav.w/2-nav.dx)/nav.dpi),
+              vertical:pixel(m[5]+m[3]*(nav.h/2-nav.dy)/nav.dpi)}));
+          }
+        }
+        // Both zoom writes and their readbacks run in the same PS batch.
+        // No pending refresh or second plugin entry on release/commit.
+        ops.push(zoom(wanted+(wanted>=4?-.0001:.0001)),zoom(wanted));
+      }
+      ops.push(get('viewTransform'),get('zoom'));
+      const reply=await ps.action.batchPlay(ops,first?{}:{immediateRedraw:true,continueOnError:true});
+      if(reply.length!==ops.length || reply.some(r=>!r || r._obj==='error'))invalid();
+      const ack=reply[0],matrix=reply[reply.length-2].viewTransform,z=reply[reply.length-1].zoom;
+      if(first && (ack.pxViewVersion!==1 || ack.pxViewReceipt!==seq || !Object.keys(expected).every(k=>ack[k]===expected[k])))invalid();
+      if(!Array.isArray(matrix) || matrix.length!==6 || !matrix.every(Number.isFinite) ||
+         matrix[1]!==0 || matrix[2]!==0 || matrix[0]<=0 || matrix[3]<=0 ||
+         !z || !hasUnit(z,'percentUnit') || z._value<.5 || z._value>4 ||
+         (first?matrix[0]!==matrix[3] || ![.5,1,2].includes(matrix[0]):Math.abs(z._value-wanted)>1e-6 ||
+          !matchesScale(matrix,z._value) ||
+          !nav && matrix.some((n,i)=>Math.abs(n-baseline[i])>1e-6)))invalid();
+      if(first)unit=matrix[0]*z._value;
+      baseline=matrix;ratio=z._value;
+      return {redraw_method:'8li.MxPV',refresh_path:'batch',redraw_ms:Date.now()-started,view_sequence:seq,matrix};
+    };
+  }
   async function redrawPreview(identity,io) {
-    // Use only the host document redraw API (PS24.1+). Nested JSX refresh
-    // under PS24.0 can remain blocked, even after Cancel Plugin Command.
+    if(io?.refreshView)return io.refreshView();
+    // Nested JSX refresh under PS24.0 can remain blocked after cancellation.
     const started=Date.now();
     if(io?.stage)await io.stage('redraw-target');
     const [value]=await ps.action.batchPlay([{_obj:'get',_target:[
@@ -712,13 +852,18 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     const method='core.redrawDocument';
     return {redraw_method:method,redraw_ms:Date.now()-started};
   }
+  function singleTarget(doc,anchor,identity){
+    if(ps.app.activeDocument.id!==identity.documentID)return false;
+    const layers=doc.activeLayers;
+    return layers.length===1 && layers[0].id===identity.layerID && !anchor.allLocked;
+  }
   async function previewMask(context,request,before,doc,anchor,identity,io,applyPaint) {
     if(!io || typeof io.read!=='function')throw Error('Missing preview mailbox');
+    let navigation=0,lastView=null;
     let seq=0,lease=Date.now()+4000,applied=before.mask?clone(before.mask):undefined,updates=0,maxWriteMs=0;
     const close=(a,b)=>!a&&!b || !!a&&!!b&&Math.abs(a.feather-b.feather)<=.01 && Math.abs(a.density-b.density)<=100/255+.001;
     const read=()=>({feather:anchor.vectorMaskFeather,density:anchor.vectorMaskDensity});
-    const target=()=>ps.app.activeDocument.id===identity.documentID && doc.activeLayers.length===1 &&
-      doc.activeLayers[0].id===identity.layerID && !anchor.allLocked;
+    const target=()=>singleTarget(doc,anchor,identity);
     while(true) {
       let frameMs=null;
       if(context.isCancelled)throw Error('Photoshop cancelled preview');
@@ -731,6 +876,9 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           !['preview','commit','cancel'].includes(packet.phase))throw Error('Invalid preview identity or lease');
         lease=packet.lease_until_ms;
         if(lease<now)return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'lease-expired'};
+        if(io.refreshView && packet.seq===seq && packet.phase==='preview'){
+          await new Promise(resolve=>setTimeout(resolve,10));continue;
+        }
         if(!target())throw Error('Preview target changed');
         if(packet.phase==='cancel')return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'cancel'};
         validateParams(packet.paint);
@@ -740,7 +888,13 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           if(io.stage)await io.stage('validate-frame',packet.seq);
           const wanted=packet.paint.mask || before.mask,started=Date.now();
           const maskChanged=!close(applied,wanted);
-          const {changed:colorChanged,...colors}=await applyPaint(packet.paint);
+          const nav=io.refreshView && packet.phase==='preview' && packet.navigation?.serial>navigation?packet.navigation:null;
+          if(nav && (!Number.isSafeInteger(nav.serial) || nav.serial>packet.seq))throw Error('Invalid navigation sequence');
+          const {changed:colorChanged,receipt,...colors}=await applyPaint(packet.paint,nav);
+          if(nav){
+            lastView=receipt || await io.refreshView(null,nav);
+            navigation=nav.serial;
+          }
           if(packet.phase==='commit')return {paint:packet.paint,updates,max_write_ms:Math.max(maxWriteMs,Date.now()-started)};
           if(wanted && maskChanged) {
             // Same properties/units as Adobe's DOM setters, with an async
@@ -760,19 +914,19 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             applied=read();
           }
           if(!target() || !close(applied,wanted))throw Error('Preview mask readback mismatch');
-          const redrawCompleted=!!(colorChanged || maskChanged);
-          const redraw=redrawCompleted?await redrawPreview(identity,io):{};
-          if(!target())throw Error('Preview target changed during redraw');
+          const redrawCompleted=!!(colorChanged || maskChanged || nav);
+          const redraw=maskChanged?await redrawPreview(identity,io):receipt || (nav?lastView:colorChanged?await redrawPreview(identity,io):{});
+          if((!receipt || maskChanged) && !target())throw Error('Preview target changed during redraw');
           updates++;maxWriteMs=Math.max(maxWriteMs,Date.now()-started);seq=packet.seq;
           if(io.stage)await io.stage('publish-frame');
-          if(io.applied)await io.applied({seq,...colors,...(applied?{mask:applied}:{}),updates,max_write_ms:maxWriteMs,redraw_completed:redrawCompleted,...redraw});
+          if(io.applied)await io.applied({seq,...colors,...(navigation?{navigation,matrix:lastView.matrix}:{}),...(applied?{mask:applied}:{}),updates,max_write_ms:maxWriteMs,redraw_completed:redrawCompleted,...redraw});
           frameMs=Date.now()-started;
         }
       }
       // A slow Photoshop redraw may outlast the previously read lease. Read
       // the current mailbox before expiring a still-renewed live session.
       if(!packet && Date.now()>lease)return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'lease-expired'};
-      await new Promise(resolve=>setTimeout(resolve,frameMs===null?40:Math.max(8,20-frameMs)));
+      await new Promise(resolve=>setTimeout(resolve,io.refreshView?(frameMs===null?10:1):frameMs===null?40:Math.max(8,20-frameMs)));
     }
   }
   async function rollbackGeometry(doc,id,vector) {
@@ -799,9 +953,15 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
   }
   async function apply(request,previewIO=null) {
     if(request.paint?.mask_batch)return batchMasks.apply(request,previewIO);
+    if(request.effect_index!==undefined || request.paint?.revision?.startsWith('effect-')){
+      if(request.command!=='shape.preview' || !Number.isInteger(request.effect_index))throw Error('叠加渐变预览身份无效');
+      return applyEffect(request,previewIO?.reportEffectWriteMismatch,previewIO);
+    }
     let params=request.paint;validateParams(params);
     const preview=request.command==='shape.preview';
-    if(preview && typeof ps.core.redrawDocument!=='function')
+    const syncView=preview && legacyPreview && previewIO?.gradientView===true && request.gradient_view_v1===true &&
+      typeof ps.core.redrawDocument!=='function' && [params.fill,params.stroke].some(v=>v.kind==='gradient');
+    if(preview && !syncView && typeof ps.core.redrawDocument!=='function')
       throw Error('当前PS使用本地草稿，实时预览需要PS24.1及官方重绘API');
     const stage=async name=>{if(previewIO?.stage)await previewIO.stage(name);};
     await stage('enter-modal');
@@ -827,8 +987,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
         valueKey(params.stroke)===valueKey(before.stroke) && value?.enabled===false && Math.abs(value.width-before.stroke.width)<=.01;
       const originalColor=valueKey(documentColor(doc));
       const identity={documentID:doc.id,layerID:anchor.id};
-      const target=()=>ps.app.activeDocument.id===identity.documentID && doc.activeLayers.length===1 &&
-        doc.activeLayers[0].id===identity.layerID && !anchor.allLocked;
+      const target=()=>singleTarget(doc,anchor,identity);
       const parent=anchor.parent,parentId=parent?.id ?? null,order=Array.from(parent?parent.layers:doc.layers,l=>l.id);
       let originalGeometry=null;
       if(preview)try{originalGeometry=await rollbackGeometry(doc,anchor.id,before.vector);}catch(_){}
@@ -856,8 +1015,10 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
         return {paintChanged,to};
       };
       let prepared=preparePaint();
-      const applyPreviewPaint=async value=>{
-        if(!target())throw Error('Preview target changed');
+      const applyPreviewPaint=async (value,nav)=>{
+        let receipt;
+        // previewMask already checked the active layer immediately before
+        // this frame. Check again at the actual mutation boundary below.
         params=value;
         if(!before.vector && (params.fill.kind!==before.fill.kind || !params.fill.enabled ||
           params.stroke.kind!==before.stroke.kind || params.stroke.enabled!==before.stroke.enabled ||
@@ -868,10 +1029,10 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
         // properties, never a document tree or per-frame pattern enumeration.
         if(next.paintChanged || paintTouched) {
           await stage('read-color-before');
-          const raw=await readCore(doc,identity.layerID);
+          const raw=await readCore(doc,identity.layerID,null,false);
           if(!raw || rawKey(raw)!==appliedRawKey)throw Error('Fill or stroke changed outside preview');
         }
-        if(!target())throw Error('Preview target changed during read');
+        if(!next.paintChanged && !target())throw Error('Preview target changed during read');
         if(next.paintChanged) {
           await stage('write-color');
           if(!target())throw Error('Preview target changed before write');
@@ -879,9 +1040,13 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           // ID references can reject or silently do nothing. The frozen target
           // is checked immediately above, with no intervening await, and the
           // actual color/identity is checked again after the write.
-          const [response]=await ps.action.batchPlay([{_obj:'set',_target:[{_ref:'contentLayer',_enum:'ordinal',_value:'targetEnum'}],
-            to:next.to,_options:{dialogOptions:'silent'}}],{});
-          if(response?._obj==='error')throw Error(response.message || 'Photoshop 拒绝颜色预览');
+          const command={_obj:'set',_target:[{_ref:'contentLayer',_enum:'ordinal',_value:'targetEnum'}],
+            to:next.to,_options:{dialogOptions:'silent'}};
+          if(syncView)receipt=await previewIO.refreshView(command,nav);
+          else {
+            const [response]=await ps.action.batchPlay([command],{});
+            if(response?._obj==='error')throw Error(response.message || 'Photoshop 拒绝颜色预览');
+          }
           await stage('read-color-after');
           // Paint validation needs fresh identity/type/ancestor locks, not
           // sibling adjacency and sort capabilities on every color frame.
@@ -891,9 +1056,15 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             throw Error('Fill or stroke preview readback mismatch');
           appliedPaint=clone(params);liveColors=actual;appliedRaw=cache.raw;appliedRawKey=rawKey(appliedRaw);paintTouched=true;
         }
-        return {fill:liveColors.fill,stroke:liveColors.stroke,changed:next.paintChanged};
+        return {fill:liveColors.fill,stroke:liveColors.stroke,changed:next.paintChanged,receipt};
       };
       if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+      if(syncView){
+        const refreshView=gradientView(identity);
+        await refreshView();
+        if(context.isCancelled || !target() || Date.now()>request.expires_at_ms)throw Error('Preview target changed');
+        previewIO={...previewIO,refreshView};
+      }
       await stage('suspend-history');
       const history=await context.hostControl.suspendHistory({documentID:doc.id,name:'Menu shape paint'});
       let historyOpen=true,committed=false;
@@ -922,13 +1093,14 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             await stage('rollback-history');
             historyOpen=false;uncertain=true;
             await context.hostControl.resumeHistory(history,false);cache=null;
-            await redrawPreview(identity,previewIO);
+            if(!syncView)await redrawPreview(identity,previewIO);
             await stage('verify-rollback');
             if(!await verifyRollback())
               {const error=Error('预览回滚结果待核对');error.resultUnknown=true;throw error;}
             uncertain=false;
             return {cancelled:true,verified:true,rollback_verified:true,preview:previewStats,selection_context:selectionContext()};
           }
+          if(syncView)previewStats.redraw_method='8li.MxPV';
           params=previewStats.paint;
           prepared=preparePaint();
         }
@@ -1172,7 +1344,7 @@ function createBatchMasks(ps,session,capture,selectionContext,legacyPreview) {
               }
               if(packet.phase==='commit')break;
             } else if(now>lease){cancelled=true;break;}
-            await new Promise(resolve=>setTimeout(resolve,frameMs===null?40:Math.max(8,20-frameMs)));
+            await new Promise(resolve=>setTimeout(resolve,io.refreshView?(frameMs===null?10:1):frameMs===null?40:Math.max(8,20-frameMs)));
           }
         }
         await verify(applied);await progress(cancelled?'restore':'commit');historyOpen=false;uncertain=true;await context.hostControl.resumeHistory(history,!cancelled);committed=!cancelled;uncertain=false;

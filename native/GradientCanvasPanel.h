@@ -640,8 +640,7 @@ struct GradientCanvasPanel {
             if(after.length()>.001 && before.length()>.001){
                 double angle=std::remainder(startPaint["options"]["angle"].get<double>()+
                     (std::atan2(-after.y,after.x)-std::atan2(-before.y,before.x))*180/Axis::pi,360.);
-                if(GetAsyncKeyState(VK_SHIFT)&0x8000)angle=std::round(angle/15)*15;
-                set(o["angle"],angle);
+                set(o["angle"],GradientPanel::editedAngle(angle,(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0));
             }
         }else if(a.length>0){
             const Point before=pressed-a.center,after=now-a.center;

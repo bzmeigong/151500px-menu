@@ -72,6 +72,7 @@ const original={layerID:11,name:'mixed',layerKind:3,layerLocking:{protectAll:fal
  textStyleRange:[{_obj:'textStyleRange',from:0,to:2,textStyle:{fontPostScriptName:'Alpha',size:12,color:{red:1}}},{_obj:'textStyleRange',from:2,to:5,textStyle:{fontPostScriptName:'Beta',size:16}},{_obj:'textStyleRange',from:5,to:9,textStyle:{fontPostScriptName:'Gamma',size:20}}],
  paragraphStyleRange:[{_obj:'paragraphStyleRange',from:0,to:5,paragraphStyle:{align:'left'}},{_obj:'paragraphStyleRange',from:5,to:9,paragraphStyle:{align:'center'}}],
  antiAlias:{_value:'antiAliasCrisp'},textClickPoint:{x:1,y:2},orientation:'horizontal',textShape:[{char:{_value:'paint'},transform:{xx:1,yy:1}}],warp:{style:'none'},kerningRange:[]}};
+let mergeTerminal=false;
 let row=clone(original),target={session:'s',document_id:1,active_layer_id:11,layer_ids:[11]},before,history=0,commits=0,writes=0,failWrite=false,wrongStyle=false,rollbackFail=false,materializeParagraphs=false,wrongXmp=false,fallbackGlyph=false;
 let sceneHistory=72, savedProof=null, proofSaveError=false, normalizeFontTags=false, changeSmartHistory=false, commitAckLost=false;
 let scopedMeasurement=false, probeText=null;
@@ -110,6 +111,12 @@ const ps={app:{activeDocument:{resolution:72}},core:{getActiveTool:async()=>({cl
   row.textKey={...row.textKey,antiAlias:{_value:'antiAliasSharp'},...clone(c.to)};
   if(c.to.kerningRange)row.textKey.kerningRange.sort((a,b)=>a.from-b.from);
   if(!c.to.paragraphStyleRange)row.textKey.paragraphStyleRange=[{...clone(row.textKey.paragraphStyleRange[0]),from:0,to:row.textKey.textKey.length+1}];
+  if(mergeTerminal){
+    const spans=row.textKey.textStyleRange;
+    assert.equal(spans.at(-1).from,row.textKey.textKey.length);
+    if(mergeTerminal==='bad')spans.at(-1).textStyle.fontPostScriptName='Unrequested';
+    else {const tail=spans.pop();spans.at(-1).to=tail.to;}
+  }
   if(materializeParagraphs && c.to.paragraphStyleRange)for(const range of row.textKey.paragraphStyleRange)range.paragraphStyle={align:'left',hyphenate:false,...range.paragraphStyle};
   if(normalizeFontTags)for(const {textStyle} of row.textKey.textStyleRange)if(textStyle.fontPostScriptName==='Sarasa-Gothic-SC-Regular'){
    textStyle.fontScript=25;textStyle.fontTechnology=2;
@@ -578,5 +585,16 @@ async function request(find,replacement){const read=await tools.read();return {t
  assert.deepEqual(row,originalWithKerns);
  assert.deepEqual(savedProof.row.textKey.kerningRange.map(span=>[span.from,span.to,span.kerning]),[[2,3,-85]]);
  assert.equal(savedProof.row.textKey.textStyleRange[0].textStyle.autoKern._value,'metricsKern');
+ for(const mode of ['bad','merged']){
+   row=clone(original);
+   const snapshot=await tools.read(),value=snapshot.text;
+   const last={target,command:'text.replace',expires_at_ms:Date.now()+5000,text:{
+     revision:snapshot.revision,value,count:1,origins:Array.from({length:value.length+1},(_,i)=>i),
+     typography_runs:[{range:[value.length-1,value.length],fontPostScriptName:'LastFont'}]}};
+   mergeTerminal=mode;
+   if(mode==='bad'){await assert.rejects(tools.replace(last),/读回不一致/);assert.deepEqual(row,original);}
+   else{await tools.replace(last);assert.equal(row.textKey.textStyleRange.at(-1).textStyle.fontPostScriptName,'LastFont');}
+   mergeTerminal=false;
+ }
  console.log('Text tools: mixed styles, UTF-16, rollback, and shared draft proof and write passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

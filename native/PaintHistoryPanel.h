@@ -74,8 +74,14 @@ static bool valid(const Json& p) {
 static bool compatible(const Json& row,const Json& target){
     return valid(row) && row.at("kind")==target.at("kind") && model(row)==model(target);
 }
+static Json transition(Json row){
+    // Preserve the ramp and interpolation without moving the target handles.
+    row["preset"]="transition";
+    if(row.contains("options"))for(const char* key:{"angle","scale","align","offset","offset_x","offset_y"})row["options"].erase(key);
+    return row;
+}
 static Json adapt(const Json& row,const Json& target){
-    Json out=row;out["enabled"]=true;
+    Json out=row;out.erase("preset");out["enabled"]=true;
     if(target.contains("width"))out["width"]=target.at("width");
     if(target.contains("options")){
         out["options"]=target.at("options");
@@ -224,16 +230,16 @@ static const std::vector<StripEntry>& stripEntries(const Json& paint,RampSampler
     return entries;
 }
 static bool drawInlineStrip(Json& paint,float scale,RampSampler sampleRamp,
-                            int columns,int maxRows,float tileLogicalHeight,const ImRect* surface=nullptr,bool docked=false){
+                            int columns,int maxRows,float tileLogicalHeight,const ImRect* surface=nullptr,bool docked=false,float railInset=0){
     ensureLoaded();
-    const float width=std::max(1.f,ImGui::GetContentRegionAvail().x);
+    const float width=std::max(1.f,ImGui::GetContentRegionAvail().x-2*railInset);
     const float gap=3.f*scale,tileH=tileLogicalHeight*scale;
     const int cols=std::max(1,columns);
     const int rows=std::max(1,maxRows);
     const int capacity=std::min(int(maxRecent),cols*rows);
     const float totalHeight=inlineHeight(rows,tileLogicalHeight,scale);
-    const float tileW=std::max(4.f,std::floor((width-(cols-1)*gap)/cols));
-    const auto origin=ImGui::GetCursorScreenPos();
+    const float tileW=std::max(4.f,(width-(cols-1)*gap)/cols);
+    auto origin=ImGui::GetCursorScreenPos();origin.x+=railInset;
     const auto& kind=paint.at("kind").get_ref<const std::string&>();
     const auto& entries=stripEntries(paint,sampleRamp);
     const int count=std::min(capacity,int(entries.size()));
@@ -312,14 +318,14 @@ static bool drawInlineStrip(Json& paint,float scale,RampSampler sampleRamp,
                     std::snprintf(label,sizeof(label),"%s · %d 色标",
                         gradientType(row.value("options",Json::object()).value("style",std::string())),int(row.at("stops").size()));
                 }else std::snprintf(label,sizeof(label),"纯色");
-                auto help=std::string(label)+(docked?" · ":"\n")+(entry.pinned?"右键取消收藏":"右键收藏或移除");
+                auto help=std::string(label)+(row.contains("preset")?" · 类型与过渡":"")+(docked?" · ":"\n")+(entry.pinned?"右键取消收藏":"右键收藏或移除");
                 if(docked){
                     const float used=inlineHeight((count+cols-1)/cols,tileLogicalHeight,scale);
                     tipBounds.Max.y-=menuShortcutHeight*scale;
                     MenuControls::anchoredTip(help.c_str(),scale,&tipBounds,{origin,{origin.x+width,origin.y+used}});
                 }else MenuControls::tip(help.c_str(),scale,&tipBounds);
             }
-            if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup) && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
+            if(ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Right,2*scale) && ImGui::IsMouseHoveringRect(at,end) && ImRect(at,end).Contains(ImGui::GetIO().MouseClickedPos[ImGuiMouseButton_Right]))
                 ImGui::OpenPopup("##inline-swatch-menu");
             if(ImGui::BeginPopup("##inline-swatch-menu")){
                 {
@@ -327,6 +333,9 @@ static bool drawInlineStrip(Json& paint,float scale,RampSampler sampleRamp,
                     if(MenuControls::button(entry.pinned?"取消收藏":"收藏",scale,true)){
                         if(entry.pinned)pinRemove=row;else pinAdd=row;
                         ImGui::CloseCurrentPopup();
+                    }
+                    if(!solid && !entry.pinned && row.contains("options") && MenuControls::button("收藏类型与过渡",scale,true)){
+                        pinAdd=transition(row);ImGui::CloseCurrentPopup();
                     }
                     if(!entry.pinned && MenuControls::button("移除记录",scale,true)){
                         recentRemove=row;

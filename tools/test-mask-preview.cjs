@@ -1,10 +1,11 @@
 const assert=require('node:assert/strict');
 const create=require('../uxp/offline-probe/labels.js');
 const copy=v=>JSON.parse(JSON.stringify(v));
-async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalFields=false,legacyPreview=false){
+async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalFields=false,legacyPreview=false,viewFault=''){
  const layer={id:30,kind:'solid',parent:null,vectorMaskFeather:0,vectorMaskDensity:100};
  let siblingReads=0,catalogReads=0;
- const doc={id:12,activeLayers:[layer],get layers(){siblingReads++;return [layer];},mode:'rgb',bitsPerChannel:8,resolution:72};
+ let fitted=false;
+ const doc={id:12,width:600,height:450,activeLayers:[layer],get layers(){siblingReads++;return [layer];},mode:'rgb',bitsPerChannel:8,resolution:72};
  let fill={_obj:'solidColorLayer',color:{_obj:'RGBColor',red:12,grain:34,blue:56}};
  let stroke={_obj:'strokeStyle',strokeStyleVersion:2,strokeEnabled:false,fillEnabled:true,
   strokeStyleLineWidth:{_unit:'pixelsUnit',_value:1},strokeStyleContent:{_obj:'solidColorLayer',color:{_obj:'RGBColor',red:0,grain:0,blue:0}}};
@@ -19,10 +20,24 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
   if(options.immediateRedraw)redraws++;
   return cs.map(c=>{
   if(options.immediateRedraw){
-   assert.equal(c._obj,'set');
-   assert.equal(c._options.dialogOptions,'silent');
+   if(c._target[0]._property==='zoom' && c._obj==='set')return viewFault==='pulse'?{_obj:'error'}:{};
+   if(!c._target[0]._property)assert.equal(c._obj,'set');
    if(failRedraw)return {_obj:'error',message:'redraw unavailable'};
   }
+  if(c._obj==='$MxPV'){
+   assert.equal(c.pxViewLayer,30);assert.equal(c.pxViewDocument,12);
+   if(c.pxViewPhase)redraws++;
+   const receipt={...c,pxViewVersion:1,pxViewReceipt:c.pxViewSequence};
+   if(viewFault==='missing')return {};
+   if(viewFault==='old')receipt.pxViewReceipt--;
+   if(viewFault==='target')receipt.pxViewLayer++;
+   return receipt;
+  }
+  if(c._obj==='select' && c._target[0]._value==='fitLayersOnScreen'){fitted=true;return {};}
+  if(fitted && c._target?.[0]._property==='zoom')return {zoom:{_unit:'percentUnit',_value:3.91555555555556}};
+  if(fitted && c._target?.[0]._property==='viewTransform')return {viewTransform:[600/(viewFault==='badFit'?1176:1175),0,0,450/881,-23,-15]};
+  if(c._target?.[0]._property==='zoom')return {zoom:{_unit:'percentUnit',_value:redraws && viewFault==='zoom'?2:1}};
+  if(c._target?.[0]._property==='viewTransform')return {viewTransform:[2,0,0,2,0,redraws&&viewFault==='drift'?1:0]};
   if(c._obj==='set'){
    assert.equal(c._options.dialogOptions,'silent');
    if(c.to._obj==='layer'){
@@ -76,6 +91,24 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
 }
 async function main(){
  let count=0;
+ for(const fault of ['','old','target','missing','drift','zoom','pulse','fit','badFit']){
+  const preflight=['old','target','missing'].includes(fault);
+  const f=await fixture(false,true,false,false,true,fault),original=f.raw();
+  const frames=[f.packet(1,'preview',f.request.paint.mask),f.packet(2,'commit',f.request.paint.mask)];
+  for(const p of frames)p.paint.fill.stops[0].rgb=[90,80,70];
+  if(['fit','badFit'].includes(fault))frames[0].navigation={serial:1,gesture:1,dx:0,dy:0,w:2526,h:1872,fit:true,dpi:2,end:true,zoom:false};
+  const run=f.api.setLabel({...f.request,gradient_view_v1:true},{gradientView:true,read:async()=>frames.shift(),
+   applied:async v=>{assert.equal(v.redraw_method,'8li.MxPV');assert.equal(v.view_sequence,2);}});
+  if(fault && fault!=='fit'){
+   await assert.rejects(run,/回执/);
+   assert.equal(f.state().rollbacks,preflight?0:1);assert.deepEqual(f.raw(),original);
+  }else{
+   const result=await run;assert.equal(result.preview.redraw_method,'8li.MxPV');
+   assert.equal(f.state().commits,1);
+  }
+  assert.equal(f.state().redraws,preflight?0:1);
+  assert.equal(f.state().sets,preflight?0:1);count++;
+ }
  {const f=await fixture(false,false,false,false,true),request={...f.request,command:'shape.legacy.preview'};
   const prepared=await f.api.prepareLegacyShape(request);assert.equal(prepared.before.preview_engine,'legacy-com');assert.equal(prepared.before.live_preview,true);
   assert.equal(f.state().histories,0);assert.equal(f.state().sets,0);

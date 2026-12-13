@@ -352,6 +352,8 @@ static constexpr UINT frameSetActiveMessage=WM_APP+35;
 static constexpr UINT rawChordReleaseMessage=WM_APP+36;
 static constexpr WPARAM RenewDeaf=1, RenewMissedInPs=2, RenewExplicit=3, RenewRetry=4;
 static std::array<bool,256> gradientBlocked{};
+static HWND liveKeyEditor=nullptr;
+static int liveKey=0,livePhysicalKey=0;
 static std::array<bool,256> keyPressed{};
 static std::array<bool,256> rawKeyDown{};
 static std::array<ULONGLONG,256> rawKeyUpTick{};
@@ -1526,6 +1528,7 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
                 reinterpret_cast<WPARAM>(compareOwner),reinterpret_cast<LPARAM>(foreground));
             compareEditor=compareOwner=nullptr;
         }
+        if(!down && key==livePhysicalKey)liveKeyEditor=nullptr;
         if(gradientBlocked[key]){
             if(!down)gradientBlocked[key]=false;
             return 1;
@@ -1540,6 +1543,21 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
                     // H-7 Step 4: Move SetForegroundWindow out of WH_KEYBOARD_LL onto Control Thread.
                     if(controlThread) PostThreadMessageW(controlThread,gradientFocusMessage,0,reinterpret_cast<LPARAM>(workspace));
                 }
+            }
+        }
+        if(down && !repeated && config.gradient && (logical=='Z' || logical==VK_SPACE || logical=='F') &&
+           !keys.modified() && !(input.flags&LLKHF_ALTDOWN) && !keys.held[VK_CAPITAL] &&
+           GetPropW(config.gradient,GradientNavigation::liveProperty)==config.gradientOwner &&
+           gradientNavigationLocked(config) && !GradientNavigation::sampling(config.gradient) &&
+           (gradientCanvasFocused(foreground,config) || (foreground==config.gradient &&
+            GetPropW(foreground,GradientNavigation::editorIdleProperty)==config.gradientOwner))){
+            if(logical=='F'){
+                if(PostMessageW(config.gradient,GradientNavigation::liveDrag,'F',0)){
+                    gradientBlocked[key]=true;return 1;
+                }
+            }else{
+                liveKeyEditor=config.gradient;liveKey=logical;livePhysicalKey=key;
+                gradientBlocked[key]=true;return 1;
             }
         }
         const int localEdit=GradientNavigation::editKey(logical,(GetAsyncKeyState(VK_CONTROL)&0x8000)!=0,
@@ -1790,6 +1808,32 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
                   message==WM_MBUTTONUP || message==WM_MBUTTONDOWN?2:-1;
         bool up=message==WM_LBUTTONUP || message==WM_RBUTTONUP || message==WM_MBUTTONUP;
         const auto& mouse=*reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
+        // The modal host cannot service its temporary tools. Own the full
+        // click pair, even if the key, focus or preview changes before up.
+        static HWND dragEditor=nullptr;
+        static ULONGLONG lastDrag=0;
+        if(dragEditor && (message==WM_MOUSEMOVE || message==WM_LBUTTONUP)){
+            if((up || now-lastDrag>=16) && config.gradient==dragEditor &&
+               GetPropW(dragEditor,GradientNavigation::liveProperty)==config.gradientOwner &&
+               gradientWorkspace(foreground,config)){
+                PostMessageW(dragEditor,GradientNavigation::liveDrag,up?1:0,MAKELPARAM(mouse.pt.x,mouse.pt.y));
+                lastDrag=now;
+            }
+            if(up){dragEditor=nullptr;return 1;}
+        }
+        if(message==WM_LBUTTONDOWN && liveKeyEditor && liveKeyEditor==config.gradient &&
+           gradientBlocked[livePhysicalKey] && gradientNavigationLocked(config) &&
+           GetPropW(config.gradient,GradientNavigation::liveProperty)==config.gradientOwner &&
+           gradientCanvasFocused(foreground,config) && !GradientNavigation::sampling(config.gradient)){
+            const auto image=static_cast<HWND>(GetPropW(config.gradient,GradientNavigation::imageProperty));
+            const auto pointed=WindowFromPoint(mouse.pt);
+            if(image && (pointed==image || IsChild(image,pointed) || GradientNavigation::canvasInput(pointed,config.gradient))){
+                if(PostMessageW(config.gradient,GradientNavigation::liveDrag,liveKey,MAKELPARAM(mouse.pt.x,mouse.pt.y))){
+                    dragEditor=config.gradient;lastDrag=now;
+                }
+                return 1;
+            }
+        }
         if(config.thumbnail.panel || thumbnailClicks.ownsSecondClick()) {
             const auto& request=config.thumbnail;
             const TextThumbnailGesture::Point point{static_cast<int>(mouse.pt.x),static_cast<int>(mouse.pt.y)};

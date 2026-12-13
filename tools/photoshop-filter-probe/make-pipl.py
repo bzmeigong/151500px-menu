@@ -47,6 +47,18 @@ for manifest, resource in zip(manifests, ('FilterProbe', 'FilterReply')):
         })
     else:
         properties['prst'] = pack('<I', 1)
+        if 'HasTerminology' in manifest:
+            term = manifest['HasTerminology']
+            cls, event = fourcc(term['ClassID']), fourcc(term['EventID'])
+            properties['enbl'] = b'true\0'
+            properties['hstm'] = pack('<I4s4sH', 0, cls, event, 129) + b'\0'
+            (directory/'FilterReply.aete').write_bytes(
+                pack('<5H', 1, 1, 0, 0, 1) +
+                pascal('Gradient View') + pascal('') + cls + pack('<3H', 1, 1, 1) +
+                pascal('Gradient View') + pascal('') + cls + event +
+                fourcc('null') + pascal('') + pack('<H', 0) +
+                fourcc('#ImR') + pascal('') + pack('<5H', 0xa000, 0, 0, 0, 0)
+            )
     encoded = [property_bytes(key, data) for key, data in properties.items()]
     if not is_filter:
         encoded.append(property_bytes('AcpM', pack('<I', 1), b'EBDA'))

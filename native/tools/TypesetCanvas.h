@@ -418,6 +418,27 @@ inline std::wstring MenuToolsPanel::wideText(std::string_view text){
     return result;
 }
 
+inline void MenuToolsPanel::setInkPreview(std::optional<EditorColorPicker::RGB> color,std::array<int,2> range){
+    auto* painter=color && scopedStyles && range[0]<range[1]?canvasGlyphTarget.prepare(device):nullptr;
+    if(painter){
+        previewInkFrame=ImGui::GetFrameCount();
+        const D2D1_COLOR_F value=D2D1::ColorF((*color)[0]/255.f,(*color)[1]/255.f,(*color)[2]/255.f);
+        if(previewInk && previewInkDevice==canvasGlyphTarget.generation() && previewInkBytes==range){
+            previewInk->SetColor(value);
+            return;
+        }
+        previewInkDevice=canvasGlyphTarget.generation();
+        previewInkBytes=range;
+        previewInk.Reset();
+        painter->CreateSolidColorBrush(value,previewInk.GetAddressOf());
+    }else{
+        if(!previewInk)return;
+        previewInk.Reset();
+    }
+    localDraftGeneration=-1;
+    for(auto& entry:groupLayouts)entry.second.generation=-1;
+}
+
 inline bool MenuToolsPanel::layoutLocalDraft(float width,float height,float em,bool processed,ImU32 bodyInk){
     auto* painter=scopedStyles?canvasGlyphTarget.prepare(device):nullptr;
     if(!painter)return false;
@@ -537,7 +558,22 @@ inline bool MenuToolsPanel::shapeDraftRange(std::string_view text,int start,cons
         if(last==length)break;
         first=last+1;
     }
-    return fontRaster.layoutDraft(paragraphs,width,height,em,wrap,painter,rows);
+    if(!fontRaster.layoutDraft(paragraphs,width,height,em,wrap,painter,rows))return false;
+    if(previewInk && previewInkDevice==canvasGlyphTarget.generation()){
+        auto range=previewInkBytes;
+        if(processed && !resultDraftOrigins.empty()){
+            const auto before=textUnitPositions(draft);
+            for(auto& pos:range)pos=mapResultByte(pos,before,positions);
+        }
+        const auto from=UINT32(unitsAt(std::clamp(range[0]-start,0,length)));
+        const auto to=UINT32(unitsAt(std::clamp(range[1]-start,0,length)));
+        const auto tint=[&](const FontSampleRaster::DraftFragment& part){
+            const auto lo=std::max(from,part.start),hi=std::min(to,part.start+part.length);
+            if(part.text && lo<hi)part.text->SetDrawingEffect(previewInk.Get(),{lo-part.start,hi-lo});
+        };
+        for(const auto& row:rows){tint(row);tint(row.marker);}
+    }
+    return true;
 }
 
 inline int MenuToolsPanel::layoutByteAt(const DraftRows& rows,ImVec2 point,std::string_view text,int fallback,bool caret){
@@ -1173,6 +1209,8 @@ inline void MenuToolsPanel::drawTypesetViewport(float scale,ImVec2 bounds,float 
         drawTypography(scale,TypographyRegion::character,ribbonColumns);
         ImGui::EndChild();
     }
+    if(previewInk && (previewInkFrame!=ImGui::GetFrameCount() || previewInkBytes!=propertyRange("color")))
+        setInkPreview(std::nullopt,{});
     ImGui::SetNextWindowScroll({0,0});
     ImGui::BeginChild("##layout-canvas",{centerWidth,std::max(h,bodyHeight-findHeight-(showFind?gap:0)-characterHeight-(showCharacterBar?gap:0))},
         ImGuiChildFlags_None,ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse);

@@ -26,6 +26,62 @@ class MaskPreviewTests(unittest.TestCase):
         self.request={'id':'a'*32,'session':'test-session','token':'local-only'}
         self.path=self.folder/('mask-preview-'+self.request['id']+'.json')
 
+    def test_navigation_retains_the_last_absolute_drag_and_rejects_stale_views(self):
+        preview=MaskPreview(8,paint())
+        preview.gradient_view={'viewport':[40,10,1640,910]}
+        preview.bind(self.folder,self.request)
+        event=dict(gesture=9,zoom=False,dx=1,dy=3,dpi=2,end=False)
+        preview.navigate(event)
+        self.assertEqual(preview.seq,1)
+        preview.native_view=preview.view_ready=True
+        preview.navigate(event)
+        preview.navigate(dict(event,dx=80,end=True))
+        preview.update(paint(12))
+        preview.publish()
+        value=json.loads(self.path.read_bytes())
+        self.assertEqual(value['navigation'],dict(event,dx=80,end=True,w=1600,h=900,serial=3))
+        self.assertEqual(value['seq'],4)
+        path=self.folder/('mask-preview-status-'+self.request['id']+'.json')
+        receipt=dict(id=self.request['id'],session=self.request['session'],seq=4,navigation=3,phase='preview')
+        for bad in [dict(session='obsolete'),dict(id='wrong'),dict(seq=5),dict(phase='commit')]:
+            path.write_text(json.dumps({**receipt,**bad}))
+            self.assertIsNone(preview.view_receipt())
+        path.write_text(json.dumps(receipt))
+        self.assertEqual(preview.view_receipt(),receipt)
+        preview.view_ack=3
+        self.assertIsNone(preview.view_receipt())
+        with self.assertRaises(ValueError):preview.navigate(dict(event,fit=1))
+        preview.navigate(dict(event,fit=True,end=True))
+        preview.publish()
+        self.assertIs(json.loads(self.path.read_bytes())['navigation']['fit'],True)
+        preview.cancel()
+        preview.navigate(event)
+        preview.publish()
+        self.assertNotIn('navigation',json.loads(self.path.read_bytes()))
+
+    def test_native_release_and_repeated_pan_skip_duplicate_refresh_but_zoom_click_survives(self):
+        preview=MaskPreview(8,paint())
+        preview.gradient_view={'viewport':[0,0,1600,900]}
+        preview.gradient_overlay=preview.native_view=preview.view_ready=True
+        wakes=[]
+        preview.set_publish_notifier(lambda:wakes.append(preview.seq))
+        preview.bind(self.folder,self.request)
+        self.assertNotIn('dragging',json.loads(self.path.read_bytes()))
+        preview.release_drag()
+        event=dict(gesture=9,zoom=False,dx=45,dy=3,dpi=2,end=False)
+        preview.navigate(event)
+        preview.navigate(event)
+        preview.navigate(dict(event,end=True))
+        self.assertEqual(wakes,[2])
+        preview.navigate(dict(event,gesture=10,zoom=True,dx=2))
+        preview.navigate(dict(event,gesture=10,zoom=True,dx=2,end=True))
+        preview.navigate(dict(event,gesture=10,zoom=True,dx=2,end=True))
+        self.assertEqual(wakes,[2,3,4])
+        preview.publish()
+        self.assertTrue(json.loads(self.path.read_bytes())['navigation']['end'])
+        preview.update(paint(),commit=True)
+        self.assertEqual(wakes,[2,3,4,5])
+
     def test_coalesces_updates_and_binds_identity(self):
         preview=MaskPreview(8,paint());preview.bind(self.folder,self.request)
         for i in range(1,1001):preview.update(paint(i,50))

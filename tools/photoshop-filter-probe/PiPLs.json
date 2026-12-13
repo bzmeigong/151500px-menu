@@ -25,7 +25,8 @@
       "ComponentVersionDotRevNum": 0,
       "ComponentName": "151500pxTextFilterReply",
       "CodeEntryPointWin64": "AutoPluginMain",
-      "Persistent": true
+      "Persistent": true,
+      "HasTerminology": {"ClassID":"MxPV","EventID":"MxPV"}
     }
   ]
 }

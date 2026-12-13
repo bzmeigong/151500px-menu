@@ -14,6 +14,12 @@ static void drawGradientWindowFrame() {
     if(gradientPanel.overlay && !gradientPanel.terminal)gradientKeyboardFocus();
     if(gradientPanel.dismissRequested)hideGradientEditor();
     if(gradientPanel.editingOpacity())stopGradientSample();
+}
+
+// The layered canvas is independent of ImGui. Rasterize the handles only
+// once for the presented state, never for intermediate numeric input frames.
+static void drawGradientCanvasFrame() {
+    const bool moving=gradientFocusing || gradientRefreshAt || gradientPanel.viewWaiting;
     if(gradientPanel.overlay && !gradientViewDirty && !gradientOwner.hidden && gradientPanel.editable()){
         if(!gradientCanvas.draw(!moving && gradientOwner.foreground(GetForegroundWindow())) &&
             gradientCanvas.view.current() && gradientPanel.editable()){
@@ -169,6 +175,20 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
             ImGui::NewFrame();
             if(gradientWindow){
                 drawGradientWindowFrame();
+                // Drain a bounded burst of numeric key events before presenting.
+                // Preserve ImGui's input ordering, IME and platform frame lifetime.
+                // Yield to pointer/focus messages and never spin on a stalled queue.
+                int remaining=GImGui->InputEventsQueue.Size;
+                for(int pass=0;pass<12 && gradientPanel.queuedNumericInput(*GImGui) &&
+                    GetForegroundWindow()==window && !gradientViewDirty && !gradientOwner.hidden &&
+                    GetTickCount64()-drawT0<16;++pass){
+                    ImGui::Render();finishPlatformFrame();
+                    ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
+                    drawGradientWindowFrame();
+                    if(GImGui->InputEventsQueue.Size>=remaining)break;
+                    remaining=GImGui->InputEventsQueue.Size;
+                }
+                drawGradientCanvasFrame();
             }else {
                 drawMenu();updateCapsMenuKeys();
                 windowNavigationIme(window,IsWindowVisible(window) && !GImGui->PlatformImeData.WantTextInput);

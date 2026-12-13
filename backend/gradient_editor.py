@@ -7,6 +7,7 @@ import math
 import ntpath
 import os
 import secrets
+import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,7 +97,7 @@ def effect_menu_target(snapshot):
 
 def effect_gradient_base(snapshot, target):
     if snapshot.get('available') is not True or snapshot.get('target') != target:
-        raise RuntimeError('当前图层没有可编辑的单个叠加渐变，或需要重新加载新版 UXP')
+        raise RuntimeError('当前图层没有可编辑的叠加渐变，或需要重新加载新版 UXP')
     base = parameters({'revision':snapshot.get('revision'), 'fill':snapshot.get('gradient'),
                        'stroke':{'kind':'solid','enabled':False,'width':0,'rgb':[0,0,0]}})
     if base['fill']['kind'] != 'gradient' or not base['fill']['enabled'] or not base['fill'].get('options'):
@@ -140,6 +141,7 @@ def load_draft(path, base, *, include_css_mode=False):
         raise ValueError('原渐变草稿过大，已保留')
     try:
         value = json.loads(path.read_text('utf-8'))
+        if isinstance(value,dict):value.pop('overlay_index',None)
         for channel in ('fill', 'stroke'):
             if base[channel]['kind'] == 'gradient' and isinstance(value.get(channel), dict):
                 options = value[channel].get('options')
@@ -219,6 +221,8 @@ class GradientEditor:
         self.phase = 'closed'
         self.message = ''
         self.effect_target = False
+        self.effect_slots = []
+        self.effect_index = 0
         self.map_context = None
         self.map_generation = None
         self.shared_map_generation = 0
@@ -258,7 +262,7 @@ class GradientEditor:
                 logging.warning('Shared Gradient Map state was not confirmed', exc_info=True)
             return
         await self.send({'type':'gradient.state','phase':self.phase,'message':self.message,'ack':ack,
-                         'live':self.live, **self.map_tags()})
+                         'live':self.live,'live_view':bool(getattr(self.preview,'view_ready',False)), **self.map_tags()})
 
     def map_tags(self):
         return {'map_mode': True, 'map_generation': self.map_generation} if self.map_context else {}
@@ -633,6 +637,7 @@ class GradientEditor:
                 raise RuntimeError('渐变加载已取消')
             await self.send({'type':'gradient.open','phase':self.phase,'message':self.message,'draft':self.draft,'base':self.base,
                              'title':self.title,'live':self.live,'theme':self.theme,'font':self.font,'channel':self.channel,
+                             'overlays':self.effect_slots,'overlay_index':self.effect_index,
                              'legacy_preview':self.legacy_preview,'clipboard':None if self.map_context else self.clipboard_for_document(),
                              'vector':self.vector,'layer_tint':self.tint if len(self.target['layer_ids'])==1 else '',
                              **self.map_tags()})
@@ -770,6 +775,26 @@ class GradientEditor:
             type(event.get('map_generation')) is not int or event['map_generation'] != self.map_generation
         ):
             return view_task
+        # A standalone MenuHost interleaves frame diagnostics with edits on
+        # stdout. A slow message pump must not tear down a live transaction.
+        if not window.shared and action in ('menu.stall', 'graphics'):
+            if action == 'menu.stall':
+                logging.warning('Gradient window slow frame: total_ms=%s pump_ms=%s',
+                                event.get('total_ms'), event.get('pump_ms'))
+            return view_task
+        if action == 'gradient.navigate':
+            if self.preview and self.phase=='preview' and self.in_scope():
+                self.preview.navigate(event)
+            return view_task
+        if action == 'gradient.slot':
+            index=event.get('index')
+            if (not self.effect_target or self.phase!='editing' or self.preview or self.draft!=self.base or
+                    type(index) is not int or not 0<=index<len(self.effect_slots) or not self.effect_slots[index]):
+                raise ValueError('当前不可切换渐变叠加')
+            await self.flush_draft()
+            self.effect_index=index
+            self.base=self.draft={**self.base,'fill':self.effect_slots[index]}
+            return view_task
         if action == 'gradient.compare':
             await self.compare_original(event.get('active'))
             return view_task
@@ -868,7 +893,7 @@ class GradientEditor:
             if self.phase != 'editing' or self.app.operation_lock.locked() or self.app.bridge.busy:
                 raise RuntimeError('渐变预览尚未结束，本次未聚焦')
             if preview is not None:
-                self.resume_preview_after_view = not self.legacy_preview
+                self.resume_preview_after_view = not self.legacy_preview or getattr(preview,'view_ready',False) is True
 
     async def request_view(self, event):
         generation = self.view_generation
@@ -890,13 +915,14 @@ class GradientEditor:
                 # The old host owns COM until the preview returns. End just the
                 # transient preview before an independent, fresh view read.
                 navigation = self.held_navigation() if tracking and self.legacy_preview and self.overlay_tool else None
+                native_view = getattr(self.preview,'view_ready',False) is True
                 self.preview.cancel()
                 await asyncio.wait_for(asyncio.shield(self.task), 8)
                 if generation != self.view_generation:
                     return
                 if self.phase != 'editing':
                     raise RuntimeError('原渐变恢复未确认')
-                self.resume_preview_after_view = not self.legacy_preview
+                self.resume_preview_after_view = not self.legacy_preview or native_view
                 if navigation and not self.cancel_requested and self.held_navigation() == navigation:
                     self.require_focus()
                     require_available(self.app)
@@ -954,9 +980,15 @@ class GradientEditor:
         # Legacy COM keeps the Photoshop UI thread in a modal script during
         # preview. Showing a saved draft must leave that thread available for
         # the first navigation key. Only a new edit can start that preview.
-        if (generation == self.view_generation and not self.legacy_preview and (entering and not self.initial_preview_attempted or self.resume_preview_after_view)
+        if (generation == self.view_generation and (not self.legacy_preview and entering and not self.initial_preview_attempted or self.resume_preview_after_view)
                 and self.live and view is not None
                 and self.phase == 'editing' and not self.cancel_requested and self.draft != self.base):
+            if self.legacy_preview:
+                # F/rotation require the PS view command to finish first. A
+                # changed, unsupported view must not start blocking COM.
+                if not await self.native_view_available(self.draft):
+                    self.resume_preview_after_view=False
+                    return
             self.initial_preview_attempted = True
             self.resume_preview_after_view = False
             try:
@@ -964,6 +996,19 @@ class GradientEditor:
             except (RuntimeError, ValueError, OSError) as error:
                 self.message = str(error)
             await self.send_state()
+
+    async def native_view_available(self, paint):
+        from .uxp_bridge import gradient_view_candidate,loaded_gradient_view,read_heartbeat
+        from types import SimpleNamespace
+        candidate=SimpleNamespace(gradient_overlay=True,gradient_view=self.view)
+        try:
+            def check():
+                heartbeat=read_heartbeat(self.app.bridge.transport.folder)
+                return (heartbeat.get('session')==self.target['session'] and
+                        gradient_view_candidate(heartbeat,candidate,paint) and loaded_gradient_view(self.owner))
+            return await asyncio.to_thread(check)
+        except (ValueError,OSError,RuntimeError):
+            return False
 
     def in_scope(self):
         desktop = self.app.desktop
@@ -997,8 +1042,32 @@ class GradientEditor:
         if not self.owns_foreground(desktop.gui.GetForegroundWindow()):
             desktop.require_action_focus()
 
-    def require_target(self, target):
+    def await_preview_scope(self):
+        """Worker only. Wait out the dock-to-PS handoff, never grant focus on timeout."""
+        if self.in_scope():
+            return True
+        if not self.legacy_preview or not self.hwnd or not self.owner:
+            return False
+        owner, hwnd = self.owner, self.hwnd
+        deadline = time.monotonic() + .080
+        while time.monotonic() < deadline and not self.cancel_requested:
+            front = self.app.desktop.gui.GetForegroundWindow()
+            if front and front not in (owner, hwnd):
+                return False
+            if (owner, hwnd) != (self.owner, self.hwnd):
+                return False
+            if front and self.in_scope():
+                return True
+            time.sleep(.004)
+        return False
+
+    def require_preview_focus(self):
+        if self.legacy_preview and not self.await_preview_scope():
+            raise RuntimeError('渐变窗口或原 Photoshop 工作区已离开前台')
         self.require_focus()
+
+    def require_target(self, target):
+        self.require_preview_focus()
         if any(target.get(key) != value for key, value in self.target.items()):
             raise RuntimeError('渐变目标已改变，本次未修改')
 
@@ -1123,6 +1192,7 @@ class GradientEditor:
                 if not use_shared:
                     warmup = await windows.enter_async_context(self.warming_window(desktop, owner))
                     await self.show_loading(desktop, epoch, warmup)
+                slots,index=[],0
                 if map_edit:
                     target = frozen
                     base = parameters({'revision':map_context['revision'], 'fill':map_context['gradient'],
@@ -1132,7 +1202,14 @@ class GradientEditor:
                 elif effect:
                     target = frozen
                     observed, base = await self.inspect_effect_target(desktop, epoch, owner, menu, target)
-                    baseline = json.dumps({'effect_gradient':base['fill'],'color':observed['color']},sort_keys=True)
+                    slots=[effect_gradient_base({**observed,'gradient':item},target)['fill'] if item else None
+                           for item in observed.get('overlays',[])]
+                    index=observed.get('overlay_index',0)
+                    if slots and (len(slots)>32 or type(index) is not int or not 0<=index<len(slots) or slots[index]!=base['fill']):
+                        raise RuntimeError('渐变叠加顺序未确认')
+                    baseline = json.dumps({'effect_gradient':slots or base['fill'],'color':observed['color']},sort_keys=True)
+                    if observed.get('native_preview') is True:
+                        base.update(live_preview=True,preview_engine='legacy-com',vector=True)
                     shape = {**observed,'baseline':baseline}
                 else:
                     result = await asyncio.to_thread(app.bridge.transport.call, 'inspect', shape_inspect=True, gradient_details=True)
@@ -1152,6 +1229,12 @@ class GradientEditor:
                 self.refresh_revision = False
                 await self.flush_draft()
                 self.path = draft_path(app.runtime, target, shape)
+                if slots and self.path.exists() and self.path.stat().st_size<=65536:
+                    index=json.loads(self.path.read_bytes()).get('overlay_index',index)
+                    if type(index) is not int or not 0<=index<len(slots) or not slots[index]:
+                        raise ValueError('原叠加渐变草稿位置不匹配')
+                    self.base={**self.base,'fill':slots[index]}
+                self.effect_slots,self.effect_index=slots,index
                 self.draft, saved_css = await asyncio.to_thread(load_draft, self.path, self.base, include_css_mode=True)
                 if map_context:
                     gradient_map.gradient(self.draft['fill'])
@@ -1219,12 +1302,17 @@ class GradientEditor:
             if self.draft_dirty:
                 value, local_css = self.draft, self.legacy_css_draft
                 stored = {**value, 'revision':LEGACY_CSS_DRAFT_REVISION} if local_css else value
+                if self.effect_slots:stored={**stored,'overlay_index':self.effect_index}
                 await asyncio.to_thread(write_draft, self.path, stored)
                 if value is self.draft and local_css == self.legacy_css_draft:
                     self.draft_dirty = False
 
     async def refresh_restored_revision(self):
         if not self.refresh_revision:
+            return
+        if self.effect_target:
+            # UXP revalidates the complete original effect signature and history.
+            self.refresh_revision=False
             return
         self.require_focus()
         result = await asyncio.to_thread(self.app.bridge.transport.call, 'inspect',
@@ -1285,11 +1373,18 @@ class GradientEditor:
                 return
             changed = await self.save(value)
             commit = action == 'gradient.apply'
-            if commit or acknowledge_css or args.get('pointerReleased') or not self.in_scope():await self.flush_draft()
-            if not self.in_scope() and not commit:
+            # Publish a hot frame before flushing its disk draft. The timer
+            # still persists a drag and terminal events always flush first.
+            delayed_flush=bool(args.get('pointerReleased') and getattr(self.preview,'native_view',False))
+            active = self.in_scope()
+            if not active and self.legacy_preview and not commit:
+                active = await asyncio.to_thread(self.await_preview_scope)
+            if commit or acknowledge_css or args.get('pointerReleased') and not delayed_flush or not active:
+                await self.flush_draft()
+            if not active and not commit:
                 self.message = '草稿已保存'
                 return
-            await asyncio.to_thread(self.require_focus)
+            await asyncio.to_thread(self.require_preview_focus)
             if self.preview:
                 if (changed or commit) and not self.preview.update(
                         {**value, 'revision':self.revision or value['revision']}, commit=commit, immediate=True):
@@ -1298,13 +1393,18 @@ class GradientEditor:
                     self.phase = 'applying'
                 elif self.legacy_preview and args.get('pointerReleased') is True:
                     self.preview.release_drag()
-            elif value != self.base and (commit or self.live and (changed or not self.legacy_preview)):
+                if delayed_flush:await self.flush_draft()
+            elif value != self.base and (commit or self.live and (changed or not self.legacy_preview or view_generation is not None)):
                 require_available(self.app)
                 if self.live and self.view is None:
                     try:self.view = await self.read_view()
                     except Exception:self.view = None
                     require_available(self.app)
                     await asyncio.to_thread(self.require_focus)
+                if self.live and self.effect_target:
+                    if not await self.native_view_available(value):
+                        self.live=False
+                        if not commit:return
                 await self.app.operation_lock.acquire()
                 try:
                     await self.refresh_restored_revision()
@@ -1315,6 +1415,8 @@ class GradientEditor:
                 if self.live:
                     preview = self.preview = MaskPreview(self.app.desktop.menu_epoch, value)
                     preview.gradient_overlay = self.legacy_preview
+                    preview.gradient_view = self.view
+                    if self.effect_target:preview.effect_index=self.effect_index
                     if self.legacy_preview and args.get('pointerReleased') is True:
                         preview.release_drag()
                     preview.owner_hwnd = self.owner
@@ -1335,6 +1437,17 @@ class GradientEditor:
                     self.message = '本地草稿 · 应用后写入 Photoshop'
                 else:
                     self.message = '正在编辑渐变' if self.draft_dirty else '草稿已保存'
+
+    async def preview_view(self, preview, receipt):
+        if preview is not self.preview or self.phase!='preview' or preview.phase!='preview':return
+        serial=receipt.get('navigation',0)
+        if type(serial) is int and preview.view_ack<serial<=receipt['seq'] and preview.navigation and serial<=preview.navigation['serial']:
+            self.view=checked_view({**self.view,'matrix':receipt['matrix']})
+            preview.view_ack=serial
+            await self.send({'type':'gradient.navigation','view':self.view})
+        if not preview.view_ready:
+            preview.view_ready=True
+            await self.send_state()
 
     async def preview_progress(self, preview, progress):
         if preview is not self.preview or self.phase != 'preview' or preview.phase != 'preview':
@@ -1362,7 +1475,7 @@ class GradientEditor:
                            'baseline':self.base['fill'],'gradient':value['fill']}
                 result = await self.app.bridge.execute_gradient_map(payload,**routing)
             elif self.effect_target:
-                result = await self.app.bridge.execute_gradient_effect(value['revision'],value['fill'],**routing)
+                result = await self.app.bridge.execute_gradient_effect(value['revision'],value['fill'],**routing,**({'effect_index':self.effect_index} if self.effect_slots else {}))
             else:
                 result = await self.app.bridge.execute_shape(value,**routing)
             await self.finished(result)
