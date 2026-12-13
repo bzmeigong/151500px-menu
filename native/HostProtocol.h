@@ -123,7 +123,11 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         gradientPanel.receive(event);
         if(event.value("live_view",false) && gradientPanel.phase=="preview")
             SetPropW(window,GradientNavigation::liveProperty,gradientOwner.hwnd);
-        else RemovePropW(window,GradientNavigation::liveProperty);
+        else {
+            RemovePropW(window,GradientNavigation::liveProperty);
+            RemovePropW(window,GradientNavigation::rotationHold);
+            RemovePropW(window,GradientNavigation::rotationReady);
+        }
         if(!gradientPanel.editable())gradientLayerTint.hide();
         if(gradientPanel.phase=="error")gradientRefreshAt=gradientNavigationUntil=gradientViewRetryUntil=0;
         if(gradientPanel.phase=="closed" || gradientPanel.phase=="closing")DestroyWindow(window);
@@ -153,7 +157,13 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         GradientCanvasPanel::View next;
         if(gradientPanel.phase=="preview" && gradientPanel.overlay && !gradientViewDirty &&
            !gradientPanel.viewWaiting && gradientCanvas.view.current() && next.bind(event.at("view"),gradientOwner.hwnd))
+        {
             gradientCanvas.updateView(next);
+            const auto rotate=event.value("rotate_ready",0u);
+            if(rotate && reinterpret_cast<ULONG_PTR>(GetPropW(window,GradientNavigation::rotationHold))==rotate)
+                SetPropW(window,GradientNavigation::rotationReady,reinterpret_cast<HANDLE>(ULONG_PTR(rotate)));
+            else RemovePropW(window,GradientNavigation::rotationReady);
+        }
     }else if(type=="gradient.view" && event.at("serial")==gradientViewSerial){
         gradientPanel.viewWaiting=false;
         const bool passive=std::exchange(gradientPassiveView,false);

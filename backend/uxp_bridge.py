@@ -82,7 +82,11 @@ def gradient_view_candidate(heartbeat, preview, paint):
             and matrix[0] in (0.5,1,2) and len(doc) == 2 and 0 < min(doc) <= max(doc) <= 2048)
 
 
+_gradient_module_hint = None
+
+
 def loaded_gradient_view(owner):
+    global _gradient_module_hint
     # Verify the actual loaded module once per editor transaction. Never use
     # the installer lock or the presence of an unloaded file as a capability.
     if os.name != 'nt' or type(owner) is not int or not owner:
@@ -101,11 +105,22 @@ def loaded_gradient_view(owner):
             expected = Path(win32process.GetModuleFileNameEx(handle, 0)).parent / 'Plug-ins' / name
             # The executable path can be resolved through a junction while
             # the module list retains the spelling used at startup.
-            loaded = any(path.name.lower() == name.lower() and path.samefile(expected)
-                         for module in win32process.EnumProcessModules(handle)
-                         for path in (Path(win32process.GetModuleFileNameEx(handle, module)),))
-            return (loaded and digest(name, expected.read_bytes()) == REVISIONS[name][-1]
-                    and photoshop_identity(pid) == identity)
+            # The hint only changes enumeration order. Re-read the module
+            # list, path, file digest and process identity on every dispatch.
+            modules = list(win32process.EnumProcessModules(handle))
+            hint = _gradient_module_hint
+            if hint and hint[0] == identity and hint[1] in modules:
+                modules.remove(hint[1])
+                modules.insert(0, hint[1])
+            for module in modules:
+                path = Path(win32process.GetModuleFileNameEx(handle, module))
+                if path.name.lower() != name.lower() or not path.samefile(expected):
+                    continue
+                if digest(name, expected.read_bytes()) != REVISIONS[name][-1] or photoshop_identity(pid) != identity:
+                    return False
+                _gradient_module_hint = identity, module
+                return True
+            return False
         finally:
             handle.Close()
     except (OSError, RuntimeError, ValueError, WinError):

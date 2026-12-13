@@ -1264,6 +1264,11 @@ class GradientEditor:
                 if map_edit:self.title = '渐变映射' if not any(shape.get(k) for k in ('document_name','layer_name')) else self.title+' · 渐变映射'
                 self.phase = 'editing'
                 self.message = '已恢复上次草稿' if self.draft != self.base else ''
+                if self.live and self.legacy_preview:
+                    # Prime only the module search order during editor setup.
+                    # Preview start always performs its own current checks.
+                    from .uxp_bridge import loaded_gradient_view
+                    asyncio.get_running_loop().run_in_executor(None, loaded_gradient_view, owner)
                 try:
                     if use_shared:
                         await self.start_shared_window(desktop, epoch, menu)
@@ -1444,7 +1449,12 @@ class GradientEditor:
         if type(serial) is int and preview.view_ack<serial<=receipt['seq'] and preview.navigation and serial<=preview.navigation['serial']:
             self.view=checked_view({**self.view,'matrix':receipt['matrix']})
             preview.view_ack=serial
-            await self.send({'type':'gradient.navigation','view':self.view})
+            event={'type':'gradient.navigation','view':self.view}
+            nav=preview.navigation
+            if (serial==nav['serial'] and nav.get('rotate') and not nav['end']
+                    and type(receipt.get('rotate_ready')) is int and receipt['rotate_ready']==nav['gesture']):
+                event['rotate_ready']=nav['gesture']
+            await self.send(event)
         if not preview.view_ready:
             preview.view_ready=True
             await self.send_state()

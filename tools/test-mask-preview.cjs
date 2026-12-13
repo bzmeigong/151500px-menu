@@ -16,7 +16,7 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
    transparency:[0,4096].map(location=>({_obj:'transferSpec',location,midpoint:29,opacity:{_unit:'percentUnit',_value:73}}))}};
  let resumeCalls=0,failCommit=false,histories=0,commits=0,rollbacks=0,sets=0,redraws=0,saved,failRollback=false,failRedraw=false,redrawBlock=null;
  const ps={constants:{LayerKind:{SOLIDFILL:'solid'},DocumentMode:{RGB:'rgb'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16}},
- app:{documents:[doc],activeDocument:doc},action:{batchPlay:async (cs,options)=>{
+ app:{documents:[doc],activeDocument:doc,currentTool:{id:'moveTool'}},action:{batchPlay:async (cs,options)=>{
   if(options.immediateRedraw)redraws++;
   return cs.map(c=>{
   if(options.immediateRedraw){
@@ -33,11 +33,15 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
    if(viewFault==='target')receipt.pxViewLayer++;
    return receipt;
   }
+  if(c._obj==='select' && ['rotateTool','moveTool'].includes(c._target[0]._ref)){
+    if(viewFault==='rotate-denied')return {_obj:'error'};
+    ps.app.currentTool.id=c._target[0]._ref;return {};
+  }
   if(c._obj==='select' && c._target[0]._value==='fitLayersOnScreen'){fitted=true;return {};}
   if(fitted && c._target?.[0]._property==='zoom')return {zoom:{_unit:'percentUnit',_value:3.91555555555556}};
   if(fitted && c._target?.[0]._property==='viewTransform')return {viewTransform:[600/(viewFault==='badFit'?1176:1175),0,0,450/881,-23,-15]};
   if(c._target?.[0]._property==='zoom')return {zoom:{_unit:'percentUnit',_value:redraws && viewFault==='zoom'?2:1}};
-  if(c._target?.[0]._property==='viewTransform')return {viewTransform:[2,0,0,2,0,redraws&&viewFault==='drift'?1:0]};
+  if(c._target?.[0]._property==='viewTransform')return {viewTransform:viewFault==='rotate' && redraws>=3?[0,2,-2,0,44,55]:[2,0,0,2,0,redraws&&viewFault==='drift'?1:0]};
   if(c._obj==='set'){
    assert.equal(c._options.dialogOptions,'silent');
    if(c.to._obj==='layer'){
@@ -84,13 +88,27 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
  const packet=(seq,phase='preview',mask={feather:seq,density:70})=>({id:request.id,session:request.session,token:request.token,
   seq,phase,lease_until_ms:Date.now()+4000,paint:{...copy(paint),mask}});
  const state=()=>({histories,commits,rollbacks,resumeCalls,sets,redraws,siblingReads,catalogReads,mask:{feather:layer.vectorMaskFeather,density:layer.vectorMaskDensity}});
- return {api,request,packet,layer,state,fail:()=>{failRollback=true;},color:()=>fill.color,
+ return {api,request,packet,layer,state,tool:()=>ps.app.currentTool.id,fail:()=>{failRollback=true;},color:()=>fill.color,
   failCommit:()=>{failCommit=true;},switchTarget:()=>{doc.activeLayers=[{...layer,id:31}];},
   blockRedraw:()=>{let release;redrawBlock=new Promise(resolve=>{release=resolve;});return ()=>{redrawBlock=null;release();};},
   raw:()=>copy({fill,stroke}),external:()=>{fill.color.red=213;},failRedraw:()=>{failRedraw=true;}};
 }
 async function main(){
  let count=0;
+ for(const fault of ['rotate','rotate-denied','cancel-held']){
+   const f=await fixture(false,true,false,false,true,fault),initial=f.raw(),views=[];
+   const frames=['preview','preview',fault==='cancel-held'?'cancel':'preview','preview','cancel']
+     .map((phase,i)=>f.packet(i+1,phase,f.request.paint.mask));
+   for(const p of frames)p.paint.fill.stops[0].rgb=[90,80,70];
+   frames[3].paint.fill.stops[0].rgb=[120,120,120];
+   for(const i of [1,2])frames[i].navigation={serial:i+1,rotate:true,gesture:9,dx:0,dy:0,dpi:2,zoom:false,end:i===2};
+   const result=await f.api.setLabel({...f.request,gradient_view_v1:true},{gradientView:true,read:async()=>frames.shift(),
+     applied:async v=>views.push(v)});
+   assert.equal(views[1].rotate_ready,fault==='rotate-denied'?undefined:9);
+   if(fault==='rotate')assert.deepEqual(views[3].matrix,[0,2,-2,0,44,55]);
+   assert.equal(f.tool(),'moveTool');assert.equal(result.rollback_verified,true);
+   assert.equal(f.state().histories,1);assert.deepEqual(initial,f.raw());count++;
+ }
  for(const fault of ['','old','target','missing','drift','zoom','pulse','fit','badFit']){
   const preflight=['old','target','missing'].includes(fault);
   const f=await fixture(false,true,false,false,true,fault),original=f.raw();

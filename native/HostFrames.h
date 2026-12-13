@@ -20,7 +20,8 @@ static void drawGradientWindowFrame() {
 // once for the presented state, never for intermediate numeric input frames.
 static void drawGradientCanvasFrame() {
     const bool moving=gradientFocusing || gradientRefreshAt || gradientPanel.viewWaiting;
-    if(gradientPanel.overlay && !gradientViewDirty && !gradientOwner.hidden && gradientPanel.editable()){
+    if(gradientPanel.overlay && !gradientViewDirty && !gradientOwner.hidden && gradientPanel.editable() &&
+       !GetPropW(window,GradientNavigation::rotationHold)){
         if(!gradientCanvas.draw(!moving && gradientOwner.foreground(GetForegroundWindow())) &&
             gradientCanvas.view.current() && gradientPanel.editable()){
             failGradientOverlay("当前渐变无法在画布上显示控制柄");

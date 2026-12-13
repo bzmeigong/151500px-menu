@@ -785,15 +785,47 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       });
     }
     const invalid=()=>{throw Error('渐变视口回执或变换校验失败');};
-    return async function refresh(command=null,nav=null) {
+    // Keep the interactive modal history open during a real Rotate View
+    // gesture. Only acknowledge the mouse route after reading back the tool.
+    let previousTool=null;
+    async function selectTool(id) {
+      const [reply]=await ps.action.batchPlay([{_obj:'select',_target:[{_ref:id}],
+        _options:{dialogOptions:'dontDisplay'}}],{});
+      return !!reply && reply._obj!=='error' && ps.app.currentTool.id===id;
+    }
+    async function releaseRotation(){
+      if(!previousTool)return;
+      const tool=previousTool;
+      previousTool=null;
+      if(ps.app.currentTool.id==='rotateTool' && tool!=='rotateTool' && !await selectTool(tool))
+        throw Error('无法恢复旋转前的工具');
+    }
+    const axes=m=>[Math.hypot(m[0],m[1]),0,0,Math.hypot(m[2],m[3])];
+    const validAxes=m=>m[0]*m[3]-m[1]*m[2]>0 &&
+      Math.abs(m[0]*m[2]+m[1]*m[3])<=1e-5;
+    async function refresh(command=null,nav=null) {
       const started=Date.now(),first=!seq,ops=[];
       const expected={pxViewToken:token,pxViewSequence:++seq,pxViewDocument:identity.documentID,
         pxViewLayer:identity.layerID,pxViewPhase:0,pxViewSeconds:Math.floor(started/1000),pxViewMillis:started%1000};
-      let wanted=ratio;
+      let wanted=ratio,rotation=nav?.rotate===true,ready=0;
+      if(rotation){
+        if(first || !Number.isSafeInteger(nav.gesture) || nav.gesture<=0 || nav.gesture>4294967295 ||
+           nav.zoom!==false || nav.fit || nav.dx!==0 || nav.dy!==0 || typeof nav.end!=='boolean')invalid();
+        if(nav.end)await releaseRotation();
+        else {
+          const tool=ps.app.currentTool?.id;
+          if(!previousTool && typeof tool==='string' && /^[a-zA-Z][a-zA-Z0-9]{0,95}$/.test(tool)){
+            previousTool=tool;
+            if(tool!=='rotateTool')await selectTool('rotateTool');
+          }
+          if(previousTool && ps.app.currentTool?.id==='rotateTool')ready=nav.gesture;
+        }
+        if(!singleTarget(ps.app.activeDocument,ps.app.activeDocument.activeLayers[0],identity))invalid();
+      }
       if(first)ops.push({_obj:'$MxPV',...expected,_options:{dialogOptions:'dontDisplay'}});
       else {
         if(command)ops.push(command);
-        if(nav){
+        if(nav && !rotation){
           if(!Number.isSafeInteger(nav.gesture) || nav.gesture<1 || typeof nav.zoom!=='boolean' ||
              ![nav.dx,nav.dy,nav.w,nav.h,nav.dpi].every(Number.isFinite) || nav.dpi<.5 || nav.dpi>8 ||
              Math.max(Math.abs(nav.dx),Math.abs(nav.dy),Math.abs(nav.w),Math.abs(nav.h))>65536)invalid();
@@ -811,13 +843,13 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             wanted=Math.max(.5,Math.min(4,gesture.ratio*factor));
           }else{
             const m=gesture.m,pixel=n=>({_unit:'pixelsUnit',_value:n});
-            ops.push(set('center',{_obj:'paint',horizontal:pixel(m[4]+m[0]*(nav.w/2-nav.dx)/nav.dpi),
-              vertical:pixel(m[5]+m[3]*(nav.h/2-nav.dy)/nav.dpi)}));
+            ops.push(set('center',{_obj:'paint',horizontal:pixel(m[4]+(m[0]*(nav.w/2-nav.dx)+m[2]*(nav.h/2-nav.dy))/nav.dpi),
+              vertical:pixel(m[5]+(m[1]*(nav.w/2-nav.dx)+m[3]*(nav.h/2-nav.dy))/nav.dpi)}));
           }
         }
         // Both zoom writes and their readbacks run in the same PS batch.
         // No pending refresh or second plugin entry on release/commit.
-        ops.push(zoom(wanted+(wanted>=4?-.0001:.0001)),zoom(wanted));
+        if(!rotation || command)ops.push(zoom(wanted+(wanted>=4?-.0001:.0001)),zoom(wanted));
       }
       ops.push(get('viewTransform'),get('zoom'));
       const reply=await ps.action.batchPlay(ops,first?{}:{immediateRedraw:true,continueOnError:true});
@@ -825,15 +857,20 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       const ack=reply[0],matrix=reply[reply.length-2].viewTransform,z=reply[reply.length-1].zoom;
       if(first && (ack.pxViewVersion!==1 || ack.pxViewReceipt!==seq || !Object.keys(expected).every(k=>ack[k]===expected[k])))invalid();
       if(!Array.isArray(matrix) || matrix.length!==6 || !matrix.every(Number.isFinite) ||
-         matrix[1]!==0 || matrix[2]!==0 || matrix[0]<=0 || matrix[3]<=0 ||
+         !validAxes(matrix) ||
          !z || !hasUnit(z,'percentUnit') || z._value<.5 || z._value>4 ||
-         (first?matrix[0]!==matrix[3] || ![.5,1,2].includes(matrix[0]):Math.abs(z._value-wanted)>1e-6 ||
-          !matchesScale(matrix,z._value) ||
+         (first?matrix[1]!==0 || matrix[2]!==0 || matrix[0]!==matrix[3] || ![.5,1,2].includes(matrix[0]):Math.abs(z._value-wanted)>1e-6 ||
+          !matchesScale(axes(matrix),z._value) ||
+          !rotation &&
+          (Math.abs(matrix[1]*baseline[0]-matrix[0]*baseline[1])>1e-5 || matrix[0]*baseline[0]+matrix[1]*baseline[1]<=0) ||
           !nav && matrix.some((n,i)=>Math.abs(n-baseline[i])>1e-6)))invalid();
       if(first)unit=matrix[0]*z._value;
       baseline=matrix;ratio=z._value;
-      return {redraw_method:'8li.MxPV',refresh_path:'batch',redraw_ms:Date.now()-started,view_sequence:seq,matrix};
-    };
+      return {redraw_method:'8li.MxPV',refresh_path:'batch',redraw_ms:Date.now()-started,view_sequence:seq,matrix,
+        ...(ready?{rotate_ready:ready}:{})};
+    }
+    refresh.releaseRotation=releaseRotation;
+    return refresh;
   }
   async function redrawPreview(identity,io) {
     if(io?.refreshView)return io.refreshView();
@@ -864,6 +901,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     const close=(a,b)=>!a&&!b || !!a&&!!b&&Math.abs(a.feather-b.feather)<=.01 && Math.abs(a.density-b.density)<=100/255+.001;
     const read=()=>({feather:anchor.vectorMaskFeather,density:anchor.vectorMaskDensity});
     const target=()=>singleTarget(doc,anchor,identity);
+    try {
     while(true) {
       let frameMs=null;
       if(context.isCancelled)throw Error('Photoshop cancelled preview');
@@ -877,7 +915,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
         lease=packet.lease_until_ms;
         if(lease<now)return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'lease-expired'};
         if(io.refreshView && packet.seq===seq && packet.phase==='preview'){
-          await new Promise(resolve=>setTimeout(resolve,10));continue;
+          await new Promise(resolve=>setTimeout(resolve,6));continue;
         }
         if(!target())throw Error('Preview target changed');
         if(packet.phase==='cancel')return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'cancel'};
@@ -928,6 +966,9 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       if(!packet && Date.now()>lease)return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'lease-expired'};
       await new Promise(resolve=>setTimeout(resolve,io.refreshView?(frameMs===null?10:1):frameMs===null?40:Math.max(8,20-frameMs)));
     }
+    } finally {
+      if(io.refreshView?.releaseRotation)await io.refreshView.releaseRotation();
+    }
   }
   async function rollbackGeometry(doc,id,vector) {
     const scope=[{_ref:'layer',_id:id},{_ref:'document',_id:doc.id}];
@@ -974,7 +1015,10 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       const actual=await capture(),expected=request.target;
       if(expected?.session!==session || actual.document_id!==expected.document_id || actual.active_layer_id!==expected.active_layer_id || actual.layer_ids.join(',')!==expected.layer_ids?.join(','))throw Error('Document or layer target changed');
       await stage('read-initial-paint');
-      const details=extendedPaint(params),eligibility=selectionContext(true),before=await observe(eligibility,true,null,null,details);
+      // Reuse only the pattern list for this unchanged editor. Always read
+      // the live layer, masks, lock state, color signature and revision.
+      const catalogSnapshot=syncView && cache?.data?.revision===params.revision ? cache.data : null;
+      const details=extendedPaint(params),eligibility=selectionContext(true),before=await observe(eligibility,true,catalogSnapshot,null,details);
       if(!before.available || before.revision!==params.revision)throw Error('填充／描边已改变，请重新打开菜单；本次未修改');
       if(preview && !before.live_preview)throw Error('原生颜色通道使用本地草稿，确认后写入');
       if(params.mask && (!before.vector || !before.mask))throw Error('当前图层不支持矢量蒙版羽化／密度；本次未修改');

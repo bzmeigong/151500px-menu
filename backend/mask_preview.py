@@ -24,6 +24,7 @@ class MaskPreview:
         self.native_view = False
         self.navigation = None
         self.view_ack = 0
+        self.frame_ack = 0
         self.view_ready = False
         self.released_seq = 0
         self.binding = None
@@ -87,17 +88,22 @@ class MaskPreview:
             if (any(type(event.get(k)) is not int for k in ('gesture','dx','dy')) or
                     not 0 < event['gesture'] < 2**32 or max(abs(event['dx']),abs(event['dy'])) > 65535 or
                     type(event.get('dpi')) not in (int,float) or not .5 <= event['dpi'] <= 8 or
-                    type(event.get('fit',False)) is not bool or
+                    type(event.get('fit',False)) is not bool or type(event.get('rotate',False)) is not bool or
+                    event.get('rotate') and (event.get('fit') or event['zoom'] or event['dx'] or event['dy']) or
                     any(type(event.get(k)) is not bool for k in ('zoom','end'))):
                 raise ValueError('无效渐变导航参数')
             l,t,r,b = self.gradient_view['viewport']
             nav = dict(w=r-l,h=b-t, **{k:event[k] for k in ('gesture','dx','dy','dpi','zoom','end')})
             if event.get('fit'):
                 nav['fit'] = True
+            if event.get('rotate'):
+                nav['rotate'] = True
             # The UXP gesture is absolute. A release at the last position
             # only differs from motion for a Z click (which doubles zoom).
             last = self.navigation
-            if last and not nav.get('fit') and not last.get('fit') and all(
+            if last and last.get('rotate') and not last['end'] and not nav.get('rotate'):
+                return
+            if last and not nav.get('rotate') and not last.get('rotate') and not nav.get('fit') and not last.get('fit') and all(
                     last[k] == nav[k] for k in ('gesture','dx','dy','dpi','zoom','w','h')):
                 if last['end'] or not nav['end'] or not nav['zoom'] or abs(nav['dx']) >= 3:
                     return
@@ -110,7 +116,7 @@ class MaskPreview:
         with self.lock:
             if not self.binding or not self.native_view or self.phase != 'preview':
                 return
-            if self.view_ready and (not self.navigation or self.view_ack >= self.navigation['serial']):
+            if self.view_ready and self.frame_ack>=self.seq and (not self.navigation or self.view_ack >= self.navigation['serial']):
                 return
             folder,identity = self.binding
             seq = self.seq
@@ -121,6 +127,7 @@ class MaskPreview:
             if (value['id']==identity['id'] and value['session']==identity['session'] and
                     value['phase']=='preview' and type(value['seq']) is int and 0<value['seq']<=seq and
                     (self.view_ready or value.get('refresh_path')=='batch')):
+                self.frame_ack=max(self.frame_ack,value['seq'])
                 return value
         except (OSError,ValueError,KeyError,TypeError):
             return
@@ -189,7 +196,7 @@ class MaskPreview:
         with self.lock:
             binding, phase, closed, seq = self.binding, self.phase, self.closed, self.seq
         if closed:return None
-        if binding and read:
+        if binding and read and not (self.native_view and phase=='preview' and self.frame_ack):
             folder, identity = binding
             try:
                 path=folder/('preview-progress-'+identity['id']+'.json')
@@ -205,6 +212,8 @@ class MaskPreview:
                     self.progress_value={k:value[k] for k in ('stage','done','total','frame','serial')}
             except (OSError,ValueError,TypeError):pass
         value=dict(self.progress_value or {'stage':'prepare','done':0,'total':0,'frame':0,'serial':0})
+        if self.native_view and phase=='preview' and self.frame_ack:
+            value=dict(stage='ready',frame=self.frame_ack,serial=self.frame_ack,done=0,total=0)
         value.update(type='preview.progress',epoch=self.epoch,phase=phase,
                      operation='批量羽化／密度' if self.paint.get('mask_batch') else '填充／描边／蒙版')
         # Cancellation has been requested, not necessarily accepted by PS yet.

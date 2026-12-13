@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.224';
+const probeVersion = '0.3.225';
 let moveGuard=null;
 const smartPasteCommand = 'clipboard.smartPaste';
 const mapWriteCommand = 'gradient.mapDiagnostic';
@@ -799,7 +799,7 @@ async function probe(reason) {
       if(stage==='restore')progressRestoring=true;
       // The paired frame receipt already reports the verified write. Do
       // not serialize two extra progress files ahead of each live update.
-      if(request.gradient_view_v1 && !progressRestoring && (stage==='verify' || stage==='write'))return;
+      if(request.gradient_view_v1 && !progressRestoring && ['verify','write','prepare','ready'].includes(stage))return;
       const now=Date.now(),key=stage+':'+progressFrame;
       if(key===progressLast && now-progressAt<100 && done!==total)return;
       progressLast=key;progressAt=now;
@@ -985,7 +985,7 @@ async function probe(reason) {
           gradientView:request.gradient_view_v1===true && hostVersion==='24.0.1' && legacyPreview,
           progress:previewProgress,
           read:boundedPreviewRead(async()=>{
-            await publishHeartbeat(folder,'mask-preview',1000,{phase:'preview'});
+            if(Date.now()-lastHeartbeat>=1000)await publishHeartbeat(folder,'mask-preview',1000,{phase:'preview'});
             try {
               const raw=await (await folder.getEntry('mask-preview-'+request.id+'.json')).read();
               if(raw.length>16384)throw Error('Preview mailbox exceeds limit');

@@ -169,6 +169,19 @@ static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp
     if(msg==GradientNavigation::editKeyFirst+GradientNavigation::CompareUp && gradientOwner.hwnd==reinterpret_cast<HWND>(wp)){
         gradientPanel.compare(false);return 0;
     }
+    if(msg==GradientNavigation::liveRotate){
+        RemovePropW(hwnd,GradientNavigation::rotationReady);
+        if(!lp)RemovePropW(hwnd,GradientNavigation::rotationHold);
+        if(GetPropW(hwnd,GradientNavigation::liveProperty)!=gradientOwner.hwnd ||
+           !gradientPanel.overlay || !gradientPanel.editable() || !wp)return 0;
+        if(lp && (!gradientCanvas.view.current() || gradientViewDirty || gradientPanel.viewWaiting ||
+            !gradientOwner.foreground(GetForegroundWindow()) && GetForegroundWindow()!=hwnd))return 0;
+        if(lp)SetPropW(hwnd,GradientNavigation::rotationHold,reinterpret_cast<HANDLE>(wp));
+        gradientCanvas.hide();
+        std::cout<<Json{{"type","gradient.navigate"},{"gesture",unsigned(wp)},{"rotate",true},{"end",!lp},
+            {"zoom",false},{"dx",0},{"dy",0},{"dpi",gradientCanvas.view.dpi}}.dump()<<std::endl;
+        return 0;
+    }
     if(msg==GradientNavigation::liveDrag){
         static POINT origin{};
         static int tool=0;

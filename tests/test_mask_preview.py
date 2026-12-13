@@ -26,6 +26,29 @@ class MaskPreviewTests(unittest.TestCase):
         self.request={'id':'a'*32,'session':'test-session','token':'local-only'}
         self.path=self.folder/('mask-preview-'+self.request['id']+'.json')
 
+    def test_rotate_pair_and_feedback_match_the_latest_frame(self):
+        preview=MaskPreview(8,paint())
+        preview.gradient_view={'viewport':[0,0,1600,900]}
+        preview.bind(self.folder,self.request)
+        preview.native_view=preview.view_ready=True
+        rotate=dict(gesture=4,rotate=True,dx=0,dy=0,zoom=False,end=False,dpi=2)
+        for bad in (dict(rotate,zoom=True),dict(rotate,dx=1),dict(rotate,rotate=1)):
+            with self.assertRaises(ValueError):preview.navigate(bad)
+        preview.navigate(rotate)
+        preview.navigate(dict(rotate,rotate=False,dx=30))
+        self.assertEqual(preview.seq,2)
+        preview.navigate(dict(rotate,end=True))
+        preview.publish()
+        self.assertTrue(json.loads(self.path.read_bytes())['navigation']['end'])
+        self.assertEqual(preview.seq,3)
+        receipt=dict(id=self.request['id'],session=self.request['session'],phase='preview',seq=3)
+        dest=self.folder/('mask-preview-status-'+self.request['id']+'.json')
+        dest.write_text(json.dumps(receipt))
+        preview.view_receipt()
+        self.assertEqual(preview.progress()['stage'],'ready')
+        preview.update(paint(3))
+        self.assertEqual(preview.progress()['stage'],'latest')
+
     def test_navigation_retains_the_last_absolute_drag_and_rejects_stale_views(self):
         preview=MaskPreview(8,paint())
         preview.gradient_view={'viewport':[40,10,1640,910]}

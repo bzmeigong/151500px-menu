@@ -13,6 +13,9 @@ inline constexpr UINT navigationDown=WM_APP+91;
 inline constexpr UINT navigationUp=WM_APP+92;
 inline constexpr wchar_t liveProperty[]=L"PhotoshopMenu.GradientNavigation.Live.v1";
 inline constexpr UINT liveDrag=WM_APP+93;
+inline constexpr UINT liveRotate=WM_APP+94;
+inline constexpr wchar_t rotationHold[]=L"PhotoshopMenu.GradientNavigation.Rotating.v1";
+inline constexpr wchar_t rotationReady[]=L"PhotoshopMenu.GradientNavigation.Rotate.v1";
 inline bool navigationIntent(int key,bool modified){
     return !modified && (key=='Z' || key=='R' || key==VK_SPACE || key=='F');
 }

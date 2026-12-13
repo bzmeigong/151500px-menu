@@ -353,6 +353,14 @@ static constexpr UINT rawChordReleaseMessage=WM_APP+36;
 static constexpr WPARAM RenewDeaf=1, RenewMissedInPs=2, RenewExplicit=3, RenewRetry=4;
 static std::array<bool,256> gradientBlocked{};
 static HWND liveKeyEditor=nullptr;
+static HWND rotationEditor=nullptr;
+static unsigned rotationSerial=0;
+static int rotationKey=-1;
+static bool rotationDown=false,rotationSuppressed=false;
+static void endLiveRotation(){
+    if(rotationEditor)PostMessageW(rotationEditor,GradientNavigation::liveRotate,rotationSerial,0);
+    rotationEditor=nullptr;rotationKey=-1;
+}
 static int liveKey=0,livePhysicalKey=0;
 static std::array<bool,256> keyPressed{};
 static std::array<bool,256> rawKeyDown{};
@@ -1528,6 +1536,10 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
                 reinterpret_cast<WPARAM>(compareOwner),reinterpret_cast<LPARAM>(foreground));
             compareEditor=compareOwner=nullptr;
         }
+        if(!down && key==rotationKey){
+            rotationKey=-1;
+            if(!rotationDown)endLiveRotation();
+        }
         if(!down && key==livePhysicalKey)liveKeyEditor=nullptr;
         if(gradientBlocked[key]){
             if(!down)gradientBlocked[key]=false;
@@ -1545,12 +1557,22 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
                 }
             }
         }
-        if(down && !repeated && config.gradient && (logical=='Z' || logical==VK_SPACE || logical=='F') &&
+        if(down && !repeated && config.gradient && (logical=='Z' || logical==VK_SPACE || logical=='F' || logical=='R') &&
            !keys.modified() && !(input.flags&LLKHF_ALTDOWN) && !keys.held[VK_CAPITAL] &&
            GetPropW(config.gradient,GradientNavigation::liveProperty)==config.gradientOwner &&
            gradientNavigationLocked(config) && !GradientNavigation::sampling(config.gradient) &&
            (gradientCanvasFocused(foreground,config) || (foreground==config.gradient &&
             GetPropW(foreground,GradientNavigation::editorIdleProperty)==config.gradientOwner))){
+            if(logical=='R'){
+                if(!rotationEditor && !liveKeyEditor){
+                    if(++rotationSerial==0)++rotationSerial;
+                    if(PostMessageW(config.gradient,GradientNavigation::liveRotate,rotationSerial,1)){
+                        rotationEditor=config.gradient;rotationKey=key;
+                    }
+                }
+                gradientBlocked[key]=true;return 1;
+            }
+            if(rotationEditor){gradientBlocked[key]=true;return 1;}
             if(logical=='F'){
                 if(PostMessageW(config.gradient,GradientNavigation::liveDrag,'F',0)){
                     gradientBlocked[key]=true;return 1;
@@ -1810,6 +1832,29 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
         const auto& mouse=*reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
         // The modal host cannot service its temporary tools. Own the full
         // click pair, even if the key, focus or preview changes before up.
+        // Never give a pending rotation press to the underlying paint or
+        // move tool. A real pair goes through only after this gesture's ACK.
+        if(message==WM_LBUTTONUP && rotationSuppressed){rotationSuppressed=false;return 1;}
+        if(message==WM_LBUTTONUP && rotationDown){
+            rotationDown=false;
+            if(rotationKey<0)endLiveRotation();
+            return timing.next(code,message,data);
+        }
+        if(message==WM_LBUTTONDOWN && rotationEditor && rotationEditor==config.gradient &&
+           gradientNavigationLocked(config) && gradientWorkspace(foreground,config)){
+            const auto image=static_cast<HWND>(GetPropW(rotationEditor,GradientNavigation::imageProperty));
+            const auto hit=WindowFromPoint(mouse.pt);
+            if(image && (hit==image || IsChild(image,hit) || GradientNavigation::canvasInput(hit,rotationEditor))){
+                if(hit==image && rotationKey>=0 && gradientCanvasFocused(foreground,config) &&
+                   GetPropW(rotationEditor,GradientNavigation::liveProperty)==config.gradientOwner &&
+                   reinterpret_cast<ULONG_PTR>(GetPropW(rotationEditor,GradientNavigation::rotationReady))==rotationSerial){
+                    rotationDown=true;
+                    return timing.next(code,message,data);
+                }
+                rotationSuppressed=true;
+                return 1;
+            }
+        }
         static HWND dragEditor=nullptr;
         static ULONGLONG lastDrag=0;
         if(dragEditor && (message==WM_MOUSEMOVE || message==WM_LBUTTONUP)){
