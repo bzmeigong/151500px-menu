@@ -632,8 +632,10 @@ static void drawToolBar() {
     if(panelKind==3 || panelKind==4)return;
     const float h=menuControlHeight*scale;
     auto* draw=ImGui::GetWindowDrawList();POINT cursor{};GetCursorPos(&cursor);
+    // Keep the editing stack on the fill side, opposite adjacent selection.
+    const bool onRight=holdRows[0].right<pieCenter.x;
     const auto row=[&](RECT& bounds,const char* label,const char* id,auto activate,LONG top,bool enabled,int icon,
-                      bool onRight=false,bool requireVisible=false){
+                      bool requireVisible=false){
         auto* font=menuFont(MenuTextRole::Control);
         const auto extent=font->CalcTextSizeA(basicLabelSize(),FLT_MAX,0,label);
         const float indent=figmaBasicLeftPadding*scale;
@@ -660,7 +662,7 @@ static void drawToolBar() {
     };
     if(hasTextToolTarget())row(toolRow,textToolLabel(),"##typeset-tool",[]{menuTools.open("typeset");},holdRows[0].top,toolEnabled(1),0);
     if(gradientMapMenuTarget())row(gradientMapToolRow,gradientMapMenuLabel,"##gradient-map-tool",openGradientMapMenu,
-        holdRows[0].top,!gradientLaunching,14,holdRows[0].right<pieCenter.x,true);
+        holdRows[0].top,!gradientLaunching,14,true);
     if(panelKind==1){
         const auto top=holdRows[0].top-(toolRow.right?LONG(std::ceil(h+menuCompactGap*scale)):0);
         row(tableToolRow,"表格","##canvas-table-tool",[]{menuTools.open("table");},top,canExecute(),86);

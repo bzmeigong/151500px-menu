@@ -3653,7 +3653,9 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         if(!menuToolsVisible() || menuTools.mode!="search")throw std::runtime_error("Ctrl+F must open layer search from the menu");
         numberFrame(ImGuiKey_F,false);io.AddKeyEvent(ImGuiMod_Ctrl,false);menuTools.reset();numberFrame(ImGuiKey_None,false);
         setHoldMode(true);holdMoved=true;
-        for(int kind:{0,1,2,3,4}){
+        const bool savedTextSide=shapePanelRight;
+        for(bool dockRight:{false,true})for(int kind:{0,1,2,3,4}){
+            shapePanelRight=dockRight;
             panelKind=kind;layerKind=2;numberFrame(ImGuiKey_None,false);
             if(toolRow.right)throw std::runtime_error("Caps retained a search entry or a non-text split entry");
             layerKind=4;numberFrame(ImGuiKey_None,false);
@@ -3662,17 +3664,25 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                 throw std::runtime_error("Text tool eligibility depends on mouse panel instead of selected layer");
             if(textMenu){
                 const auto select=holdRows[0],typeset=toolRow;
-                if(select.left<=pieCenter.x || typeset.right>=pieCenter.x || typeset.top!=select.top || typeset.bottom!=select.bottom ||
+                if((dockRight?(select.right>=pieCenter.x || typeset.left<=pieCenter.x):
+                              (select.left<=pieCenter.x || typeset.right>=pieCenter.x)) ||
+                   typeset.top!=select.top || typeset.bottom!=select.bottom ||
                    holdActionAt({(select.left+select.right)/2,(select.top+select.bottom)/2})!=0 ||
                    holdActionAt({(typeset.left+typeset.right)/2,(typeset.top+typeset.bottom)/2})!=71)
                     throw std::runtime_error("Typeset and adjacent selection lost their left/right positions or hit targets");
+                if(kind==1){
+                    for(const auto& row:{newTextToolRow,tableToolRow})
+                        if(IsRectEmpty(&row) || (dockRight?row.left!=typeset.left:row.right!=typeset.right))
+                            throw std::runtime_error("Canvas text tools must follow the fill side together");
+                }
                 layerKind=5;textSourceLayer=false;numberFrame(ImGuiKey_None,false);
                 if(toolRow.right || toolEnabled(1))throw std::runtime_error("An ordinary smart object exposed a text source");
                 textSourceLayer=true;numberFrame(ImGuiKey_None,false);
-                if(std::strcmp(textToolLabel(),"文字源") || toolRow.right!=typeset.right || toolRow.top!=typeset.top || holdRows[0].left!=select.left)
+                if(std::strcmp(textToolLabel(),"文字源") || (dockRight?toolRow.left!=typeset.left:toolRow.right!=typeset.right) ||
+                   toolRow.top!=typeset.top || holdRows[0].left!=select.left)
                     throw std::runtime_error("Opening an existing text object moved the side controls");
                 tableSourceLayer=true;numberFrame(ImGuiKey_None,false);
-                if(std::strcmp(textToolLabel(),"编辑表格") || toolRow.right!=typeset.right || toolRow.top!=typeset.top ||
+                if(std::strcmp(textToolLabel(),"编辑表格") || (dockRight?toolRow.left!=typeset.left:toolRow.right!=typeset.right) || toolRow.top!=typeset.top ||
                    holdActionAt({(toolRow.left+toolRow.right)/2,(toolRow.top+toolRow.bottom)/2})!=71)
                     throw std::runtime_error("Opening an existing table lost its own label or action");
                 layerKind=4;textSourceLayer=tableSourceLayer=false;
@@ -3683,6 +3693,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             if(toolEnabled(1))throw std::runtime_error("Locked text enabled split");
             layerLocked=false;
         }
+        shapePanelRight=savedTextSide;
         panelKind=2;layerKind=4;
         numberFrame(ImGuiKey_None,false);
         if(toolRow.right!=LONG(std::lround(pieCenter.x-menuQuickGroupOffset*scale)) || toolRow.top!=holdRows[0].top)
