@@ -49,7 +49,12 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
   if(fitted && c._target?.[0]._property==='zoom')return {zoom:{_unit:'percentUnit',_value:3.91555555555556}};
   if(fitted && c._target?.[0]._property==='viewTransform')return {viewTransform:[600/(viewFault==='badFit'?1176:1175),0,0,450/881,-23,-15]};
   if(c._target?.[0]._property==='zoom')return {zoom:{_unit:'percentUnit',_value:redraws && viewFault==='zoom'?2:1}};
-  if(c._target?.[0]._property==='viewTransform')return {viewTransform:viewFault==='rotate' && redraws>=3?[0,2,-2,0,44,55]:[2,0,0,2,0,redraws&&viewFault==='drift'?1:0]};
+  if(c._target?.[0]._property==='viewTransform' && viewFault==='reflected')return {viewTransform:[0,2,2,0,44,55]};
+  if(c._target?.[0]._property==='viewTransform' && viewFault.startsWith('origin-')){
+    const shift=viewFault==='origin-round' ? .00024 : .1;
+    return {viewTransform:[0,2,-2,0,44+redraws*shift,55]};
+  }
+  if(c._target?.[0]._property==='viewTransform')return {viewTransform:viewFault==='resume-rotation'||viewFault==='rotate' && redraws>=3?[0,2,-2,0,44,55]:[2,0,0,2,0,redraws&&viewFault==='drift'?1:0]};
   if(c._obj==='set'){
    assert.equal(c._options.dialogOptions,'silent');
    if(c.to._obj==='layer'){
@@ -126,6 +131,32 @@ async function main(){
    else assert.equal((await run).rollback_verified,true);
    assert.equal(f.state().sets,['cancel','wrong-base'].includes(fault)?0:1);
    assert.deepEqual(old,f.raw());count++;
+ }
+ for(const fault of ['','rotate-unknown','rotate-all','rotate-denied','changed-tool']){
+   const f=await fixture(false,true,false,false,true,fault),initial=f.raw();
+   const frames=['preview','cancel'].map((phase,i)=>f.packet(i+1,phase,f.request.paint.mask));
+   frames[0].paint.fill.stops[0].rgb=[90,80,70];
+   frames[1].rotation_exit={gesture:42,tool:fault==='changed-tool'?'zoomTool':'moveTool'};
+   const result=await f.api.setLabel({...f.request,gradient_view_v1:true},{gradientView:true,read:async()=>frames.shift()});
+   assert.equal(result.rollback_verified,true);
+   assert.equal(result.preview.native_rotate_ready,fault?undefined:42);
+   assert.equal(f.tool(),fault?'moveTool':'rotateTool');
+   assert.deepEqual(initial,f.raw());count++;
+ }
+ for(const fault of ['resume-rotation','reflected','origin-round','origin-drift']){
+   const f=await fixture(false,true,false,false,true,fault),initial=f.raw(),views=[];
+   const edits=fault==='origin-round'?12:1;
+   const frames=Array.from({length:edits+1},(_,i)=>f.packet(i+1,i===edits?'cancel':'preview',f.request.paint.mask));
+   frames.forEach((p,i)=>{p.paint.fill.stops[0].rgb=[90+i,80,70];});
+   const run=f.api.setLabel({...f.request,gradient_view_v1:true},{gradientView:true,read:async()=>frames.shift(),
+     applied:async v=>views.push(v)});
+   if(fault==='reflected' || fault==='origin-drift')await assert.rejects(run);
+   else {
+     assert.equal((await run).rollback_verified,true);
+     assert.equal(views.length,edits);
+     assert.deepEqual(views.at(-1).matrix,[0,2,-2,0,fault==='origin-round'?44+edits*.00024:44,55]);
+   }
+   assert.deepEqual(initial,f.raw());count++;
  }
  for(const fault of ['rotate','rotate-denied','rotate-unknown','rotate-all','cancel-held']){
    const f=await fixture(false,true,false,false,true,fault),initial=f.raw(),views=[];

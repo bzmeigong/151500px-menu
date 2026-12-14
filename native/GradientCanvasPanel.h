@@ -207,6 +207,34 @@ struct GradientCanvasPanel {
     void* surfaceBits=nullptr;
     SIZE surfaceCapacity{};
     RECT lastEditor{};
+    struct FloatingPanel {
+        HWND window;
+        RECT bounds;
+        bool operator==(const FloatingPanel& other)const{
+            return window==other.window && View::equal(bounds,other.bounds);
+        }
+    };
+    std::vector<FloatingPanel> floatingPanels;
+    bool updateFloatingPanels(HWND workspace,HWND owner,DWORD pid){
+        std::vector<FloatingPanel> panels;
+        if(workspace && owner && pid && !IsRectEmpty(&view.clip)){
+            HWND at=workspace;
+            for(int i=0;i<128 && (at=GetWindow(at,GW_HWNDPREV))!=nullptr;++i){
+                DWORD process=0,cloaked=0;
+                RECT bounds{},overlap{};
+                if(GetAncestor(at,GA_ROOTOWNER)!=owner || !IsWindowVisible(at) || IsIconic(at) ||
+                   !GetWindowThreadProcessId(at,&process) || process!=pid ||
+                   !(GradientNavigation::windowClass(at,L"OWL.Dock") || GradientNavigation::windowClass(at,L"OWL.ShadowView")) ||
+                   !GetWindowRect(at,&bounds) || !IntersectRect(&overlap,&bounds,&view.clip))continue;
+                DwmGetWindowAttribute(at,DWMWA_CLOAKED,&cloaked,sizeof(cloaked));
+                if(!cloaked)panels.push_back({at,bounds});
+            }
+        }
+        if(panels==floatingPanels)return false;
+        floatingPanels=std::move(panels);
+        lastEditor={};pickerInput=false;
+        return true;
+    }
     RECT pickerInputClip{},pickerInputEditor{};
     bool pickerInput=false;
     std::array<uint32_t,2> lastSelection{};
@@ -528,13 +556,18 @@ struct GradientCanvasPanel {
         if(GetCapture()!=hit)SetCapture(hit);
         if(GetCapture()!=hit)active=-1;
     }
-    static void excludeDock(HRGN region,RECT bounds,RECT timeline,RECT picker){
-        for(auto r:{timeline,picker})if(!IsRectEmpty(&r)){
+    bool excludeDock(HRGN region,RECT bounds,RECT timeline,RECT picker)const{
+        const auto subtract=[&](RECT r){
+            if(IsRectEmpty(&r))return true;
             OffsetRect(&r,-bounds.left,-bounds.top);
-            if(HRGN panelRegion=CreateRectRgnIndirect(&r)){
-                CombineRgn(region,region,panelRegion,RGN_DIFF);DeleteObject(panelRegion);
-            }
-        }
+            HRGN panelRegion=CreateRectRgnIndirect(&r);
+            if(!panelRegion)return false;
+            const int result=CombineRgn(region,region,panelRegion,RGN_DIFF);
+            DeleteObject(panelRegion);
+            return result!=ERROR;
+        };
+        for(const auto& p:floatingPanels)if(!subtract(p.bounds))return false;
+        return subtract(timeline) && subtract(picker);
     }
     bool showPickerInput(RECT editorRect,RECT timeline,RECT picker){
         const auto clip=view.clip;
@@ -542,7 +575,7 @@ struct GradientCanvasPanel {
         if(!pickerInput || !View::equal(clip,pickerInputClip) || !View::equal(editorRect,pickerInputEditor)){
             HRGN region=CreateRectRgn(0,0,width,height);
             if(!region)return false;
-            excludeDock(region,clip,timeline,picker);
+            if(!excludeDock(region,clip,timeline,picker)){DeleteObject(region);suspendPointer();return false;}
             if(!SetWindowRgn(hit,region,FALSE)){DeleteObject(region);return false;}
             if(!SetWindowPos(hit,visual,clip.left,clip.top,width,height,SWP_NOACTIVATE|SWP_SHOWWINDOW)){
                 pickerInput=false;return false;
@@ -770,6 +803,10 @@ struct GradientCanvasPanel {
         {
             Bitmap image(width,height,surfaceCapacity.cx*4,PixelFormat32bppPARGB,static_cast<BYTE*>(surfaceBits));
             Graphics g(&image);g.Clear(Color(0,0,0,0));g.SetSmoothingMode(SmoothingModeAntiAlias);
+            for(const auto& p:floatingPanels){
+                const auto& r=p.bounds;
+                g.ExcludeClip(Rect(r.left-inkBounds.left,r.top-inkBounds.top,r.right-r.left,r.bottom-r.top));
+            }
             if(click==fitLine)stroke(g,pressedScreen,fitTail);
             for(const auto& rect:{timeline,picker})
                 if(!IsRectEmpty(&rect))g.ExcludeClip(Rect(rect.left,rect.top,rect.right-rect.left,rect.bottom-rect.top));
@@ -894,7 +931,7 @@ struct GradientCanvasPanel {
         const bool shown=UpdateLayeredWindow(visual,nullptr,&destination,&size,surfaceDC,&source,0,&blend,ULW_ALPHA)!=0;
         if(!shown){if(region)DeleteObject(region);hide();return false;}
         if(region){
-            excludeDock(region,inkBounds,dockTimeline,dockPicker);
+            if(!excludeDock(region,inkBounds,dockTimeline,dockPicker)){DeleteObject(region);hide();return false;}
             if(HRGN viewportRegion=CreateRectRgn(0,0,width,height)){
                 CombineRgn(region,region,viewportRegion,RGN_AND);DeleteObject(viewportRegion);
             }

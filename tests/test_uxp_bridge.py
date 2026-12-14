@@ -922,6 +922,31 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result['target']['session'],'test')
             self.assertEqual(self.bridge.tasks.get(result['task_id'])['channel'],'uxp-local-files')
         self.bridge._application.assert_not_called()
+
+    async def test_paused_fit_binds_gradient_selection_and_leaves_solo_alone(self):
+        from backend.layer_frame import FramePreview
+        for paused,solo in ((True,False),(False,False),(True,True)):
+            preview=FramePreview(7,solo=solo)
+            if paused:preview.gradient_target=self.target
+            self.bridge.transport.call.reset_mock()
+            await self.bridge.execute_frame(preview)
+            calls=self.bridge.transport.call.call_args_list
+            fast=paused and not solo
+            self.assertEqual([item.args[0] for item in calls],['set_label'] if fast else ['capture','set_label'])
+            self.assertEqual(calls[-1].kwargs.get('gradient_frame',False),fast)
+            self.assertEqual(calls[-1].kwargs['target'],self.target)
+            self.assertIs(calls[-1].kwargs['preview'],preview)
+
+    async def test_navigation_restore_checks_readback_and_never_retries(self):
+        guard=Mock()
+        self.bridge.transport.call.side_effect=None
+        self.bridge.transport.call.return_value={'result':{'verified':True,'view':{'tool':'zoomTool'}}}
+        with self.assertRaisesRegex(RuntimeError,'恢复未确认'):
+            await self.bridge.restore_gradient_tool(self.target,'zoomTool','moveTool',guard)
+        self.bridge.transport.call.assert_called_once_with('set_label',command='gradient.restoreTool',
+            target=self.target,navigation_tool='zoomTool',previous_tool='moveTool',before_publish=guard)
+        guard.assert_called_once()
+        self.bridge._application.assert_not_called()
     async def test_busy_rejects_even_when_enqueue_requested(self):
         self.bridge.busy=True
         with self.assertRaises(RuntimeError):await self.bridge.execute('label.red',enqueue=True)

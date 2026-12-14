@@ -70,6 +70,7 @@ class Command:
 
 
 INTERNAL_COMMANDS = MappingProxyType({
+    'gradient.restoreTool': Command('gradient.restoreTool','恢复渐变导航前的工具','tool-view-and-selection-read-back',channel='uxp-local-files'),
     'layer.thumbnail': Command('layer.thumbnail','生成图层缩略图','temporary-document-closed; original-selection-preserved',channel='uxp-local-files'),
     'gradient.effect': Command('gradient.effect','编辑叠加渐变','gradient-overlay-style-and-layer-read-back',channel='uxp-local-files'),
     'gradient.map': Command('gradient.map','编辑渐变映射','gradient-map-and-history-read-back',channel='uxp-local-files'),

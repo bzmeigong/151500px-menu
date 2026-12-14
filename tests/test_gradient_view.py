@@ -5,6 +5,19 @@ from backend.uxp_bridge import gradient_view_candidate
 
 
 class GradientViewTests(unittest.TestCase):
+    def test_rotation_reentry_needs_new_executor_and_matching_axes(self):
+        hb=dict(photoshop_version='24.0.1', probe_version='0.3.232',
+                document_redraw_available=False, legacy_preview_available=True)
+        def accepts(m):
+            preview=SimpleNamespace(gradient_overlay=True,gradient_view=dict(document=[600,450],matrix=m+[1,-3]))
+            return gradient_view_candidate(hb,preview,{'fill':{'kind':'gradient'}})
+        for m in ([0,1,-1,0],[.3,-.4,.4,.3],[-1.2,1.6,-1.6,-1.2],[-.5,0,0,-.5]):
+            self.assertTrue(accepts(m))
+        for m in ([0,1,1,0],[0,1,-2,0],[0,3,-3,0],[.3,.4,-.4,.31],[0,float('nan'),1,0]):
+            self.assertFalse(accepts(m))
+        hb['probe_version']='0.3.229'
+        self.assertFalse(accepts([0,1,-1,0]))
+
     def test_host_and_target_fences(self):
         heartbeat = dict(photoshop_version='24.0.1', probe_version='0.3.220',
                          document_redraw_available=False, legacy_preview_available=True)

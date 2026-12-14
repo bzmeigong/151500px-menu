@@ -88,12 +88,18 @@ static ULONGLONG gradientNavigationUntil=0;
 static ULONGLONG gradientViewRetryUntil=0;
 static constexpr ULONGLONG gradientViewRetryWindow=8000;
 static bool gradientViewDirty=false;
+static bool gradientCanPauseRotation=false;
+static unsigned gradientPausedRotation=0;
 static bool gradientGeometryCheck=false;
 static bool gradientPassiveView=false;
 static bool gradientFocusing=false;
 static GradientNavigation::FocusRecovery gradientFocusRecovery;
 static void stopGradientSample();
 static void endGradientNavigation(){
+    gradientCanPauseRotation=false;
+    gradientPausedRotation=0;
+    RemovePropW(window,GradientNavigation::rotationPause);
+    RemovePropW(window,GradientNavigation::nativeRotation);
     KillTimer(window,gradientReleaseTimer);
     RemovePropW(window,gradientMapReadyProperty);
     RemovePropW(window,GradientNavigation::ownerProperty);
@@ -107,6 +113,7 @@ static void requestGradientView(bool refresh,bool tracking=false){
     gradientPanel.viewWaiting=true;
     gradientPassiveView=refresh && !tracking && gradientPanel.overlay && !gradientViewDirty;
     std::cout<<Json{{"type","gradient.view"},{"serial",++gradientViewSerial},{"refresh",refresh},
+        {"rotate_gesture",tracking?gradientPausedRotation:0u},
         {"tracking",tracking},{"entering",!gradientPanel.overlay},
         {"focus_return",gradientPassiveView}}.dump()<<std::endl;
 }
@@ -117,7 +124,7 @@ static void startGradientTracking(){
     gradientRefreshAt=GetTickCount64()+80;
 }
 static bool gradientGestureHeld(){
-    return GradientNavigation::held() ||
+    return gradientPausedRotation || GradientNavigation::held() ||
         ((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_MBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000);
 }
 static void hideGradientEditor(){
@@ -164,7 +171,19 @@ static void invalidateGradientView(bool geometryOnly=false){
             gradientRefreshAt=now+(geometryOnly?120:20);
     }
 }
-static void stackGradientWindows(HWND editor,HWND workspace,HWND visual,HWND hit,bool active){
+// Photoshop can raise the document again during focus handoff without
+// changing its previous neighbour. Owned handles stay above their editor.
+static bool gradientBehindWorkspace(HWND editor,HWND workspace){
+    if(!editor || !workspace || editor==workspace || !IsWindowVisible(editor))return false;
+    if((GetWindowLongPtrW(editor,GWL_EXSTYLE)&WS_EX_TOPMOST) &&
+       !(GetWindowLongPtrW(workspace,GWL_EXSTYLE)&WS_EX_TOPMOST))return false;
+    HWND at=editor;
+    for(int i=0;i<128 && (at=GetWindow(at,GW_HWNDPREV))!=nullptr;++i)
+        if(at==workspace)return true;
+    return false;
+}
+static void stackGradientWindows(HWND editor,HWND workspace,HWND visual,HWND hit,bool active,
+    const std::vector<GradientCanvasPanel::FloatingPanel>& panels={}){
     const auto externalAbove=[editor](HWND group){
         HWND above=GetWindow(group,GW_HWNDPREV);
         const auto topmost=GetWindowLongPtrW(group,GWL_EXSTYLE)&WS_EX_TOPMOST;
@@ -190,6 +209,10 @@ static void stackGradientWindows(HWND editor,HWND workspace,HWND visual,HWND hit
                GetWindowRect(at,&bounds) && (IntersectRect(&overlap,&bounds,&dock) || IntersectRect(&overlap,&bounds,&canvas))){
                 DWORD cloaked=0;DwmGetWindowAttribute(at,DWMWA_CLOAKED,&cloaked,sizeof(cloaked));
                 if(cloaked)continue;
+                // Only the canvas is clipped around Photoshop palettes. An overlap
+                // with the editor itself must still keep the group below the palette.
+                if(!IntersectRect(&overlap,&bounds,&dock) &&
+                   std::find(panels.begin(),panels.end(),GradientCanvasPanel::FloatingPanel{at,bounds})!=panels.end())continue;
                 covered=true;break;
             }
         }
@@ -321,15 +344,18 @@ static struct GradientOwner {
                 GetWindowRect(workspace,&workspaceBounds);GetWindowRect(editor,&dock);
                 const RECT workArea=gradientWorkArea(workspaceBounds);
                 const bool stackActive=gradientPanel.docked() && active && IsWindowEnabled(hwnd);
+                const bool panelsChanged=gradientCanvas.updateFloatingPanels(
+                    gradientPanel.overlay && stackActive?workspace:nullptr,hwnd,pid);
+                if(panelsChanged)frameDirty=true;
                 const unsigned visibility=unsigned(IsWindowVisible(gradientCanvas.visual)!=0) |
                     (unsigned(IsWindowVisible(gradientCanvas.hit)!=0)<<1) | (unsigned(IsWindowVisible(editor)!=0)<<2);
-                if(front!=previousForeground || stackedWorkspace!=workspace || stackedActive!=stackActive ||
+                if(panelsChanged || front!=previousForeground || stackedWorkspace!=workspace || stackedActive!=stackActive ||
                    stackedVisibility!=visibility || workspaceAbove!=GetWindow(workspace,GW_HWNDPREV) ||
                    !EqualRect(&stackedWorkArea,&workArea) || !EqualRect(&stackedWorkspaceBounds,&workspaceBounds) ||
-                   !EqualRect(&stackedDock,&dock)){
+                   !EqualRect(&stackedDock,&dock) || (stackActive && gradientBehindWorkspace(editor,workspace))){
                     if(map && !positionGradientMapDock(workspace)){cancelGradientEditor();return;}
                     if(map)GetWindowRect(editor,&dock);
-                    stackGradientWindows(editor,workspace,gradientCanvas.visual,gradientCanvas.hit,stackActive);
+                    stackGradientWindows(editor,workspace,gradientCanvas.visual,gradientCanvas.hit,stackActive,gradientCanvas.floatingPanels);
                     stackedWorkspace=workspace;stackedActive=stackActive;stackedVisibility=visibility;
                     workspaceAbove=GetWindow(workspace,GW_HWNDPREV);
                     stackedWorkArea=workArea;stackedWorkspaceBounds=workspaceBounds;stackedDock=dock;

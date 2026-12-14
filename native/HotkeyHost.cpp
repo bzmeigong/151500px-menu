@@ -362,7 +362,20 @@ static void endLiveRotation(){
     rotationEditor=nullptr;rotationKey=-1;
 }
 static int liveKey=0,livePhysicalKey=0;
+static void releaseNavigationKey(int key){
+    if(key==rotationKey){
+        rotationKey=-1;
+        if(!rotationDown)endLiveRotation();
+    }
+    if(key==livePhysicalKey)liveKeyEditor=nullptr;
+}
 static std::array<bool,256> keyPressed{};
+static std::array<ULONGLONG,256> keyPressedAt{};
+static bool releaseObserved(int key,ULONGLONG rawUp,ULONGLONG rawDown,bool idleLong,bool navigating){
+    // Swallowed navigation keys need not show up in GetAsyncKeyState.
+    // An earlier raw release must not cancel the next press of the same key.
+    return (idleLong && !navigating) || (rawUp && rawUp>=rawDown && rawUp>keyPressedAt[key]);
+}
 static std::array<bool,256> rawKeyDown{};
 static std::array<ULONGLONG,256> rawKeyUpTick{};
 static std::array<ULONGLONG,256> rawKeyDownTick{};
@@ -1530,17 +1543,14 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
             keys.framePhase=processScope && GetTickCount64()-keys.frameStart<250?1:2;emit(keys.framePhase==1?FrameCommit:FrameRestore);finishNativeFrame();
         }
         const bool repeated=std::exchange(keyPressed[key],down);
+        if(down && !repeated)keyPressedAt[key]=now;
         static HWND compareEditor=nullptr,compareOwner=nullptr;
         if(gradientBlocked[key] && !down && logical==VK_OEM_5 && compareEditor){
             PostMessageW(compareEditor,GradientNavigation::editKeyFirst+GradientNavigation::CompareUp,
                 reinterpret_cast<WPARAM>(compareOwner),reinterpret_cast<LPARAM>(foreground));
             compareEditor=compareOwner=nullptr;
         }
-        if(!down && key==rotationKey){
-            rotationKey=-1;
-            if(!rotationDown)endLiveRotation();
-        }
-        if(!down && key==livePhysicalKey)liveKeyEditor=nullptr;
+        if(!down)releaseNavigationKey(key);
         if(gradientBlocked[key]){
             if(!down)gradientBlocked[key]=false;
             return 1;
@@ -1853,6 +1863,13 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
             const auto image=static_cast<HWND>(GetPropW(rotationEditor,GradientNavigation::imageProperty));
             const auto hit=WindowFromPoint(mouse.pt);
             if(image && (hit==image || IsChild(image,hit) || GradientNavigation::canvasInput(hit,rotationEditor))){
+                // The matching cancellation and Rotate View selection have both
+                // completed. Pass the actual mouse pair directly to Photoshop.
+                if(hit==image && rotationKey>=0 && gradientCanvasFocused(foreground,config) &&
+                   !GetPropW(rotationEditor,GradientNavigation::liveProperty) &&
+                   reinterpret_cast<ULONG_PTR>(GetPropW(rotationEditor,GradientNavigation::rotationPause))==rotationSerial &&
+                   reinterpret_cast<ULONG_PTR>(GetPropW(rotationEditor,GradientNavigation::nativeRotation))==rotationSerial)
+                    return timing.next(code,message,data);
                 if(hit==image && rotationKey>=0 && gradientCanvasFocused(foreground,config) &&
                    GetPropW(rotationEditor,GradientNavigation::liveProperty)==config.gradientOwner &&
                    reinterpret_cast<ULONG_PTR>(GetPropW(rotationEditor,GradientNavigation::rotationReady))==rotationSerial){
@@ -2361,6 +2378,23 @@ static void sampleCapsState(bool force=false) {
     }
 }
 static int selfTest() {
+    {
+        keyPressedAt['R']=3100;
+        check(!releaseObserved('R',3000,2900,false,true));
+        check(!releaseObserved('R',3100,2900,false,true));
+        check(!releaseObserved('R',3000,2900,true,true));
+        check(releaseObserved('R',3150,3100,false,true));
+        check(releaseObserved('R',0,0,true,false));
+        keyPressedAt['R']=0;
+        rotationKey='R';rotationDown=true;rotationEditor=HWND(1);
+        releaseNavigationKey('R');
+        check(rotationKey<0 && rotationEditor && rotationDown);
+        rotationEditor=nullptr;rotationDown=false;
+        livePhysicalKey='Z';liveKeyEditor=HWND(1);
+        releaseNavigationKey('F');check(liveKeyEditor!=nullptr);
+        releaseNavigationKey('Z');check(!liveKeyEditor);
+        livePhysicalKey=0;
+    }
     {
         Config cfg;cfg.enabled=cfg.searchAllowed=true;
         check(!capsBound(cfg));
@@ -3491,8 +3525,17 @@ static void hookThreadMain(HookThreadStart* start) {
                 const auto now=GetTickCount64();
                 auto cleared=keys.reconcileTracked(now,req->rawDown,req->rawUpTick,req->asyncDown,req->idleLong);
                 for(int k=0;k<256;++k) {
-                    if((gradientBlocked[k] || keyPressed[k]) && !req->rawDown[k] && !req->asyncDown[k] &&
-                       (req->idleLong || (req->rawUpTick[k]>0 && req->rawUpTick[k]>=req->rawDownTick[k]))) {
+                    if((gradientBlocked[k] || keyPressed[k]) && !req->rawDown[k] && !req->asyncDown[k]) {
+                        // A stationary hold in the active editor is not a release.
+                        // Keep idle recovery once its session or focus is gone.
+                        const HWND editor=k==rotationKey?rotationEditor:k==livePhysicalKey?liveKeyEditor:nullptr;
+                        const bool navigating=editor && editor==config.gradient && config.gradientOwner &&
+                            (GetPropW(editor,GradientNavigation::liveProperty)==config.gradientOwner ||
+                             (k==rotationKey && reinterpret_cast<ULONG_PTR>(GetPropW(editor,GradientNavigation::rotationPause))==rotationSerial)) &&
+                            (GetForegroundWindow()==editor || gradientWorkspace(GetForegroundWindow(),config));
+                        if(!releaseObserved(k,req->rawUpTick[k],req->rawDownTick[k],req->idleLong,navigating))continue;
+                        // A missed key-up must release the gesture owner too.
+                        releaseNavigationKey(k);
                         if(gradientBlocked[k]) {
                             gradientBlocked[k]=false;
                             if(!cleared.firstKey) cleared.firstKey=k;
@@ -3534,6 +3577,8 @@ static void hookThreadMain(HookThreadStart* start) {
             const char* reason=m.wParam==1?"session":m.wParam==2?"power":"desktop";
             auto cleared=keys.resetAll(now);
             capsRelease.clear();xRelease.clear();
+            if(rotationKey>=0)releaseNavigationKey(rotationKey);
+            liveKeyEditor=nullptr;
             gradientBlocked.fill(false);keyPressed.fill(false);
             if(winRight.physical || winRight.mapped) {
                 winRight.physical=winRight.mapped=false;

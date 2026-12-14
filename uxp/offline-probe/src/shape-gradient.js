@@ -697,6 +697,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             const restored=await readEffect(expected,null,{index});
             if(restored.history!==before.history || restored.signature!==before.signature)throw Error('叠加渐变恢复未确认');
             uncertain=false;
+            if(stats.rotation_exit)await refreshView.handoff(context,stats);
             return {verified:true,cancelled:!!stats.cancelled,rollback_verified:true,count:0,placement_moves:0,target:expected,preview:stats};
           }
         }else await frame({fill:value.gradient});
@@ -781,7 +782,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     const set=(k,to)=>({_obj:'set',_target:[{_ref:'property',_property:k},
       {_ref:'document',_enum:'ordinal',_value:'targetEnum'}],to,_options:{dialogOptions:'dontDisplay'}});
     const zoom=v=>set('zoom',{_obj:'zoom',zoom:{_unit:'percentUnit',_value:v}});
-    let seq=0,baseline,ratio,gesture,unit;
+    let seq=0,baseline,lastView,ratio,gesture,unit;
     function matchesScale(m,z){
       if(m[0]===m[3] && Math.abs(m[0]*z-unit)<=1e-4)return true;
       // Fit rounds the displayed width and height independently to whole
@@ -812,6 +813,28 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     const axes=m=>[Math.hypot(m[0],m[1]),0,0,Math.hypot(m[2],m[3])];
     const validAxes=m=>m[0]*m[3]-m[1]*m[2]>0 &&
       Math.abs(m[0]*m[2]+m[1]*m[3])<=1e-5;
+    const initialAxes=([a,b,c,d])=>{
+      if(b===0 && c===0 && a===d && [.5,1,2].includes(a))return true;
+      const k=Math.hypot(a,b);
+      return (b!==0 || a<0) && Math.abs(a-d)<1e-7 && Math.abs(b+c)<1e-7 && k>=.5-1e-7 && k<=2+1e-7;
+    };
+    // PS can round the origin by a fraction of a pixel when pulsing zoom
+    // after a native rotation. Check each pulse AND cap total displacement
+    // from the last gesture at one quarter of a logical display pixel.
+    function unchangedView(m){
+      if(m.slice(0,4).some((n,i)=>Math.abs(n-baseline[i])>1e-6))return false;
+      const dx=Math.abs(m[4]-baseline[4]),dy=Math.abs(m[5]-baseline[5]);
+      if(baseline[1]===0 && baseline[0]>0)return Math.max(dx,dy)<=1e-6;
+      return Math.hypot(m[4]-lastView[4],m[5]-lastView[5])<=.001 &&
+        Math.hypot(dx,dy)<=.25*Math.hypot(baseline[0],baseline[1]);
+    }
+    async function singleViewRotation(){
+      if(ps.app.currentTool?.id!=='rotateTool')return false;
+      const [toolState]=await ps.action.batchPlay([{_obj:'get',_target:[
+        {_property:'tool'},{_ref:'application',_enum:'ordinal',_value:'targetEnum'}],
+        _options:{dialogOptions:'dontDisplay'}}],{});
+      return toolState?.currentToolOptions?.rotateAll===false && ps.app.currentTool?.id==='rotateTool';
+    }
     async function refresh(command=null,nav=null,readback=null) {
       const started=Date.now(),first=!seq,ops=[];
       const expected={pxViewToken:token,pxViewSequence:++seq,pxViewDocument:identity.documentID,
@@ -831,11 +854,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           // the rotation field when changes are confined to this document.
           if(previousTool && ps.app.currentTool?.id==='rotateTool'){
             try {
-              const [toolState]=await ps.action.batchPlay([{_obj:'get',_target:[
-                {_property:'tool'},{_ref:'application',_enum:'ordinal',_value:'targetEnum'}],
-                _options:{dialogOptions:'dontDisplay'}}],{});
-              if(toolState?.currentToolOptions?.rotateAll===false && ps.app.currentTool?.id==='rotateTool')
-                ready=nav.gesture;
+              if(await singleViewRotation())ready=nav.gesture;
             } catch(_) { /* An unknown scope cannot authorize a drag. */ }
           }
         }
@@ -882,18 +901,40 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       if(!Array.isArray(matrix) || matrix.length!==6 || !matrix.every(Number.isFinite) ||
          !validAxes(matrix) ||
          !z || !hasUnit(z,'percentUnit') || z._value<.5 || z._value>4 ||
-         (first?matrix[1]!==0 || matrix[2]!==0 || matrix[0]!==matrix[3] || ![.5,1,2].includes(matrix[0]):Math.abs(z._value-wanted)>1e-6 ||
+         (first?!initialAxes(matrix):Math.abs(z._value-wanted)>1e-6 ||
           !matchesScale(axes(matrix),z._value) ||
           !rotation &&
           (Math.abs(matrix[1]*baseline[0]-matrix[0]*baseline[1])>1e-5 || matrix[0]*baseline[0]+matrix[1]*baseline[1]<=0) ||
-          !nav && matrix.some((n,i)=>Math.abs(n-baseline[i])>1e-6)))invalid();
+          !nav && !unchangedView(matrix)))invalid();
       if(readback)readback.push(...reply.slice(readStart,-2));
-      if(first)unit=matrix[0]*z._value;
-      baseline=matrix;ratio=z._value;
+      if(first)unit=Math.hypot(matrix[0],matrix[1])*z._value;
+      if(first || nav)baseline=matrix;
+      lastView=matrix;
+      ratio=z._value;
       return {redraw_method:'8li.MxPV',refresh_path:'batch',redraw_ms:Date.now()-started,view_sequence:seq,matrix,
         ...(ready?{rotate_ready:ready}:{})};
     }
     refresh.releaseRotation=releaseRotation;
+    // Only after the original history and layer have been verified. Avoid
+    // reconnecting through COM between rollback and the physical mouse-down.
+    refresh.handoff=async (context,stats)=>{
+      const exit=stats.rotation_exit;
+      delete stats.rotation_exit;
+      const current=()=>!context.isCancelled &&
+        singleTarget(ps.app.activeDocument,ps.app.activeDocument.activeLayers[0],identity);
+      if(!exit || !Number.isInteger(exit.gesture) || exit.gesture<=0 || exit.gesture>4294967295 ||
+         typeof exit.tool!=='string' || !/^[a-zA-Z][a-zA-Z0-9]{0,95}$/.test(exit.tool) ||
+         !current() || ps.app.currentTool?.id!==exit.tool)return;
+      previousTool=exit.tool;
+      try {
+        if((previousTool==='rotateTool' || await selectTool('rotateTool')) &&
+           await singleViewRotation() && current()){
+          stats.native_rotate_ready=exit.gesture;
+          previousTool=null;
+        }
+      } catch(_) { /* No gesture authorization without a verified scope. */ }
+      finally { await releaseRotation(); }
+    };
     return refresh;
   }
   async function redrawPreview(identity,io) {
@@ -942,7 +983,8 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           await new Promise(resolve=>setTimeout(resolve,6));continue;
         }
         if(!target())throw Error('Preview target changed');
-        if(packet.phase==='cancel')return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'cancel'};
+        if(packet.phase==='cancel')return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'cancel',
+          ...(io.refreshView && packet.rotation_exit?{rotation_exit:packet.rotation_exit}:{})};
         validateParams(packet.paint);
         if(packet.paint.revision!==before.revision || !!packet.paint.mask!==!!request.paint.mask)throw Error('Preview revision changed');
         if(packet.prepare_only===true){
@@ -1198,6 +1240,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             if(!await verifyRollback())
               {const error=Error('预览回滚结果待核对');error.resultUnknown=true;throw error;}
             uncertain=false;
+            if(previewStats.rotation_exit)await previewIO.refreshView.handoff(context,previewStats);
             return {cancelled:true,verified:true,rollback_verified:true,preview:previewStats,selection_context:selectionContext()};
           }
           if(syncView)previewStats.redraw_method='8li.MxPV';

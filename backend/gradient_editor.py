@@ -262,7 +262,9 @@ class GradientEditor:
                 logging.warning('Shared Gradient Map state was not confirmed', exc_info=True)
             return
         await self.send({'type':'gradient.state','phase':self.phase,'message':self.message,'ack':ack,
-                         'live':self.live,'live_view':bool(getattr(self.preview,'view_ready',False)), **self.map_tags()})
+                         'live':self.live,'live_view':bool(getattr(self.preview,'view_ready',False)),
+                         'pause_rotation':getattr(self.preview,'pause_rotation',False) is True and bool(self.overlay_tool),
+                         **self.map_tags()})
 
     def map_tags(self):
         return {'map_mode': True, 'map_generation': self.map_generation} if self.map_context else {}
@@ -329,7 +331,7 @@ class GradientEditor:
             response['message'] = 'CSS 渐变已载入本地草稿，应用后写入 Photoshop'
         return response
 
-    def held_navigation(self):
+    def held_navigation(self, rotate_gesture=0):
         """Identify a held tool on this editor's focused Photoshop canvas."""
         import ctypes
         import win32api
@@ -338,8 +340,12 @@ class GradientEditor:
         down = lambda key: win32api.GetAsyncKeyState(key) & 0x8000
         if any(map(down, (16, 17, 18, 20, 32, 91, 92))):
             return None
-        zoom, rotate = down(ord('Z')), down(ord('R'))
-        if zoom == rotate:
+        # A swallowed physical R is not necessarily visible to GetAsyncKeyState.
+        # MenuHost clears the serial on the matching release, even during rollback.
+        zoom = bool(down(ord('Z')))
+        rotate = (user.GetPropW(self.hwnd,'PhotoshopMenu.GradientNavigation.PauseRotate.v1') & 0xffffffff
+                  == rotate_gesture) if rotate_gesture else bool(down(ord('R')))
+        if zoom == rotate or rotate_gesture and not rotate:
             return None
         front = gui.GetForegroundWindow()
         image = user.GetPropW(self.hwnd, 'PhotoshopMenu.GradientNavigation.Image.v1')
@@ -352,6 +358,9 @@ class GradientEditor:
 
     async def read_view(self, restore_tool=None, *, focus_return=False, navigation=None):
         bridge = self.app.bridge
+        release_generation = self.view_generation
+        paused = bool(restore_tool and self.legacy_preview and self.refresh_revision and
+                      not self.resume_preview_after_view and not navigation and not self.preview)
         body = VIEW_SCRIPT
         if restore_tool:
             body = ("(function(){var tool=app.currentTool, previous="+json.dumps(restore_tool)+";"
@@ -372,16 +381,21 @@ class GradientEditor:
                 raise RuntimeError('Photoshop 会话已改变')
             import win32process
             owner_pid = win32process.GetWindowThreadProcessId(self.owner)[1]
-            def inspect_view():
+            def inspect_view(*, allow_temporary=False):
                 if not owner_pid or photoshop_process_ids() != (owner_pid,):
                     raise RuntimeError('无法确认唯一的 Photoshop 进程')
                 response = bridge.transport.call('inspect', gradient_view_target=self.target)
                 if response.get('session') != self.target['session'] or photoshop_process_ids() != (owner_pid,):
                     raise RuntimeError('Photoshop 会话已改变')
                 view = checked_view(response.get('gradient_view'))
-                if restore_tool and view.get('tool') in ('handTool','zoomTool','rotateTool') and view['tool'] != restore_tool:
+                if not allow_temporary and restore_tool and view.get('tool') in ('handTool','zoomTool','rotateTool') and view['tool'] != restore_tool:
                     raise RuntimeError('Photoshop 临时导航工具尚未恢复')
                 return view
+            # Z, Space and F already run on the Photoshop canvas while paused.
+            # Read the final view without a COM activation. A short Z tap may
+            # leave Zoom selected, so only that case needs a separate write.
+            if paused and (UxpCapabilities.from_heartbeat(heartbeat).executor or ()) >= (0,3,233):
+                return inspect_view(allow_temporary=True)
             # COM can repeatedly raise the workspace in front of the dock during focus return.
             if focus_return and UxpCapabilities.from_heartbeat(heartbeat).gradient_view:
                 return inspect_view()
@@ -402,7 +416,18 @@ class GradientEditor:
             raise RuntimeError('上一项 Photoshop 画布读取尚未退出')
         self.view_read = asyncio.get_running_loop().run_in_executor(bridge.executor, capture)
         self.view_read.add_done_callback(lambda future: None if future.cancelled() else future.exception())
-        return await asyncio.wait_for(asyncio.shield(self.view_read), 2)
+        view = await asyncio.wait_for(asyncio.shield(self.view_read), 2)
+        if (paused and view and view.get('tool') in ('handTool','zoomTool','rotateTool')
+                and view['tool'] != restore_tool):
+            def guard():
+                import win32api
+                self.require_focus()
+                if (release_generation != self.view_generation or self.phase!='editing' or self.cancel_requested
+                        or self.preview or not self.refresh_revision or self.overlay_tool!=restore_tool
+                        or any(win32api.GetAsyncKeyState(k)&0x8000 for k in (1,2,4,32,ord('Z'),ord('R')))):
+                    raise RuntimeError('渐变导航已改变，未切换工具')
+            view = checked_view(await bridge.restore_gradient_tool(self.target, view['tool'], restore_tool, guard))
+        return view
 
     async def prepare_window(self, desktop, owner=None):
         import win32process
@@ -784,7 +809,7 @@ class GradientEditor:
             return view_task
         if action == 'gradient.navigate':
             if self.preview and self.phase=='preview' and self.in_scope():
-                self.preview.navigate(event)
+                self.preview.navigate(event, view=self.view)
             return view_task
         if action == 'gradient.slot':
             index=event.get('index')
@@ -905,17 +930,22 @@ class GradientEditor:
                 raise RuntimeError('渐变预览尚未结束，本次未聚焦')
             if preview is not None:
                 self.resume_preview_after_view = not self.legacy_preview or getattr(preview,'view_ready',False) is True
+            elif self.legacy_preview and self.refresh_revision and not self.resume_preview_after_view:
+                # The verified rotation rollback left the editor open, with no
+                # paint transaction. Use its original selection for the fit.
+                return {**self.target, 'layer_ids':list(self.target['layer_ids'])}
 
     async def request_view(self, event):
         generation = self.view_generation
         serial, refresh = event.get('serial'), event.get('refresh')
         tracking = event.get('tracking', False)
         entering = event.get('entering', False)
+        rotate = event.get('rotate_gesture', 0)
         focus_return = event.get('focus_return', False)
         if (type(serial) is not int or not 0 < serial < 2**31 or
                 type(refresh) is not bool or type(tracking) is not bool or type(entering) is not bool or
                 type(focus_return) is not bool or (tracking or focus_return) and (not refresh or entering) or
-                tracking and focus_return):
+                tracking and focus_return or type(rotate) is not int or not 0 <= rotate < 2**32 or rotate and not tracking):
             raise ValueError('无效画布位置请求')
         message, view, retry = '', None, False
         try:
@@ -925,21 +955,38 @@ class GradientEditor:
             if refresh and self.preview and not focus_return:
                 # The old host owns COM until the preview returns. End just the
                 # transient preview before an independent, fresh view read.
-                navigation = self.held_navigation() if tracking and self.legacy_preview and self.overlay_tool else None
+                if rotate and not (self.legacy_preview and self.overlay_tool and
+                                   getattr(self.preview,'pause_rotation',False) is True and self.preview.view_ready):
+                    raise RuntimeError('渐变预览暂不可交接')
+                held = (lambda:self.held_navigation(rotate)) if rotate else self.held_navigation
+                navigation = held() if tracking and self.legacy_preview and self.overlay_tool else None
                 native_view = getattr(self.preview,'view_ready',False) is True
-                self.preview.cancel()
+                previous = self.preview
+                if rotate and navigation=='rotateTool':
+                    previous.cancel(rotation_exit={'gesture':rotate,'tool':self.overlay_tool})
+                else:
+                    previous.cancel()
                 await asyncio.wait_for(asyncio.shield(self.task), 8)
                 if generation != self.view_generation:
                     return
                 if self.phase != 'editing':
                     raise RuntimeError('原渐变恢复未确认')
-                self.resume_preview_after_view = not self.legacy_preview or native_view
-                if navigation and not self.cancel_requested and self.held_navigation() == navigation:
+                # After a native R handoff, keep Photoshop out of modal history.
+                # Release and later navigation only refresh the view. A changed
+                # draft or explicit apply revalidates the rollback revision below.
+                self.resume_preview_after_view = not rotate and (not self.legacy_preview or native_view)
+                if navigation and not self.cancel_requested and held() == navigation:
                     self.require_focus()
                     require_available(self.app)
                     async with self.app.operation_lock:
                         if generation == self.view_generation and self.phase == 'editing' and not self.cancel_requested:
-                            await self.read_view(navigation=(navigation, generation))
+                            if rotate:
+                                if (navigation=='rotateTool' and previous.rotation_ready==rotate and held()==navigation):
+                                    await self.send({'type':'gradient.view','serial':serial,'tracking':True,
+                                                     'native_rotate_ready':rotate})
+                                    return
+                            else:
+                                await self.read_view(navigation=(navigation, generation))
             if tracking:
                 # Reading through COM while Space is held can interrupt Photoshop's temporary Hand tool.
                 await self.send({'type':'gradient.view','serial':serial,'tracking':True})
@@ -988,12 +1035,9 @@ class GradientEditor:
         if tracking:
             response['tracking'] = True
         await self.send(response)
-        if (entering and view and self.legacy_preview and self.window and not self.window.shared
-                and generation == self.view_generation):
-            await self.prepare_clean_preview(self.window)
-        # Legacy COM keeps the Photoshop UI thread in a modal script during
-        # preview. Showing a saved draft must leave that thread available for
-        # the first navigation key. Only a new edit can start that preview.
+        # On PS 24 even a baseline-only native handshake opens modal history
+        # and redirects the first navigation gesture. Keep both clean and
+        # restored drafts on Photoshop's own canvas until an actual edit.
         if (generation == self.view_generation and (not self.legacy_preview and entering and not self.initial_preview_attempted or self.resume_preview_after_view)
                 and self.live and view is not None
                 and self.phase == 'editing' and not self.cancel_requested and self.draft != self.base):
@@ -1064,7 +1108,10 @@ class GradientEditor:
         if not self.legacy_preview or not self.hwnd or not self.owner:
             return False
         owner, hwnd = self.owner, self.hwnd
-        deadline = time.monotonic() + (1.25 if getattr(self.preview,'native_view',False) else .080)
+        # A fresh inspect after rollback can briefly disable the PS workspace
+        # even though the preview object has already been released.
+        handoff = self.refresh_revision or getattr(self.preview,'native_view',False)
+        deadline = time.monotonic() + (1.25 if handoff else .080)
         while time.monotonic() < deadline and not self.cancel_requested:
             front = self.app.desktop.gui.GetForegroundWindow()
             if front and front not in (owner, hwnd):
@@ -1334,10 +1381,10 @@ class GradientEditor:
             # UXP revalidates the complete original effect signature and history.
             self.refresh_revision=False
             return
-        self.require_focus()
+        await asyncio.to_thread(self.require_preview_focus)
         result = await asyncio.to_thread(self.app.bridge.transport.call, 'inspect',
                                          shape_inspect=True, gradient_details=True)
-        self.require_focus()
+        await asyncio.to_thread(self.require_preview_focus)
         shape = result.get('shape_editor', {})
         target = result.get('gradient_target', {})
         if (target != self.target or not self.baseline or shape.get('baseline') != self.baseline or
@@ -1524,7 +1571,11 @@ class GradientEditor:
         if getattr(preview,'prepared',False) is True and preview.seq == 1:
             return
         frame = progress.get('frame')
-        ready = progress.get('stage') == 'ready' and type(frame) is int and frame >= preview.seq
+        # View-only packets do not invalidate an already displayed paint.
+        # Avoid flipping the panel status twice for every navigation sample.
+        paint_ready = (getattr(preview,'native_view',False) is True and
+                       preview.frame_ack >= preview.paint_seq)
+        ready = paint_ready or (progress.get('stage') == 'ready' and type(frame) is int and frame >= preview.seq)
         message = '已更新 PS 画布' if ready else '正在更新 PS 画布…'
         if message != self.message:
             self.message = message
@@ -1564,6 +1615,10 @@ class GradientEditor:
         if proof.get('cancelled'):
             if proof.get('rollback_verified') is not True:
                 raise RuntimeError('原渐变恢复待核对，草稿已保留')
+            ready=(proof.get('preview') or {}).get('native_rotate_ready')
+            if (type(ready) is int and self.preview and self.preview.rotation_exit and
+                    ready==self.preview.rotation_exit['gesture']):
+                self.preview.rotation_ready=ready
             self.finish_cancelled(restored=True)
         else:
             await asyncio.to_thread(self.path.unlink, missing_ok=True)

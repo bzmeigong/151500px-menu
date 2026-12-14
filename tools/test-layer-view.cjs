@@ -11,13 +11,16 @@ function fixture(){
    case 'menuBarInfo':return {menuBarInfo:{submenu:[{name:'Layer Edges',command:1,checked:false},{name:state.badMenu?'Unknown':'Extras',command:2,checked:false}]}};
    case 'zoom':return {zoom:{_value:state.zoom}};
    case 'center':return {center:{horizontal:{_value:state.x},vertical:{_value:state.y}}};
-   case 'viewTransform':return {viewTransform:state.invalidTransform?[0]:[2,0,0,2,-525,-614]};
+   case 'viewTransform':return {viewTransform:state.invalidTransform?[0]:state.matrix||[2,0,0,2,-525,-614]};
    case 'viewInfo':
     if(state.changeTarget)target.document_id++;
     return {viewInfo:{activeView:{globalBounds:{left:{_value:-1200},top:50,right:0,bottom:770}}}};
   }
+  if(c._obj==='select' && c._target[0]._ref==='moveTool'){
+    state.writes++;ps.app.currentTool.id='moveTool';return {};
+  }
   state.writes++;
-  if(c._obj==='select'){if(state.fail)return {_obj:'error',message:'host rejected fit',result:-25920};state.zoom=10;state.x=2250;state.y=1125;return {};}
+  if(c._obj==='select'){if(state.fail)return {_obj:'error',message:'host rejected fit',result:-25920};state.zoom=state.fitZoom||10;state.x=225*state.zoom;state.y=112.5*state.zoom;return {};}
   if(c._obj==='set'&&c.to._obj==='zoom'){const ratio=c.to.zoom/state.zoom;state.x*=ratio;state.y*=ratio;state.zoom=c.to.zoom;return {};}
   if(c._obj==='set'&&c.to._obj==='center'){state.x=c.to.horizontal._value;state.y=c.to.vertical._value;return {};}
   throw Error('unexpected action');
@@ -30,6 +33,55 @@ function fixture(){
  const gradient=await canvas.tool.gradient(canvas.request().target);
  assert.deepEqual(JSON.parse(JSON.stringify(gradient)),{matrix:[2,0,0,2,-525,-614],viewport:[-1200,50,0,770],document:[900,650],layer:[400,200,500,250],tool:'moveTool'});
  assert.equal(canvas.state.writes,0);
+ // PS 24.0.1 at 200% after R, Z, F, a long zoom-out drag and F.
+ const rounded=[.5374849080710538,-.5966096905332916,.5968759152947968,.5372451735001033,-320,350];
+ for(const [matrix,width,adjust,phase,scale=2] of [
+   [rounded,600,true,'commit'],[rounded,600,true,'cancel'],[rounded,601,false,'commit'],
+   [rounded,600,true,'commit',1],[rounded,600,false,'commit',1.5],
+   [[.48,-.64,.64,.48,0,0],600,false,'commit'],[[.8,0,0,.801,0,0],600,false,'commit'],
+   [[.5,-.6,.6,.52,0,0],600,false,'commit'],[rounded,901,false,'commit']
+ ]){
+  const g=fixture(),fitZoom=2.4889502762430937*scale/2;
+  Object.assign(g.doc,{width,height:450});Object.assign(g.state,{matrix,fitZoom});
+  let shown=false,seq=0;
+  const result=await g.tool.frame({...g.request(),gradient_frame:true},{
+   read:async()=>({id:'f',session:'s',token:'t',seq:++seq,phase:shown?phase:'preview',lease_until_ms:Date.now()+4000}),
+   applied:async ({view})=>{
+    shown=true;
+    assert.equal(view.zoom,adjust?187*scale*(1-1e-8)/150:fitZoom);
+    assert.ok(Math.abs(view.x/view.zoom-225)<1e-6);
+    assert.equal(g.state.writes,adjust?2:1);
+   }
+  });
+  assert.ok(shown && result.verified);
+  if(phase==='cancel')assert.deepEqual([g.state.zoom,g.state.x,g.state.y],[1,200,100]);
+ }
+ for(const phase of ['commit','cancel']){
+  const g=fixture();
+  g.state.badMenu=true;g.state.edge=true;g.state.extras=false;
+  let shown=false,seq=0;
+  const outcome=await g.tool.frame({...g.request(),gradient_frame:true},{
+   read:async()=>({id:'f',session:'s',token:'t',seq:++seq,phase:shown?phase:'preview',lease_until_ms:Date.now()+4000}),
+   applied:async r=>{shown=true;assert.equal(r.native_layer_edges,false);}
+  });
+  assert.ok(shown && outcome.verified && g.state.edge && !g.state.extras);
+  assert.equal(outcome.view_restored,phase==='cancel');
+  assert.equal(g.state.zoom,phase==='cancel'?1:4);
+ }
+ {
+  const g=fixture(),request={...g.request(),previous_tool:'moveTool',navigation_tool:'zoomTool'};
+  g.ps.app.currentTool.id='zoomTool';
+  await assert.rejects(g.tool.restoreTool({...request,expires_at_ms:0}),/过期/);
+  await assert.rejects(g.tool.restoreTool({...request,target:{...request.target,document_id:10}}),/目标/);
+  await assert.rejects(g.tool.restoreTool({...request,previous_tool:'layer'}),/无效/);
+  g.ps.app.currentTool.id='brushTool';
+  await assert.rejects(g.tool.restoreTool(request),/工具已改变/);
+  assert.equal(g.state.writes,0);
+  g.ps.app.currentTool.id='zoomTool';
+  assert.equal((await g.tool.restoreTool(request)).view.tool,'moveTool');
+  assert.ok((await g.tool.restoreTool(request)).verified);
+  assert.equal(g.state.writes,1);
+ }
  await assert.rejects(canvas.tool.gradient({...canvas.request().target,session:'old'}),/会话/);
  canvas.state.invalidTransform=true;
  await assert.rejects(canvas.tool.gradient(canvas.request().target),/变换/);

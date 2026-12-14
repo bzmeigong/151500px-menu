@@ -22,6 +22,23 @@ inline int viewDegrees(double x,double y,double fromX,double fromY,int start){
 }
 inline constexpr wchar_t rotationHold[]=L"PhotoshopMenu.GradientNavigation.Rotating.v1";
 inline constexpr wchar_t rotationReady[]=L"PhotoshopMenu.GradientNavigation.Rotate.v1";
+inline constexpr wchar_t rotationPause[]=L"PhotoshopMenu.GradientNavigation.PauseRotate.v1";
+inline constexpr wchar_t nativeRotation[]=L"PhotoshopMenu.GradientNavigation.NativeRotate.v1";
+inline constexpr wchar_t rotationEndpoint[]=L"PhotoshopMenu.GradientNavigation.RotateField.v1";
+inline constexpr wchar_t rotationRequest[]=L"PhotoshopMenu.GradientNavigation.Angles.v1";
+inline constexpr WPARAM rotateFieldOperation=14;
+// A scalar, never a pointer or a target HWND supplied by the caller.
+inline ULONG_PTR angles(int previous,int next){
+    if(previous < -180 || previous > 180 || next < -180 || next > 180 || previous==next)return 0;
+    return ULONG_PTR(previous+181) | (ULONG_PTR(next+181)<<9);
+}
+inline bool anglePair(ULONG_PTR value,int& previous,int& next){
+    previous=int(value&511)-181;next=int((value>>9)&511)-181;
+    return value && value==angles(previous,next);
+}
+inline bool rotationLabel(const wchar_t* value){
+    return !wcscmp(value,L"Rotation Angle:") || !wcscmp(value,L"旋转角度:") || !wcscmp(value,L"旋转角度：");
+}
 inline bool navigationIntent(int key,bool modified){
     return !modified && (key=='Z' || key=='R' || key==VK_SPACE || key=='F');
 }

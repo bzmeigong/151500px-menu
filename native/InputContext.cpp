@@ -1,4 +1,5 @@
-// Runs only in the verified PS UI thread. No text or document data is read.
+// Runs only in the verified PS UI thread. The rotation path reads only the
+// toolbar caption and its angle, never document text.
 #include <windows.h>
 #include "GradientNavigation.h"
 #include <imm.h>
@@ -586,6 +587,54 @@ static bool restoreGradientKeyboardFocus(HWND editor){
     return GetForegroundWindow()==front && GetFocus()==canvas;
 }
 
+// PS 24 processes cross-thread sends in separate modal cycles. Validate and
+// edit its own rotation control within one dispatch, with no synthetic keys.
+static bool rotateGradientView(HWND editor){
+    using namespace GradientNavigation;
+    const auto serial=GetPropW(editor,rotationHold);
+    const auto request=GetPropW(editor,rotationRequest);
+    const auto canvas=keyboardCanvas(editor,root);
+    int before=0,after=0;
+    if(!serial || !canvas || !anglePair(reinterpret_cast<ULONG_PTR>(request),before,after) ||
+       !ownMenu(editor) || GetWindowThreadProcessId(canvas,nullptr)!=GetCurrentThreadId())return false;
+    auto current=[&]{
+        GUITHREADINFO info{sizeof(info)};
+        return GetForegroundWindow()==root && GetFocus()==canvas && IsWindowEnabled(root) &&
+            !canvasTextEditing && !compositionActive && !candidateLists && !entryPending && !frameKeyOwned &&
+            GetGUIThreadInfo(GetCurrentThreadId(),&info) && !info.hwndCapture && !info.hwndCaret &&
+            !info.hwndMenuOwner && !info.hwndMoveSize && !(info.flags&0x1e) &&
+            keyboardCanvas(editor,root)==canvas && GetPropW(editor,liveProperty)==root &&
+            GetPropW(editor,rotationHold)==serial && GetPropW(editor,rotationReady)==serial &&
+            GetPropW(editor,rotationRequest)==request && !sampling(editor);
+    };
+    if(!current())return false;
+    struct Match { HWND field=nullptr; bool ambiguous=false; } match;
+    EnumChildWindows(root,[](HWND h,LPARAM state)->BOOL{
+        if(GetWindowThreadProcessId(h,nullptr)!=GetCurrentThreadId() || !windowClass(h,L"Edit") ||
+           !IsWindowVisible(h) || !IsWindowEnabled(h))return TRUE;
+        const auto panel=GetParent(h);
+        if(!windowClass(panel,L"PSViewC") || !windowClass(GetParent(panel),L"OWL.ControlBar") ||
+           !IsWindowEnabled(panel))return TRUE;
+        const auto caption=FindWindowExW(panel,nullptr,L"Static",nullptr);
+        wchar_t label[48]{};
+        if(!caption || !IsWindowVisible(caption) || GetWindowThreadProcessId(caption,nullptr)!=GetCurrentThreadId() ||
+           !GetWindowTextW(caption,label,48) || !rotationLabel(label))return TRUE;
+        auto& result=*reinterpret_cast<Match*>(state);
+        if(result.field){result.ambiguous=true;return FALSE;}
+        result.field=h;return TRUE;
+    },reinterpret_cast<LPARAM>(&match));
+    const HWND field=match.field;
+    wchar_t actual[48]{},expected[16]{},value[16]{};
+    wsprintfW(expected,L"%d°",before);wsprintfW(value,L"%d°",after);
+    if(match.ambiguous || !field || GetAncestor(field,GA_ROOT)!=root ||
+       !GetWindowTextW(field,actual,48) || wcscmp(actual,expected) || !current())return false;
+    SendMessageW(field,EM_SETSEL,0,-1);
+    if(!current() || GetAncestor(field,GA_ROOT)!=root || !IsWindowEnabled(field) || !IsWindowVisible(field) ||
+       !GetWindowTextW(field,actual,48) || wcscmp(actual,expected))return false;
+    SendMessageW(field,EM_REPLACESEL,FALSE,reinterpret_cast<LPARAM>(value));
+    return GetWindowTextW(field,actual,48) && !wcscmp(actual,value);
+}
+
 static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM lParam) {
     if(message==controlMessage && (wParam>>8)==nonce) {
         const auto focus=reinterpret_cast<HWND>(lParam);const auto operation=wParam&255;
@@ -599,6 +648,7 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
         if(operation==9){configureFrameHost(focus);return state(GetFocus());}
         if(operation==10){if(framePressId==static_cast<ULONGLONG>(lParam)){frameKeyOwned=false;frameDrainUp=true;}return state(GetFocus());}
         if(operation==GradientNavigation::focusCanvasOperation)return restoreGradientKeyboardFocus(focus);
+        if(operation==GradientNavigation::rotateFieldOperation)return rotateGradientView(focus);
         if(operation==3){restore();if(focusCount || policyTsf)restoreFocus(PolicyOff);clearCanvasState(CanvasNone);return state(focus);}
         if(operation==1)return state(focus,true);
         if(operation==6 || operation==13) {
@@ -911,6 +961,7 @@ static bool attach(HWND rootWindow,DWORD ownerProcess,ULONG_PTR nonceValue) {
        !SetPropW(root,controlProperty,control) || !SetTimer(control,1,100,nullptr)) {
         DestroyWindow(control);control=nullptr;return false;
     }
+    SetPropW(control,GradientNavigation::rotationEndpoint,root);
     publishCanvas();
     return true;
 }

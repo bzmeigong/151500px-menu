@@ -453,6 +453,44 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                     throw std::runtime_error("Gradient dock can take shortcut focus on click");
                 ShowWindow(dock,SW_SHOWNOACTIVATE);
                 if(GetForegroundWindow()==dock)throw std::runtime_error("Gradient dock took focus on open");
+                {
+                    using namespace GradientNavigation;
+                    int previous=0,target=0;
+                    for(int angle=-180;angle<=180;++angle){
+                        const auto from=angle==0?1:0;
+                        if(!anglePair(angles(from,angle),previous,target) || previous!=from || target!=angle ||
+                           angles(angle,angle) || angles(181,angle) || angles(angle,-181))
+                            throw std::runtime_error("Invalid live rotation field range");
+                    }
+                    if(anglePair(0,previous,target) || anglePair(angles(0,45)|(1u<<20),previous,target) ||
+                       rotationLabel(L"Angle:") || !rotationLabel(L"Rotation Angle:") || !rotationLabel(L"旋转角度："))
+                        throw std::runtime_error("Ambiguous live rotation field accepted");
+                    POINT point{};
+                    bool end=false;
+                    PostMessageW(dock,rotationMove,7,MAKELPARAM(3,4));
+                    PostMessageW(dock,rotationMove,7,MAKELPARAM(-8,9));
+                    GradientRotationField::latestPoint(dock,7,point,end);
+                    if(end || point.x!=-8 || point.y!=9)
+                        throw std::runtime_error("Rotation kept an intermediate point");
+                    PostMessageW(dock,rotationMove,7,MAKELPARAM(12,14));
+                    PostMessageW(dock,rotationEnd,7,MAKELPARAM(15,-17));
+                    PostMessageW(dock,rotationMove,8,MAKELPARAM(22,24));
+                    GradientRotationField::latestPoint(dock,7,point,end);
+                    if(!end || point.x!=15 || point.y!=-17)
+                        throw std::runtime_error("Rotation lost its release point");
+                    end=false;
+                    GradientRotationField::latestPoint(dock,7,point,end);
+                    if(end || point.x!=15 || point.y!=-17)
+                        throw std::runtime_error("Rotation crossed gesture identity");
+                    PostMessageW(dock,rotationStart,8,MAKELPARAM(25,26));
+                    PostMessageW(dock,rotationEnd,8,MAKELPARAM(30,31));
+                    GradientRotationField::latestPoint(dock,8,point,end);
+                    MSG next{};
+                    if(end || point.x!=22 || point.y!=24 ||
+                       !PeekMessageW(&next,dock,rotationStart,rotationEnd,PM_REMOVE) || next.message!=rotationStart ||
+                       !PeekMessageW(&next,dock,rotationStart,rotationEnd,PM_REMOVE) || next.message!=rotationEnd)
+                        throw std::runtime_error("Rotation merged separate clicks while R was held");
+                }
                 DestroyWindow(dock);
             }
             {
@@ -871,6 +909,15 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         {
             GradientPanel model;
             GradientCanvasPanel overlay;
+            overlay.floatingPanels.push_back({window,{105,208,115,219}});
+            HRGN input=CreateRectRgn(0,0,30,30);
+            if(!input || !overlay.excludeDock(input,{100,200,130,230},{100,200,103,203},{120,220,127,228}) ||
+                PtInRegion(input,5,8) || PtInRegion(input,1,1) || PtInRegion(input,22,22) || !PtInRegion(input,15,18))
+                throw std::runtime_error("Gradient input did not respect the floating palette and editor");
+            DeleteObject(input);
+            overlay.pickerInput=true;
+            if(!overlay.updateFloatingPanels(nullptr,nullptr,0) || overlay.pickerInput || !overlay.floatingPanels.empty())
+                throw std::runtime_error("Gradient picker kept a stale palette exclusion");
             HWND host=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,L"STATIC",L"Gradient editor stack test",
                 WS_POPUP|WS_VISIBLE,100,100,10,10,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
             if(!host || !overlay.create(host,model) || GetWindow(overlay.visual,GW_OWNER)!=host ||
@@ -911,6 +958,12 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             for(bool covered:{false,true}){
                 SetWindowPos(workspace,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
                 SetWindowPos(cover,HWND_TOP,fixtureAt.x+(covered?0:40),fixtureAt.y,0,0,placement);
+                if(covered){
+                    SetWindowPos(host,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+                    SetWindowPos(host,workspace,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+                    if(!gradientBehindWorkspace(host,workspace))
+                        throw std::runtime_error("Missed gradient editor behind the workspace");
+                }
                 std::vector<HWND> order;
                 const auto rank=[&](HWND at){return std::find(order.begin(),order.end(),at)-order.begin();};
                 const auto inScope=[&](HWND member){return rank(member)<rank(workspace) && (!covered || rank(member)>rank(cover));};
@@ -922,6 +975,8 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                     if(inScope(host) && inScope(overlay.visual) && inScope(overlay.hit))break;
                     Sleep(20);
                 }
+                if(gradientBehindWorkspace(host,workspace))
+                    throw std::runtime_error("Gradient editor stayed behind the workspace");
                 for(HWND member:{host,overlay.visual,overlay.hit})
                     if(!inScope(member) || bool(GetWindowLongPtrW(member,GWL_EXSTYLE)&WS_EX_TOPMOST)==covered){
                         std::cerr<<"Stack failure: member="<<member<<" rank="<<rank(member)<<" workspace="<<rank(workspace)
@@ -2717,6 +2772,14 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
     shapePanelOpen=true;numberFrame(ImGuiKey_None,false);
     if(shapeEditor.bounds.left<=shapeModeBounds.right || shapeEditor.bounds.top!=shapeModeBounds.top)
         throw std::runtime_error("Left-dock Caps menu lost the right-hand editor or pointer anchor");
+    {
+        const auto& picker=perceptualPicker.wheelBounds;
+        const auto& square=perceptualPicker.squareBounds;
+        if(IsRectEmpty(&picker) || std::abs((square.right-square.left)-(square.bottom-square.top))>1 ||
+           std::abs((picker.left-shapeEditor.bounds.left)-(shapeEditor.bounds.right-picker.right))>2 ||
+           shapeEditor.bounds.bottom>ImGui::GetMainViewport()->Pos.y+ImGui::GetMainViewport()->Size.y)
+            throw std::runtime_error("Right-docked solid picker has asymmetric margins, distortion or overflow");
+    }
     {
         const bool wasAuto=shapeAutoExpanded;
         shapeAutoExpanded=true;

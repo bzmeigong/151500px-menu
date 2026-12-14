@@ -1092,7 +1092,9 @@ class Application(web.Application):
                 frame_publisher=asyncio.create_task(frame_preview.pump(self.desktop,frame_stopped))
             try:
                 if gradient:
-                    await gradient.suspend_for_frame(frame_context.get('root'))
+                    paused_target=await gradient.suspend_for_frame(frame_context.get('root'))
+                    if not frame_preview.solo:
+                        frame_preview.gradient_target=paused_target
                 async with self.operation_lock:
                     # Reserve before any awaited focus/target work. A repeat
                     # arriving during that work is rejected, never postponed.

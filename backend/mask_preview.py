@@ -1,5 +1,6 @@
 """One request-bound preview mailbox; replace values, never queue mutations."""
 import json
+import math
 import threading
 import time
 import asyncio
@@ -20,10 +21,15 @@ class MaskPreview:
         self.phase = 'preview'
         self.return_to_menu = False
         self.seq = 1
+        self.paint_seq = self.seq
         self.gradient_overlay = False
         self.prepared = False
         self.native_view = False
+        self.pause_rotation = False
+        self.rotation_exit = None
+        self.rotation_ready = 0
         self.navigation = None
+        self.zoom_origin = None
         self.view_ack = 0
         self.frame_ack = 0
         self.view_ready = False
@@ -74,6 +80,7 @@ class MaskPreview:
                 return True
             self.paint = value
             self.seq += 1
+            self.paint_seq = self.seq
             if commit:
                 self.phase = 'commit'
                 self.return_to_menu = return_to_menu
@@ -82,7 +89,46 @@ class MaskPreview:
         self.notify_publisher(notifier)
         return True
 
-    def navigate(self, event):
+    def _align_zoom(self, nav, view):
+        # PS 24 rounds each physical dimension separately. At 200% this
+        # can produce half-pixel logical dimensions and skew rotated axes.
+        # Pick the nearest common whole-pixel projection, measured from the
+        # gesture start, never from an intermediate (possibly delayed) frame.
+        if not self.zoom_origin or self.zoom_origin[0] != nav['gesture']:
+            self.zoom_origin = None
+            if not view or not view.get('matrix') or not view.get('document'):
+                return
+            w,h = view['document']
+            if not all(0 < v <= 2048 and int(v) == v for v in (w,h)):
+                return
+            divisor = math.gcd(int(w),int(h))
+            scale = math.hypot(*view['matrix'][:2])
+            # Avoid turning small drags into large jumps on coprime canvases.
+            if not scale or divisor < 8:
+                return
+            self.zoom_origin = nav['gesture'], divisor / scale
+        dx = nav['dx']
+        if abs(dx) < 3:
+            nav['dx'] = 0
+            return
+        unit = 140 * nav['dpi']
+        origin = self.zoom_origin[1]
+        # Beyond three octaves the host already clamps to 50% or 400%.
+        if abs(dx) >= 3 * unit:
+            return
+        projected = max(1, round(origin * 2**(dx / unit)))
+        aligned = unit * math.log2(projected / origin)
+        # The UXP endpoint interprets a short release as a zoom-in click.
+        if abs(aligned) < 3.001:
+            projected = math.ceil(origin * 2**(3.001/unit)) if dx > 0 else math.floor(origin * 2**(-3/unit))
+            if projected < 1:
+                return
+        # PS 24 rounds up at a physical pixel boundary. A positive floating
+        # point error at 230/75, for example, produces 920.5 instead of 920.
+        # Stay just inside the same pixel, below 0.001 px at the host limit.
+        nav['dx'] = unit * math.log2(projected * (1 - 1e-8) / origin)
+
+    def navigate(self, event, *, view=None):
         with self.lock:
             if not self.view_ready or self.phase != 'preview' or self.closed or self.execution_exited:
                 return
@@ -104,14 +150,25 @@ class MaskPreview:
             last = self.navigation
             if last and last.get('rotate') and not last['end'] and not nav.get('rotate'):
                 return
+            if nav['zoom'] and not nav.get('fit'):
+                self._align_zoom(nav, view)
             if last and not nav.get('rotate') and not last.get('rotate') and not nav.get('fit') and not last.get('fit') and all(
                     last[k] == nav[k] for k in ('gesture','dx','dy','dpi','zoom','w','h')):
                 if last['end'] or not nav['end'] or not nav['zoom'] or abs(nav['dx']) >= 3:
                     return
             self.seq += 1
             self.navigation = dict(nav, serial=self.seq)
+            self.navigation_started = time.perf_counter()
             notifier = self.publish_notifier
         self.notify_publisher(notifier)
+
+    def awaiting_navigation(self, now):
+        # Only poll faster during the first few frames of an actual Z/F/R
+        # gesture. Keep the normal cadence while idle or if PS is blocked.
+        with self.lock:
+            return (self.phase == 'preview' and self.native_view and self.view_ready and
+                    self.navigation is not None and self.view_ack < self.navigation['serial'] and
+                    now - self.navigation_started < .100)
 
     def view_receipt(self):
         with self.lock:
@@ -146,10 +203,12 @@ class MaskPreview:
             notifier=self.publish_notifier
         self.notify_publisher(notifier)
 
-    def cancel(self):
+    def cancel(self, *, rotation_exit=None):
         notifier = None
         with self.lock:
             if not self.closed and self.phase == 'preview':
+                if self.pause_rotation and self.native_view and self.view_ready:
+                    self.rotation_exit = rotation_exit
                 self.phase = 'cancel'
                 self.seq += 1
                 self.terminal_requested_at = time.perf_counter()
@@ -178,6 +237,8 @@ class MaskPreview:
                          'lease_until_ms': int(time.time()*1000)+4000, 'paint': self.paint}
                 if self.navigation and self.phase=='preview':
                     value['navigation']=self.navigation
+                if self.phase=='cancel' and self.rotation_exit:
+                    value['rotation_exit']=self.rotation_exit
                 if self.prepared and self.seq==1 and self.phase=='preview':
                     value['prepare_only']=True
                 if dragging:value['dragging']=True
@@ -379,6 +440,8 @@ async def run_preview(app, preview, target, editor=None):
                 preview.cancel()
                 logging.exception('Mask preview publication failed')
                 return
+            if editor and getattr(preview,'native_view',False) and preview.awaiting_navigation(time.perf_counter()):
+                deadline -= _FRAME_INTERVAL - .004
             await _wait_for_frame(publish_wake,stopped,preview,deadline)
     publisher=asyncio.create_task(pump())
     cancelled_before_preview=TaskCancelled('渐变编辑已取消，本次未开始预览')

@@ -10,6 +10,7 @@ class FramePreview:
     def __init__(self, identity, solo=False):
         self.identity = identity
         self.solo = solo
+        self.gradient_target = None
         self.phase = 'preview'
         self.seq = 1
         self.binding = None

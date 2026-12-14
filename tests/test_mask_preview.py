@@ -61,6 +61,9 @@ class MaskPreviewTests(unittest.TestCase):
         for bad in (dict(rotate,zoom=True),dict(rotate,dx=1),dict(rotate,rotate=1)):
             with self.assertRaises(ValueError):preview.navigate(bad)
         preview.navigate(rotate)
+        self.assertTrue(preview.awaiting_navigation(preview.navigation_started+.01))
+        self.assertFalse(preview.awaiting_navigation(preview.navigation_started+.11))
+        self.assertEqual(preview.paint_seq,1)
         preview.navigate(dict(rotate,rotate=False,dx=30))
         self.assertEqual(preview.seq,2)
         preview.navigate(dict(rotate,end=True))
@@ -71,8 +74,11 @@ class MaskPreviewTests(unittest.TestCase):
         dest=self.folder/('mask-preview-status-'+self.request['id']+'.json')
         dest.write_text(json.dumps(receipt))
         preview.view_receipt()
+        preview.view_ack=3
+        self.assertFalse(preview.awaiting_navigation(preview.navigation_started+.01))
         self.assertEqual(preview.progress()['stage'],'ready')
         preview.update(paint(3))
+        self.assertEqual(preview.paint_seq,4)
         self.assertEqual(preview.progress()['stage'],'latest')
 
     def test_navigation_retains_the_last_absolute_drag_and_rejects_stale_views(self):
@@ -107,6 +113,30 @@ class MaskPreviewTests(unittest.TestCase):
         preview.navigate(event)
         preview.publish()
         self.assertNotIn('navigation',json.loads(self.path.read_bytes()))
+
+    def test_rotated_zoom_uses_whole_dimensions_from_the_gesture_origin(self):
+        preview=MaskPreview(8,paint())
+        preview.gradient_view={'viewport':[0,0,2526,1872]}
+        preview.gradient_overlay=preview.native_view=preview.view_ready=True
+        axis=.5 / 2**.5
+        view={'document':[600,450],'matrix':[axis,-axis,axis,axis,0,0]}
+        event=dict(gesture=4,zoom=True,dx=-27,dy=3,dpi=2,end=False)
+        for dx in (-27,-81,-108,-271):
+            preview.navigate(dict(event,dx=dx),view=view)
+            factor=2**(preview.navigation['dx']/280)
+            for side in (1200,900):
+                pixels=side*factor
+                self.assertLess(pixels,round(pixels))
+                self.assertAlmostEqual(pixels,round(pixels),delta=.001)
+            self.assertLess(abs(factor-2**(dx/280)),.002)
+            view['matrix']=[1,0,0,1,0,0]
+        seq=preview.seq
+        preview.navigate(dict(event,dx=-271,end=True),view=view)
+        self.assertEqual(preview.seq,seq)
+        preview.navigate(dict(event,gesture=5,dx=1,end=True),view=view)
+        self.assertLess(abs(preview.navigation['dx']),3)
+        preview.navigate(dict(event,gesture=6,dx=-3,end=True),view=view)
+        self.assertLessEqual(preview.navigation['dx'],-3)
 
     def test_native_release_and_repeated_pan_skip_duplicate_refresh_but_zoom_click_survives(self):
         preview=MaskPreview(8,paint())

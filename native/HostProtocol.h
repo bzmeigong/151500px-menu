@@ -121,6 +121,7 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         if(!gradientPanel.acceptsState(event))return;
         const bool dismissed=gradientPanel.dismissRequested;
         gradientPanel.receive(event);
+        gradientCanPauseRotation=event.value("pause_rotation",false) && gradientPanel.phase=="preview";
         if(event.value("live_view",false) && gradientPanel.phase=="preview")
             SetPropW(window,GradientNavigation::liveProperty,gradientOwner.hwnd);
         else {
@@ -167,7 +168,16 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
     }else if(type=="gradient.view" && event.at("serial")==gradientViewSerial){
         gradientPanel.viewWaiting=false;
         const bool passive=std::exchange(gradientPassiveView,false);
-        if(event.value("tracking",false))return;
+        if(event.value("tracking",false)){
+            const auto ready=event.value("native_rotate_ready",0u);
+            if(ready && ready==gradientPausedRotation && gradientPanel.phase=="editing" &&
+               !gradientPanel.terminal && gradientPanel.overlay && !gradientOwner.hidden &&
+               !GetPropW(window,GradientNavigation::liveProperty) &&
+               GetPropW(window,GradientNavigation::rotationPause)==reinterpret_cast<HANDLE>(ULONG_PTR(ready)) &&
+               gradientOwner.foreground(GetForegroundWindow()) && gradientCanvas.view.current())
+                SetPropW(window,GradientNavigation::nativeRotation,reinterpret_cast<HANDLE>(ULONG_PTR(ready)));
+            return;
+        }
         if(gradientOwner.hidden || gradientPanel.terminal || (gradientRefreshAt && !gradientPanel.overlay))return;
         if(event.value("tool_changed",false)){cancelGradientEditor();return;}
         const auto& view=event.at("view");

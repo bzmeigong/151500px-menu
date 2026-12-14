@@ -31,10 +31,33 @@ function createLayerView(ps,session,capture) {
     const live=states.map((r,i)=>{if(r.result?.commandID!==ids[i]||typeof r.result?.checked!=='boolean')throw Error('PS原生边缘实时状态不可用');return {command:ids[i],checked:r.result.checked};});
     return {edge:live[0],extras:live[1]};
   }
-  async function view() {
-    const [z,c]=await batch(['zoom','center'].map(property)),zoom=number(z.zoom),x=number(c.center?.horizontal),y=number(c.center?.vertical);
+  async function view(withTransform=false) {
+    const props=withTransform?['zoom','center','viewTransform']:['zoom','center'];
+    const [z,c,t]=await batch(props.map(property)),zoom=number(z.zoom),x=number(c.center?.horizontal),y=number(c.center?.vertical);
     if(!Number.isFinite(zoom)||zoom<=0||!Number.isFinite(x)||!Number.isFinite(y))throw Error('无法核验PS视图位置');
-    return {zoom,x,y};
+    return withTransform?{zoom,x,y,matrix:t.viewTransform?.map(number)}:{zoom,x,y};
+  }
+  function gradientFitZoom(doc,{zoom,matrix}) {
+    // A rotated PS view can round the two projected document dimensions
+    // independently. Its inverse transform then has unequal row lengths.
+    const w=doc.width,h=doc.height;
+    if(![w,h].every(n=>Number.isInteger(n)&&n>0&&n<=2048) ||
+       !Array.isArray(matrix)||matrix.length!==6||!matrix.every(Number.isFinite))return zoom;
+    const [a,b,c,d]=matrix;
+    if(!b || a*d-b*c<=0 || Math.abs(a*b+c*d)>1e-7)return zoom;
+    const sx=Math.hypot(a,c),sy=Math.hypot(b,d);
+    if(Math.abs(sx-sy)<1e-7)return zoom;
+    // zoom counts physical pixels, viewTransform uses logical coordinates.
+    // Only correct a one-pixel rounding discrepancy at a known display scale.
+    const scale=Math.round(sx*zoom);
+    if((scale!==1 && scale!==2) || Math.abs(w*scale/sx-w*zoom)>1 ||
+       Math.abs(h*scale/sy-h*zoom)>1)return zoom;
+    let divisor=w,remainder=h;
+    while(remainder)[divisor,remainder]=[remainder,divisor%remainder];
+    // Keep both projections just inside a whole pixel, as in scrubby zoom.
+    // Skip sparse grids and large jumps. Never relax the preview checks.
+    const aligned=Math.round(zoom*divisor/scale)*scale*(1-1e-8)/divisor;
+    return divisor>=8 && aligned>=.5 && aligned<=4 && Math.abs(aligned-zoom)<=zoom*.005?aligned:zoom;
   }
   const zoomCommand=zoom=>({_obj:'set',_target:property('zoom')._target,to:{_obj:'zoom',zoom},_options:{dialogOptions:'silent'}});
   async function inspect() {return {menus:await menus(),view:await view()};}
@@ -60,6 +83,24 @@ function createLayerView(ps,session,capture) {
     await guard();
     return {matrix,viewport,document:dimensions,layer:bounds.every(Number.isFinite)?bounds:null,tool};
   }
+  async function restoreTool(request) {
+    const {target,previous_tool:previous,navigation_tool:temporary}=request;
+    if(!['zoomTool','handTool','rotateTool'].includes(temporary) ||
+       typeof previous!=='string' || !/^[a-zA-Z][a-zA-Z0-9_]{0,91}Tool$/.test(previous) || previous===temporary)
+      throw Error('渐变导航工具无效');
+    return ps.core.executeAsModal(async context=>{
+      const current=await gradient(target);
+      if(context.isCancelled || Date.now()>request.expires_at_ms || !Number.isFinite(request.expires_at_ms))
+        throw Error('导航已取消或过期');
+      if(current.tool===previous)return {verified:true,view:current};
+      if(current.tool!==temporary || ps.app.currentTool.id!==temporary)
+        throw Error('导航工具已改变');
+      await batch([{_obj:'select',_target:[{_ref:previous}],_options:{dialogOptions:'dontDisplay'}}]);
+      const result=await gradient(target);
+      if(result.tool!==previous)throw Error('原工具恢复未确认');
+      return {verified:true,view:result};
+    },{commandName:'恢复渐变导航前的工具',timeOut:0});
+  }
   async function visibility(changes) {
     if(!changes.length)return;
     await batch(changes.map(({layer,show})=>({_obj:show?'show':'hide',_target:[{_ref:'layer',_id:layer.id}],_options:{dialogOptions:'silent'}})),{immediateRedraw:true});
@@ -68,6 +109,9 @@ function createLayerView(ps,session,capture) {
   async function frame(request,io) {
     const exitID=request.exit_isolation;
     const solo=request.frame_solo===true || !!exitID;
+    // Match the live gradient fit. The editor draws its own handles, so
+    // leave Extras and Layer Edges untouched and finish on actual release.
+    const overlay=request.gradient_frame===true && !solo && !!io && request.target?.layer_ids?.length===1;
     if(solo && !exitID && !io)throw Error('临时独显需要按键释放通道');
     let finishPreview=null,rollback=null,restoreVisibility=null;
     const prepared=await ps.core.executeAsModal(async context=>{
@@ -194,7 +238,10 @@ function createLayerView(ps,session,capture) {
         }
         if(!boxes.length)throw Error('所选图层没有可聚焦的内容边界');
         const bounds=[Math.min(...boxes.map(b=>b[0])),Math.min(...boxes.map(b=>b[1])),Math.max(...boxes.map(b=>b[2])),Math.max(...boxes.map(b=>b[3]))];
-        const saved=await inspect();let changed=false;
+        const saved=overlay?{view:await view()}:await inspect();let changed=false;
+        async function restoreDisplay(){
+          if(!overlay)await display(saved.menus.edge.checked,(await menus()).extras.checked && saved.menus.extras.checked);
+        }
         async function display(edge,extras) {
           let state=await menus();
           async function toggle(key) {
@@ -219,32 +266,35 @@ function createLayerView(ps,session,capture) {
         try {
           await guard();changed=true;
           await batch([{_obj:'select',_target:[{_ref:'menuItemClass',_enum:'menuItemType',_value:'fitLayersOnScreen'}],_options:{dialogOptions:'silent'}}]);
-          const fitted=await view(),zoom=Math.max(.0001,Math.min(4,fitted.zoom));
+          const fitted=await view(overlay);
+          const zoom=Math.max(.0001,Math.min(4,overlay?gradientFitZoom(doc,fitted):fitted.zoom));
           if(zoom!==fitted.zoom){await guard();await batch([zoomCommand(zoom)]);}
-          await display(true,true);await guard();const after=await inspect();
-          if(Math.abs(after.view.zoom-zoom)>1e-6||!after.menus.edge.checked||!after.menus.extras.checked||Math.abs(after.view.x/zoom-fitted.x/fitted.zoom)>1||Math.abs(after.view.y/zoom-fitted.y/fitted.zoom)>1)throw Error('聚焦视图或原生边界读回不一致');
-          rollback=()=>ps.core.executeAsModal(async()=>{await restoreView();await display(saved.menus.edge.checked,(await menus()).extras.checked && saved.menus.extras.checked);},{commandName:'恢复聚焦视图',timeOut:0});
+          if(!overlay)await display(true,true);
+          await guard();
+          const after=overlay?{view:zoom===fitted.zoom?{zoom,x:fitted.x,y:fitted.y}:await view()}:await inspect();
+          if(Math.abs(after.view.zoom-zoom)>1e-6||(!overlay&&(!after.menus.edge.checked||!after.menus.extras.checked))||Math.abs(after.view.x/zoom-fitted.x/fitted.zoom)>1||Math.abs(after.view.y/zoom-fitted.y/fitted.zoom)>1)throw Error('聚焦视图或原生边界读回不一致');
+          rollback=()=>ps.core.executeAsModal(async()=>{await restoreView();await restoreDisplay();},{commandName:'恢复聚焦视图',timeOut:0});
           finishPreview=async()=>{
             const shown=Date.now();
-            if(io)await io.applied({seq,view:after.view,native_layer_edges:true});
+            if(io)await io.applied({seq,view:after.view,native_layer_edges:!overlay});
             do {
               await input();
               const current=await documentGuard();
               if(current.active_layer_id!==expected.active_layer_id||current.layer_ids.join(',')!==expected.layer_ids.join(','))phase='cancel';
-              if(phase==='cancel'||phase==='commit'&&Date.now()-shown>=500)break;
-              await new Promise(resolve=>setTimeout(resolve,40));
+              if(phase==='cancel'||phase==='commit'&&(overlay||Date.now()-shown>=500))break;
+              await new Promise(resolve=>setTimeout(resolve,overlay?16:40));
             } while(true);
             const finishView=async()=>{
               if(phase==='cancel')await restoreView();
               // F is a temporary highlight, including when upgrading from persistent 319 edges.
-              await display(false,(await menus()).extras.checked && saved.menus.extras.checked);
+              if(!overlay)await display(false,(await menus()).extras.checked && saved.menus.extras.checked);
             };
-            await ps.core.executeAsModal(finishView,{commandName:'结束临时聚焦',timeOut:0});
+            if(!overlay||phase==='cancel')await ps.core.executeAsModal(finishView,{commandName:'结束临时聚焦',timeOut:0});
             return {verified:true,bounds,zoom_percent:after.view.zoom*100,selection_count:layers.length,native_layer_edges:false,view_restored:phase==='cancel',cancelled:phase==='cancel'};
           };
           return null;
         } catch(error) {
-          if(changed)try {await restoreView();await display(saved.menus.edge.checked,(await menus()).extras.checked && saved.menus.extras.checked);}
+          if(changed)try {await restoreView();await restoreDisplay();}
           catch(_){error.resultUnknown=true;}
           throw error;
         }
@@ -256,7 +306,7 @@ function createLayerView(ps,session,capture) {
     catch(error){try{await rollback();}catch(_){error.resultUnknown=true;}throw error;}
     finally{if(restoreVisibility)try{await restoreVisibility();}catch(error){error.resultUnknown=true;throw error;}}
   }
-  return {inspect,frame,gradient,isolationID:documentID=>isolations.get(documentID)?.id};
+  return {inspect,frame,gradient,restoreTool,isolationID:documentID=>isolations.get(documentID)?.id};
 }
 
 module.exports=createLayerView;

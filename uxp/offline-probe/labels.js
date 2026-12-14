@@ -438,6 +438,7 @@ module.exports = function createLabels(ps, session, options={}) {
     if(request.command==='layer.moveToTarget')return layerMove.execute(request);
     if(request.command==='layer.focus')return layerSearch.focus(request);
     if(request.command==='layer.frame')return layerView.frame(request,previewIO);
+    if(request.command==='gradient.restoreTool')return layerView.restoreTool(request);
     if(request.command==='layer.thumbnail')throw Error('非静默缩略图已停用，未提交操作');
     if(request.command==='stability.internal')return stability.execute(request,setLabel);
     const part=paintClipboardPart(request.command);

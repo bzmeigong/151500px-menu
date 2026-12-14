@@ -1148,6 +1148,21 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await editor.request('gradient.update', {'draft':value})
         editor.preview.update.assert_called_once_with({**value,'revision':'fresh:2'}, commit=False, immediate=True)
 
+    async def test_legacy_revision_refresh_checks_handoff_before_and_after_inspect(self):
+        call = Mock(return_value={})
+        editor = GradientEditor(SimpleNamespace(bridge=SimpleNamespace(transport=SimpleNamespace(call=call))))
+        editor.legacy_preview = editor.refresh_revision = True
+        editor.require_focus = Mock()
+        editor.await_preview_scope = Mock(side_effect=[False, True, False])
+        with self.assertRaisesRegex(RuntimeError, '前台'):
+            await editor.refresh_restored_revision()
+        call.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, '前台'):
+            await editor.refresh_restored_revision()
+        call.assert_called_once_with('inspect', shape_inspect=True, gradient_details=True)
+        editor.require_focus.assert_called_once()
+        self.assertTrue(editor.refresh_revision)
+
     async def test_revision_refresh_refuses_external_changes_and_target_switches(self):
         shape = {**deepcopy(BASE), 'available':True, 'revision':'fresh:2', 'baseline':'raw-original'}
         target = {'document_id':5}
@@ -1217,6 +1232,33 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError,'唯一'):
                 await editor.read_view()
             transport.call.assert_not_called()
+
+    async def test_paused_release_reads_uxp_and_restores_only_a_temporary_tool(self):
+        target={'session':'s','document_id':3,'active_layer_id':7,'layer_ids':[7]}
+        view={'matrix':[0,-1,1,0,0,0],'viewport':[100,100,800,600],
+              'document':[700,500],'layer':None,'tool':'moveTool'}
+        transport=SimpleNamespace(observe=Mock(return_value=(None,{'session':'s','probe_version':'0.3.233'})),
+                                  call=Mock(return_value={'session':'s','gradient_view':view}))
+        bridge=SimpleNamespace(executor=None,transport=transport,restore_gradient_tool=AsyncMock(return_value=view))
+        editor=GradientEditor(SimpleNamespace(bridge=bridge))
+        editor.target,editor.owner,editor.overlay_tool=target,777,'moveTool'
+        editor.legacy_preview=editor.refresh_revision=True
+        editor.require_focus=Mock()
+        editor.phase='editing'
+        process=SimpleNamespace(GetWindowThreadProcessId=lambda hwnd:(4,9))
+        with patch.dict(sys.modules,win32process=process,win32api=SimpleNamespace(GetAsyncKeyState=lambda k:0)), \
+                patch('backend.gradient_editor.photoshop_process_ids',return_value=(9,)), \
+                patch('backend.gradient_editor.running_application') as attach:
+            self.assertEqual(await editor.read_view('moveTool'),view)
+            bridge.restore_gradient_tool.assert_not_awaited()
+            transport.call.return_value={'session':'s','gradient_view':{**view,'tool':'zoomTool'}}
+            self.assertEqual(await editor.read_view('moveTool'),view)
+            args=bridge.restore_gradient_tool.await_args.args
+            self.assertEqual(args[:3],(target,'zoomTool','moveTool'))
+            args[3]()
+            editor.view_generation+=1
+            with self.assertRaises(RuntimeError):args[3]()
+            attach.assert_not_called()
 
     async def test_temporary_hand_tool_keeps_overlay_but_settled_tool_change_closes_it(self):
         editor = GradientEditor(SimpleNamespace(operation_lock=asyncio.Lock()))
@@ -1291,6 +1333,78 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
             else:
                 editor.read_view.assert_not_awaited()
 
+    async def test_native_rotation_only_after_confirmed_exit_and_matching_hold(self):
+        for reason in ('ready','released','unknown','stale','wrong-tool'):
+            editor=GradientEditor(SimpleNamespace(operation_lock=asyncio.Lock()))
+            editor.phase,editor.overlay_tool,editor.legacy_preview='preview','moveTool',True
+            editor.require_focus=Mock()
+            editor.held_navigation=Mock(side_effect=['rotateTool',None if reason=='released' else 'rotateTool','rotateTool'])
+            editor.send=AsyncMock()
+            editor.read_view=AsyncMock()
+            preview=editor.preview=Mock(pause_rotation=True,view_ready=True)
+            async def rollback():
+                preview.cancel.assert_called_once_with(rotation_exit={'gesture':17,'tool':'moveTool'})
+                preview.rotation_ready=0 if reason=='wrong-tool' else 17
+                editor.read_view.assert_not_called()
+                editor.phase,editor.preview=('error' if reason=='unknown' else 'editing'),None
+                if reason=='stale':
+                    editor.view_generation+=1
+            editor.task=asyncio.create_task(rollback())
+            with patch('backend.gradient_editor.require_available'):
+                await editor.request_view(dict(serial=1,refresh=True,tracking=True,rotate_gesture=17))
+            editor.read_view.assert_not_awaited()
+            if reason=='stale':
+                editor.send.assert_not_called()
+            else:
+                self.assertEqual(editor.send.await_args.args[0].get('native_rotate_ready'),17 if reason=='ready' else None)
+            self.assertFalse(editor.resume_preview_after_view)
+
+    async def test_rotated_draft_stays_native_until_edit_or_explicit_apply(self):
+        for action in ('gradient.update','gradient.apply','gradient.cancel'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as root, patch('backend.gradient_editor.require_available'):
+                editor,_=self.css_editor(root)
+                editor.overlay_tool='moveTool'
+                editor.owns_overlay=Mock(return_value=True)
+                editor.draft['fill']['options']['angle']=75
+                editor.phase='preview'
+                previous=editor.preview=Mock(pause_rotation=True,view_ready=True,rotation_ready=17)
+                editor.held_navigation=Mock(return_value='rotateTool')
+                editor.native_view_available=AsyncMock(return_value=True)
+                editor.read_view=AsyncMock(return_value={'tool':'moveTool','matrix':[0,-1,1,0,0,0]})
+                editor.refresh_restored_revision=AsyncMock()
+                async def rollback():
+                    previous.cancel.assert_called_once_with(rotation_exit={'gesture':17,'tool':'moveTool'})
+                    editor.finish_cancelled(restored=True)
+                    editor.preview=None
+                editor.task=asyncio.create_task(rollback())
+                await editor.request_view(dict(serial=1,refresh=True,tracking=True,rotate_gesture=17))
+                await editor.request_view(dict(serial=2,refresh=True))
+                bound=await editor.suspend_for_frame(editor.owner)
+                self.assertEqual(bound,editor.target)
+                self.assertIsNot(bound['layer_ids'],editor.target['layer_ids'])
+                await editor.request_view(dict(serial=3,refresh=True))
+                await editor.request_view(dict(serial=4,refresh=True,tracking=True))
+                await editor.request_view(dict(serial=5,refresh=True))
+                await editor.request('gradient.update',{'draft':deepcopy(editor.draft),'pointerReleased':True})
+                editor.run_live.assert_not_called()
+                self.assertIsNone(editor.preview)
+                self.assertTrue(editor.refresh_revision)
+                self.assertFalse(editor.app.operation_lock.locked())
+                editor.refresh_restored_revision.assert_not_awaited()
+                value=deepcopy(editor.draft)
+                if action=='gradient.update':
+                    value['fill']['options']['angle']=20
+                await editor.request(action,{'draft':value,'pointerReleased':True})
+                if action=='gradient.cancel':
+                    editor.run_live.assert_not_called()
+                    self.assertEqual(editor.phase,'closed')
+                else:
+                    await editor.task
+                    editor.refresh_restored_revision.assert_awaited_once()
+                    editor.run_live.assert_awaited_once_with(editor.preview)
+                    self.assertEqual(editor.preview.phase,'preview' if action=='gradient.update' else 'commit')
+                    self.assertEqual(editor.preview.paint,value)
+
     async def test_preview_feedback_requires_the_latest_verified_host_frame(self):
         editor=GradientEditor(None);editor.phase='preview';editor.send_state=AsyncMock()
         preview=editor.preview=SimpleNamespace(phase='preview',seq=4)
@@ -1301,6 +1415,19 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         preview.phase='cancel';editor.message='保留取消状态'
         await editor.preview_progress(preview,{'stage':'ready','frame':5})
         self.assertEqual(editor.message,'保留取消状态')
+        self.assertEqual(editor.send_state.await_count,2)
+
+    async def test_navigation_does_not_redisplay_pending_paint_but_new_edit_does(self):
+        editor=GradientEditor(None);editor.phase='preview';editor.send_state=AsyncMock()
+        preview=editor.preview=SimpleNamespace(phase='preview',native_view=True,seq=4,paint_seq=4,frame_ack=4)
+        await editor.preview_progress(preview,{'stage':'ready','frame':4})
+        for seq in (5,6,7):
+            preview.seq=seq
+            await editor.preview_progress(preview,{'stage':'latest','frame':4})
+        editor.send_state.assert_awaited_once()
+        preview.paint_seq=preview.seq=8
+        await editor.preview_progress(preview,{'stage':'latest','frame':4})
+        self.assertEqual(editor.message,'正在更新 PS 画布…')
         self.assertEqual(editor.send_state.await_count,2)
 
     async def test_owned_dropdown_keeps_preview_scope_and_foreign_windows_are_rejected(self):
@@ -1472,6 +1599,26 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(editor.live)
                 self.assertEqual(load_draft(editor.path, BASE, include_css_mode=True), (draft, False))
 
+    async def test_clean_entry_leaves_navigation_in_photoshop_until_first_edit(self):
+        with tempfile.TemporaryDirectory() as root, patch('backend.gradient_editor.require_available'):
+            editor,window=self.css_editor(root)
+            editor.native_view_available=AsyncMock(return_value=True)
+            editor.read_view=AsyncMock(return_value=editor.view)
+            await editor.request_view({'serial':1,'refresh':False,'entering':True})
+            await editor.request_view({'serial':2,'refresh':True,'tracking':True})
+            await editor.request_view({'serial':3,'refresh':True})
+            self.assertIsNone(editor.preview)
+            self.assertFalse(editor.app.operation_lock.locked())
+            editor.run_live.assert_not_awaited()
+            changed=deepcopy(editor.base)
+            changed['fill']['options']['angle']=75
+            await editor.request('gradient.update',{'draft':changed})
+            await editor.task
+            self.assertEqual(editor.preview.paint,changed)
+            self.assertFalse(editor.preview.prepared)
+            editor.run_live.assert_awaited_once_with(editor.preview)
+            await editor.request('gradient.cancel',{})
+
     async def test_clean_prepare_uses_only_baseline_and_keeps_first_change_in_same_session(self):
         with tempfile.TemporaryDirectory() as root, patch('backend.gradient_editor.require_available'):
             editor,window=self.css_editor(root)
@@ -1481,6 +1628,7 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
             changed['fill']['options']['angle']=75
             editor.read_view=AsyncMock(return_value=editor.view)
             await editor.request_view({'serial':1,'refresh':False,'entering':True})
+            await editor.prepare_clean_preview(window)
             preview=editor.preview
             await editor.task
             self.assertTrue(preview.prepared)

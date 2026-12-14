@@ -4,6 +4,7 @@ import copy
 from contextlib import ExitStack
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import secrets
@@ -77,9 +78,17 @@ def gradient_view_candidate(heartbeat, preview, paint):
     caps = UxpCapabilities.from_heartbeat(heartbeat)
     view = getattr(preview, 'gradient_view', None) or {}
     matrix, doc = view.get('matrix', ()), view.get('document', ())
+    if (not isinstance(matrix,(list,tuple)) or len(matrix)!=6 or
+            not all(type(n) in (int,float) and math.isfinite(n) for n in matrix)):
+        return False
+    a,b,c,d=matrix[:4]
+    aligned = b == c == 0 and a == d and a in (.5,1,2)
+    # A fresh native rotation may have a negative or zero diagonal. Only
+    # accept orthogonal, equally scaled axes with the original handedness.
+    rotated = ((caps.executor or ()) >= (0,3,232) and (b != 0 or a < 0) and
+               abs(a-d)<1e-7 and abs(b+c)<1e-7 and .5-1e-7 <= math.hypot(a,b) <= 2+1e-7)
     return (caps.host == (24,0,1) and (caps.executor or ()) >= (0,3,220)
-            and len(matrix) == 6 and matrix[1] == matrix[2] == 0 and matrix[0] == matrix[3]
-            and matrix[0] in (0.5,1,2) and len(doc) == 2 and 0 < min(doc) <= max(doc) <= 2048)
+            and (aligned or rotated) and len(doc) == 2 and 0 < min(doc) <= max(doc) <= 2048)
 
 
 _gradient_module_hint = None
@@ -311,6 +320,10 @@ class UxpTransport:
                 if payload.get('command')=='layer.thumbnail':
                     raise RuntimeError('非静默缩略图已停用，未提交操作')
                 if payload.get('command')=='layer.frame' and version(heartbeat.get('probe_version'))<(0,3,99):raise RuntimeError('F聚焦需要正常重启PS加载UXP0.3.99')
+                if payload.get('command')=='gradient.restoreTool' and (
+                        version(heartbeat.get('probe_version'))<(0,3,233) or
+                        payload.get('target',{}).get('session')!=heartbeat.get('session')):
+                    raise RuntimeError('渐变导航会话或插件版本已改变，未恢复工具')
                 if payload.get('frame_solo') and version(heartbeat.get('probe_version'))<(0,3,114):raise RuntimeError('Shift+F 图层隔离需要加载 UXP 0.3.114 或更高版本')
                 if payload.get('exit_isolation') and version(heartbeat.get('probe_version'))<(0,3,116):raise RuntimeError('点击退出隔离需要 UXP 0.3.116')
                 if payload.get('command') in SHAPE_TOOLS and version(heartbeat.get('probe_version'))<(0,3,107):
@@ -1057,19 +1070,39 @@ class UxpBridge(PhotoshopBridge):
                 return '已读取剪贴板选项' if details.get('commands') else '当前目标无可粘贴的剪贴板内容'
         return super()._result_message(action, result)
 
+    async def restore_gradient_tool(self,target,temporary,previous,guard):
+        if self.execution_guard:self.execution_guard()
+        def write(action):
+            self.transport.task_id=self._active_task_id
+            self._uxp_worker_active=True
+            try:
+                reply=self.transport.call('set_label',command=action,target=self._captured_target,
+                    navigation_tool=temporary,previous_tool=previous,before_publish=guard)
+                result=reply['result']
+                if result.get('verified') is not True or result.get('view',{}).get('tool')!=previous:
+                    raise RuntimeError('导航工具恢复未确认')
+                return json.dumps(result)
+            finally:self._uxp_worker_active=False
+        result=await self._execute_task('gradient.restoreTool',
+            capture=lambda:self._bind_menu_target(target,focus_guard=guard),execute=write)
+        return json.loads(result['result'])['view']
+
     async def execute_frame(self,preview,before_dispatch=None,exit_id=None):
         if self.execution_guard:self.execution_guard()
+        gradient = None if exit_id or preview.solo else preview.gradient_target
         def write(action):
             self.transport.task_id=self._active_task_id;self._uxp_worker_active=True
             try:
                 gesture=({'exit_isolation':exit_id} if exit_id else
                          {'frame_preview':True,'preview':preview,'frame_solo':preview.solo})
+                if gradient is not None:gesture['gradient_frame']=True
                 response=self.transport.call('set_label',command='layer.frame',target=self._captured_target,**gesture)
                 value=validate(response.get('layer_context'),self._captured_app)
                 self.layer_context=value if fresh(value) else unavailable()
                 return json.dumps(response['result'])
             finally:self._uxp_worker_active=False
-        return await self._execute_task('layer.frame',before_dispatch,capture=self._capture_target,execute=write,interactive=True)
+        capture=(lambda:self._bind_menu_target(gradient)) if gradient is not None else self._capture_target
+        return await self._execute_task('layer.frame',before_dispatch,capture=capture,execute=write,interactive=True)
 
     def _bind_batch_mask_target(self,target):
         from .operation_target import validate_target
@@ -1438,6 +1471,7 @@ class UxpBridge(PhotoshopBridge):
                 if sync_view:
                     native_contract['gradient_view_v1']=True
                     preview.native_view=True
+                    preview.pause_rotation=(UxpCapabilities.from_heartbeat(heartbeat).executor or ()) >= (0,3,232)
                     if getattr(preview,'effect_index',None) is not None:
                         native_contract['effect_index']=preview.effect_index
                 response=self.transport.call('set_label',preview=preview,native_preview=native,command=command,target=self._captured_target,paint=params,**native_contract,**({'stability_run':_stability_run} if _stability_run else {}))
