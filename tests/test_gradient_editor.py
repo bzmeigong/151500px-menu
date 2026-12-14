@@ -1374,7 +1374,9 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         editor.in_scope = Mock(return_value=True)
         editor.require_focus, editor.require_target = Mock(), Mock()
         editor.run_live, editor.send = AsyncMock(), AsyncMock()
-        return editor, self.bind_window(editor, Mock())
+        window=self.bind_window(editor, Mock())
+        app.desktop.gui=SimpleNamespace(GetForegroundWindow=Mock(return_value=editor.owner))
+        return editor, window
 
     async def paste_css(self, editor, window):
         await editor.dispatch_window_event(window, {'type':'gradient.css.paste', 'channel':'fill',
@@ -1469,6 +1471,79 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 editor.run_live.assert_awaited_once_with(editor.preview)
                 self.assertTrue(editor.live)
                 self.assertEqual(load_draft(editor.path, BASE, include_css_mode=True), (draft, False))
+
+    async def test_clean_prepare_uses_only_baseline_and_keeps_first_change_in_same_session(self):
+        with tempfile.TemporaryDirectory() as root, patch('backend.gradient_editor.require_available'):
+            editor,window=self.css_editor(root)
+            editor.native_view_available=AsyncMock(return_value=True)
+            editor.await_preview_scope=Mock(return_value=True)
+            changed=deepcopy(editor.base)
+            changed['fill']['options']['angle']=75
+            editor.read_view=AsyncMock(return_value=editor.view)
+            await editor.request_view({'serial':1,'refresh':False,'entering':True})
+            preview=editor.preview
+            await editor.task
+            self.assertTrue(preview.prepared)
+            self.assertEqual(preview.paint,editor.base)
+            self.assertEqual(editor.draft,editor.base)
+            self.assertFalse(editor.draft_dirty)
+            await editor.prepare_clean_preview(window)
+            await editor.request('gradient.update',{'draft':changed})
+            self.assertIs(editor.preview,preview)
+            self.assertEqual(preview.seq,2)
+            self.assertEqual(preview.paint,changed)
+            await editor.request('gradient.cancel',{})
+            self.assertEqual(preview.phase,'cancel')
+            editor.run_live.assert_awaited_once_with(preview)
+
+    async def test_css_paste_releases_only_a_clean_preparation(self):
+        with tempfile.TemporaryDirectory() as root, patch('backend.gradient_editor.require_available'):
+            editor,window=self.css_editor(root)
+            editor.native_view_available=AsyncMock(return_value=True)
+            async def finish(preview):
+                self.assertEqual(preview.phase,'cancel')
+                editor.finish_cancelled(restored=True)
+                editor.preview=None
+                editor.app.operation_lock.release()
+            editor.run_live=finish
+            await editor.prepare_clean_preview(window)
+            reply=await self.paste_css(editor,window)
+            self.assertIn('legacy_css_token',reply)
+            self.assertEqual(editor.phase,'editing')
+            self.assertFalse(editor.app.operation_lock.locked())
+
+    async def test_untouched_preparation_closes_without_a_write_on_apply(self):
+        with tempfile.TemporaryDirectory() as root, patch('backend.gradient_editor.require_available'):
+            editor,window=self.css_editor(root)
+            editor.native_view_available=AsyncMock(return_value=True)
+            await editor.prepare_clean_preview(window)
+            await editor.task
+            await editor.request('gradient.apply',{'draft':editor.base})
+            self.assertEqual(editor.phase,'closing')
+            self.assertEqual(editor.preview.phase,'cancel')
+
+    async def test_clean_prepare_rejects_old_view_focus_draft_slots_and_legacy_com(self):
+        with tempfile.TemporaryDirectory() as root:
+            for case in ('old','focus','draft','slots','unsupported','cancel','generation','css','field'):
+                editor,window=self.css_editor(root)
+                async def available(_, *, preparing):
+                    self.assertTrue(preparing)
+                    if case=='old':editor.window=None
+                    if case=='focus':editor.in_scope.return_value=False
+                    if case=='generation':editor.view_generation+=1
+                    if case=='field':editor.app.desktop.gui.GetForegroundWindow.return_value=editor.hwnd
+                    return case!='unsupported'
+                editor.native_view_available=available
+                editor.await_preview_scope=Mock(side_effect=editor.in_scope)
+                if case=='draft':editor.draft['fill']['options']['angle']=75
+                if case=='slots':editor.effect_slots=[{},{}]
+                if case=='cancel':editor.cancel_requested=True
+                if case=='css':editor.legacy_css_draft=True
+                with patch('backend.gradient_editor.require_available') as check:
+                    await editor.prepare_clean_preview(window)
+                    check.assert_not_called()
+                self.assertIsNone(editor.preview,case)
+                editor.run_live.assert_not_awaited()
 
     async def test_legacy_duplicate_draft_update_does_not_start_modal_preview(self):
         editor=GradientEditor(SimpleNamespace(operation_lock=asyncio.Lock()))

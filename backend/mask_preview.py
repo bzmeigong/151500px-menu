@@ -21,6 +21,7 @@ class MaskPreview:
         self.return_to_menu = False
         self.seq = 1
         self.gradient_overlay = False
+        self.prepared = False
         self.native_view = False
         self.navigation = None
         self.view_ack = 0
@@ -126,7 +127,9 @@ class MaskPreview:
             value = json.loads(path.read_bytes())
             if (value['id']==identity['id'] and value['session']==identity['session'] and
                     value['phase']=='preview' and type(value['seq']) is int and 0<value['seq']<=seq and
-                    (self.view_ready or value.get('refresh_path')=='batch')):
+                    (self.view_ready or value.get('refresh_path')=='batch' or
+                     self.prepared and value['seq']==1 and value.get('prepared') is True and value.get('updates')==0 and
+                     value.get('redraw_completed') is False and 'navigation' not in value)):
                 self.frame_ack=max(self.frame_ack,value['seq'])
                 return value
         except (OSError,ValueError,KeyError,TypeError):
@@ -175,6 +178,8 @@ class MaskPreview:
                          'lease_until_ms': int(time.time()*1000)+4000, 'paint': self.paint}
                 if self.navigation and self.phase=='preview':
                     value['navigation']=self.navigation
+                if self.prepared and self.seq==1 and self.phase=='preview':
+                    value['prepare_only']=True
                 if dragging:value['dragging']=True
             data = json.dumps(value, separators=(',', ':'))
             # The optional hint must never reduce the maximum accepted paint size.
@@ -300,10 +305,10 @@ async def _wait_for_frame(wake, stopped, preview, deadline):
 
 
 def _focus_handoff_pending(front, editor, elapsed, native_view):
-    # PS 24 may spend a modal UI cycle (~250 ms) without a foreground
-    # window when returning from a numeric field after a rotation.
+    # PS 24 can spend several modal cycles with no foreground during the
+    # first field-to-canvas handoff. Never publish during this interval.
     if not front:
-        return elapsed < (.5 if native_view else .080)
+        return elapsed < (1.25 if native_view else .080)
     return front in (editor.hwnd, editor.owner) and elapsed < .080
 
 

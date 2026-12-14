@@ -26,6 +26,32 @@ class MaskPreviewTests(unittest.TestCase):
         self.request={'id':'a'*32,'session':'test-session','token':'local-only'}
         self.path=self.folder/('mask-preview-'+self.request['id']+'.json')
 
+    def test_prepare_flag_never_follows_a_paint_or_cancel(self):
+        preview=MaskPreview(8,paint())
+        preview.prepared=True
+        preview.bind(self.folder,self.request)
+        self.assertTrue(json.loads(self.path.read_bytes())['prepare_only'])
+        preview.update(paint(3));preview.publish()
+        self.assertNotIn('prepare_only',json.loads(self.path.read_bytes()))
+        preview.cancel();preview.publish()
+        self.assertNotIn('prepare_only',json.loads(self.path.read_bytes()))
+
+    def test_prepared_baseline_accepts_only_its_own_no_redraw_receipt(self):
+        preview=MaskPreview(8,paint())
+        preview.native_view=True
+        preview.bind(self.folder,self.request)
+        dest=self.folder/('mask-preview-status-'+self.request['id']+'.json')
+        receipt=dict(id=self.request['id'],session=self.request['session'],phase='preview',seq=1,
+                     prepared=True,updates=0,redraw_completed=False)
+        dest.write_text(json.dumps(receipt))
+        self.assertIsNone(preview.view_receipt())
+        preview.prepared=True
+        for overrides in ({'session':'other'},{'seq':2},{'updates':2},{'redraw_completed':True},{'navigation':1}):
+            dest.write_text(json.dumps({**receipt,**overrides}))
+            self.assertIsNone(preview.view_receipt())
+        dest.write_text(json.dumps(receipt))
+        self.assertEqual(preview.view_receipt(),receipt)
+
     def test_rotate_pair_and_feedback_match_the_latest_frame(self):
         preview=MaskPreview(8,paint())
         preview.gradient_view={'viewport':[0,0,1600,900]}
@@ -119,7 +145,8 @@ class MaskPreviewTests(unittest.TestCase):
         from backend.mask_preview import _focus_handoff_pending as waiting
         editor = SimpleNamespace(hwnd=12, owner=42)
         self.assertTrue(waiting(0, editor, .250, True))
-        self.assertFalse(waiting(0, editor, .500, True))
+        self.assertTrue(waiting(0, editor, .700, True))
+        self.assertFalse(waiting(0, editor, 1.25, True))
         self.assertFalse(waiting(0, editor, .100, False))
         self.assertFalse(waiting(99, editor, .001, True))
         for window in (12, 42):

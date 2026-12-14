@@ -71,12 +71,16 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     } catch(error) {catalogInfo={error:String(error)};}
     return catalog;
   }
-  async function readCore(doc,id,checkpoint=null,withMask=true) {
-    const keys=['layerKind','hasVectorMask','adjustment','AGMStrokeStyleInfo'];
-    const descriptors=keys.map(key=>({_obj:'get',_target:[{_ref:'property',_property:key},
-      {_ref:'layer',_id:id},{_ref:'document',_id:doc.id}],_options:{dialogOptions:'dontDisplay'}}));
+  function coreReads(documentID,id) {
+    return ['layerKind','hasVectorMask','adjustment','AGMStrokeStyleInfo'].map(key=>({
+      _obj:'get',_target:[{_ref:'property',_property:key},{_ref:'layer',_id:id},{_ref:'document',_id:documentID}],
+      _options:{dialogOptions:'dontDisplay'}}));
+  }
+  async function readCore(doc,id,checkpoint=null,withMask=true,readback=null) {
+    const descriptors=readback?null:coreReads(doc.id,id);
     const result=[];
-    if(checkpoint){for(const descriptor of descriptors){await checkpoint(true);result.push(...await ps.action.batchPlay([descriptor],{}));}await checkpoint(true);}
+    if(readback)result.push(...readback);
+    else if(checkpoint){for(const descriptor of descriptors){await checkpoint(true);result.push(...await ps.action.batchPlay([descriptor],{}));}await checkpoint(true);}
     else result.push(...await ps.action.batchPlay(descriptors,{}));
     const vector=result[1]?.hasVectorMask===true;
     const fill=result[2]?.adjustment?.[0],stroke=result[3]?.AGMStrokeStyleInfo;
@@ -101,6 +105,12 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     }
     return raw;
   }
+  function decodePaint(doc,raw) {
+    const fill={...paint(raw.fill),enabled:raw.stroke.fillEnabled!==false};
+    const stroke={...paint(raw.stroke.strokeStyleContent),enabled:!!raw.stroke.strokeEnabled,
+      width:Number(raw.stroke.strokeStyleLineWidth?._value ?? 1)*(raw.stroke.strokeStyleLineWidth?._unit==='pointsUnit'?doc.resolution/72:1)};
+    return {fill,stroke};
+  }
   async function observe(context,force=false,frozenCatalog=null,checkpoint=null,gradientDetails=false) {
     if(context.layer_ids?.length>1)return batchMasks.observe(context,checkpoint);
     if(context.kind!=='shape-fill' || context.layer_ids?.length!==1 || context.locked || !ps.app.documents.length)
@@ -113,12 +123,11 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     if(checkpoint)await checkpoint();
     const raw=await readCore(doc,id,checkpoint);
     if(!raw) {cache={key,at:Date.now(),data:{available:false}};return cache.data;}
-    if(ps.app.activeDocument.id!==doc.id || doc.activeLayers.length!==1 || doc.activeLayers[0].id!==id)
+    const selected=doc.activeLayers;
+    if(ps.app.activeDocument.id!==doc.id || selected.length!==1 || selected[0].id!==id)
       return {available:false};
     const signature=JSON.stringify({raw,color:documentColor(doc)}),revision=cache?.key===key && cache.signature===signature?cache.data.revision:session+':'+(++serial);
-    const fill={...paint(raw.fill),enabled:raw.stroke.fillEnabled!==false};
-    const stroke={...paint(raw.stroke.strokeStyleContent),enabled:!!raw.stroke.strokeEnabled,
-      width:Number(raw.stroke.strokeStyleLineWidth?._value ?? 1)*(raw.stroke.strokeStyleLineWidth?._unit==='pointsUnit'?doc.resolution/72:1)};
+    const {fill,stroke}=decodePaint(doc,raw);
     // A live transaction needs only the frozen editor catalog. Refreshing
     // application-wide presets mid-drag adds unrelated host work, and cannot
     // make a newly added pattern valid for the original frozen editor anyway.
@@ -803,7 +812,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     const axes=m=>[Math.hypot(m[0],m[1]),0,0,Math.hypot(m[2],m[3])];
     const validAxes=m=>m[0]*m[3]-m[1]*m[2]>0 &&
       Math.abs(m[0]*m[2]+m[1]*m[3])<=1e-5;
-    async function refresh(command=null,nav=null) {
+    async function refresh(command=null,nav=null,readback=null) {
       const started=Date.now(),first=!seq,ops=[];
       const expected={pxViewToken:token,pxViewSequence:++seq,pxViewDocument:identity.documentID,
         pxViewLayer:identity.layerID,pxViewPhase:0,pxViewSeconds:Math.floor(started/1000),pxViewMillis:started%1000};
@@ -861,6 +870,10 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
         // No pending refresh or second plugin entry on release/commit.
         if(!rotation || command)ops.push(zoom(wanted+(wanted>=4?-.0001:.0001)),zoom(wanted));
       }
+      // Keep the write, view pulse and fresh layer properties in one host
+      // dispatch. No property from an earlier frame can verify this write.
+      const readStart=ops.length;
+      if(readback)ops.push(...coreReads(identity.documentID,identity.layerID));
       ops.push(get('viewTransform'),get('zoom'));
       const reply=await ps.action.batchPlay(ops,first?{}:{immediateRedraw:true,continueOnError:true});
       if(reply.length!==ops.length || reply.some(r=>!r || r._obj==='error'))invalid();
@@ -874,6 +887,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           !rotation &&
           (Math.abs(matrix[1]*baseline[0]-matrix[0]*baseline[1])>1e-5 || matrix[0]*baseline[0]+matrix[1]*baseline[1]<=0) ||
           !nav && matrix.some((n,i)=>Math.abs(n-baseline[i])>1e-6)))invalid();
+      if(readback)readback.push(...reply.slice(readStart,-2));
       if(first)unit=matrix[0]*z._value;
       baseline=matrix;ratio=z._value;
       return {redraw_method:'8li.MxPV',refresh_path:'batch',redraw_ms:Date.now()-started,view_sequence:seq,matrix,
@@ -931,6 +945,15 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
         if(packet.phase==='cancel')return {cancelled:true,updates,max_write_ms:maxWriteMs,reason:'cancel'};
         validateParams(packet.paint);
         if(packet.paint.revision!==before.revision || !!packet.paint.mask!==!!request.paint.mask)throw Error('Preview revision changed');
+        if(packet.prepare_only===true){
+          // An editor entering a clean view may authenticate the view early.
+          // Never pass this packet to a paint or mask setter.
+          if(!io.refreshView || seq || packet.seq!==1 || packet.phase!=='preview' || packet.navigation ||
+             valueKey(packet.paint)!==valueKey(request.paint))throw Error('Invalid preview preparation');
+          seq=packet.seq;
+          await io.applied({seq,prepared:true,updates,redraw_completed:false});
+          continue;
+        }
         if(applied && !close(read(),applied))throw Error('Vector mask changed outside preview');
         if(packet.seq>seq || packet.phase==='commit') {
           if(io.stage)await io.stage('validate-frame',packet.seq);
@@ -1096,7 +1119,10 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           // actual color/identity is checked again after the write.
           const command={_obj:'set',_target:[{_ref:'contentLayer',_enum:'ordinal',_value:'targetEnum'}],
             to:next.to,_options:{dialogOptions:'silent'}};
-          if(syncView)receipt=await previewIO.refreshView(command,nav);
+          // Absent strokes and ordinary fills may reject the optional
+          // stroke getter. Retain their independent post-write observation.
+          const readback=syncView && before.vector && !appliedRaw.strokeMissing && !nav?[]:null;
+          if(syncView)receipt=await previewIO.refreshView(command,nav,readback);
           else {
             const [response]=await ps.action.batchPlay([command],{});
             if(response?._obj==='error')throw Error(response.message || 'Photoshop 拒绝颜色预览');
@@ -1104,11 +1130,31 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           await stage('read-color-after');
           // Paint validation needs fresh identity/type/ancestor locks, not
           // sibling adjacency and sort capabilities on every color frame.
-          const actual=await observe(selectionContext(true),true,before,null,details);
+          const context=selectionContext(true);
+          let actual,observedRaw;
+          if(readback){
+            // The setter batch already returned fresh descriptors. Decode just
+            // the frame here. previewMask verifies the mask independently.
+            // Do not build or publish a menu snapshot for a transient value.
+            if(context.kind!=='shape-fill' || context.locked || context.layer_ids?.length!==1 ||
+               context.layer_ids[0]!==identity.layerID ||
+               (context.document_id!==undefined && context.document_id!==identity.documentID) ||
+               valueKey(documentColor(doc))!==originalColor)
+              throw Error('Fill or stroke preview target changed');
+            observedRaw=await readCore(doc,identity.layerID,null,false,readback);
+            if(!observedRaw || observedRaw.strokeMissing)throw Error('Fill or stroke preview readback mismatch (missing descriptor)');
+            const {fill,stroke}=decodePaint(doc,observedRaw);
+            actual={available:true,vector:observedRaw.vector,
+              fill:details?gradientDetail(fill,observedRaw.fill):fill,
+              stroke:details?gradientDetail(stroke,observedRaw.stroke.strokeStyleContent):stroke};
+          }else{
+            actual=await observe(context,true,before,null,details);
+            observedRaw=cache?.raw;
+          }
           if(!target() || !actual.available || actual.vector!==before.vector || !samePaint(actual.fill,params.fill) ||
             !strokeMatches(actual.stroke) || Math.abs(actual.stroke.width-params.stroke.width)>.01)
             throw Error('Fill or stroke preview readback mismatch');
-          appliedPaint=clone(params);liveColors=actual;appliedRaw=cache.raw;appliedRawKey=rawKey(appliedRaw);paintTouched=true;
+          appliedPaint=clone(params);liveColors=actual;appliedRaw=observedRaw;appliedRawKey=rawKey(appliedRaw);paintTouched=true;
         }
         return {fill:liveColors.fill,stroke:liveColors.stroke,changed:next.paintChanged,receipt};
       };

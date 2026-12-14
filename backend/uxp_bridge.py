@@ -366,6 +366,7 @@ class UxpTransport:
                     raise RuntimeError('叠加渐变预览协议不匹配')
                 if payload.get('gradient_view_v1') is True:
                     if (payload.get('command')!='shape.preview' or not gradient_view_candidate(heartbeat,preview,payload['paint'])
+                            or getattr(preview,'prepared',False) is True and version(heartbeat.get('probe_version'))<(0,3,227)
                             or payload.get('target',{}).get('session') != heartbeat.get('session')):
                         raise RuntimeError('渐变预览会话已改变，未提交修改')
                 elif payload.get('command')=='shape.preview' and not UxpCapabilities.from_heartbeat(heartbeat).redraw_document:
@@ -1405,6 +1406,9 @@ class UxpBridge(PhotoshopBridge):
                     heartbeat=read_heartbeat(self.transport.folder)
                     sync_view = (gradient_view_candidate(heartbeat,preview,params)
                                  and loaded_gradient_view(getattr(preview,'owner_hwnd',None)))
+                    if getattr(preview,'prepared',False) is True and (
+                            not sync_view or (UxpCapabilities.from_heartbeat(heartbeat).executor or ()) < (0,3,227)):
+                        raise RuntimeError('渐变准备期间原生预览不可用，未启动旧版预览')
                     if getattr(preview,'effect_index',None) is not None and not sync_view:
                         raise RuntimeError('叠加渐变视口不受支持，已保留草稿')
                     if legacy_preview_available(heartbeat) and not sync_view:

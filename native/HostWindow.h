@@ -89,7 +89,17 @@ static void gradientKeyboardFocus(){
             SetPropW(window,GradientNavigation::editorIdleProperty,gradientOwner.hwnd);
     }else RemovePropW(window,GradientNavigation::editorIdleProperty);
     if(previousInput && !input)returnAt=0;
-    const bool returnToHost=idle && front==window && IsWindowEnabled(gradientOwner.hwnd);
+    // After Rotate View, PS 24 can defer activation until the interactive
+    // modal exits. Keep the idle editor as the input owner in this case.
+    // Its navigation hook, canvas handles and Enter/Esc already support it.
+    const bool rotatedPreview=gradientCanvas.legacyPreview && gradientCanvas.view.rotated() &&
+        GetPropW(window,GradientNavigation::liveProperty)==gradientOwner.hwnd;
+    // On a normal canvas, give the worker a chance to receive the edit
+    // before transitioning to the PS window. Never wait for a slow redraw.
+    const bool dispatching=gradientCanvas.legacyPreview && gradientPanel.phase=="preview" &&
+        gradientPanel.pending && now-gradientPanel.lastSent<80;
+    const bool returnToHost=idle && !rotatedPreview && !dispatching &&
+        front==window && IsWindowEnabled(gradientOwner.hwnd);
     if(input && !previousInput && front!=window && gradientOwner.foreground(front) &&
        GetAncestor(front,GA_ROOTOWNER)==gradientOwner.hwnd){
         SetForegroundWindow(window);

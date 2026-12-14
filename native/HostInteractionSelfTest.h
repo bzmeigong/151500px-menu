@@ -324,6 +324,13 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         const auto gradient=Json::parse(R"({"kind":"gradient","method":"perceptual","stops":[{"location":0,"midpoint":30,"rgb":[24,60,92]},{"location":4096,"midpoint":50,"rgb":[255,255,255]}],"opacity_stops":[{"location":0,"midpoint":40,"opacity":90},{"location":4096,"midpoint":50,"opacity":100}],"options":{"style":"linear","angle":90,"scale":100,"smoothness":4096,"reverse":false,"dither":true,"align":true}})");
         {
             using Canvas=GradientCanvasPanel;
+            Canvas::View orientation;
+            orientation.m={.5,0,0,.5,-30,19};
+            if(orientation.rotated())throw std::runtime_error("Zoom or pan treated as rotation");
+            orientation.m={0,-1,1,0,0,0};
+            if(!orientation.rotated())throw std::runtime_error("Quarter turn lost in gradient view");
+            orientation.m={-1,0,0,-1,0,0};
+            if(!orientation.rotated())throw std::runtime_error("Half turn lost in gradient view");
             Canvas::View geometryView;
             geometryView.document={320,160};
             auto geometryPaint=gradient;

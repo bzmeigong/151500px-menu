@@ -22,6 +22,9 @@ struct GradientCanvasPanel {
         bool ambiguous=false;
         double dpi=1;
         bool haveLayer=false;
+        bool rotated() const{
+            return std::abs(m[1])>1e-8 || std::abs(m[2])>1e-8 || m[0]<0 || m[3]<0;
+        }
         Point fromScreen(Point p) const{
             p=(p-Point{double(surface.left),double(surface.top)})*(1/dpi);
             return {m[0]*p.x+m[2]*p.y+m[4],m[1]*p.x+m[3]*p.y+m[5]};

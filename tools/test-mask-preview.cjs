@@ -17,7 +17,11 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
  let resumeCalls=0,failCommit=false,histories=0,commits=0,rollbacks=0,sets=0,redraws=0,saved,failRollback=false,failRedraw=false,redrawBlock=null;
  const ps={constants:{LayerKind:{SOLIDFILL:'solid'},DocumentMode:{RGB:'rgb'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16}},
  app:{documents:[doc],activeDocument:doc,currentTool:{id:'moveTool'}},action:{batchPlay:async (cs,options)=>{
-  if(options.immediateRedraw)redraws++;
+  if(options.immediateRedraw){
+    redraws++;
+    if(viewFault==='combined')assert.deepEqual(cs.slice(-6).map(c=>c._target[0]._property),
+      ['layerKind','hasVectorMask','adjustment','AGMStrokeStyleInfo','viewTransform','zoom']);
+  }
   return cs.map(c=>{
   if(options.immediateRedraw){
    if(c._target[0]._property==='zoom' && c._obj==='set')return viewFault==='pulse'?{_obj:'error'}:{};
@@ -58,12 +62,14 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
    if(!ordinary && c.to._obj!=='shapeStyle')throw Error('Set unavailable: vector-backed fills require shapeStyle');
    assert.deepEqual(c._target,[{_ref:'contentLayer',_enum:'ordinal',_value:'targetEnum'}]);
    assert.equal(ps.app.activeDocument.id,12);assert.deepEqual(doc.activeLayers.map(l=>l.id),[30]);
+   if(viewFault==='profile')doc.colorProfileName='Changed';
+   if(viewFault==='locked')layer.positionLocked=true;
    sets++;if(c.to._obj!=='shapeStyle')fill=copy(c.to);else {if(c.to.fillContents)fill=copy(c.to.fillContents);if(c.to.strokeStyle)stroke=copy(c.to.strokeStyle);}return {};
   }
   switch(c._target[0]._property){
    case 'layerID':return {layerID:layer.id};
    case 'layerKind':return {layerKind:4};case 'hasVectorMask':return {hasVectorMask:!ordinary};
-   case 'adjustment':return {adjustment:[copy(fill)]};case 'AGMStrokeStyleInfo':return {AGMStrokeStyleInfo:copy(stroke)};
+   case 'adjustment':return {adjustment:[options.immediateRedraw && viewFault==='wrong-paint'?null:copy(fill)]};case 'AGMStrokeStyleInfo':return {AGMStrokeStyleInfo:copy(stroke)};
    case 'presetManager':catalogReads++;return {presetManager:[]};default:throw Error('Unexpected descriptor');
   }
  });}},core:{executeAsModal:async(fn,options)=>{
@@ -71,6 +77,8 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
   try {return await fn({isCancelled:false,hostControl:{
    suspendHistory:async()=>{histories++;saved={fill:copy(fill),stroke:copy(stroke),feather:layer.vectorMaskFeather,density:layer.vectorMaskDensity};return 7;},
    resumeHistory:async(id,commit)=>{resumeCalls++;assert.equal(id,7);if(commit){if(failCommit)throw Error('native commit interrupted');commits++;return;}rollbacks++;
+     if(viewFault==='profile')delete doc.colorProfileName;
+     if(viewFault==='locked')delete layer.positionLocked;
     if(failRollback)throw Error('rollback unavailable');
     fill=saved.fill;stroke=saved.stroke;layer.vectorMaskFeather=saved.feather;layer.vectorMaskDensity=saved.density;}
   }});} catch(error) {if(stripModalFields)throw Error(error.message);throw error;}
@@ -99,6 +107,26 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
 }
 async function main(){
  let count=0;
+ for(const fault of ['combined','wrong-paint','wrong-base','cancel','profile','locked']){
+   const f=await fixture(false,true,false,false,true,fault),old=f.raw(),mask=f.request.paint.mask;
+   const prepare={...f.packet(1,'preview',mask),prepare_only:true};
+   if(fault==='wrong-base')prepare.paint.fill.stops[0].rgb=[1,2,3];
+   const edit=f.packet(2,'preview',mask);edit.paint.fill.stops[0].rgb=[110,80,90];
+   const frames=[prepare,...(fault==='cancel'?[]:[edit]),f.packet(3,'cancel',mask)];
+   const run=f.api.setLabel({...f.request,gradient_view_v1:true},{gradientView:true,read:async()=>frames.shift(),
+     applied:async v=>{
+       if(v.seq===1){
+         assert.equal(v.prepared,true);assert.equal(v.updates,0);assert.equal(v.redraw_completed,false);
+         assert.equal(f.state().sets,0);assert.equal(f.state().redraws,0);
+       }else assert.equal(v.view_sequence,2);
+     }});
+   if(fault==='wrong-base')await assert.rejects(run,/preparation/);
+   else if(fault==='wrong-paint')await assert.rejects(run,/readback mismatch/);
+   else if(fault==='profile' || fault==='locked')await assert.rejects(run,/preview target changed/);
+   else assert.equal((await run).rollback_verified,true);
+   assert.equal(f.state().sets,['cancel','wrong-base'].includes(fault)?0:1);
+   assert.deepEqual(old,f.raw());count++;
+ }
  for(const fault of ['rotate','rotate-denied','rotate-unknown','rotate-all','cancel-held']){
    const f=await fixture(false,true,false,false,true,fault),initial=f.raw(),views=[];
    const frames=['preview','preview',fault==='cancel-held'?'cancel':'preview','preview','cancel']

@@ -822,6 +822,12 @@ class GradientEditor:
             return view_task
         if action in ('gradient.css.copy', 'gradient.css.paste'):
             try:
+                if (action == 'gradient.css.paste' and self.phase == 'preview' and
+                        getattr(self.preview, 'prepared', False) is True and self.preview.seq == 1):
+                    self.preview.cancel()
+                    await asyncio.shield(self.task)
+                    if not self.owns_window(window) or self.phase != 'editing':
+                        return view_task
                 response = self.css_clipboard(event, action)
             except (RuntimeError, ValueError, OSError) as error:
                 response = {'message':str(error)}
@@ -982,6 +988,9 @@ class GradientEditor:
         if tracking:
             response['tracking'] = True
         await self.send(response)
+        if (entering and view and self.legacy_preview and self.window and not self.window.shared
+                and generation == self.view_generation):
+            await self.prepare_clean_preview(self.window)
         # Legacy COM keeps the Photoshop UI thread in a modal script during
         # preview. Showing a saved draft must leave that thread available for
         # the first navigation key. Only a new edit can start that preview.
@@ -1002,7 +1011,7 @@ class GradientEditor:
                 self.message = str(error)
             await self.send_state()
 
-    async def native_view_available(self, paint):
+    async def native_view_available(self, paint, *, preparing=False):
         from .uxp_bridge import gradient_view_candidate,loaded_gradient_view,read_heartbeat
         from types import SimpleNamespace
         candidate=SimpleNamespace(gradient_overlay=True,gradient_view=self.view)
@@ -1010,6 +1019,7 @@ class GradientEditor:
             def check():
                 heartbeat=read_heartbeat(self.app.bridge.transport.folder)
                 return (heartbeat.get('session')==self.target['session'] and
+                        (not preparing or (UxpCapabilities.from_heartbeat(heartbeat).executor or ()) >= (0,3,227)) and
                         gradient_view_candidate(heartbeat,candidate,paint) and loaded_gradient_view(self.owner))
             return await asyncio.to_thread(check)
         except (ValueError,OSError,RuntimeError):
@@ -1054,7 +1064,7 @@ class GradientEditor:
         if not self.legacy_preview or not self.hwnd or not self.owner:
             return False
         owner, hwnd = self.owner, self.hwnd
-        deadline = time.monotonic() + .080
+        deadline = time.monotonic() + (1.25 if getattr(self.preview,'native_view',False) else .080)
         while time.monotonic() < deadline and not self.cancel_requested:
             front = self.app.desktop.gui.GetForegroundWindow()
             if front and front not in (owner, hwnd):
@@ -1346,6 +1356,55 @@ class GradientEditor:
             gradient_map.gradient(draft['fill'])
         return draft
 
+    async def prepare_clean_preview(self, window):
+        async with self.lock:
+            generation = self.view_generation
+            def eligible():
+                return (self.owns_window(window) and self.view_generation == generation and self.view
+                        and self.phase == 'editing' and not self.preview and not self.cancel_requested
+                        and self.live and self.legacy_preview and not self.map_context and not window.shared
+                        and not self.legacy_css_draft and not self.legacy_css_token
+                        and len(self.effect_slots) <= 1 and not self.refresh_revision
+                        and not self.draft_dirty and self.base == self.draft and self.in_scope()
+                        and self.app.desktop.gui.GetForegroundWindow() == self.owner)
+            if not eligible() or not await self.native_view_available(self.base, preparing=True):
+                return
+            try:
+                await asyncio.to_thread(self.require_preview_focus)
+                if not eligible():
+                    return
+                require_available(self.app)
+            except (RuntimeError, OSError):
+                return
+            # A supported native session can check the baseline and handshake
+            # while PS owns focus. The first edit uses the same mailbox.
+            await self.app.operation_lock.acquire()
+            try:
+                if not eligible():
+                    self.app.operation_lock.release()
+                    return
+                self.start_live(self.base, preparing=True)
+            except BaseException:
+                self.app.operation_lock.release()
+                raise
+            await self.send_state()
+
+    def start_live(self, value, *, preparing=False, released=False, commit=False):
+        preview = MaskPreview(self.app.desktop.menu_epoch, value)
+        preview.gradient_overlay = self.legacy_preview
+        preview.gradient_view = self.view
+        preview.prepared = preparing
+        if self.effect_target:preview.effect_index=self.effect_index
+        if self.legacy_preview and released:
+            preview.release_drag()
+        preview.owner_hwnd = self.owner
+        preview.panel_hint = self.panel_hint
+        if commit:
+            preview.update(value, commit=True)
+        self.phase = 'applying' if commit else 'preview'
+        self.preview = self.app._mask_preview = self.app.desktop.mask_preview = preview
+        self.task = self.app._mask_preview_task = asyncio.create_task(self.run_live(preview))
+
     async def request(self, action, args, *, view_generation=None):
         async with self.lock:
             if view_generation is not None and (view_generation != self.view_generation or self.cancel_requested):
@@ -1396,6 +1455,13 @@ class GradientEditor:
                 return
             await asyncio.to_thread(self.require_preview_focus)
             if self.preview:
+                if (commit and getattr(self.preview,'prepared',False) is True and
+                        self.preview.seq == 1 and value == self.base):
+                    # Accepting untouched input must not issue even a nominal
+                    # paint setter or create a Photoshop history entry.
+                    self.phase = 'closing'
+                    self.preview.cancel()
+                    return
                 if (changed or commit) and not self.preview.update(
                         {**value, 'revision':self.revision or value['revision']}, commit=commit, immediate=True):
                     raise RuntimeError('上次渐变预览正在结束，草稿已保留')
@@ -1423,19 +1489,7 @@ class GradientEditor:
                     raise
                 value = {**value, 'revision':self.revision or value['revision']}
                 if self.live:
-                    preview = self.preview = MaskPreview(self.app.desktop.menu_epoch, value)
-                    preview.gradient_overlay = self.legacy_preview
-                    preview.gradient_view = self.view
-                    if self.effect_target:preview.effect_index=self.effect_index
-                    if self.legacy_preview and args.get('pointerReleased') is True:
-                        preview.release_drag()
-                    preview.owner_hwnd = self.owner
-                    preview.panel_hint = self.panel_hint
-                    if commit:
-                        preview.update(value, commit=True)
-                    self.phase = 'applying' if commit else 'preview'
-                    self.app._mask_preview = self.app.desktop.mask_preview = preview
-                    self.task = self.app._mask_preview_task = asyncio.create_task(self.run_live(preview))
+                    self.start_live(value, released=args.get('pointerReleased') is True, commit=commit)
                 else:
                     self.phase = 'applying'
                     self.task = asyncio.create_task(self.apply_local(value))
@@ -1466,6 +1520,8 @@ class GradientEditor:
 
     async def preview_progress(self, preview, progress):
         if preview is not self.preview or self.phase != 'preview' or preview.phase != 'preview':
+            return
+        if getattr(preview,'prepared',False) is True and preview.seq == 1:
             return
         frame = progress.get('frame')
         ready = progress.get('stage') == 'ready' and type(frame) is int and frame >= preview.seq
