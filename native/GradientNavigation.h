@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 
 namespace GradientNavigation {
 inline constexpr wchar_t ownerProperty[]=L"PhotoshopMenu.GradientNavigation.Owner.v1";
@@ -14,6 +15,11 @@ inline constexpr UINT navigationUp=WM_APP+92;
 inline constexpr wchar_t liveProperty[]=L"PhotoshopMenu.GradientNavigation.Live.v1";
 inline constexpr UINT liveDrag=WM_APP+93;
 inline constexpr UINT liveRotate=WM_APP+94;
+inline constexpr UINT rotationStart=WM_APP+95,rotationMove=WM_APP+96,rotationEnd=WM_APP+97;
+inline int viewDegrees(double x,double y,double fromX,double fromY,int start){
+    const double delta=std::atan2(y,x)-std::atan2(fromY,fromX);
+    return int(std::remainder(start+std::round(delta*180.0/3.141592653589793),360.0));
+}
 inline constexpr wchar_t rotationHold[]=L"PhotoshopMenu.GradientNavigation.Rotating.v1";
 inline constexpr wchar_t rotationReady[]=L"PhotoshopMenu.GradientNavigation.Rotate.v1";
 inline bool navigationIntent(int key,bool modified){

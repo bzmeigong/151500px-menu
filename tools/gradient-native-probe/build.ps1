@@ -24,5 +24,10 @@ try {
     $cl='cl /nologo /LD /EHsc /W4 /std:c++17 /DWIN32=1 /I "%LAB_SDK%\photoshopapi\photoshop" /I "%LAB_SDK%\photoshopapi\pica_sp" /Fo"%LAB_OUT%\lab.obj" GradientProbe.cpp "%LAB_OUT%\lab.res" /link /OUT:"%LAB_OUT%\151500px-GradientLab.8li" /IMPLIB:"%LAB_OUT%\lab.lib"'
     & cmd.exe /d /c ('call "%LAB_VARS%" && '+$rc+' && '+$cl)
     if($LASTEXITCODE){throw 'Lab build failed'}
+    $sender='cl /nologo /EHsc /O2 /W4 /WX /std:c++17 /Fo"%LAB_OUT%\sender.obj" /Fe"%LAB_OUT%\AnglePublisher.exe" AnglePublisher.cpp'
+    & cmd.exe /d /c ('call "%LAB_VARS%" && '+$sender)
+    if($LASTEXITCODE){throw 'Angle publisher build failed'}
+    & "$env:LAB_OUT/AnglePublisher.exe" --self-test
+    if($LASTEXITCODE){throw 'Angle transport self-test failed'}
     Get-FileHash "$env:LAB_OUT/151500px-GradientLab.8li"
 } finally {Pop-Location}

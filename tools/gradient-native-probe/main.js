@@ -29,9 +29,9 @@ async function native(r,stage,x=0,y=0,serial=0){
     const expected={labSession:session,labFixture:r.fixture,labSeq:++seq,
         labDocument:r.doc,labLayer:r.layer,labStage:stage,labRefresh:r.refresh||0,
         labViewOnly:1,labX:x,labY:y};
-    const before=Date.now();
     await save(key+'-dispatch.json',expected);
     target(r);
+    const before=Date.now();
     const [m]=await action.batchPlay([{_obj:'$MxGV',...expected,_options:{dialogOptions:'dontDisplay'}}],{});
     const ms=Date.now()-before;
     await save(key+'-sdk.json',{...m,ms});
@@ -171,6 +171,29 @@ async function run(r){
     target(r);
     await core.executeAsModal(async ctx=>{
         target(r);
+        if(r.mode==='read' && r.route==='angle'){
+            const historyId=async()=>{
+                target(r);
+                const [item]=await action.batchPlay([{
+                    _obj:'get',_target:[{_ref:'historyState',_enum:'ordinal',_value:'targetEnum'}]
+                }],{});
+                if(!integer(item?.ID))throw Error('Missing history ID');
+                return item.ID;
+            };
+            const history=await historyId();
+            await native(r,0);
+            for(let i=1;i<=12;i++){
+                const reply=await native(r,5,0,0,i);
+                target(r);
+                if(await historyId()!==history ||
+                   reply.labNarrow!==(reply.labSeq&1) ||
+                   ![reply.labTargetUs,reply.labReadUs,reply.labBodyUs,reply.labSample].every(
+                     n=>Number.isSafeInteger(n)&&n>=0) ||
+                   !Number.isSafeInteger(reply.labAngle100) || Math.abs(reply.labAngle100)>18000)
+                    throw Error('Invalid angle probe response');
+            }
+            return;
+        }
         if(r.mode==='read'){await measure(r,0);return;}
         const id=await ctx.hostControl.suspendHistory({documentID:r.doc,name:'Gradient Lab'});
         let commit=false;
@@ -201,7 +224,7 @@ async function tick(){
     try{
         const r=await read('request.json');
         if(!r||r.session!==session||!integer(r.fixture)||r.fixture<=latest||
-            !integer(r.doc)||!integer(r.layer)||r.route!=='bridge'||
+            !integer(r.doc)||!integer(r.layer)||!(r.route==='bridge'||r.route==='angle'&&r.mode==='read')||
             !['fill','shape','overlay','multi','opacity'].includes(r.kind)||
             !['commit','cancel','read'].includes(r.mode)||![2,4].includes(r.refresh)||
             !Number.isSafeInteger(r.expiry)||r.expiry<=Date.now()||r.expiry>Date.now()+60000)return;

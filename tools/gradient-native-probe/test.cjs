@@ -32,19 +32,26 @@ async function test(mismatch) {
     const doc = {id: 9, layers: [{}, {}], activeLayers: [{id: 7}]};
     const app = {documents: [doc], activeDocument: doc};
     const actions = [];
-    let midpoint = 45;
+    let midpoint = 45, history = 123, angleFault = '';
     const action = {
         async batchPlay([command], options) {
             actions.push([command._obj, options.immediateRedraw]);
             if(command._obj==='$MxGV'){
                 sent.push(command.labStage);
                 if(drop)return [mismatch?{...command,labSeq:0,labStep:20,labError:0,labMidpoint:0}:undefined];
+                if(command.labStage===5){
+                    if(angleFault==='history')history++;
+                    return [{...command,labStep:20,labError:0,labMidpoint:0,
+                        labNarrow:command.labSeq&1,labTargetUs:63,labReadUs:74,labBodyUs:151,
+                        labSample:command.labSeq,labAngle100:angleFault==='range'?18001:-3501}];
+                }
                 return [{...command,labStep:20,labError:0,labMidpoint:0}];
             }
             if (command._obj === 'set') {
                 midpoint = command.to.gradient.colors[1].midpoint;
                 return [{}];
             }
+            if(command._target[0]._ref==='historyState')return [{ID:history}];
             const colors = [0,2048,4096].map(location => ({location, midpoint:location===2048?midpoint:50}));
             if(command._target.length===2)return [{layerID:7,adjustment:[{_obj:'gradientLayer',gradient:{colors}}]},
                 {viewTransform:[1.68168168168,0,0,1.681345076,0,0]},{ID:123}];
@@ -131,11 +138,28 @@ async function test(mismatch) {
     assert.equal(midpoint,30);
     sent.length=0;
     midpoint=45;
+    const angle={route:'angle'};
+    await request(7,{...angle,mode:'commit'});
+    await request(7,{...angle,mode:'cancel'});
+    assert.equal(files.has('7-exit.json'),false);
+    await request(7,angle);
+    assert.equal(files.get('7-exit.json').error,'');
+    assert.deepEqual(sent,[0,...Array(12).fill(5)]);
+    assert.equal(files.get('7-5-12-sdk.json').labAngle100,-3501);
+    for(const [fixture,fault] of [[8,'range'],[9,'history']]){
+        angleFault=fault;
+        sent.length=0;
+        await request(fixture,angle);
+        assert.match(files.get(fixture+'-exit.json').error,/Invalid angle probe response/);
+        assert.deepEqual(sent,[0,5]);
+    }
+    assert.deepEqual(commits,[false,false,true]);
+    sent.length=0;
     drop = true;
-    await request(7);
-    assert.equal(files.get('7-exit.json').blocked, true);
-    assert.equal(files.get('7-0-unknown.json').expected.labFixture,7);
-    await request(8);
+    await request(10);
+    assert.equal(files.get('10-exit.json').blocked, true);
+    assert.equal(files.get('10-0-unknown.json').expected.labFixture,10);
+    await request(11);
     assert.deepEqual(sent, [0]);
     console.log('Gradient probe request guards passed');
 }

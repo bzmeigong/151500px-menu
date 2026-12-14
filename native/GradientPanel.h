@@ -194,6 +194,7 @@ struct GradientPanel {
     enum OverviewDrag { viewportPan, viewportLeft, viewportRight } overviewDrag=viewportPan;
     ImGuiMouseButton overviewButton=ImGuiMouseButton_Left;
     std::array<uint32_t,2> boxBase{};
+    DWORD numericTick=0;
     ULONGLONG lastSent=0,noticeUntil=0;
     std::string noticeText,handleHint;
     void showNotice(std::string text){noticeText=std::move(text);noticeUntil=GetTickCount64()+1800;}
@@ -389,6 +390,11 @@ struct GradientPanel {
         if(mapMode()){
             event["map_generation"]=mapGeneration;
             if(mapEventSink){mapEventSink(event);return;}
+        }
+        if(numericTick){
+            const DWORD elapsed=DWORD(lastSent)-numericTick;
+            if(overlay && !terminal && elapsed<1000)event["numeric_ms"]=elapsed;
+            numericTick=0;
         }
         if(!legacyCssToken.empty())event["legacy_css_token"]=legacyCssToken;
         std::cout<<event.dump()<<std::endl;

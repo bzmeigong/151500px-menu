@@ -299,6 +299,14 @@ async def _wait_for_frame(wake, stopped, preview, deadline):
             return
 
 
+def _focus_handoff_pending(front, editor, elapsed, native_view):
+    # PS 24 may spend a modal UI cycle (~250 ms) without a foreground
+    # window when returning from a numeric field after a rotation.
+    if not front:
+        return elapsed < (.5 if native_view else .080)
+    return front in (editor.hwnd, editor.owner) and elapsed < .080
+
+
 async def run_preview(app, preview, target, editor=None):
     stopped=asyncio.Event()
     publish_wake=asyncio.Event()
@@ -320,7 +328,7 @@ async def run_preview(app, preview, target, editor=None):
                 now=time.monotonic()
                 if focus_lost_at is None:focus_lost_at=now
                 front=app.desktop.gui.GetForegroundWindow()
-                if now-focus_lost_at<.080 and (not front or front in (editor.hwnd,editor.owner)):
+                if _focus_handoff_pending(front, editor, now-focus_lost_at, getattr(preview,'native_view',False)):
                     return
                 logging.info('Gradient scope lost, cancelling preview (foreground=%s)',front)
             if not alive:preview.cancel()

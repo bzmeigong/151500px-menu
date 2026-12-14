@@ -115,6 +115,17 @@ class MaskPreviewTests(unittest.TestCase):
         self.assertEqual({k:value[k] for k in self.request},self.request)
         self.assertEqual([p.name for p in self.folder.iterdir()],[self.path.name])
 
+    def test_rotation_focus_handoff_waits_only_for_unknown_foreground(self):
+        from backend.mask_preview import _focus_handoff_pending as waiting
+        editor = SimpleNamespace(hwnd=12, owner=42)
+        self.assertTrue(waiting(0, editor, .250, True))
+        self.assertFalse(waiting(0, editor, .500, True))
+        self.assertFalse(waiting(0, editor, .100, False))
+        self.assertFalse(waiting(99, editor, .001, True))
+        for window in (12, 42):
+            self.assertTrue(waiting(window, editor, .050, True))
+            self.assertFalse(waiting(window, editor, .081, True))
+
     def test_overlay_release_wakes_without_new_sequence_and_is_scoped_to_one_sample(self):
         preview=MaskPreview(8,paint())
         preview.gradient_overlay=True

@@ -214,13 +214,13 @@ static void closePopups() {
         ImGui::DestroyPlatformWindow(static_cast<ImGuiViewportP*>(platform.Viewports[i]));
     }
 }
-static void finishPlatformFrame() {
+static void finishPlatformFrame(bool present=true) {
     // This is mandatory for EVERY ended frame, even if ShowWindow hid the
     // main HWND during Present. Skipping it asserts on the next NewFrame.
     ImGui::UpdatePlatformWindows();
     // Keep the preheated PS sizes alive under the upstream baked-font cache.
     for(auto* cached:menuFonts)if(cached)cached->GetFontBaked(cached->LegacySize);
-    if (IsWindowVisible(window)) ImGui::RenderPlatformWindowsDefault();
+    if (present && IsWindowVisible(window)) ImGui::RenderPlatformWindowsDefault();
     if (!IsWindowVisible(window)) closePopups();
 }
 #include "SharedGradientOffer.h"

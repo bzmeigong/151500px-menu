@@ -134,9 +134,88 @@ static bool heldGradientCanvasNavigation(HWND hwnd,HWND front){
         !info.hwndCapture && !info.hwndMoveSize &&
         (info.hwndFocus==canvas || info.hwndFocus==gradientCanvas.view.image);
 }
+// The PS 24 interactive modal accepts changes through its rotation field,
+// even when the canvas never captures the mouse. No focus or injected keys.
+// Called on the editor thread, never from a low-level mouse hook.
+struct GradientRotationField {
+    HWND field=nullptr,label=nullptr;
+    WPARAM gesture=0;
+    POINT origin{};
+    int start=0,last=0;
+    static bool send(HWND h,UINT msg,WPARAM a,LPARAM b){
+        DWORD_PTR result=0;
+        return SendMessageTimeoutW(h,msg,a,b,SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT,420,&result)!=0;
+    }
+    static std::wstring text(HWND h){
+        wchar_t value[48]{};
+        return send(h,WM_GETTEXT,48,reinterpret_cast<LPARAM>(value))?value:L"";
+    }
+    static bool rotationCaption(HWND caption){
+        const auto name=text(caption);
+        return name==L"Rotation Angle:" || name==L"旋转角度:" || name==L"旋转角度：";
+    }
+    static BOOL CALLBACK find(HWND h,LPARAM ptr){
+        if(!IsWindowVisible(h) || !GradientNavigation::windowClass(h,L"Edit"))return TRUE;
+        const HWND panel=GetParent(h);
+        if(!GradientNavigation::windowClass(panel,L"PSViewC") ||
+           !GradientNavigation::windowClass(GetParent(panel),L"OWL.ControlBar"))return TRUE;
+        const HWND caption=FindWindowExW(panel,nullptr,L"Static",nullptr);
+        if(!caption || !IsWindowVisible(caption))return TRUE;
+        if(!rotationCaption(caption))return TRUE;
+        auto& self=*reinterpret_cast<GradientRotationField*>(ptr);
+        if(self.field){self.field=nullptr;return FALSE;}
+        self.field=h;self.label=caption;return TRUE;
+    }
+    bool valid(HWND editor,WPARAM serial,const GradientCanvasPanel::View& view) const{
+        DWORD pid=0;
+        const auto thread=GetWindowThreadProcessId(field,&pid);
+        GUITHREADINFO info{sizeof(info)};
+        return serial && gesture==serial && field && pid==view.pid && thread && GetGUIThreadInfo(thread,&info) &&
+            !info.hwndCapture && info.hwndFocus==view.canvas && GetForegroundWindow()==view.owner &&
+            view.current() && GetPropW(editor,GradientNavigation::liveProperty)==view.owner &&
+            GetPropW(editor,GradientNavigation::rotationHold)==reinterpret_cast<HANDLE>(serial) &&
+            GetPropW(editor,GradientNavigation::rotationReady)==reinterpret_cast<HANDLE>(serial) &&
+            GetAncestor(field,GA_ROOT)==view.owner && GetParent(field)==GetParent(label) &&
+            GradientNavigation::windowClass(field,L"Edit") && IsWindowVisible(field) && IsWindowEnabled(field) &&
+            IsWindowEnabled(GetParent(field)) && IsWindowEnabled(view.owner);
+    }
+    void update(HWND editor,UINT msg,WPARAM serial,POINT p,const GradientCanvasPanel::View& view){
+        const double x=(view.clip.left+view.clip.right)*.5,y=(view.clip.top+view.clip.bottom)*.5;
+        if(msg==GradientNavigation::rotationStart){
+            *this={};
+            if(!serial || !PtInRect(&view.clip,p) || std::hypot(p.x-x,p.y-y)<4 || !view.current() ||
+               GetPropW(editor,GradientNavigation::rotationReady)!=reinterpret_cast<HANDLE>(serial))return;
+            EnumChildWindows(view.owner,find,reinterpret_cast<LPARAM>(this));
+            gesture=serial;origin=p;
+            start=last=int(std::round(std::atan2(-view.m[1],view.m[0])*180.0/3.141592653589793));
+            if(!valid(editor,serial,view))gesture=0;
+            return;
+        }
+        if(!valid(editor,serial,view)){gesture=0;return;}
+        const bool end=msg==GradientNavigation::rotationEnd;
+        if(std::hypot(p.x-x,p.y-y)>=4 && PtInRect(&view.clip,p)){
+            const int angle=GradientNavigation::viewDegrees(p.x-x,p.y-y,origin.x-x,origin.y-y,start);
+            if(angle!=last){
+                const auto value=std::to_wstring(angle)+L"°";
+                if(!rotationCaption(label) || text(field)!=std::to_wstring(last)+L"°" ||
+                   !valid(editor,serial,view) ||
+                   !send(field,EM_SETSEL,0,-1) || !valid(editor,serial,view) ||
+                   !send(field,EM_REPLACESEL,FALSE,reinterpret_cast<LPARAM>(value.c_str()))){
+                    gesture=0;return;
+                }
+                last=angle;
+            }
+        }
+        if(end)gesture=0;
+    }
+};
+
 static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==WM_LBUTTONDOWN || msg==WM_RBUTTONDOWN || msg==WM_KILLFOCUS ||
        (msg==WM_KEYDOWN && wp==VK_TAB))RemovePropW(hwnd,GradientNavigation::editorIdleProperty);
+    if(msg==WM_CHAR && gradientPanel.overlay && ImGui::GetCurrentContext() &&
+       GImGui->TempInputId && GImGui->ActiveId==GImGui->TempInputId)
+        gradientPanel.numericTick=DWORD(GetMessageTime());
     if(msg==WM_SETFOCUS && gradientPanel.overlay && ImGui::GetCurrentContext())
         windowNavigationIme(hwnd,!GImGui->PlatformImeData.WantTextInput);
     if(gradientAwaitingPointer && (msg==WM_MOUSEMOVE || (msg==WM_TIMER && wp==gradientOwnerTimer))){
@@ -169,7 +248,21 @@ static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp
     if(msg==GradientNavigation::editKeyFirst+GradientNavigation::CompareUp && gradientOwner.hwnd==reinterpret_cast<HWND>(wp)){
         gradientPanel.compare(false);return 0;
     }
+    static GradientRotationField rotation;
+    if(msg==GradientNavigation::rotationStart || msg==GradientNavigation::rotationMove || msg==GradientNavigation::rotationEnd){
+        // PS 24 can service its toolbar only every ~250 ms in interactive
+        // modal mode. Discard superseded points, never the release position.
+        MSG next{};
+        if(msg==GradientNavigation::rotationMove &&
+           PeekMessageW(&next,hwnd,GradientNavigation::rotationStart,GradientNavigation::rotationEnd,PM_NOREMOVE) &&
+           next.wParam==wp && next.message!=GradientNavigation::rotationStart)return 0;
+        if(!gradientViewDirty && gradientPanel.editable() && !gradientPanel.viewWaiting)
+            rotation.update(hwnd,msg,wp,{short(LOWORD(lp)),short(HIWORD(lp))},gradientCanvas.view);
+        else rotation={};
+        return 0;
+    }
     if(msg==GradientNavigation::liveRotate){
+        rotation={};
         RemovePropW(hwnd,GradientNavigation::rotationReady);
         if(!lp)RemovePropW(hwnd,GradientNavigation::rotationHold);
         if(GetPropW(hwnd,GradientNavigation::liveProperty)!=gradientOwner.hwnd ||

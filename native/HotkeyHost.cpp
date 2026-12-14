@@ -1833,12 +1833,20 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
         // The modal host cannot service its temporary tools. Own the full
         // click pair, even if the key, focus or preview changes before up.
         // Never give a pending rotation press to the underlying paint or
-        // move tool. A real pair goes through only after this gesture's ACK.
+        // move tool. Route only a confirmed single-view rotation to MenuHost.
         if(message==WM_LBUTTONUP && rotationSuppressed){rotationSuppressed=false;return 1;}
-        if(message==WM_LBUTTONUP && rotationDown){
-            rotationDown=false;
-            if(rotationKey<0)endLiveRotation();
-            return timing.next(code,message,data);
+        static ULONGLONG lastRotation=0;
+        if(rotationDown && (message==WM_MOUSEMOVE || message==WM_LBUTTONUP)){
+            if((up || now-lastRotation>=24) && rotationEditor && rotationEditor==config.gradient){
+                PostMessageW(rotationEditor,up?GradientNavigation::rotationEnd:GradientNavigation::rotationMove,
+                    rotationSerial,MAKELPARAM(mouse.pt.x,mouse.pt.y));
+                lastRotation=now;
+            }
+            if(up){
+                rotationDown=false;
+                if(rotationKey<0)endLiveRotation();
+                return 1;
+            }
         }
         if(message==WM_LBUTTONDOWN && rotationEditor && rotationEditor==config.gradient &&
            gradientNavigationLocked(config) && gradientWorkspace(foreground,config)){
@@ -1849,7 +1857,8 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
                    GetPropW(rotationEditor,GradientNavigation::liveProperty)==config.gradientOwner &&
                    reinterpret_cast<ULONG_PTR>(GetPropW(rotationEditor,GradientNavigation::rotationReady))==rotationSerial){
                     rotationDown=true;
-                    return timing.next(code,message,data);
+                    PostMessageW(rotationEditor,GradientNavigation::rotationStart,rotationSerial,MAKELPARAM(mouse.pt.x,mouse.pt.y));
+                    return 1;
                 }
                 rotationSuppressed=true;
                 return 1;
@@ -3922,6 +3931,10 @@ int main(int argc,char** argv) {
             for(int key:{int('Z'),int('R'),VK_SPACE,int('F')})
                 check(GradientNavigation::navigationIntent(key,false) && !GradientNavigation::navigationIntent(key,true));
             check(!GradientNavigation::navigationIntent('T',false));
+            check(GradientNavigation::viewDegrees(0,1,1,0,0)==90);
+            check(GradientNavigation::viewDegrees(1,0,0,1,0)==-90);
+            check(GradientNavigation::viewDegrees(0,1,1,0,160)==-110);
+            check(GradientNavigation::viewDegrees(-1,-.01,-1,.01,0)==1);
             check(GradientNavigation::key(VK_SPACE,true,false,false) &&
                 GradientNavigation::key('Z',false,false,false) &&
                 GradientNavigation::key('R',false,false,false) && !GradientNavigation::key('R',true,false,false) &&

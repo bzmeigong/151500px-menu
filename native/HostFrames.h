@@ -1,9 +1,9 @@
 #pragma once
 
-static void drawGradientWindowFrame() {
+static void drawGradientWindowFrame(bool continuation=false) {
     const bool moving=gradientPanel.overlay && (gradientFocusing || gradientRefreshAt || gradientPanel.viewWaiting);
     const bool map=gradientPanel.mapMode();
-    if(gradientPanel.docked() && !updateGradientDockRegion(false)){
+    if(!continuation && gradientPanel.docked() && !updateGradientDockRegion(false)){
         if(map)cancelGradientEditor();
         else failGradientOverlay("画布叠加窗口无法显示");
     }
@@ -11,7 +11,6 @@ static void drawGradientWindowFrame() {
         !IsWindowEnabled(gradientOwner.hwnd) || !gradientOwner.mapForeground(GetForegroundWindow(),window) ||
         !IsWindowVisible(window):moving || gradientViewDirty;
     gradientPanel.draw(false,blocked,gradientLoadingEpoch!=0,gradientAwaitingPointer);
-    if(gradientPanel.overlay && !gradientPanel.terminal)gradientKeyboardFocus();
     if(gradientPanel.dismissRequested)hideGradientEditor();
     if(gradientPanel.editingOpacity())stopGradientSample();
 }
@@ -183,12 +182,15 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
                 for(int pass=0;pass<12 && gradientPanel.queuedNumericInput(*GImGui) &&
                     GetForegroundWindow()==window && !gradientViewDirty && !gradientOwner.hidden &&
                     GetTickCount64()-drawT0<16;++pass){
-                    ImGui::Render();finishPlatformFrame();
+                    // Preserve input ordering without rendering discarded geometry
+                    // or presenting secondary windows for intermediate digits.
+                    ImGui::EndFrame();finishPlatformFrame(false);
                     ImGui_ImplDX11_NewFrame();ImGui_ImplWin32_NewFrame();ImGui::NewFrame();
-                    drawGradientWindowFrame();
+                    drawGradientWindowFrame(true);
                     if(GImGui->InputEventsQueue.Size>=remaining)break;
                     remaining=GImGui->InputEventsQueue.Size;
                 }
+                if(gradientPanel.overlay && !gradientPanel.terminal)gradientKeyboardFocus();
                 drawGradientCanvasFrame();
             }else {
                 drawMenu();updateCapsMenuKeys();

@@ -838,8 +838,13 @@ class GradientEditor:
             return view_task
         if action not in ('gradient.update','gradient.apply','gradient.cancel'):
             raise ValueError('无效渐变窗口事件')
+        numeric_ms = event.get('numeric_ms')
+        started = time.perf_counter()
         try:
             await self.request(action, event)
+            if action == 'gradient.update' and type(numeric_ms) is int and 0 <= numeric_ms < 1000:
+                logging.info('Gradient numeric update: input_ms=%d dispatch_ms=%.1f',
+                             numeric_ms, (time.perf_counter() - started) * 1000)
         except (RuntimeError, ValueError, OSError) as error:
             self.message = str(error)
             if action != 'gradient.update' and self.phase not in ('closing','applying','closed'):

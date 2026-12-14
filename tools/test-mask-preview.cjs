@@ -33,6 +33,10 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
    if(viewFault==='target')receipt.pxViewLayer++;
    return receipt;
   }
+  if(c._obj==='get' && c._target?.[0]._property==='tool'){
+    if(viewFault==='rotate-unknown')throw Error('no options');
+    return {currentToolOptions:{rotateAll:viewFault==='rotate-all'}};
+  }
   if(c._obj==='select' && ['rotateTool','moveTool'].includes(c._target[0]._ref)){
     if(viewFault==='rotate-denied')return {_obj:'error'};
     ps.app.currentTool.id=c._target[0]._ref;return {};
@@ -95,7 +99,7 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
 }
 async function main(){
  let count=0;
- for(const fault of ['rotate','rotate-denied','cancel-held']){
+ for(const fault of ['rotate','rotate-denied','rotate-unknown','rotate-all','cancel-held']){
    const f=await fixture(false,true,false,false,true,fault),initial=f.raw(),views=[];
    const frames=['preview','preview',fault==='cancel-held'?'cancel':'preview','preview','cancel']
      .map((phase,i)=>f.packet(i+1,phase,f.request.paint.mask));
@@ -104,7 +108,7 @@ async function main(){
    for(const i of [1,2])frames[i].navigation={serial:i+1,rotate:true,gesture:9,dx:0,dy:0,dpi:2,zoom:false,end:i===2};
    const result=await f.api.setLabel({...f.request,gradient_view_v1:true},{gradientView:true,read:async()=>frames.shift(),
      applied:async v=>views.push(v)});
-   assert.equal(views[1].rotate_ready,fault==='rotate-denied'?undefined:9);
+   assert.equal(views[1].rotate_ready,['rotate','cancel-held'].includes(fault)?9:undefined);
    if(fault==='rotate')assert.deepEqual(views[3].matrix,[0,2,-2,0,44,55]);
    assert.equal(f.tool(),'moveTool');assert.equal(result.rollback_verified,true);
    assert.equal(f.state().histories,1);assert.deepEqual(initial,f.raw());count++;

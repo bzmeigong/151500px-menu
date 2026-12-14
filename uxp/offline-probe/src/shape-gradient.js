@@ -818,7 +818,17 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             previousTool=tool;
             if(tool!=='rotateTool')await selectTool('rotateTool');
           }
-          if(previousTool && ps.app.currentTool?.id==='rotateTool')ready=nav.gesture;
+          // Photoshop 24 can ignore canvas drags while modal. Only authorize
+          // the rotation field when changes are confined to this document.
+          if(previousTool && ps.app.currentTool?.id==='rotateTool'){
+            try {
+              const [toolState]=await ps.action.batchPlay([{_obj:'get',_target:[
+                {_property:'tool'},{_ref:'application',_enum:'ordinal',_value:'targetEnum'}],
+                _options:{dialogOptions:'dontDisplay'}}],{});
+              if(toolState?.currentToolOptions?.rotateAll===false && ps.app.currentTool?.id==='rotateTool')
+                ready=nav.gesture;
+            } catch(_) { /* An unknown scope cannot authorize a drag. */ }
+          }
         }
         if(!singleTarget(ps.app.activeDocument,ps.app.activeDocument.activeLayers[0],identity))invalid();
       }
