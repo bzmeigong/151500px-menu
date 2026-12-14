@@ -293,8 +293,9 @@ static const char* rowAction(int i) {return panelKind==4?"document.new":actions[
 static const char* rowLabel(int i) {return panelKind==4?"新建文档":i==2?"置顶":i==3?"置底":i==0 && layerAware && layerKind!=3?"选择相邻图层":labels[i];}
 static const char* rowShortcut(int i) {return panelKind==4?"Ctrl + N":shortcuts[i].c_str();}
 static bool inputFocused=false;
+static bool supportsBusyWake() {return !inputFocused && (panelKind==1 || panelKind==2);}
 static bool returnInputsIdle() {
-    return !inputFocused && panelKind==2 && !maskPreviewStarted &&
+    return supportsBusyWake() && !maskPreviewStarted &&
         !(GetAsyncKeyState(VK_CAPITAL)&0x8000) && !(GetAsyncKeyState(VK_LBUTTON)&0x8000) &&
         !(GetAsyncKeyState(VK_RBUTTON)&0x8000) && !(GetAsyncKeyState(VK_MBUTTON)&0x8000);
 }

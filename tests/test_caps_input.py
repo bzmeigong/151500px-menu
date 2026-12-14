@@ -311,6 +311,32 @@ class CapsInputTests(unittest.TestCase):
    d._menu_message.reset_mock();self.result(folder,menu_phase='completed');d._finish_menu_context()
    self.assertEqual(d.menu_epoch,8);self.assertIsNone(d.menu_context_pending);d.hide.assert_not_called()
 
+ def test_canvas_busy_reopen_delivers_solid_once_without_opening_the_shape_editor(self):
+  with tempfile.TemporaryDirectory() as folder:
+   d=self.ready(folder);d.hide=Mock();d.panel_context.current['kind']='canvas'
+   request=d.menu_context_pending;d.menu_context_requester=Mock(return_value=request)
+   d._close_completed_menu();d._close_completed_menu();d._publish_menu_context()
+   d.menu_context_requester.assert_called_once_with(7)
+   self.assertTrue(request['canvas_read']);self.assertTrue(request['busy_wake'])
+   d._menu_message.reset_mock()
+   self.result(folder,menu_phase='basic',kind='shape-fill',quick_mask=2)
+   d._finish_menu_context();d._finish_menu_context()
+   self.assertEqual(d.menu_epoch,8);self.assertEqual(d._menu_message.call_count,1)
+   d.layer_context_provider=Mock()
+   d.require_menu_layer_target('layer.solid',{'session':'s','document_id':2,'layer_ids':[3]})
+   self.result(folder,kind='shape-fill',shape_editor=self.large_shape())
+   d._finish_menu_context();self.assertFalse(d.color_editor_active)
+   self.assertEqual(d.menu_epoch,8);self.assertIsNone(d.menu_context_pending);d.hide.assert_not_called()
+
+ def test_canvas_read_never_crosses_panels_or_accepts_shape_hover_return(self):
+  with tempfile.TemporaryDirectory() as folder:
+   d=self.ready(folder);d.menu_context_pending['canvas_read']=True
+   self.result(folder);d._finish_menu_context();d._menu_message.assert_not_called()
+   d.panel_context.current['kind']='canvas';d._finish_menu_context()
+   self.assertEqual(d.menu_epoch,7);self.assertEqual(d.menu_layer_context['quick_mask'],127)
+   d._menu_message.side_effect=[1,2];d.menu_context_requester=Mock()
+   d._close_completed_menu();self.assertIsNone(d.menu_context_pending)
+
  def test_busy_caps_wake_guard_closed_stale_or_new_epoch_never_applies(self):
   with tempfile.TemporaryDirectory() as folder:
    for condition in ('guard','closed','stale','epoch','input'):

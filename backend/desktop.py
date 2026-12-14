@@ -2026,15 +2026,21 @@ class Desktop:
         self.menu_context_pending=None
         menu_read=hold and panel.get('kind')=='layers'
         cached=self.menu_layer_context or {}
+        # The layer monitor can still be asleep after switching back to PS.
+        # A canvas menu with no selection snapshot must not stay disabled.
+        canvas_read=(hold and not clipboard_only and panel.get('kind')=='canvas'
+                     and not panel.get('input_focused') and not cached.get('layer_ids'))
         text_only=(not menu_read and panel.get('kind') in ('generic','canvas','layers') and cached.get('kind')=='smart'
                    and not cached.get('locked') and len(cached.get('layer_ids',[]))==1)
-        if self.menu_context_requester and (menu_read or text_only):
+        if self.menu_context_requester and (menu_read or canvas_read or text_only):
             # Reserve an identity-protected refresh, but do not touch UXP files
             # before showing. Windows read-sharing retries run on the existing
             # layer monitor, outside the window/input lock.
             self.menu_context_pending={'epoch':self.menu_epoch+1,'unpublished':True,'deadline':time.monotonic()+10}
             if menu_read:
                 self.menu_context_pending['shape_not_before_ms']=shape_not_before_ms
+            if canvas_read:
+                self.menu_context_pending['canvas_read']=True
             if text_only:
                 self.menu_context_pending['text_target']={key:cached.get(key) for key in ('session','document_id','layer_ids')}
             self.layer_wake.set()
@@ -2139,13 +2145,15 @@ class Desktop:
         if return_mode in (1,2):
             if not self._scope():self.hide(restore=False);return
             panel=self.panel_context.current if self.panel_context else {}
-            if panel.get('kind')!='layers' or panel.get('input_focused'):return
+            canvas_read=return_mode==1 and panel.get('kind')=='canvas'
+            if (not canvas_read and panel.get('kind')!='layers') or panel.get('input_focused'):return
             attempt='busy_wake_attempt' if return_mode==1 else 'hover_return_attempt'
             if getattr(self,attempt,None)==self.menu_epoch:return
             if not self.menu_context_requester:return
             setattr(self,attempt,self.menu_epoch)
             self.menu_context_pending={'epoch':self.menu_epoch,'unpublished':True,
-                'busy_wake':return_mode==1,'hover_return':return_mode==2,'deadline':time.monotonic()+10}
+                'busy_wake':return_mode==1,'canvas_read':canvas_read,'hover_return':return_mode==2,'deadline':time.monotonic()+10}
+            self.layer_wake.set()
             self.menu_context_delivery={'phase':'return-reading','epoch':self.menu_epoch}
             return
         self.hide(restore=self._scope())
@@ -2184,6 +2192,7 @@ class Desktop:
                 request['deadline']=min(request['deadline'],pending['deadline'])
                 if pending.get('hover_return'):request['hover_return']=True
                 if pending.get('busy_wake'):request['busy_wake']=True
+                if pending.get('canvas_read'):request['canvas_read']=True
                 if 'text_target' in pending:request['text_target']=pending['text_target']
                 self.menu_context_pending=request
             else:self.menu_context_pending=None
@@ -2257,8 +2266,8 @@ class Desktop:
             text_target=pending.get('text_target')
             if text_target and (value.get('kind')!='smart' or any(value.get(key)!=expected for key,expected in text_target.items())):
                 self.menu_context_pending=None;return
-            if (panel.get('kind') not in (('generic','canvas','layers') if text_target else ('layers',))
-                    or panel.get('input_focused') or not self._scope()):return
+            panels=('generic','canvas','layers') if text_target else ('canvas',) if pending.get('canvas_read') else ('layers',)
+            if panel.get('kind') not in panels or panel.get('input_focused') or not self._scope():return
             active=not text_target and shape_editor_allowed(panel,shape,True,value)
             envelope={'epoch':pending['epoch'],'flags':flags(value),'shape':shape if active else {'available':False}}
             if panel.get('kind')=='layers' and value.get('gradient_map') is True and gradient_map_trial():

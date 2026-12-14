@@ -54,7 +54,7 @@ static void setHoldMode(bool enabled) {
     gradientMapMenuEpoch=0;
     globalSettings.visible=globalSettings.pending=globalSettings.saved=false;
     gradientOffered=gradientLaunching=gradientOfferFailed=false;
-    busyMenuWake=enabled && taskBusy && panelKind==2 && !inputFocused;
+    busyMenuWake=enabled && taskBusy && supportsBusyWake();
     holdMode=enabled;holdFinished=false;pinned=false;holdMoved=false;resetMenu();focusSearch=false;
     if(ImGui::GetCurrentContext())ImGui::ClearActiveID();
     pieStarted=0;pieAnimating=enabled;

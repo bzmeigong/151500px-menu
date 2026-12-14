@@ -2530,9 +2530,9 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
     if(!canExecute() || ImGui::GetDrawData()->TotalVtxCount<=0 || applyResume(hoverReturn))
         throw std::runtime_error("Hover return lost content or accepted duplicate epoch");
     std::cout<<"Hover return confirmed: fresh epoch and visible ordinary menu; unrequested/busy/failure/input/duplicate rejected\n";
-    for(const char* host:{"23.3.0","24.0.1","24.2.0","25.5.1"}) {
+    for(int panel:{1,2})for(const char* host:{"23.3.0","24.0.1","24.2.0","25.5.1"}) {
         procedure(window,WM_APP+26,2,0);
-        ShowWindow(window,SW_HIDE);panelKind=2;inputFocused=false;
+        ShowWindow(window,SW_HIDE);panelKind=panel;inputFocused=false;
         Json wakeSettings={{"enabled",true},{"shortcuts",Json::object()}};
         accept({{"type","status"},{"data",{{"photoshop",{{"connected",true},{"document","owned-test.psd"},
             {"photoshop_version",host},{"uxp_version","0.3.51"},{"uxp_ready",true},{"busy",true}}},{"settings",wakeSettings}}}});
@@ -2560,7 +2560,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             throw std::runtime_error("Verified busy wake failed");
         numberFrame(ImGuiKey_None,false);
         if(!IsWindowVisible(window) || !canExecute() || ImGui::GetDrawData()->TotalVtxCount<=0 || applyResume(wake) ||
-            pieFrameOpacity<=.05f || (SendMessageW(window,WM_APP+27,menuEpoch,0)&0xd800)!=0xd800)
+            !quickEnabled(1) || pieFrameOpacity<=.05f || (SendMessageW(window,WM_APP+27,menuEpoch,0)&0xd800)!=(panel==2?0xd800:0x9800))
             throw std::runtime_error("Busy wake lost visible content or accepted duplicate");
         ShowWindow(window,SW_HIDE);if(applyResume(wake))throw std::runtime_error("Hidden busy menu reopened");
         setHoldMode(true);if(busyMenuWake)throw std::runtime_error("Idle reopen inherited busy wake intent");
