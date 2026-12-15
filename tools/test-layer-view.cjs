@@ -11,6 +11,9 @@ function fixture(interactive=false){
    case 'menuBarInfo':return {menuBarInfo:{submenu:[{name:'Layer Edges',command:1,checked:false},{name:state.badMenu?'Unknown':'Extras',command:2,checked:false}]}};
    case 'zoom':return {zoom:{_value:state.zoom}};
    case 'center':return {center:{horizontal:{_value:state.x},vertical:{_value:state.y}}};
+   case 'documentID':return {documentID:target.document_id};
+   case 'targetLayersIDs':return {targetLayersIDs:state.selected||[{_ref:'layer',_id:11}]};
+   case 'layerID':assert.equal(c._target[1]._ref,'layer');return {layerID:state.active||11};
    case 'viewTransform':return {viewTransform:state.invalidTransform?[0]:state.matrix||[2,0,0,2,-525,-614]};
    case 'viewInfo':
     if(state.changeTarget)target.document_id++;
@@ -79,8 +82,14 @@ function fixture(interactive=false){
   const start=fast.state.captures;
   assert.ok((await fast.tool.restoreTool(zoom)).verified);
   assert.equal(fast.state.interactive,true);
-  assert.equal(fast.state.captures-start,2);
+  assert.equal(fast.state.captures-start,1);
   assert.equal(fast.state.writes,1);
+  for(const fault of [{active:12},{selected:[]},{selected:[{_ref:'layer',_id:11},{_ref:'layer',_id:12}]}]){
+    const v=fixture(true);
+    Object.assign(v.state,fault);
+    await assert.rejects(v.tool.restoreTool(zoom),/目标/);
+    assert.equal(v.state.writes,0);
+  }
   fast.state.changeTarget=true;
   await assert.rejects(fast.tool.restoreTool(zoom),/目标/);
   const g=fixture(),request={...g.request(),previous_tool:'moveTool',navigation_tool:'zoomTool'};

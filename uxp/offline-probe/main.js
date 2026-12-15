@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.252';
+const probeVersion = '0.3.253';
 let moveGuard=null;
 const smartPasteCommand = 'clipboard.smartPaste';
 const mapWriteCommand = 'gradient.mapDiagnostic';
@@ -142,6 +142,15 @@ let observation={};
 let pendingResponse=null;
 let completedReceipts=[];
 let lastWorkAt=0,gradientNavigationUntil=0;
+function rotationHandoff(request,response) {
+  const result=response.result,gesture=result?.preview?.native_rotate_ready;
+  // handoff consumes rotation_exit before serialization. Only the verified
+  // rollback and its positive gesture id attest that Rotate is now active.
+  return hostVersion==='24.0.1' && legacyPreview && request.command==='shape.preview' &&
+    request.gradient_view_v1===true && response.phase==='completed' &&
+    result?.verified===true && result.cancelled===true && result.rollback_verified===true &&
+    Number.isInteger(gesture) && gesture>0 && gesture<=0xffffffff;
+}
 function navigationOnly(request) {
   return hostVersion==='24.0.1' && legacyPreview && (
     request.command==='gradient.restoreTool' ||
@@ -440,7 +449,8 @@ function layerContextSnapshot(value,now) {
 }
 function rememberCompletion(response,request) {
   const smartPaste=request.command==='clipboard.smartPaste';
-  const refresh=response.phase==='completed' && !navigationOnly(request) && !labels.isShapeTool(request.command) &&
+  const refresh=response.phase==='completed' && !navigationOnly(request) && !rotationHandoff(request,response) &&
+    !labels.isShapeTool(request.command) &&
     (!smartPaste || response.result?.executed && !response.result.cancelled);
   const prepared=refresh && !nativeSelection?response.result?.selection_context:null;
   pendingCompletion={response,refresh,prepared,generation:contextGeneration,retainUntil:request.expires_at_ms};
@@ -1047,9 +1057,11 @@ async function probe(reason) {
     // refresh the new selection on the next poll, without an extra 80ms wait.
     // Copy changes no selection. Keep the read-only grace window, so a
     // chooser hover can follow its options reply before optional idle work.
-    if(response.phase==='completed' && (navigationOnly(request) ||
-       request.gradient_view_v1 && response.result?.preview?.rotation_exit))
-      gradientNavigationUntil=Date.now()+1500;
+    // Allow the drag, tool restoration and first native zoom to finish.
+    // An intervening view inspection must not shorten the rotation window.
+    if(rotationHandoff(request,response))gradientNavigationUntil=Date.now()+3500;
+    else if(response.phase==='completed' && navigationOnly(request))
+      gradientNavigationUntil=Math.max(gradientNavigationUntil,Date.now()+1500);
     else if(modifying)gradientNavigationUntil=0;
     lastWorkAt=modifying?0:Date.now();
   } catch (error) {

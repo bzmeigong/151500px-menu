@@ -77,11 +77,17 @@ function createLayerView(ps,session,capture,captureGradient=capture,interactiveN
   }
   // Only called immediately after a fresh document/selection check. Check
   // again after the host read so a selection change never unlocks handles.
-  async function readGradientView(expected,select=null) {
+  async function readGradientView(expected,select=null,zoom=false) {
     const doc=ps.app.activeDocument,layer=doc.activeLayers[0];
     const commands=['viewTransform','viewInfo'].map(property);
     if(select)commands.unshift(select);
-    const [transform,info]=(await batch(commands,{synchronousExecution:true})).slice(select?1:0);
+    // Keep the initial guard before a possible tool change. For native Z,
+    // read the active document and selection in the same synchronous batch
+    // as the final transform instead of starting another host capture.
+    if(zoom)commands.push(property('documentID'),property('targetLayersIDs'),
+      {_obj:'get',_target:[{_ref:'property',_property:'layerID'},
+        {_ref:'layer',_enum:'ordinal',_value:'targetEnum'}],_options:{dialogOptions:'silent'}});
+    const [transform,info,active,selection,current]=(await batch(commands,{synchronousExecution:true})).slice(select?1:0);
     const rect=value=>['left','top','right','bottom'].map(k=>number(value?.[k]));
     const matrix=Array.isArray(transform.viewTransform)?transform.viewTransform.map(number):[];
     const viewport=rect(info.viewInfo?.activeView?.globalBounds);
@@ -89,7 +95,14 @@ function createLayerView(ps,session,capture,captureGradient=capture,interactiveN
     if(matrix.length!==6 || ![...matrix,...viewport,...dimensions].every(Number.isFinite))
       throw Error('Photoshop 画布变换或视口不可用');
     const tool=ps.app.currentTool.id;
-    await gradientGuard(expected);
+    if(zoom){
+      const ids=selection.targetLayersIDs,chosen=ps.app.activeDocument.activeLayers;
+      if(active.documentID!==expected.document_id || doc.id!==active.documentID ||
+         current.layerID!==expected.active_layer_id || layer.id!==current.layerID ||
+         !Array.isArray(ids) || ids.length!==1 || ids[0]?._ref!=='layer' || ids[0]._id!==current.layerID ||
+         ps.app.activeDocument.id!==active.documentID || chosen.length!==1 || chosen[0].id!==current.layerID)
+        throw Error('渐变画布目标已改变');
+    }else await gradientGuard(expected);
     return {matrix,viewport,document:dimensions,layer:bounds.every(Number.isFinite)?bounds:null,tool};
   }
   async function restoreTool(request) {
@@ -111,16 +124,17 @@ function createLayerView(ps,session,capture,captureGradient=capture,interactiveN
     // In that case a guarded observation needs no Photoshop modal at all.
     if(fastZoom && ps.app.currentTool.id===previous){
       check();
-      return confirmed(await gradient(target));
+      await gradientGuard(target);
+      return confirmed(await readGradientView(target,null,true));
     }
     return ps.core.executeAsModal(async context=>{
       await gradientGuard(target);
       const current=ps.app.currentTool.id;
       check(context);
-      if(current===previous)return confirmed(await readGradientView(target),context);
+      if(current===previous)return confirmed(await readGradientView(target,null,fastZoom),context);
       if(current!==temporary || ps.app.currentTool.id!==temporary)throw Error('导航工具已改变');
       const select={_obj:'select',_target:[{_ref:previous}],_options:{dialogOptions:'dontDisplay'}};
-      if(fastZoom)return confirmed(await readGradientView(target,select),context);
+      if(fastZoom)return confirmed(await readGradientView(target,select,true),context);
       await batch([select],{synchronousExecution:true});
       return confirmed(await gradient(target),context);
     },{commandName:'恢复渐变导航前的工具',timeOut:0,...(interactiveNavigation?{interactive:true}:{})});

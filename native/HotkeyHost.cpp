@@ -1050,6 +1050,11 @@ static bool gradientWorkspace(HWND hwnd,const Config& settings) {
     GetWindowThreadProcessId(settings.gradientOwner,&ownerPid);
     return pid && pid==ownerPid;
 }
+// F owns its view through the frame transaction. An extra navigationDown
+// would schedule a second, independent view read while F is still dispatching.
+static bool gradientToolGesture(int key,bool modified){
+    return key!='F' && GradientNavigation::navigationIntent(key,modified);
+}
 static bool gradientCanvasFocused(HWND foreground,const Config& settings){
     if(settings.editorInput || !gradientWorkspace(foreground,settings) ||
         GetPropW(settings.gradient,GradientNavigation::editorIdleProperty)!=settings.gradientOwner)return false;
@@ -1660,13 +1665,13 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
             static DWORD zoomDown=0;
             if(logical=='Z' && down && !repeated)zoomEditor=nullptr;
             if(editing && down && !repeated && !keys.held[VK_CAPITAL] &&
-               GradientNavigation::navigationIntent(logical,keys.modified() || (input.flags&LLKHF_ALTDOWN)) &&
+               gradientToolGesture(logical,keys.modified() || (input.flags&LLKHF_ALTDOWN)) &&
                !GradientNavigation::sampling(config.gradient) && gradientCanvasFocused(foreground,config)){
                 if(logical=='Z'){zoomEditor=config.gradient;zoomDown=input.time;}
                 PostMessageW(config.gradient,GradientNavigation::navigationDown,
                     reinterpret_cast<WPARAM>(config.gradientOwner),reinterpret_cast<LPARAM>(foreground));
             }
-            if(editing && !down && logical!='F' && GradientNavigation::navigationIntent(logical,false)){
+            if(editing && !down && gradientToolGesture(logical,false)){
                 // After a rotation PS can retain Zoom even on a long scrub.
                 // The same release packet lets PS verify the tool before acting.
                 const bool zoomReleased=logical=='Z' && zoomEditor==config.gradient && DWORD(input.time-zoomDown)<30000;
@@ -4028,6 +4033,9 @@ int main(int argc,char** argv) {
             for(int key:{int('Z'),int('R'),VK_SPACE,int('F')})
                 check(GradientNavigation::navigationIntent(key,false) && !GradientNavigation::navigationIntent(key,true));
             check(!GradientNavigation::navigationIntent('T',false));
+            check(!gradientToolGesture('F',false) && !gradientToolGesture('T',false));
+            for(int key:{int('Z'),int('R'),VK_SPACE})
+                check(gradientToolGesture(key,false) && !gradientToolGesture(key,true));
             check(GradientNavigation::viewDegrees(0,1,1,0,0)==90);
             check(GradientNavigation::viewDegrees(1,0,0,1,0)==-90);
             check(GradientNavigation::viewDegrees(0,1,1,0,160)==-110);

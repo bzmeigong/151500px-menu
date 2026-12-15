@@ -11,6 +11,7 @@ async function host(version){
  const labels={isShapeTool:()=>false,capture:async()=>{control.captures=(control.captures||0)+1;return {session:control.session,document_id:1,layer_ids:[7],active_layer_id:7};},
    setLabel:async request=>{control.writes=(control.writes||0)+1;
      if(request.capture_current){const saved=JSON.parse(files.get('result-'+request.id+'.json'));assert.equal(saved.phase,'accepted');assert.deepEqual(saved.captured_target,request.target);assert.equal(request.target.active_layer_id,7);}
+     if(request.command==='shape.preview')return control.preview;
      return {verified:true,selection_context:context()};},
    clipboardSmartCopy:async()=>{control.copies=(control.copies||0)+1;return {executed:true,verified:true,command:'copyStyle',count:1};},
    selectionContext:context,selectionContextFresh:async checkpoint=>{if(control.readBlock)await new Promise(r=>{releaseRead=r;});if(checkpoint)await checkpoint(!!control.readBlock);for(let i=0;i<(control.extraChecks||0);i++){control.beforeCheck?.(i);await checkpoint();}return context();},selectionMatches:value=>!control.changed && value.layer_ids.join(',')===control.ids.join(','),interfacePreferences:async()=>({}),
@@ -99,6 +100,34 @@ async function testShapeGrace(){
 async function main(){
  if(!process.argv.includes('--baseline')){
    await testShapeGrace();
+   for(const variant of ['ready','menu','failed','consumed','invalid','other-host']){
+     const x=await host(variant==='other-host'?'24.2.0':'24.0.1'),session=x.control.session;
+     const request={id:'1'.repeat(32),session,token:'token',operation:'set_label',
+       command:'shape.preview',gradient_view_v1:true,expires_at_ms:x.control.now+9000};
+     x.control.preview={verified:true,cancelled:true,rollback_verified:variant!=='failed',
+       preview:variant==='consumed'?{rotation_exit:{gesture:1}}:{native_rotate_ready:variant==='invalid'?0:1}};
+     x.files.set('probe-request.json',JSON.stringify(request));
+     await x.poll();await settle();
+     assert.equal(JSON.parse(x.files.get('result-'+request.id+'.json')).phase,'completed');
+     const reads=x.control.reads;
+     if(variant==='ready'){
+       x.control.now+=500;
+       x.files.set('probe-request.json',JSON.stringify({...request,id:'2'.repeat(32),
+         command:'gradient.restoreTool',navigation_tool:'rotateTool'}));
+       await x.poll();await settle();
+       assert.equal(x.control.reads,reads+1);
+       x.control.now+=2250;await x.poll();await settle();
+       assert.equal(x.control.reads,reads+1);
+       x.control.now+=800;await x.poll();await settle();
+       assert.ok(x.control.reads>reads+1);
+     }else{
+       x.control.now+=300;
+       if(variant==='menu')x.request();
+       await x.poll();await settle();
+       if(variant==='menu')assert.equal(x.result().document_id,1);
+       assert.ok(x.control.reads>reads,variant);
+     }
+   }
    for(const explicit of [false,true]){
      const x=await host('24.0.1'),session=x.control.session;
      const id='f'.repeat(32);
