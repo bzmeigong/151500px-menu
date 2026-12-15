@@ -82,7 +82,10 @@ def gradient_view_candidate(heartbeat, preview, paint):
             not all(type(n) in (int,float) and math.isfinite(n) for n in matrix)):
         return False
     if (not isinstance(doc,(list,tuple)) or len(doc)!=2 or
-            not all(type(n) in (int,float) and 0<n<=2048 for n in doc)):
+            not all(type(n) in (int,float) and 0<n<=2560 and int(n)==n for n in doc)):
+        return False
+    large=max(doc)>2048
+    if large and ((caps.executor or ())<(0,3,252) or doc[0]*doc[1]>2560*1920):
         return False
     a,b,c,d=matrix[:4]
     aligned = b == c == 0 and a == d and a in (.5,1,2)
@@ -90,11 +93,11 @@ def gradient_view_candidate(heartbeat, preview, paint):
     # accept orthogonal, equally scaled axes with the original handedness.
     rotated = ((caps.executor or ()) >= (0,3,232) and (b != 0 or a < 0) and
                abs(a-d)<1e-7 and abs(b+c)<1e-7 and .5-1e-7 <= math.hypot(a,b) <= 2+1e-7)
-    if not rotated and (caps.executor or ()) >= (0,3,237) and b and a*d-b*c>0 and abs(a*b+c*d)<1e-7:
+    if not rotated and (caps.executor or ()) >= (0,3,237) and (b or large and a>0 and c==0) and a*d-b*c>0 and abs(a*b+c*d)<1e-7:
         # PS rounds each rotated document extent in physical pixels. The
         # executor verifies the actual zoom and DPI before the first write.
         sx,sy=math.hypot(a,c),math.hypot(b,d)
-        if .5<=min(sx,sy)<=max(sx,sy)<=2 and abs(sx-sy)<=.005*min(sx,sy):
+        if .5<=min(sx,sy)<=max(sx,sy)<=(4 if large else 2) and abs(sx-sy)<=.005*min(sx,sy):
             rotated=all(int(n)==n and abs(n*2/k-round(n*2/k))<1e-5 for n,k in zip(doc,(sx,sy)))
     return caps.host == (24,0,1) and (caps.executor or ()) >= (0,3,220) and (aligned or rotated)
 
@@ -384,10 +387,24 @@ class UxpTransport:
                     raise RuntimeError('请更新并重新加载 UXP 0.3.31，以支持颜色及蒙版实时预览；未提交操作')
                 if 'effect_gradient_target' in payload and version(heartbeat.get('probe_version'))>=(0,3,244):
                     payload['effect_stack_v1']=True
+                    if version(heartbeat.get('probe_version'))>=(0,3,247):
+                        payload['effect_empty_v1']=True
+                    if version(heartbeat.get('probe_version'))>=(0,3,250):
+                        payload['effect_names_v1']=True
+                if modifying and (getattr(preview,'overlay_names',False) or
+                        any(isinstance(row,dict) and 'name' in row for row in payload.get('effect_gradient',{}).get('stack',[]))) and (
+                        version(heartbeat.get('probe_version'))<(0,3,250) or
+                        payload.get('target',{}).get('session')!=heartbeat.get('session')):
+                    raise RuntimeError('命名渐变叠加需要同一会话的 UXP 0.3.250 或更高版本')
                 if (payload.get('effect_stack_v1') or 'stack' in payload.get('effect_gradient',{})) and modifying and (
                         version(heartbeat.get('probe_version'))<(0,3,244) or
                         payload.get('target',{}).get('session')!=heartbeat.get('session')):
                     raise RuntimeError('增删和修改渐变叠加需要同一会话的 UXP 0.3.244 或更高版本')
+                if modifying and (payload.get('effect_gradient',{}).get('stack')==[] or
+                        getattr(preview,'creating_overlay',False) or getattr(preview,'can_clear_overlays',False)) and (
+                        version(heartbeat.get('probe_version'))<(0,3,247) or
+                        payload.get('target',{}).get('session')!=heartbeat.get('session')):
+                    raise RuntimeError('创建或清空渐变叠加需要同一会话的 UXP 0.3.247 或更高版本')
                 if (payload.get('reorder') or 'order' in payload.get('effect_gradient',{})) and (
                         version(heartbeat.get('probe_version'))<(0,3,240) or
                         payload.get('target',{}).get('session')!=heartbeat.get('session')):
@@ -1524,7 +1541,7 @@ class UxpBridge(PhotoshopBridge):
         if effect_stack is not None:
             from .mask_preview import checked_effect_stack
             if effect_index or effect_changes or effect_order:raise ValueError('渐变叠加编辑协议冲突')
-            payload['stack']=checked_effect_stack(effect_stack)
+            payload['stack']=[] if effect_stack==[] else checked_effect_stack(effect_stack)
         if effect_order is not None:
             from .mask_preview import checked_effect_order
             payload['order']=checked_effect_order(effect_order)

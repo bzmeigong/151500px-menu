@@ -29,12 +29,17 @@ def checked_effect_stack(rows, count=32):
         raise ValueError('渐变叠加需保留 1 至 32 条')
     result=[]
     for row in rows:
-        if (not isinstance(row,dict) or set(row)-{'source','mode','opacity','enabled','gradient'} or
+        if (not isinstance(row,dict) or set(row)-{'source','mode','opacity','enabled','gradient','name'} or
                 type(row.get('source')) is not int or not 0<=row['source']<count or
                 type(row.get('enabled')) is not bool or not isinstance(row.get('mode'),str) or row['mode'] not in EFFECT_MODES or
                 type(row.get('opacity')) not in (int,float) or not 0<=row['opacity']<=100):
             raise ValueError('渐变叠加属性无效')
         item=dict(row)
+        if 'name' in item:
+            name=item['name']
+            if (not isinstance(name,str) or not name.strip() or len(name.encode('utf-8'))>192 or
+                    any(ord(c)<32 or ord(c)==127 for c in name)):
+                raise ValueError('渐变叠加名称无效或过长')
         if 'gradient' in item:
             fill=checked_paint(item['gradient'])
             if fill['kind']!='gradient' or fill['enabled'] is not True:
@@ -51,6 +56,8 @@ class MaskPreview:
         self.paint = parameters(paint)
         self.effect_changes = []
         self.effect_stack = None
+        self.creating_overlay = False
+        self.can_clear_overlays = False
         self.effect_order = []
         self.can_reorder = False
         self.multi_edit = False
@@ -111,7 +118,10 @@ class MaskPreview:
         order=checked_effect_order(effect_order) if effect_order is not None else []
         if (self.effect_stack is None)!=(effect_stack is None) or effect_stack is not None and (order or changes):
             raise ValueError('渐变叠加预览协议已改变')
-        if effect_stack is not None:effect_stack=checked_effect_stack(effect_stack)
+        if effect_stack==[]:
+            if not (self.can_clear_overlays if commit else self.creating_overlay):
+                raise ValueError('未确认清空渐变叠加')
+        elif effect_stack is not None:effect_stack=checked_effect_stack(effect_stack)
         if order and not (self.multi_edit and self.can_reorder):
             raise ValueError('当前预览不支持渐变叠加重排')
         if changes and not self.multi_edit:
@@ -149,7 +159,7 @@ class MaskPreview:
             if not view or not view.get('matrix') or not view.get('document'):
                 return
             w,h = view['document']
-            if not all(0 < v <= 2048 and int(v) == v for v in (w,h)):
+            if not all(0 < v <= 2560 and int(v) == v for v in (w,h)):
                 return
             divisor = math.gcd(int(w),int(h))
             scale = math.hypot(*view['matrix'][:2])

@@ -71,6 +71,18 @@ function fixture(interactive=false){
   assert.equal(g.state.zoom,phase==='cancel'?1:4);
  }
  {
+  const fast=fixture(true),zoom={...fast.request(),previous_tool:'moveTool',navigation_tool:'zoomTool'};
+  assert.ok((await fast.tool.restoreTool(zoom)).verified);
+  assert.equal(fast.state.interactive,undefined);
+  assert.equal(fast.state.writes,0);
+  fast.ps.app.currentTool.id='zoomTool';
+  const start=fast.state.captures;
+  assert.ok((await fast.tool.restoreTool(zoom)).verified);
+  assert.equal(fast.state.interactive,true);
+  assert.equal(fast.state.captures-start,2);
+  assert.equal(fast.state.writes,1);
+  fast.state.changeTarget=true;
+  await assert.rejects(fast.tool.restoreTool(zoom),/目标/);
   const g=fixture(),request={...g.request(),previous_tool:'moveTool',navigation_tool:'zoomTool'};
   g.ps.app.currentTool.id='zoomTool';
   await assert.rejects(g.tool.restoreTool({...request,expires_at_ms:0}),/过期/);

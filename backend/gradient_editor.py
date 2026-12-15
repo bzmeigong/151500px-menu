@@ -167,11 +167,19 @@ def load_draft(path, base, *, include_css_mode=False, overlay_edits=None, overla
 class OverlayStack:
     # Source IDs always address the initially observed descriptor, never a
     # mutable ordinal. Two copies may share that descriptor but not edits.
-    def __init__(self, slots, rows):
+    def __init__(self, slots, rows, *, creating=False, can_clear=False, names=None):
+        self.names=[] if names is None else names
+        if names is not None and (not isinstance(names,list) or len(names)!=len(slots) or
+                                  any(not isinstance(name,str) for name in names)):
+            raise ValueError('渐变叠加名称与来源不匹配')
+        if creating and (can_clear or len(slots)!=1):
+            raise ValueError('新增渐变叠加状态无效')
+        self.creating=creating
+        self.can_clear=can_clear
         self.slots=slots
         self.original=checked_effect_stack(rows,len(slots))
         if (not all(slots) or [r['source'] for r in rows]!=list(range(len(slots))) or
-                any('gradient' in r for r in rows)):
+                any('gradient' in r or 'name' in r for r in rows)):
             raise ValueError('渐变叠加来源未确认')
         self.rows=self.original
 
@@ -190,6 +198,9 @@ class OverlayStack:
     def validate(self, rows, index, draft, base):
         rows=checked_effect_stack(rows,len(self.slots))
         for row in rows:
+            if 'name' in row:
+                if not self.names:raise ValueError('当前插件不支持渐变叠加命名')
+                if row['name']==self.names[row['source']]:del row['name']
             if 'gradient' in row:
                 source={**base,'fill':self.slots[row['source']]}
                 row['gradient']=checked_draft(source,{**source,'fill':row['gradient']})['fill']
@@ -232,6 +243,8 @@ class OverlayStack:
             raise ValueError('原叠加渐变属性已改变，草稿已保留')
         index=saved.pop('overlay_index',None)
         rows=saved.pop('overlay_stack',None)
+        if saved.pop('overlay_names',self.names)!=self.names:
+            raise ValueError('原叠加渐变名称已改变，草稿已保留')
         css=saved.get('revision')==LEGACY_CSS_DRAFT_REVISION
         self.rows,draft=self.validate(rows,index,{**saved,'revision':base['revision']},base)
         return index,draft,css
@@ -756,7 +769,8 @@ class GradientEditor:
             await self.send({'type':'gradient.open','phase':self.phase,'message':self.message,'draft':self.draft,'base':self.base,
                              'title':self.title,'live':self.live,'theme':self.theme,'font':self.font,'channel':self.channel,
                              'overlays':self.effect_slots,'overlay_index':self.effect_index,
-                             **({'overlay_stack':self.stack.rows} if self.stack else {}),
+                             **({'overlay_stack':self.stack.rows,'overlay_creating':self.stack.creating,
+                                 'overlay_clear':self.stack.can_clear,'overlay_names':self.stack.names} if self.stack else {}),
                              'can_reorder':self.can_reorder,'overlay_order':self.effect_order,
                              'multi_edit':self.multi_edit,'overlay_edits':self.other_effects(self.effect_index),
                              'legacy_preview':self.legacy_preview,'clipboard':None if self.map_context else self.clipboard_for_document(),
@@ -1413,7 +1427,9 @@ class GradientEditor:
                         raise RuntimeError('渐变叠加顺序未确认')
                     identity={'effect_gradient':slots or base['fill'],'color':observed['color']}
                     if observed.get('stack') is not None:
-                        stack=OverlayStack(slots,observed['stack'])
+                        stack=OverlayStack(slots,observed['stack'],creating=observed.get('creating') is True,
+                                           can_clear=observed.get('can_clear') is True,names=observed.get('overlay_names'))
+                        if stack.creating:identity['creating']=True
                         identity['stack']=stack.original
                     baseline = json.dumps(identity,sort_keys=True)
                     if observed.get('native_preview') is True:
@@ -1451,7 +1467,7 @@ class GradientEditor:
                 edits=[]
                 if stack:
                     restore=stack.restore
-                    if not self.path.exists() and all(row['enabled'] for row in stack.original):
+                    if not stack.creating and not self.path.exists() and all(row['enabled'] for row in stack.original):
                         prior={'effect_gradient':slots if len(slots)>1 else slots[0],'color':observed['color']}
                         old_path=draft_path(app.runtime,target,{**shape,'baseline':json.dumps(prior,sort_keys=True)})
                         if old_path.exists() and old_path.stat().st_size<=65536:
@@ -1517,11 +1533,12 @@ class GradientEditor:
     def other_effects(self,index):
         return [{'index':i,'gradient':fill} for i,fill in sorted(self.effect_edits.items()) if i!=index]
 
-    def update_preview(self,preview,value,*,original=False,commit=None):
+    def update_preview(self,preview,value,*,original=False,commit=None,clear=False):
         options={'immediate':True}
         if commit is not None:options['commit']=commit
         if self.stack:
             options['effect_stack']=self.stack.original if original else self.stack.rows
+            if clear or original and self.stack.creating:options['effect_stack']=[]
         if self.multi_edit:
             # Keep the original preview slot fixed. Every frame represents all
             # pending edits, even if a fast drag skipped an intermediate frame.
@@ -1572,7 +1589,9 @@ class GradientEditor:
                 value, local_css = self.draft, self.legacy_css_draft
                 stored = {**value, 'revision':LEGACY_CSS_DRAFT_REVISION} if local_css else value
                 if self.effect_slots:stored={**stored,'overlay_index':self.effect_index}
-                if self.stack:stored={**stored,'overlay_base':self.stack.original,'overlay_stack':self.stack.rows}
+                if self.stack:
+                    stored={**stored,'overlay_base':self.stack.original,'overlay_stack':self.stack.rows}
+                    if self.stack.names:stored['overlay_names']=self.stack.names
                 order=self.effect_order
                 if order:stored={**stored,'overlay_order':order}
                 edits=self.other_effects(self.effect_index)
@@ -1653,6 +1672,9 @@ class GradientEditor:
         if self.stack:
             preview.effect_index=0
             preview.effect_stack=self.stack.rows
+            preview.overlay_names=bool(self.stack.names)
+            preview.creating_overlay=self.stack.creating
+            preview.can_clear_overlays=self.stack.can_clear
         elif self.effect_target:preview.effect_index=self.effect_index
         if self.multi_edit:
             preview.multi_edit=True
@@ -1690,6 +1712,11 @@ class GradientEditor:
                 if order==list(range(len(order))):order=[]
             if cancel:
                 self.cancel_requested = True
+            clear=args.get('clear_overlays',False)
+            if type(clear) is not bool or clear and (
+                    action!='gradient.apply' or not self.stack or not self.stack.can_clear or
+                    len(self.stack.rows)!=1 or args.get('overlay_stack')!=self.stack.rows):
+                raise ValueError('删除最后一条渐变叠加需要确认当前列表')
             stack_edit=None
             if 'overlay_stack' in args:
                 if not self.stack or 'draft' not in args:raise ValueError('当前不可修改渐变叠加列表')
@@ -1742,21 +1769,23 @@ class GradientEditor:
                 return
             await asyncio.to_thread(self.require_preview_focus)
             if self.preview:
-                if (commit and getattr(self.preview,'prepared',False) is True and
+                if (commit and not clear and not (self.stack and self.stack.creating) and getattr(self.preview,'prepared',False) is True and
                         self.preview.seq == 1 and value == self.base and not (self.stack and self.stack.changed)):
                     # Accepting untouched input must not issue even a nominal
                     # paint setter or create a Photoshop history entry.
                     self.phase = 'closing'
                     self.preview.cancel()
                     return
-                if (changed or commit) and not self.update_preview(self.preview,value,commit=commit):
+                if (changed or commit) and not self.update_preview(self.preview,value,commit=commit,clear=clear):
                     raise RuntimeError('上次渐变预览正在结束，草稿已保留')
                 if commit:
                     self.phase = 'applying'
                 elif self.legacy_preview and args.get('pointerReleased') is True:
                     self.preview.release_drag()
                 if delayed_flush:await self.flush_draft()
-            elif (value != self.base or self.effect_edits or self.effect_order or self.stack and self.stack.changed) and (commit or self.live and (changed or not self.legacy_preview or view_generation is not None)):
+            elif (clear or value != self.base or self.effect_edits or self.effect_order or
+                  self.stack and (self.stack.changed or commit and self.stack.creating)) and (
+                  commit or self.live and (changed or not self.legacy_preview or view_generation is not None)):
                 require_available(self.app)
                 if self.live and self.view is None:
                     try:self.view = await self.read_view()
@@ -1774,11 +1803,11 @@ class GradientEditor:
                     self.app.operation_lock.release()
                     raise
                 value = {**value, 'revision':self.revision or value['revision']}
-                if self.live:
+                if self.live and not clear:
                     self.start_live(value, released=args.get('pointerReleased') is True, commit=commit)
                 else:
                     self.phase = 'applying'
-                    self.task = asyncio.create_task(self.apply_local(value))
+                    self.task = asyncio.create_task(self.apply_local(value,clear=clear))
             elif commit:
                 await asyncio.to_thread(self.path.unlink, missing_ok=True)
                 self.phase = 'closed'
@@ -1824,7 +1853,7 @@ class GradientEditor:
         await run_preview(self.app, preview, self.target, self)
         await self.send_state()
 
-    async def apply_local(self, value):
+    async def apply_local(self, value, *, clear=False):
         async def before_dispatch(target):
             await asyncio.to_thread(self.require_target, target)
         try:
@@ -1836,7 +1865,7 @@ class GradientEditor:
                            'baseline':self.base['fill'],'gradient':value['fill']}
                 result = await self.app.bridge.execute_gradient_map(payload,**routing)
             elif self.effect_target:
-                if self.stack:routing['effect_stack']=self.stack.rows
+                if self.stack:routing['effect_stack']=[] if clear else self.stack.rows
                 elif self.effect_slots:routing['effect_index']=self.effect_index
                 if self.multi_edit:routing['effect_changes']=self.other_effects(self.effect_index)
                 if self.effect_order:routing['effect_order']=self.effect_order

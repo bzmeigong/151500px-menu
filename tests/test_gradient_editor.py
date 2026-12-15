@@ -30,6 +30,62 @@ BASE = {
 }
 
 class GradientEditorTests(unittest.TestCase):
+    def test_overlay_names_follow_independent_copies_and_guard_source(self):
+        row=dict(source=0,mode='normal',opacity=100,enabled=True)
+        stack=OverlayStack([BASE['fill']],[row],names=['高光'])
+        named=dict(row,name='阴影')
+        rows,value=stack.validate([named,row],0,BASE,BASE)
+        self.assertEqual(rows,[named,row])
+        self.assertEqual(stack.validate([dict(row,name='高光')],0,BASE,BASE)[0],[row])
+        for bad in ('', ' ', 'A\nB', '色'*65, False):
+            with self.assertRaises(ValueError):
+                stack.validate([dict(row,name=bad)],0,BASE,BASE)
+        with self.assertRaises(ValueError):
+            OverlayStack([BASE['fill']],[row]).validate([named],0,BASE,BASE)
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'draft.json'
+            path.write_text(json.dumps(dict(value,overlay_index=0,overlay_stack=rows,
+                overlay_base=[row],overlay_names=['高光'])),encoding='utf8')
+            stack.restore(path,BASE)
+            self.assertEqual(stack.rows,rows)
+            with self.assertRaisesRegex(ValueError,'名称'):
+                OverlayStack([BASE['fill']],[row],names=['其他']).restore(path,BASE)
+
+    def test_last_overlay_clear_rejects_stale_or_unconfirmed_requests(self):
+        editor=GradientEditor(SimpleNamespace())
+        editor.phase='editing'
+        row=dict(source=0,mode='normal',opacity=100,enabled=True)
+        editor.stack=OverlayStack([BASE['fill']],[row],can_clear=True)
+        args=dict(clear_overlays=True,overlay_stack=[row],overlay_index=0,draft=BASE)
+        for action,patch_args in [('gradient.update',{}),('gradient.apply',{'clear_overlays':1}),
+                                   ('gradient.apply',{'overlay_stack':[]}),
+                                   ('gradient.apply',{'overlay_stack':[dict(row,opacity=99)]})]:
+            with self.assertRaisesRegex(ValueError,'确认当前列表'):
+                asyncio.run(editor.request(action,{**args,**patch_args}))
+        self.assertEqual(editor.stack.rows,[row])
+        self.assertFalse(editor.cancel_requested)
+        editor.stack=OverlayStack([BASE['fill']],[row],creating=True)
+        with self.assertRaisesRegex(ValueError,'确认当前列表'):
+            asyncio.run(editor.request('gradient.apply',args))
+
+    def test_empty_overlay_is_scoped_to_compare_or_confirmed_commit(self):
+        from backend.mask_preview import MaskPreview
+        row=dict(source=0,mode='normal',opacity=100,enabled=True)
+        for creating in (True,False):
+            editor=GradientEditor(SimpleNamespace())
+            editor.stack=OverlayStack([BASE['fill']],[row],creating=creating,can_clear=not creating)
+            preview=MaskPreview(1,BASE)
+            preview.effect_stack=[row]
+            preview.creating_overlay=creating
+            preview.can_clear_overlays=not creating
+            with self.assertRaises(ValueError):
+                preview.update(BASE,commit=creating,effect_stack=[])
+            editor.update_preview(preview,BASE,original=creating,clear=not creating,commit=not creating)
+            self.assertEqual(preview.effect_stack,[])
+            self.assertEqual(editor.stack.rows,[row])
+        with self.assertRaises(ValueError):
+            OverlayStack([BASE['fill']],[row],creating=True,can_clear=True)
+
     def test_overlay_stack_uses_original_sources_and_restores_independent_copies(self):
         first=deepcopy(BASE['fill'])
         second=deepcopy(first)

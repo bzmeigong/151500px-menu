@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.246';
+const probeVersion = '0.3.252';
 let moveGuard=null;
 const smartPasteCommand = 'clipboard.smartPaste';
 const mapWriteCommand = 'gradient.mapDiagnostic';
@@ -141,7 +141,13 @@ let contextInterval=100;
 let observation={};
 let pendingResponse=null;
 let completedReceipts=[];
-let lastWorkAt=0;
+let lastWorkAt=0,gradientNavigationUntil=0;
+function navigationOnly(request) {
+  return hostVersion==='24.0.1' && legacyPreview && (
+    request.command==='gradient.restoreTool' ||
+    request.command==='layer.frame' && request.gradient_frame===true ||
+    request.operation==='inspect' && request.gradient_view_target!==undefined);
+}
 let menuRefreshId='',deferredMenuShape=null;
 let searchRefreshId='';
 let heartbeatValue=null;
@@ -434,7 +440,7 @@ function layerContextSnapshot(value,now) {
 }
 function rememberCompletion(response,request) {
   const smartPaste=request.command==='clipboard.smartPaste';
-  const refresh=response.phase==='completed' && !labels.isShapeTool(request.command) &&
+  const refresh=response.phase==='completed' && !navigationOnly(request) && !labels.isShapeTool(request.command) &&
     (!smartPaste || response.result?.executed && !response.result.cancelled);
   const prepared=refresh && !nativeSelection?response.result?.selection_context:null;
   pendingCompletion={response,refresh,prepared,generation:contextGeneration,retainUntil:request.expires_at_ms};
@@ -727,6 +733,9 @@ async function probe(reason) {
       if(now-lastWorkAt<80)return;
       if(await refreshMenuContext(folder,now,()=>{commandYielded=true;}))return;
       if(await refreshLayerSearch(folder,now,idleCheckpoint))return;
+      // Photoshop 24 serializes background descriptor reads with zoom redraw.
+      // Keep explicit Caps reads above responsive and defer only idle polling.
+      if(now<gradientNavigationUntil && !completionContext)return;
       if(await updateLayerContext(folder,now,false,null,idleCheckpoint))completionContext=null;
       await refreshMetadata(folder,idleCheckpoint);
     }
@@ -864,7 +873,7 @@ async function probe(reason) {
       else if(request.operation==='inspect'&&request.gradient_view_target!==undefined)
         response.gradient_view=await labels.inspectGradientView(request.gradient_view_target);
       else if(request.operation==='inspect'&&request.effect_gradient_target!==undefined)
-        response.effect_gradient={...await labels.observeEffectGradient(request.effect_gradient_target,request.effect_stack_v1===true),
+        response.effect_gradient={...await labels.observeEffectGradient(request.effect_gradient_target,request.effect_stack_v1===true,request.effect_empty_v1===true,request.effect_names_v1===true),
           native_preview:hostVersion==='24.0.1' && legacyPreview};
       else if(request.operation==='inspect'&&request.gradient_map_target!==undefined)
         response.gradient_map=await labels.gradientMap.observe(request.gradient_map_target);
@@ -1038,6 +1047,10 @@ async function probe(reason) {
     // refresh the new selection on the next poll, without an extra 80ms wait.
     // Copy changes no selection. Keep the read-only grace window, so a
     // chooser hover can follow its options reply before optional idle work.
+    if(response.phase==='completed' && (navigationOnly(request) ||
+       request.gradient_view_v1 && response.result?.preview?.rotation_exit))
+      gradientNavigationUntil=Date.now()+1500;
+    else if(modifying)gradientNavigationUntil=0;
     lastWorkAt=modifying?0:Date.now();
   } catch (error) {
     console.log('Offline file probe error', String(error));

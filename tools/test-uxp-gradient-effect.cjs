@@ -28,7 +28,11 @@ function fixture(historyIds=[88,89,90]) {
           transparency:[transparency(0,100),transparency(4096,41)]}}}};
   let suspended=null;
   const events=[],propertyReads=[],flags={};
-  const ps={app,action:{async batchPlay(descriptors) {
+  const ps={app,constants:{DocumentMode:{RGB:'RGBColor'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16}},action:{async batchPlay(descriptors) {
+    if(descriptors.length===2 && descriptors.every(d=>d._obj==='set')){
+      flags.renameBatch=descriptors.map(d=>d.to.gradientFill.opacity._value);
+      return [...await this.batchPlay([descriptors[0]]),...await this.batchPlay([descriptors[1]])];
+    }
     const [d]=descriptors;
     if(d._obj==='multiGet'){
       assert.deepEqual(d._target._ref,[{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
@@ -59,7 +63,11 @@ function fixture(historyIds=[88,89,90]) {
     const originalEffects=native.layerEffects;
     events.push('set');native.layerEffects=clone(d.to);
     if(flags.siblingChanged)native.layerEffects.gradientFillMulti[1].opacity._value=17;
-    if(Object.hasOwn(originalEffects,'_obj'))native.layerEffects._obj=originalEffects._obj;
+    if(flags.newStyle){
+      native.layerFXVisible=!!native.layerEffects.gradientFill;
+      if(native.layerFXVisible)native.layerEffects.gradientFill.gradient.name='Native default';
+    }
+    if(Object.hasOwn(originalEffects || {},'_obj'))native.layerEffects._obj=originalEffects._obj;
     else delete native.layerEffects._obj;
     if(flags.storedAngle!==undefined)native.layerEffects.gradientFill.angle._value=flags.storedAngle;
     if(flags.styleChanged)native.layerEffects.gradientFill.mode._value='normal';
@@ -201,6 +209,79 @@ async function verifyDurableReceipt(rollbackLost) {
 }
 
 async function main() {
+  {
+    const f=fixture();
+    const observe=names=>f.labels.observeEffectGradient(f.target,true,true,names);
+    const apply=(o,stack)=>f.write(o,o.gradient,{effect_gradient:{revision:o.revision,gradient:o.gradient,stack}});
+    const old=await observe(false);
+    await assert.rejects(apply(old,[{...old.stack[0],name:'Light'}]),/名称/);
+    const state=await observe(true),base=state.stack[0];
+    for(const name of ['',false,'Hi\nThere','渐'.repeat(65)])
+      await assert.rejects(apply(state,[{...base,name}]),/名称/);
+    assert.deepEqual(f.events,[]);
+    await apply(state,[{...base,name:'轻影'}]);
+    assert.deepEqual(f.flags.renameBatch,[86,87]);
+    assert.deepEqual(f.events,['suspend','set','set','commit']);
+    const renamed=await observe(true);
+    assert.deepEqual(renamed.overlay_names,['轻影']);
+    await apply(renamed,[{...base,name:'阴影',enabled:false},{...base,name:'高光'}]);
+    const edited=await observe(true);
+    assert.deepEqual(edited.overlay_names,['阴影','高光']);
+    await apply(edited,[edited.stack[1],edited.stack[0]]);
+    const moved=await observe(true);
+    assert.deepEqual(moved.overlay_names,['高光','阴影']);
+    assert.equal(moved.stack[1].enabled,false);
+  }
+  for(const [mode,native] of [['subtract','blendSubtraction'],['divide','blendDivide']]){
+    const f=fixture(),state=await f.labels.observeEffectGradient(f.target,true,true);
+    const stack=[{...state.stack[0],mode}];
+    await f.write(state,state.gradient,{effect_gradient:{revision:state.revision,gradient:state.gradient,stack}});
+    assert.equal(f.native().layerEffects.gradientFill.mode._value,native);
+    const saved=await f.labels.observeEffectGradient(f.target,true,true);
+    assert.deepEqual(saved.stack,stack);
+  }
+  for(const scenario of ['bare','shadow','placeholder','hidden','missing','legacy','tampered','inactive','wrongColor']){
+    const f=fixture(),layer=f.native(),fx=layer.layerEffects;
+    const observe=()=>f.labels.observeEffectGradient(f.target,true,scenario!=='legacy');
+    const apply=(state,stack)=>f.write(state,state.gradient,{effect_gradient:{
+      revision:state.revision,gradient:state.gradient,stack}});
+    if(scenario==='legacy'){
+      await assert.rejects(apply(await observe(),[]),/未确认/);
+      assert.deepEqual(f.events,[]);
+      continue;
+    }
+    if(scenario==='missing')f.flags.missingEffects=true;
+    else if(scenario==='inactive')fx.gradientFill.enabled=false;
+    else delete fx.gradientFill;
+    if(scenario==='wrongColor')f.doc.mode='CMYKColor';
+    if(scenario==='bare'||scenario==='placeholder'){
+      f.flags.newStyle=true;
+      layer.layerFXVisible=false;
+      if(scenario==='bare')delete layer.layerEffects;
+      else layer.layerEffects={scale:unit('percentUnit',100),gradientFillMulti:[{enabled:false,present:false}]};
+    }
+    if(scenario==='hidden'||scenario==='missing')layer.layerFXVisible=false;
+    const state=await observe();
+    if(['hidden','missing','wrongColor'].includes(scenario)){assert.equal(state.available,false);continue;}
+    if(scenario==='inactive'){assert.equal(state.stack[0].enabled,false);assert.ok(!state.creating);continue;}
+    assert.equal(state.creating,true);
+    assert.deepEqual(f.events,[]);
+    await assert.rejects(apply(state,[]),/未确认/);
+    if(scenario==='tampered'){
+      f.flags.privateChanged=true;
+      await assert.rejects(apply(state,state.stack),/读回/);
+      assert.equal(f.events.at(-1),'rollback');
+      continue;
+    }
+    assert.equal((await apply(state,state.stack)).count,1);
+    const created=await observe();
+    assert.equal(created.can_clear,true);
+    assert.equal(created.gradient.options.angle,90);
+    assert.equal((await apply(created,[])).count,1);
+    assert.equal(f.native().layerEffects.gradientFill,undefined);
+    if(scenario==='shadow')assert.deepEqual(f.native().layerEffects,fx);
+    assert.equal((await observe()).creating,true);
+  }
   for(const mode of ['edit','corrupt','stale','invalid','legacy']){
     const f=fixture(),obs=await f.labels.observeEffectGradient(f.target,mode!=='legacy');
     const original={source:0,enabled:true,mode:'multiply',opacity:87};

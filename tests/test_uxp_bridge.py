@@ -367,6 +367,13 @@ class UxpDiscoveryTests(unittest.TestCase):
                     publish.assert_not_called()
                 self.assertIsNone(self.transport.pending.value)
 
+        (folder/'probe-last.json').write_text(json.dumps({'session':'s','probe_version':'0.3.246',
+            'photoshop_version':'24.0.1','plugin_time_ms':time.time()*1000}),'utf-8')
+        with patch('backend.uxp_bridge.publish_request') as publish:
+            with self.assertRaisesRegex(RuntimeError,'0.3.247'):
+                self.transport.call('set_label',target={'session':'s'},command='gradient.effect',effect_gradient={'stack':[]})
+            publish.assert_not_called()
+
     def test_overlay_order_requires_supported_live_session_before_publication(self):
         folder=self.heartbeat(24)
         self.transport.config.write_text(json.dumps({'token':'a'*64}),'utf-8')

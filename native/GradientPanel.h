@@ -18,6 +18,12 @@ struct GradientPanel {
     bool multiEdit=false,canReorder=false;
     std::vector<int> overlayOrder;
     int overlayIndex=0;
+    static constexpr int stylesWidth=164;
+    Json overlayNames;
+    int renameOverlay=-1;
+    bool focusOverlayName=false;
+    char overlayNameBuffer[193]{};
+    bool creatingOverlay=false,allowClear=false;
     std::vector<Json> history;
     size_t historyIndex=0;
     bool historyDirty=false,comparing=false,fitArmed=false;
@@ -67,13 +73,19 @@ struct GradientPanel {
         return (overlays.size()>1 || !overlayStack.empty()) && editable() && !pending && !dirty && !comparing && !clipboardPending &&
             (multiEdit || (phase=="editing" && draft==baseDraft));
     }
-    bool moveOverlay(int step){
-        if(!canReorder || !stackReady() || (step!=-1 && step!=1))return false;
-        const int pos=overlayPosition(),dest=pos+step;
-        if(pos>=int(overlayOrder.size()) || dest<0 || dest>=int(overlayOrder.size()))return false;
-        std::swap(overlayOrder[pos],overlayOrder[dest]);
+    bool dropOverlay(int source,int destination){
+        const int count=int(overlayOrder.size());
+        if(!canReorder || !stackReady() || source<0 || destination<0 || source>=count ||
+           destination>=count || source==destination)return false;
+        const int id=overlayOrder[source];
+        overlayOrder.erase(overlayOrder.begin()+source);
+        overlayOrder.insert(overlayOrder.begin()+destination,id);
         dirty=released=true;
         return true;
+    }
+    bool moveOverlay(int step){
+        const int pos=overlayPosition();
+        return (step==-1 || step==1) && dropOverlay(pos,pos+step);
     }
     void activateOverlay(int index){
         overlayIndex=index;
@@ -82,6 +94,9 @@ struct GradientPanel {
         openedDraft["fill"]=overlayDrafts[index];
         replaceDraft(openedDraft);
         history={draft};historyIndex=0;dirty=historyDirty=released=false;
+    }
+    bool canClearOverlays() const {
+        return allowClear && !creatingOverlay && overlayStack.size()==1 && overlays.size()==1 && stackReady();
     }
     bool resizeOverlay(bool add){
         if(overlayStack.empty() || !stackReady() || (add?overlays.size()>=32:overlays.size()<=1))return false;
@@ -276,7 +291,7 @@ struct GradientPanel {
     bool ready() const {return draft.is_object();}
     bool editable() const {return !terminal && (phase=="editing" || phase=="preview");}
     static uint32_t bit(int index){return uint32_t(1)<<index;}
-    static RECT dockBounds(RECT clip,UINT dpi,RECT work){
+    static RECT dockBounds(RECT clip,UINT dpi,RECT work,bool styles=false){
         const LONG gap=MulDiv(int(menuPanelGap),dpi,96);
         const LONG side=MulDiv(pickerWidth,dpi,96)+gap;
         const LONG available=std::min(clip.right-clip.left-2*gap,work.right-work.left-side-2*gap);
@@ -284,7 +299,13 @@ struct GradientPanel {
         const LONG height=MulDiv(std::max(overlayHeight,pickerHeight),dpi,96);
         const LONG left=std::clamp(clip.left+(clip.right-clip.left-(width-side))/2,work.left,std::max(work.left,work.right-width));
         const LONG top=std::clamp(clip.bottom-gap-height,work.top,std::max(work.top,work.bottom-height));
-        return {left,top,left+width,top+height};
+        const LONG extra=styles?std::clamp<LONG>(work.right-work.left-width-2*gap,0,MulDiv(stylesWidth,dpi,96)+gap):0;
+        const LONG start=std::max(work.left,left-extra);
+        return {start,top,start+width+extra,top+height};
+    }
+    static LONG styleListWidth(RECT timeline,UINT dpi){
+        const LONG room=timeline.right-timeline.left-MulDiv(minWidth+int(menuPanelGap),dpi,96);
+        return room<MulDiv(120,dpi,96)?0:std::min(room,LONG(MulDiv(stylesWidth,dpi,96)));
     }
     static RECT dockTimeline(RECT frame,UINT dpi,bool loading=false){
         return {frame.left,frame.bottom-MulDiv(loading?105:overlayHeight,dpi,96),
@@ -323,6 +344,10 @@ struct GradientPanel {
         overlays=state.value("overlays",Json::array());overlayIndex=state.value("overlay_index",0);
         multiEdit=state.value("multi_edit",false);
         canReorder=multiEdit && state.value("can_reorder",false);
+        renameOverlay=-1;focusOverlayName=false;
+        overlayNames=state.value("overlay_names",Json::array());
+        creatingOverlay=state.value("overlay_creating",false);
+        allowClear=state.value("overlay_clear",false);
         overlayStack=state.value("overlay_stack",Json::array());
         if(!overlayStack.empty()){
             const Json sources=overlays;
@@ -471,7 +496,7 @@ struct GradientPanel {
         if(state.value("ack",false))pending=false;
         if(phase=="error")terminal=dismissRequested=false;
     }
-    void emit(const char* action){
+    void emit(const char* action,bool clear=false){
         const bool finalSample=released;
         unflushed=!mapMode() && !terminal && !released;
         pending=true;dirty=released=false;lastSent=GetTickCount64();
@@ -479,6 +504,7 @@ struct GradientPanel {
         if(!overlayStack.empty()){
             event["overlay_index"]=overlayPosition();
             event["overlay_stack"]=orderedStack();
+            if(clear)event["clear_overlays"]=true;
         }else{
             if(multiEdit)event["overlay_index"]=overlayIndex;
             if(canReorder)event["overlay_order"]=overlayOrder;
@@ -495,18 +521,18 @@ struct GradientPanel {
         if(!legacyCssToken.empty())event["legacy_css_token"]=legacyCssToken;
         std::cout<<event.dump()<<std::endl;
     }
-    void finish(bool apply){
-        if(!ready())return;
+    void finish(bool apply,bool clear=false){
+        if(!ready() || (clear && (!apply || !canClearOverlays())))return;
         compare(false);
         if(!apply)dismissRequested=true;
         if(terminal || (apply && !editable()))return;
-        if(!mapMode() && !PaintHistory::path.empty())for(const char* key:{"fill","stroke"}){
+        if(!clear && !mapMode() && !PaintHistory::path.empty())for(const char* key:{"fill","stroke"}){
             if(!draft.contains(key) || !draft.at(key).is_object() || draft.at(key).value("kind","")!="gradient")continue;
             if(draft.at(key)!=openedDraft.value(key,Json()) && !PaintHistory::save(draft.at(key),false))notice="渐变历史保存失败";
         }
         terminal=true;gesture=none;
         phase=apply?"applying":"closing";
-        emit(apply?"gradient.apply":"gradient.cancel");
+        emit(apply?"gradient.apply":"gradient.cancel",clear);
     }
     // ImGui preserves successive key-down/up pairs by spreading a typed
     // number over several logical frames. Never send a prefix from that
@@ -1042,17 +1068,136 @@ struct GradientPanel {
         for(float x:{visibleA.x,visibleB.x})
             draw->AddRectFilled({x-1.5f*scale,at.y+scale},{x+1.5f*scale,at.y+height-scale},handle,scale);
     }
+    std::string overlayName(int id) const {
+        const auto& row=overlayStack.at(id);
+        const auto source=row.at("source").get<size_t>();
+        return row.value("name",source<overlayNames.size()?overlayNames.at(source).get<std::string>():std::string());
+    }
+    bool setOverlayName(int id,std::string name){
+        if(id<0 || id>=int(overlayStack.size()) || !stackReady() || overlayNames.empty())return false;
+        const auto first=name.find_first_not_of(' ');
+        if(first==std::string::npos)return false;
+        name=name.substr(first,name.find_last_not_of(' ')-first+1);
+        if(name.size()>=sizeof(overlayNameBuffer) || name==overlayName(id))return false;
+        auto& row=overlayStack.at(id);
+        if(name==overlayNames.at(row.at("source").get<size_t>()))row.erase("name");
+        else row["name"]=name;
+        dirty=released=true;
+        return true;
+    }
+    void styleRows(bool canEdit){
+        MenuTextStyle text(MenuTextRole::Control);
+        const float gap=menuPanelGap*scale,h=menuControlHeight*scale;
+        if(ImGui::BeginChild("##styles-list",{0,0},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar)){
+            int from=-1,to=-1;
+            for(int pos=0;pos<int(overlayOrder.size());++pos){
+                const int id=overlayOrder[pos];
+                ImGui::PushID(id);
+                auto& row=overlayStack.at(id);
+                bool visible=row.at("enabled").get<bool>();
+                const bool enabled=canEdit && stackReady();
+                ImGui::BeginDisabled(!enabled);
+                if(MenuControls::check("##visible",visible)){
+                    row["enabled"]=visible;dirty=released=true;
+                }
+                if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+                    MenuControls::tip(visible?"隐藏此条叠加":"显示此条叠加",scale);
+                ImGui::SameLine();
+                const float w=std::max(h,ImGui::GetContentRegionAvail().x);
+                if(renameOverlay==id){
+                    if(focusOverlayName)ImGui::SetKeyboardFocusHere();
+                    const bool accepted=MenuControls::input("##name","叠加名称",overlayNameBuffer,sizeof(overlayNameBuffer),
+                        MenuControls::Emphasis::Accent,w);
+                    const bool cancel=ImGui::IsKeyPressed(ImGuiKey_Escape,false);
+                    if(accepted || cancel || (!focusOverlayName && ImGui::IsItemDeactivated())){
+                        if(!cancel)setOverlayName(id,overlayNameBuffer);
+                        renameOverlay=-1;
+                    }
+                    focusOverlayName=false;
+                }else{
+                    const auto label=overlayName(id);
+                    const auto shown=label.empty() || label=="Menu gradient"?"渐变叠加 "+std::to_string(pos+1):label;
+                    requireText(shown);
+                    const ImVec2 at=ImGui::GetCursorScreenPos();
+                    const bool selected=id==overlayIndex;
+                    if(selected)ImGui::PushStyleColor(ImGuiCol_Button,ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+                    const bool clicked=MenuControls::button("##row",scale,false,h,w);
+                    if(selected)ImGui::PopStyleColor();
+                    if(ImGui::IsItemVisible()){
+                        const auto& fill=selected?draft.at("fill"):overlayDrafts.at(id);
+                        auto* draw=ImGui::GetWindowDrawList();
+                        const float side=h-2*gap;
+                        const auto& colors=fill.at("stops");
+                        const ImU32 a=swatch(colors.front(),ImGui::GetColorU32(ImGuiCol_Text));
+                        const ImU32 b=swatch(colors.back(),ImGui::GetColorU32(ImGuiCol_Text));
+                        draw->AddRectFilledMultiColor({at.x+gap,at.y+gap},{at.x+gap+side,at.y+h-gap},a,b,b,a);
+                        const auto measured=ImGui::CalcTextSize(shown.c_str());
+                        const float right=at.x+w-gap;
+                        const ImVec2 start{at.x+h,at.y+(h-measured.y)*.5f};
+                        if(!visible)ImGui::PushStyleColor(ImGuiCol_Text,ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                        ImGui::RenderTextEllipsis(draw,start,{right,at.y+h},right,shown.c_str(),nullptr,&measured);
+                        if(!visible)ImGui::PopStyleColor();
+                    }
+                    if(clicked && !selected){
+                        const int previous=overlayPosition();
+                        overlayDrafts[overlayIndex]=draft.at("fill");
+                        activateOverlay(id);
+                        std::cout<<Json{{"type","gradient.slot"},{"previous",previous},{"index",pos}}.dump()<<std::endl;
+                    }
+                    if(enabled && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !overlayNames.empty()){
+                        renameOverlay=id;focusOverlayName=true;
+                        std::snprintf(overlayNameBuffer,sizeof(overlayNameBuffer),"%s",label.size()<sizeof(overlayNameBuffer)?label.c_str():"");
+                    }
+                    if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+                        MenuControls::tip(overlayNames.empty()?"单击编辑，拖动调整顺序":"双击改名，拖动调整顺序",scale);
+                    if(enabled && canReorder && overlayOrder.size()>1){
+                        if(ImGui::BeginDragDropSource()){
+                            ImGui::SetDragDropPayload("GRADIENT_STYLE",&pos,sizeof(pos));
+                            ImGui::TextUnformatted(shown.c_str());
+                            ImGui::EndDragDropSource();
+                        }
+                        if(ImGui::BeginDragDropTarget()){
+                            if(auto* payload=ImGui::AcceptDragDropPayload("GRADIENT_STYLE");payload && payload->DataSize==sizeof(pos)){
+                                from=*static_cast<const int*>(payload->Data);to=pos;
+                            }
+                            ImGui::EndDragDropTarget();
+                        }
+                    }
+                }
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            }
+            if(from>=0)dropOverlay(from,to);
+        }
+        ImGui::EndChild();
+    }
     void stackControls(){
         ImGui::BeginDisabled(!stackReady() || overlays.size()>=32);
         if(MenuControls::button("新增",scale,true))resizeOverlay(true);
         ImGui::EndDisabled();
         if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("复制当前叠加到下一条，可单独修改",scale);
         ImGui::SameLine();
-        ImGui::BeginDisabled(!stackReady() || overlays.size()<=1);
-        if(MenuControls::button("删除",scale,true))resizeOverlay(false);
+        const bool last=overlays.size()==1;
+        ImGui::BeginDisabled(last?!canClearOverlays():!stackReady());
+        if(MenuControls::button("删除",scale,true)){
+            if(last)ImGui::OpenPopup("##confirm-clear-overlays");
+            else resizeOverlay(false);
+        }
         ImGui::EndDisabled();
         if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip|ImGuiHoveredFlags_AllowWhenDisabled))
-            MenuControls::tip(overlays.size()<=1?"保留最后一条，可将它隐藏":"从草稿移除当前叠加，应用后生效",scale);
+            MenuControls::tip(!last?"从草稿移除当前叠加，应用后生效":canClearOverlays()?
+                "确认后删除全部渐变叠加并立即应用":creatingOverlay?"关闭编辑器可放弃新增":"保留最后一条，可将它隐藏",scale);
+        if(ImGui::BeginPopup("##confirm-clear-overlays")){
+            ImGui::BeginDisabled(!canClearOverlays());
+            if(MenuControls::button("删除全部渐变叠加并应用",scale,true)){
+                ImGui::CloseCurrentPopup();
+                finish(true,true);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if(MenuControls::button("取消",scale,true))ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
         ImGui::SameLine();
         auto& row=overlayStack.at(overlayIndex);
         const bool shown=row.at("enabled").get<bool>();
@@ -1428,13 +1573,27 @@ struct GradientPanel {
         const ImVec2 origin=viewport->Pos;
         const RECT frame{0,0,LONG(viewport->Size.x),LONG(viewport->Size.y)};
         const UINT dpi=std::lround(96*scale);
-        const auto timelineRect=docked() || loading?dockTimeline(frame,dpi,loading):frame;
+        auto timelineRect=docked() || loading?dockTimeline(frame,dpi,loading):frame;
+        const LONG styles=overlay && !loading && ready() && !overlayStack.empty()?styleListWidth(timelineRect,dpi):0;
+        const bool naming=renameOverlay>=0;
+        const LONG stylesLeft=timelineRect.left;
+        if(styles)timelineRect.left+=styles+MulDiv(int(menuPanelGap),dpi,96);
         const auto pickerRect=dockPicker(frame,dpi);
         constexpr ImGuiWindowFlags flags=ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings|
             ImGuiWindowFlags_NoBackground|ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse;
         const ImVec2 at{origin.x+timelineRect.left,origin.y+timelineRect.top};
         const ImVec2 size{float(timelineRect.right-timelineRect.left),float(timelineRect.bottom-timelineRect.top)};
         MenuControls::PanelStyle style(scale,true,viewBlocked && editable());
+        if(styles){
+            const ImVec2 listAt{origin.x+stylesLeft,at.y};
+            ImGui::SetNextWindowViewport(viewport->ID);
+            ImGui::SetNextWindowPos(listAt);
+            ImGui::SetNextWindowSize({float(styles),size.y});
+            ImGui::Begin("##gradient-styles",nullptr,flags);
+            MenuControls::panelFrame(ImGui::GetBackgroundDrawList(viewport),listAt,{listAt.x+styles,at.y+size.y},scale);
+            styleRows(canEdit);
+            ImGui::End();
+        }
         ImGui::SetNextWindowViewport(viewport->ID);
         ImGui::SetNextWindowPos(at);
         ImGui::SetNextWindowSize(size);
@@ -1474,10 +1633,10 @@ struct GradientPanel {
             ImGui::SetCursorScreenPos({closeX,header.y});
             if(MenuControls::iconButton("关闭并保留草稿",41,scale,true))finish(false);
             ImGui::SetCursorScreenPos({closeX-2*menuPanelGap*scale-ImGui::CalcTextSize("应用").x-2*ImGui::GetStyle().FramePadding.x,header.y});
-            if(ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsAnyItemActive())finish(false);
+            if(!naming && ImGui::IsKeyPressed(ImGuiKey_Escape) && !ImGui::IsAnyItemActive())finish(false);
             ImGui::BeginDisabled(!canEdit);
             const auto& keys=ImGui::GetIO();
-            const bool enter=overlay && canEdit && GetForegroundWindow()==window && !viewWaiting &&
+            const bool enter=overlay && canEdit && !naming && GetForegroundWindow()==window && !viewWaiting &&
                 gesture==none && !ImGui::IsAnyItemActive() && !keys.WantTextInput && !keys.KeyMods &&
                 !GradientNavigation::sampling(window) && !GradientNavigation::held() && !GetCapture() &&
                 !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId) &&
@@ -1522,7 +1681,7 @@ struct GradientPanel {
                 if(overlays.size()>1 || !overlayStack.empty()){
                     ImGui::SameLine();
                     ImGui::BeginDisabled(!canEdit || !stackReady() || overlays.size()==1);
-                    const auto label="叠加 "+std::to_string(overlayPosition()+1)+"/"+std::to_string(overlays.size());
+                    const auto label=(creatingOverlay?"新叠加 ":"叠加 ")+std::to_string(overlayPosition()+1)+"/"+std::to_string(overlays.size());
                     const int previous=overlayStack.empty()?overlayIndex:overlayPosition();
                     if(MenuControls::button(label.c_str(),scale,true) && selectNextOverlay()){
                         std::cout<<Json{{"type","gradient.slot"},{"previous",previous},{"index",overlayStack.empty()?overlayIndex:overlayPosition()}}.dump()<<std::endl;
@@ -1530,6 +1689,15 @@ struct GradientPanel {
                     ImGui::EndDisabled();
                     if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip|ImGuiHoveredFlags_AllowWhenDisabled))
                         MenuControls::tip(multiEdit?"切换渐变叠加，应用时一起保存各条修改":"点击切换可编辑的渐变叠加，修改后请先应用或还原",scale);
+                    if(!styles && !overlayStack.empty()){
+                        ImGui::SameLine();
+                        if(MenuControls::button("列表",scale,true))ImGui::OpenPopup("##styles-compact");
+                        ImGui::SetNextWindowSize({stylesWidth*scale,size.y});
+                        if(ImGui::BeginPopup("##styles-compact")){
+                            styleRows(canEdit);
+                            ImGui::EndPopup();
+                        }
+                    }
                     if(canReorder && overlays.size()>1)for(int step:{-1,1}){
                         ImGui::SameLine();
                         const int dest=overlayPosition()+step;

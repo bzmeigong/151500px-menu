@@ -354,6 +354,12 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             stack.overlays=stack.overlayDrafts=Json::array({gradient});
             stack.overlayOrder={0};stack.baseDraft=stack.draft=Json{{"fill",gradient}};
             stack.overlayStack=Json::array({Json{{"source",0},{"enabled",true},{"opacity",84},{"mode","normal"}}});
+            if(stack.canClearOverlays())throw std::runtime_error("Legacy overlay clear enabled");
+            stack.allowClear=true;
+            if(!stack.canClearOverlays())throw std::runtime_error("Missing overlay clear");
+            stack.creatingOverlay=true;
+            if(stack.canClearOverlays())throw std::runtime_error("Cannot clear new draft");
+            stack.creatingOverlay=false;
             stack.draft["fill"]["options"]["angle"]=17;
             if(stack.resizeOverlay(false) || !stack.resizeOverlay(true) || stack.overlayPosition()!=1 ||
                stack.orderedStack()[1]["gradient"]["options"]["angle"]!=17 || stack.resizeOverlay(false))
@@ -368,6 +374,18 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             if(!stack.resizeOverlay(false) || stack.orderedStack().size()!=1 ||
                stack.draft["fill"]["options"]["angle"]!=17 || stack.overlayIndex!=0)
                 throw std::runtime_error("Removing an overlay lost its neighbour");
+            stack.dirty=stack.released=false;
+            stack.overlayNames=Json::array({"Original"});
+            if(!stack.setOverlayName(0,"  Light  ") || stack.overlayName(0)!="Light")
+                throw std::runtime_error("Overlay name was not applied");
+            stack.dirty=stack.released=false;
+            if(!stack.resizeOverlay(true))throw std::runtime_error("Named overlay copy failed");
+            stack.dirty=stack.released=false;
+            if(!stack.setOverlayName(1,"Shade") || stack.overlayName(0)!="Light")
+                throw std::runtime_error("Overlay names not independent");
+            stack.dirty=stack.released=false;
+            if(!stack.dropOverlay(1,0) || stack.orderedStack()[0]["name"]!="Shade" || stack.overlayPosition()!=0)
+                throw std::runtime_error("Overlay drag lost selection or name");
             Canvas::View orientation;
             orientation.m={.5,0,0,.5,-30,19};
             if(orientation.rotated())throw std::runtime_error("Zoom or pan treated as rotation");

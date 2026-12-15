@@ -43,7 +43,7 @@ function createLayerView(ps,session,capture,captureGradient=capture,interactiveN
     // A rotated PS view can round the two projected document dimensions
     // independently. Its inverse transform then has unequal row lengths.
     const w=doc.width,h=doc.height;
-    if(![w,h].every(n=>Number.isInteger(n)&&n>0&&n<=2048) ||
+    if(![w,h].every(n=>Number.isInteger(n)&&n>0&&n<=2560) ||
        !Array.isArray(matrix)||matrix.length!==6||!matrix.every(Number.isFinite))return zoom;
     const [a,b,c,d]=matrix;
     if(!b || a*d-b*c<=0 || Math.abs(a*b+c*d)>1e-7)return zoom;
@@ -77,9 +77,11 @@ function createLayerView(ps,session,capture,captureGradient=capture,interactiveN
   }
   // Only called immediately after a fresh document/selection check. Check
   // again after the host read so a selection change never unlocks handles.
-  async function readGradientView(expected) {
+  async function readGradientView(expected,select=null) {
     const doc=ps.app.activeDocument,layer=doc.activeLayers[0];
-    const [transform,info]=await batch(['viewTransform','viewInfo'].map(property),{synchronousExecution:true});
+    const commands=['viewTransform','viewInfo'].map(property);
+    if(select)commands.unshift(select);
+    const [transform,info]=(await batch(commands,{synchronousExecution:true})).slice(select?1:0);
     const rect=value=>['left','top','right','bottom'].map(k=>number(value?.[k]));
     const matrix=Array.isArray(transform.viewTransform)?transform.viewTransform.map(number):[];
     const viewport=rect(info.viewInfo?.activeView?.globalBounds);
@@ -95,19 +97,32 @@ function createLayerView(ps,session,capture,captureGradient=capture,interactiveN
     if(!['zoomTool','handTool','rotateTool'].includes(temporary) ||
        typeof previous!=='string' || !/^[a-zA-Z][a-zA-Z0-9_]{0,91}Tool$/.test(previous) || previous===temporary)
       throw Error('渐变导航工具无效');
+    const fastZoom=interactiveNavigation && temporary==='zoomTool';
+    const check=context=>{
+      if(context?.isCancelled || Date.now()>request.expires_at_ms || !Number.isFinite(request.expires_at_ms))
+        throw Error('导航已取消或过期');
+    };
+    const confirmed=(view,context)=>{
+      check(context);
+      if(view.tool!==previous || ps.app.currentTool.id!==previous)throw Error('原工具恢复未确认');
+      return {verified:true,view};
+    };
+    // Spring-loaded Z often snaps back before the request reaches UXP.
+    // In that case a guarded observation needs no Photoshop modal at all.
+    if(fastZoom && ps.app.currentTool.id===previous){
+      check();
+      return confirmed(await gradient(target));
+    }
     return ps.core.executeAsModal(async context=>{
       await gradientGuard(target);
       const current=ps.app.currentTool.id;
-      if(context.isCancelled || Date.now()>request.expires_at_ms || !Number.isFinite(request.expires_at_ms))
-        throw Error('导航已取消或过期');
-      if(current!==previous){
-        if(current!==temporary || ps.app.currentTool.id!==temporary)throw Error('导航工具已改变');
-        await batch([{_obj:'select',_target:[{_ref:previous}],_options:{dialogOptions:'dontDisplay'}}],
-          {synchronousExecution:true});
-      }
-      const result=await (current===previous?readGradientView(target):gradient(target));
-      if(result.tool!==previous)throw Error('原工具恢复未确认');
-      return {verified:true,view:result};
+      check(context);
+      if(current===previous)return confirmed(await readGradientView(target),context);
+      if(current!==temporary || ps.app.currentTool.id!==temporary)throw Error('导航工具已改变');
+      const select={_obj:'select',_target:[{_ref:previous}],_options:{dialogOptions:'dontDisplay'}};
+      if(fastZoom)return confirmed(await readGradientView(target,select),context);
+      await batch([select],{synchronousExecution:true});
+      return confirmed(await gradient(target),context);
     },{commandName:'恢复渐变导航前的工具',timeOut:0,...(interactiveNavigation?{interactive:true}:{})});
   }
   async function visibility(changes) {

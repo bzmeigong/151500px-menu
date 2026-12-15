@@ -5,6 +5,23 @@ from backend.uxp_bridge import gradient_view_candidate
 
 
 class GradientViewTests(unittest.TestCase):
+    def test_large_canvas_needs_physical_pixels_and_new_executor(self):
+        def accepts(doc, axes, version='0.3.252'):
+            heartbeat=dict(photoshop_version='24.0.1',probe_version=version,
+                           document_redraw_available=False,legacy_preview_available=True)
+            view=dict(document=doc,matrix=axes+[0,0])
+            return gradient_view_candidate(heartbeat,SimpleNamespace(gradient_overlay=True,gradient_view=view),
+                                           {'fill':{'kind':'gradient'}})
+        doc=[2501,1801]
+        x,y=2*doc[0]/1668,2*doc[1]/1201
+        self.assertTrue(accepts(doc,[x,0,0,y]))
+        self.assertTrue(accepts(doc,[0,-y,x,0]))
+        self.assertFalse(accepts(doc,[x,0,0,y],'0.3.251'))
+        self.assertFalse(accepts(doc,[3,0,0,3]))
+        self.assertFalse(accepts(doc,[x,.01,0,y]))
+        self.assertFalse(accepts([2561,1600],[2,0,0,2]))
+        self.assertFalse(accepts([2560,1921],[2,0,0,2]))
+
     def test_rotated_coprime_fit_requires_physical_pixel_extents_and_new_executor(self):
         hb=dict(photoshop_version='24.0.1',probe_version='0.3.237',
                 document_redraw_available=False,legacy_preview_available=True)

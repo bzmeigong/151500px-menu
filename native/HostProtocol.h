@@ -200,7 +200,7 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
             const auto& clip=updated.clip;
             const UINT dpi=std::lround(updated.dpi*96);
             const auto work=gradientWorkArea(clip);
-            auto next=GradientPanel::dockBounds(clip,dpi,work);
+            auto next=GradientPanel::dockBounds(clip,dpi,work,!gradientPanel.overlayStack.empty());
             RECT current{};GetWindowRect(window,&current);
             if(gradientDockMoved)positionGradientDock(next,{current.left,current.top},work);
             if(next.top<work.top || next.right>work.right || next.bottom>work.bottom){

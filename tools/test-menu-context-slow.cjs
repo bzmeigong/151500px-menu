@@ -2,7 +2,7 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const code=process.argv.includes('--baseline')?require('node:child_process').execFileSync('git',['show','HEAD:uxp/offline-probe/main.js'],{encoding:'utf8'}):fs.readFileSync('uxp/offline-probe/main.js','utf8');
 const settle=async()=>{for(let i=0;i<30;i++)await new Promise(resolve=>setImmediate(resolve));};
-async function host(){
+async function host(version){
  const files=new Map(),control={now:Date.now(),cost:0,reads:0,shapes:0,kind:'shape-fill',ids:[7],changed:false};
  let poll,release,releaseRead,releaseText,notify;
  const timers=[];
@@ -22,7 +22,7 @@ async function host(){
    setTimeout(fn,ms){timers.push([ms,fn]);},require(name){
    if(name==='./labels.js')return (ps,session)=>{control.session=session;return labels;};if(name==='./probe-config.js')return 'token';
    if(name==='photoshop')return {app:{documents:[]},action:{addNotificationListener(_,handler){notify=handler;}}};
-   if(name==='uxp')return {storage:{localFileSystem:{getDataFolder:async()=>folder,getPluginFolder:async()=>{throw Error('no manifest');}}},host:{},versions:{}};
+   if(name==='uxp')return {storage:{localFileSystem:{getDataFolder:async()=>folder,getPluginFolder:async()=>{throw Error('no manifest');}}},host:{version},versions:{}};
    throw Error(name);
  }};
  vm.runInNewContext(code,sandbox);await settle();
@@ -97,7 +97,31 @@ async function testShapeGrace(){
  assert.equal(h.control.shapes,1);
 }
 async function main(){
- if(!process.argv.includes('--baseline'))await testShapeGrace();
+ if(!process.argv.includes('--baseline')){
+   await testShapeGrace();
+   for(const explicit of [false,true]){
+     const x=await host('24.0.1'),session=x.control.session;
+     const id='f'.repeat(32);
+     x.files.set('probe-request.json',JSON.stringify({id,session,token:'token',
+       operation:'set_label',command:'gradient.restoreTool',expires_at_ms:x.control.now+9000,
+       target:{session,document_id:1,layer_ids:[7],active_layer_id:7}}));
+     await x.poll();await settle();
+     assert.equal(JSON.parse(x.files.get('result-'+id+'.json')).phase,'completed');
+     const reads=x.control.reads;
+     x.control.now+=300;
+     if(explicit)x.request();
+     await x.poll();await settle();
+     if(explicit){
+       assert.equal(x.result().document_id,1);
+       assert.ok(x.control.reads>reads);
+     }else{
+       assert.equal(x.control.reads,reads);
+       x.control.now+=1500;
+       await x.poll();await settle();
+       assert.ok(x.control.reads>reads);
+     }
+   }
+ }
  // A pending Caps chord must win over an optional, potentially slow color
  // read. The capture/write handoff must not start that read between packets.
  let priority=await host();priority.request();priority.control.block=true;
