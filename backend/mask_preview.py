@@ -11,12 +11,22 @@ from .shape_paint import parameters
 from .tasks import TaskCancelled
 
 
+def checked_effect_order(order, count=None):
+    if (not isinstance(order,list) or not 2<=len(order)<=32 or
+            count is not None and len(order)!=count or any(type(i) is not int for i in order)
+            or sorted(order)!=list(range(len(order)))):
+        raise ValueError('无效的渐变叠加顺序')
+    return order.copy()
+
+
 class MaskPreview:
     def __init__(self, epoch, paint, *, trace=False):
         self.epoch = epoch
         self.trace = trace is True
         self.paint = parameters(paint)
         self.effect_changes = []
+        self.effect_order = []
+        self.can_reorder = False
         self.multi_edit = False
         self.has_mask = 'mask' in self.paint
         self.revision = self.paint['revision']
@@ -67,11 +77,14 @@ class MaskPreview:
             except (OSError,ValueError,TypeError):return False
         return self.execution_exited
 
-    def update(self, paint, commit=False, return_to_menu=False, *, immediate=False, effect_changes=None):
+    def update(self, paint, commit=False, return_to_menu=False, *, immediate=False, effect_changes=None, effect_order=None):
         if type(return_to_menu) is not bool or return_to_menu and not commit:
             raise ValueError("返回菜单只能确认当前预览")
         value = parameters(paint)
         changes=effect_changes or []
+        order=checked_effect_order(effect_order) if effect_order is not None else []
+        if order and not (self.multi_edit and self.can_reorder):
+            raise ValueError('当前预览不支持渐变叠加重排')
         if changes and not self.multi_edit:
             raise ValueError('当前预览不支持多条叠加渐变')
         if value['revision'] != self.revision or ('mask' in value) != self.has_mask or value.get('mask_batch')!=self.paint.get('mask_batch'):
@@ -81,9 +94,10 @@ class MaskPreview:
                 return False
             # Drag events can quantize to the same mask or gradient. A commit
             # always gets its own sequence, even when its paint is unchanged.
-            if not commit and value == self.paint and changes==self.effect_changes:
+            if not commit and value == self.paint and changes==self.effect_changes and order==self.effect_order:
                 return True
             self.effect_changes=changes
+            self.effect_order=order
             self.paint = value
             self.seq += 1
             self.paint_seq = self.seq
@@ -243,6 +257,8 @@ class MaskPreview:
                          'lease_until_ms': int(time.time()*1000)+4000, 'paint': self.paint}
                 if self.effect_changes and self.phase!='cancel':
                     value['paint']={**self.paint,'effect_changes':self.effect_changes}
+                if self.effect_order and self.phase!='cancel':
+                    value['paint']={**value['paint'],'effect_order':self.effect_order}
                 if self.navigation and self.phase=='preview':
                     value['navigation']=self.navigation
                 if self.phase=='cancel' and self.rotation_exit:

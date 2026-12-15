@@ -15,7 +15,8 @@ struct GradientPanel {
     Json draft;
     Json clipboard;
     Json offeredPaint,openedDraft,baseDraft,overlays,overlayDrafts;
-    bool multiEdit=false;
+    bool multiEdit=false,canReorder=false;
+    std::vector<int> overlayOrder;
     int overlayIndex=0;
     std::vector<Json> history;
     size_t historyIndex=0;
@@ -59,11 +60,25 @@ struct GradientPanel {
     void resetDraft(){
         if(baseDraft.is_object() && draft!=baseDraft){checkpoint();replaceDraft(baseDraft);checkpoint();flush(true);}
     }
+    int overlayPosition() const {
+        return int(std::find(overlayOrder.begin(),overlayOrder.end(),overlayIndex)-overlayOrder.begin());
+    }
+    bool stackReady() const {
+        return overlays.size()>1 && editable() && !pending && !dirty && !comparing && !clipboardPending &&
+            (multiEdit || (phase=="editing" && draft==baseDraft));
+    }
+    bool moveOverlay(int step){
+        if(!canReorder || !stackReady() || (step!=-1 && step!=1))return false;
+        const int pos=overlayPosition(),dest=pos+step;
+        if(pos>=int(overlayOrder.size()) || dest<0 || dest>=int(overlayOrder.size()))return false;
+        std::swap(overlayOrder[pos],overlayOrder[dest]);
+        dirty=released=true;
+        return true;
+    }
     bool selectNextOverlay(){
-        if(overlays.size()<2 || !editable() || pending || dirty || comparing || clipboardPending ||
-           (!multiEdit && (phase!="editing" || draft!=baseDraft)))return false;
-        int next=overlayIndex;
-        do {next=(next+1)%int(overlays.size());}while(next!=overlayIndex && overlays[next].is_null());
+        if(!stackReady())return false;
+        int pos=overlayPosition(),next;
+        do {pos=(pos+1)%int(overlayOrder.size());next=overlayOrder[pos];}while(next!=overlayIndex && overlays[next].is_null());
         if(next==overlayIndex)return false;
         overlayDrafts[overlayIndex]=draft.at("fill");
         overlayIndex=next;
@@ -273,6 +288,15 @@ struct GradientPanel {
         draft=state.at("draft");live=state.value("live",false);
         overlays=state.value("overlays",Json::array());overlayIndex=state.value("overlay_index",0);
         multiEdit=state.value("multi_edit",false);
+        canReorder=multiEdit && state.value("can_reorder",false);
+        overlayOrder.clear();
+        for(int i=0;i<int(overlays.size());++i)overlayOrder.push_back(i);
+        if(canReorder && state.contains("overlay_order") && !state.at("overlay_order").empty()){
+            const auto order=state.at("overlay_order").get<std::vector<int>>();
+            if(!std::is_permutation(order.begin(),order.end(),overlayOrder.begin(),overlayOrder.end()))
+                throw std::runtime_error("Invalid overlay order");
+            overlayOrder=order;
+        }
         overlayDrafts=overlays;
         for(const auto& edit:state.value("overlay_edits",Json::array()))
             overlayDrafts.at(edit.at("index").get<size_t>())=edit.at("gradient");
@@ -408,6 +432,7 @@ struct GradientPanel {
         pending=true;dirty=released=false;lastSent=GetTickCount64();
         Json event{{"type",action},{"draft",draft},{"pointerReleased",finalSample}};
         if(multiEdit)event["overlay_index"]=overlayIndex;
+        if(canReorder)event["overlay_order"]=overlayOrder;
         if(mapMode()){
             event["map_generation"]=mapGeneration;
             if(mapEventSink){mapEventSink(event);return;}
@@ -1408,9 +1433,8 @@ struct GradientPanel {
                 ImGui::EndDisabled();
                 if(overlays.size()>1){
                     ImGui::SameLine();
-                    ImGui::BeginDisabled(!canEdit || pending || dirty || comparing || clipboardPending ||
-                        (!multiEdit && (draft!=baseDraft || phase!="editing")));
-                    const auto label="叠加 "+std::to_string(overlayIndex+1)+"/"+std::to_string(overlays.size());
+                    ImGui::BeginDisabled(!canEdit || !stackReady());
+                    const auto label="叠加 "+std::to_string(overlayPosition()+1)+"/"+std::to_string(overlays.size());
                     const int previous=overlayIndex;
                     if(MenuControls::button(label.c_str(),scale,true) && selectNextOverlay()){
                         std::cout<<Json{{"type","gradient.slot"},{"previous",previous},{"index",overlayIndex}}.dump()<<std::endl;
@@ -1418,6 +1442,13 @@ struct GradientPanel {
                     ImGui::EndDisabled();
                     if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip|ImGuiHoveredFlags_AllowWhenDisabled))
                         MenuControls::tip(multiEdit?"切换渐变叠加，应用时一起保存各条修改":"点击切换可编辑的渐变叠加，修改后请先应用或还原",scale);
+                    if(canReorder)for(int step:{-1,1}){
+                        ImGui::SameLine();
+                        const int dest=overlayPosition()+step;
+                        ImGui::BeginDisabled(!canEdit || !stackReady() || dest<0 || dest>=int(overlays.size()));
+                        if(MenuControls::button(step<0?"上移":"下移",scale,true))moveOverlay(step);
+                        ImGui::EndDisabled();
+                    }
                 }
                 if(paint().at("options").at("style")!="radial"){
                     const float angleX=closeX-fieldWidth*scale-ImGui::GetStyle().ItemSpacing.x;

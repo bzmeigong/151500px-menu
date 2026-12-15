@@ -480,6 +480,40 @@ int main(int argc,char** argv) {
             check(configureFrameHost(host),"F endpoint binding failed");
             typeToolKnown=true;typeToolActive=false;frameLayerClick=nullptr;
             check(frameNonInput(),"known canvas non-input F not eligible");
+            {
+                CapsClaimShared claims{};
+                const auto previous=capsClaimView;
+                capsClaimView=&claims;
+                MSG tab{policyCanvas,WM_KEYDOWN,VK_TAB,1,GetTickCount(),{}};
+                check(!takeMissedTab(tab),"Tab fallback without host approval");
+                SetPropW(host,tabFallbackFocusProp,policyCanvas);
+                check(takeMissedTab(tab),"Unclaimed canvas Tab leaked to Photoshop");
+                tab.lParam=0x40000001;
+                check(takeMissedTab(tab),"Tab fallback repeat leaked");
+                tab.message=WM_KEYUP;
+                check(takeMissedTab(tab) && !takeMissedTab(tab),"Tab release was not paired");
+                MSG request{};
+                check(PeekMessageW(&request,host,tabFallbackMessage,tabFallbackMessage,PM_REMOVE) &&
+                    !PeekMessageW(&request,host,tabFallbackMessage,tabFallbackMessage,PM_REMOVE),"Tab fallback dispatched more than once");
+                tab.message=WM_KEYDOWN;tab.lParam=1;
+                BYTE saved[256]{},modified[256]{};
+                check(GetKeyboardState(saved)!=0,"Tab fixture keyboard state");
+                for(int vk:{VK_SHIFT,VK_CONTROL,VK_MENU,VK_LWIN,VK_RWIN,VK_CAPITAL}){
+                    std::copy(saved,saved+256,modified);modified[vk]=0x80;
+                    check(SetKeyboardState(modified)!=0 && !takeMissedTab(tab),"Modified Tab intercepted");
+                }
+                check(SetKeyboardState(saved)!=0,"Tab modifier restore");
+                SetFocus(edit);tab.hwnd=edit;SetPropW(host,tabFallbackFocusProp,edit);
+                check(!takeMissedTab(tab),"Tab intercepted in edit");
+                SetFocus(policyCanvas);tab.hwnd=policyCanvas;
+                check(!takeMissedTab(tab),"Stale Tab focus accepted");
+                SetPropW(host,tabFallbackFocusProp,policyCanvas);
+                tab.time=GetTickCount();
+                recordKeyClaim(&claims,VK_TAB,tab.time,GetTickCount64(),2);
+                check(!takeMissedTab(tab),"Deliberately passed Tab intercepted");
+                RemovePropW(host,tabFallbackFocusProp);
+                capsClaimView=previous;
+            }
             check(frameKeyboard(HC_ACTION,'F',1)==1 && frameKeyOwned,"F down not owned");
             const auto id=framePressId;
             check(frameKeyboard(HC_ACTION,'F',0x40000001)==1 && framePressId==id,"F repeat submitted twice");

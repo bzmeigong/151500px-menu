@@ -427,7 +427,7 @@ static std::atomic<unsigned> renewalFailures{0};
 static int exitCodeOverride=0;
 static HANDLE capsClaimMapping=nullptr;
 static CapsClaimShared* capsClaimShared=nullptr;
-static UINT capsMissedMessage=0,keyMissedMessage=0;
+static UINT capsMissedMessage=0,keyMissedMessage=0,tabFallbackMessage=0;
 
 static void disableProcessPowerThrottling() {
     struct PowerThrottlingState { ULONG Version; ULONG ControlMask; ULONG StateMask; };
@@ -1242,6 +1242,14 @@ struct CapsRecovery {
     }
 };
 static CapsRecovery capsRecovery;
+static bool tabFallbackBound(const Config& cfg) {
+    return cfg.enabled && cfg.imeHook && cfg.searchAllowed && cfg.searchRoot && cfg.searchFocus &&
+        !cfg.editorInput && !cfg.textInput && !cfg.colorEditor && !cfg.menuTools &&
+        !cfg.typesetOpen && !cfg.layerMoveActive && !cfg.guardOwner &&
+        std::any_of(cfg.bindings.begin(),cfg.bindings.end(),[](const Binding& b){
+            return b.action==Toggle && b.count==1 && b.keys[0]==VK_TAB;
+        });
+}
 static bool capsBound(const Config& cfg) {
     if(!cfg.enabled || !cfg.imeHook || cfg.textInput || cfg.editorInput || cfg.colorEditor ||
        cfg.menuTools || !cfg.searchAllowed || cfg.typesetOpen)return false;
@@ -1385,6 +1393,29 @@ static LRESULT CALLBACK frameProcedure(HWND window,UINT message,WPARAM wParam,LP
             }
         }
         return DefWindowProcW(window,message,wParam,lParam);
+    }
+    if(tabFallbackMessage && message==tabFallbackMessage) {
+        // The PS queue removed this one down. Dispatch an ordinary menu
+        // open, never a replacement keystroke or a second hold gesture.
+        const auto ctrl=reinterpret_cast<HWND>(lParam);
+        const auto fg=GetForegroundWindow();
+        static ULONG_PTR handled=0;
+        if(!ctrl || !wParam || wParam<=handled || GetTickCount64()-wParam>250 ||
+           !fg || fg!=controlConfig.searchRoot || !photoshopProcessWindow(fg) ||
+           GetPropW(fg,L"PhotoshopMenu.InputContext.Window.v1")!=ctrl ||
+           GetPropW(ctrl,frameHostProp)!=frameEndpoint ||
+           reinterpret_cast<ULONG_PTR>(GetPropW(ctrl,L"PhotoshopMenu.InputContext.Owner.v1"))!=frameParent ||
+           reinterpret_cast<ULONG_PTR>(GetPropW(ctrl,tabFallbackTickProp))!=wParam)return 0;
+        handled=wParam;
+        if(hookThread)PostThreadMessageW(hookThread,renewHooksMessage,RenewMissedInPs,0);
+        Config latest;
+        AcquireSRWLockShared(&inputEvidenceLock);latest=inputEvidence;ReleaseSRWLockShared(&inputEvidenceLock);
+        if(tabFallbackBound(controlConfig) && tabFallbackBound(latest) &&
+           latest.searchRoot==fg && latest.searchFocus==controlConfig.searchFocus &&
+           latest.searchEpoch==controlConfig.searchEpoch && !IsWindowVisible(latest.overlay) &&
+           !IsWindowVisible(latest.gradient) && searchInputAllowed(latest,fg))
+            emit(Toggle,latest.searchFocus,fg);
+        return 0;
     }
     // H-10 / D-1: Observe-only missed key notification from Photoshop UI threads.
     if((capsMissedMessage && message==capsMissedMessage) || (keyMissedMessage && message==keyMissedMessage)) {
@@ -2647,6 +2678,12 @@ static int selfTest() {
         tabCfg.bindings[3]={PasteStyle,{VK_CAPITAL,'V'},2};
         tabCfg.bindings[4]={CutMove,{VK_CAPITAL,'X'},2};
         tabCfg.searchAllowed=true;tabCfg.evidenceFresh=true;
+        Config fallback=tabCfg;
+        check(!tabFallbackBound(fallback));
+        fallback.searchRoot=HWND(1);fallback.searchFocus=HWND(2);
+        check(tabFallbackBound(fallback));
+        fallback.editorInput=true;check(!tabFallbackBound(fallback));fallback.editorInput=false;
+        fallback.bindings[0].keys[0]=VK_CAPITAL;check(!tabFallbackBound(fallback));
         KeyMachine m;Action a=None;
         // Tab opens menu when idle, passes through with modifiers or in text/editor inputs.
         check(m.event(VK_TAB,true,true,tabCfg,false,a,100) && a==HoldBegin);
@@ -3683,6 +3720,7 @@ static int runRuntimeEntry(DWORD parent) {
     frameReleaseMessage=RegisterWindowMessageW(frameReleaseName);
     capsMissedMessage=RegisterWindowMessageW(capsMissedName);
     keyMissedMessage=RegisterWindowMessageW(keyMissedName);
+    tabFallbackMessage=RegisterWindowMessageW(tabFallbackName);
     openCapsClaimMapping(parent);
     WNDCLASSW frameClass{};frameClass.lpfnWndProc=frameProcedure;frameClass.hInstance=GetModuleHandleW(nullptr);frameClass.lpszClassName=frameEndpointClass;RegisterClassW(&frameClass);
     frameEndpoint=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,frameEndpointClass,L"",WS_POPUP,0,0,0,0,nullptr,nullptr,frameClass.hInstance,nullptr);
@@ -3870,6 +3908,10 @@ static int runRuntimeEntry(DWORD parent) {
             std::unique_ptr<Config> next(reinterpret_cast<Config*>(message.lParam));
             const bool beginDiagnostic=next->diagnostic && !controlConfig.diagnostic;
             controlConfig=*next;
+            if(tabFallbackMessage && tabFallbackBound(controlConfig) &&
+               !IsWindowVisible(controlConfig.overlay) && !IsWindowVisible(controlConfig.gradient))
+                SetPropW(frameEndpoint,tabFallbackFocusProp,controlConfig.searchFocus);
+            else RemovePropW(frameEndpoint,tabFallbackFocusProp);
             overlayWindow.store(controlConfig.overlay,std::memory_order_release);
             hooksEnabled.store(controlConfig.enabled,std::memory_order_release);
             thumbnailObserver.update(controlConfig.thumbnail);

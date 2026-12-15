@@ -7,6 +7,8 @@ static bool frameKeyOwned=false,frameDrainUp=false;
 static ULONGLONG frameTypeUntil=0;
 static bool frameTypePending() {return GetTickCount64()<frameTypeUntil;}
 static UINT frameBeginMessage=0,frameCommitMessage=0,frameRestoreMessage=0,frameReleaseMessage=0,capsMissedMessage=0,keyMissedMessage=0;
+static UINT tabFallbackMessage=0;
+static bool tabFallbackHeld=false;
 static HANDLE capsClaimMapping=nullptr;
 static const CapsClaimShared* capsClaimView=nullptr;
 static ULONGLONG capsClaimRetryTick=0;
@@ -161,6 +163,32 @@ static bool frameNonInput(bool* executable=nullptr) {
     if(executable)*executable=known && !info.hwndCapture && !canvasTextEditing && !entryPending;
     return known;
 }
+// A missed bare Tab hides the toolbar as well as the palettes. Shift+Tab
+// restores only the palettes. Stop the original message before PS handles it.
+static bool takeMissedTab(const MSG& message) {
+    if(message.wParam!=VK_TAB)return false;
+    if(message.message==WM_KEYUP){
+        const bool owned=tabFallbackHeld;
+        tabFallbackHeld=false;
+        return owned;
+    }
+    if(message.message!=WM_KEYDOWN)return false;
+    if(message.lParam&0x40000000L)return tabFallbackHeld;
+    tabFallbackHeld=false;
+    if(!frameHost || !control || !tabFallbackMessage || !message.hwnd ||
+       GetForegroundWindow()!=root || GetFocus()!=message.hwnd ||
+       GetPropW(frameHost,tabFallbackFocusProp)!=message.hwnd ||
+       reinterpret_cast<ULONG_PTR>(GetPropW(frameHost,frameOwnerProp))!=ownerId)return false;
+    for(int vk:{VK_SHIFT,VK_CONTROL,VK_MENU,VK_LWIN,VK_RWIN,VK_CAPITAL})
+        if(GetKeyState(vk)&0x8000)return false;
+    bool allowed=false;
+    if(!frameNonInput(&allowed) || !allowed || compositionActive || candidateLists || frameTypePending())return false;
+    const auto tick=GetTickCount64();
+    if(!tick || DWORD(tick-message.time)>250 || keyClaimedRecently(VK_TAB,tick,message.time,true) || !capsClaimView)return false;
+    if(!SetPropW(control,tabFallbackTickProp,reinterpret_cast<HANDLE>(ULONG_PTR(tick))))return false;
+    tabFallbackHeld=PostMessageW(frameHost,tabFallbackMessage,WPARAM(tick),reinterpret_cast<LPARAM>(control))!=FALSE;
+    return tabFallbackHeld;
+}
 static void frameEnd(bool restore,bool released=false) {
     if(!frameKeyOwned)return;
     SetPropW(control,frameReleasedProp,reinterpret_cast<HANDLE>(released?framePressId:0));
@@ -196,12 +224,14 @@ static bool frameKeyboard(int code,WPARAM key,LPARAM data,DWORD messageTime=DWOR
 }
 static bool configureFrameHost(HWND host) {
     if(host==frameHost){if(host && !capsClaimView)openCapsClaimView();return true;}
+    tabFallbackHeld=false;
     if(!host){frameEnd(true);closeCapsClaimView();frameHost=nullptr;SetPropW(control,frameHostProp,nullptr);return true;}
     wchar_t name[64]{};GetClassNameW(host,name,64);
     if(wcscmp(name,frameEndpointClass)!=0 || reinterpret_cast<ULONG_PTR>(GetPropW(host,frameOwnerProp))!=ownerId)return false;
     frameBeginMessage=RegisterWindowMessageW(frameBeginName);frameCommitMessage=RegisterWindowMessageW(frameCommitName);frameRestoreMessage=RegisterWindowMessageW(frameRestoreName);frameReleaseMessage=RegisterWindowMessageW(frameReleaseName);
     capsMissedMessage=RegisterWindowMessageW(capsMissedName);
     keyMissedMessage=RegisterWindowMessageW(keyMissedName);
+    tabFallbackMessage=RegisterWindowMessageW(tabFallbackName);
     if(!frameBeginMessage || !frameCommitMessage || !frameRestoreMessage)return false;
     frameHost=host;openCapsClaimView();SetPropW(control,frameRootProp,root);SetPropW(control,frameHostProp,host);SetPropW(control,frameCurrentProp,reinterpret_cast<HANDLE>(frameInputEpoch));return true;
 }

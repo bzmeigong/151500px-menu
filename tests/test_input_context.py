@@ -1,11 +1,60 @@
+import hashlib
+import os
+from pathlib import Path
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock,patch
-from backend.input_context import NativeImeContext
+from backend.input_context import NativeImeContext, _context_library
 
 
 class NativeContextTransportTests(unittest.TestCase):
+    def test_hook_image_reuses_paths_and_preserves_busy_primary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache=Path(folder)
+            primary=_context_library(cache,b'one')
+            self.assertEqual(_context_library(cache,b'two'),primary)
+            replace=os.replace
+            def busy(src,dst):
+                if dst==primary:
+                    error=PermissionError()
+                    error.winerror=32
+                    raise error
+                replace(src,dst)
+            with patch('backend.input_context.os.replace',side_effect=busy):
+                other=_context_library(cache,b'three')
+            self.assertEqual(_context_library(cache,b'three'),other)
+            self.assertEqual(primary.read_bytes(),b'two')
+            self.assertEqual(other.read_bytes(),b'three')
+            self.assertFalse(list(cache.rglob('*.tmp')))
+
+    def test_migration_requires_verified_local_archive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cache=Path(folder)
+            marker=cache/'primary.slot'
+            marker.write_text('../other','ascii')
+            with self.assertRaises(RuntimeError):_context_library(cache,b'new')
+            digest=hashlib.sha256(b'old').hexdigest()
+            marker.write_text(digest,'ascii')
+            (cache/digest).mkdir()
+            archive=cache/digest/'original.dll'
+            archive.write_bytes(b'wrong')
+            with self.assertRaises(RuntimeError):_context_library(cache,b'new')
+            archive.write_bytes(b'old')
+            self.assertEqual(_context_library(cache,b'new'),cache/digest/'InputContext.dll')
+            self.assertEqual(archive.read_bytes(),b'old')
+
+    def test_first_hook_error_survives_ctypes_last_error_swap(self):
+        value=NativeImeContext(Mock())
+        value.library=SimpleNamespace(_handle=7,InputContextHook=1)
+        value.user.SetWindowsHookExW.return_value=0
+        with patch('backend.input_context.ctypes.cast',return_value=8),patch('backend.input_context.ctypes.get_last_error',return_value=126):
+            with self.assertRaises(OSError) as error:
+                value.control({'root':1,'identity':[1,2,'created',3],'state':'unknown'})
+        self.assertEqual(error.exception.winerror,126)
+        self.assertFalse(value.hooks)
+
     def test_both_thread_hooks_are_owned_and_partial_install_is_unwound(self):
         import os
         for queued in (0,222):

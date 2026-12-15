@@ -997,7 +997,10 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK InputContextQueueHook(int code
            frameKeyboard(HC_ACTION,message.wParam,message.lParam,message.time)) {
             message.message=WM_NULL;message.wParam=message.lParam=0;
         }
-        // H-10 / D-1: Observe-only detection of plugin keys that reached PS UI thread unclaimed.
+        if(takeMissedTab(message)){
+            message.message=WM_NULL;message.wParam=message.lParam=0;
+        }
+        // Other unclaimed plugin keys remain observation-only.
         if(message.message==WM_KEYDOWN) {
             observeMissedKey(message,true);
         }

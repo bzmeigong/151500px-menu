@@ -327,6 +327,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             GradientPanel slots;
             slots.phase="preview";slots.multiEdit=true;
             slots.overlays=slots.overlayDrafts=Json::array({gradient,nullptr,gradient});
+            slots.overlayOrder={0,1,2};
             slots.baseDraft=slots.draft=Json{{"fill",gradient}};
             slots.draft["fill"]["options"]["angle"]=37.5;
             slots.pending=true;
@@ -338,6 +339,16 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             if(!slots.selectNextOverlay() || slots.overlayIndex!=0 || slots.draft["fill"]["options"]["angle"]!=37.5 ||
                slots.overlayDrafts[2]["options"]["angle"]!=84 || slots.baseDraft["fill"]!=gradient)
                 throw std::runtime_error("Overlay draft lost across switches");
+            if(slots.moveOverlay(1))throw std::runtime_error("Reordered an unsupported stack");
+            slots.overlays[1]=slots.overlayDrafts[1]=gradient;
+            slots.canReorder=true;
+            if(slots.moveOverlay(-1) || !slots.moveOverlay(1) || slots.overlayPosition()!=1 ||
+               slots.overlayIndex!=0 || !slots.dirty || !slots.released || slots.selectNextOverlay())
+                throw std::runtime_error("Overlay move changed identity or lost pending update");
+            slots.dirty=slots.released=false;
+            if(!slots.selectNextOverlay() || slots.overlayIndex!=2 || slots.draft["fill"]["options"]["angle"]!=84 ||
+               slots.moveOverlay(1) || !slots.selectNextOverlay() || slots.overlayIndex!=1)
+                throw std::runtime_error("Overlay selection ignored display order");
             Canvas::View orientation;
             orientation.m={.5,0,0,.5,-30,19};
             if(orientation.rotated())throw std::runtime_error("Zoom or pan treated as rotation");

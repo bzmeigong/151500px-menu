@@ -448,7 +448,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     effectObservation={revision,history:state.history,signature:state.signature,target:valueKey(expected)};
     let documentPath='';try {if(typeof state.doc.path==='string')documentPath=state.doc.path;}catch(_){}
     return {available:true,revision,gradient:overlays?overlays[index]:state.gradient,target:expected,
-      ...(overlays?{overlays,overlay_index:index,multi_edit:overlays.length>1}:{}),
+      ...(overlays?{overlays,overlay_index:index,multi_edit:overlays.length>1,reorder:overlays.length>1 && overlays.every(Boolean)}:{}),
       color:documentColor(state.doc),
       document_path:documentPath,document_name:state.doc.name,layer_name:state.anchor.name};
   }
@@ -646,6 +646,23 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       return {...effects,__siblings:restored};
     }};
   }
+  // Positions refer to original slots for the lifetime of this edit. Move the
+  // complete descriptors only at the Photoshop boundary, including private data.
+  function checkOrder(before,order) {
+    if(order===undefined)return;
+    const list=before.raw.gradientFillMulti;
+    if(!Array.isArray(order) || !Array.isArray(list) || list.length<2 || order.length!==list.length ||
+       new Set(order).size!==list.length || !order.every(i=>Number.isInteger(i) && i>=0 && i<list.length &&
+         overlayPaint(effectSlot(before.raw,i))))throw Error('无效的渐变叠加顺序');
+  }
+  function originalSlots(after,index,order) {
+    if(!order)return after.effects;
+    const list=after.raw.gradientFillMulti;
+    if(!Array.isArray(list) || list.length!==order.length)return null;
+    const original=Array(order.length);
+    order.forEach((id,pos)=>{original[id]=list[pos];});
+    return effectSlot({...after.raw,gradientFillMulti:original},index);
+  }
   async function applyEffect(request,reportWriteMismatch,io=null) {
     const preview=request.command==='shape.preview',expected=request.target;
     if(preview && (!legacyPreview || !io?.gradientView || request.gradient_view_v1!==true ||
@@ -669,7 +686,8 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       const beforePath=effectHistoryPath(before.doc);
       if(beforePath.active!==before.history)throw Error('叠加渐变历史已改变，请重新打开编辑器');
       if(!current())throw Error('叠加渐变请求已取消或过期');
-      if(!preview && value.changes===undefined && samePaint(before.gradient,value.gradient))return {verified:true,count:0,placement_moves:0,target:expected};
+      if(!preview)checkOrder(before,value.order);
+      if(!preview && value.order===undefined && value.changes===undefined && samePaint(before.gradient,value.gradient))return {verified:true,count:0,placement_moves:0,target:expected};
       const initial=patchSiblings(before,index,value.changes);
       const history=await context.hostControl.suspendHistory({documentID:expected.document_id,name:'Gradient Overlay'});
       let historyOpen=true,live=before,stats,liveChanges;
@@ -685,16 +703,23 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           if(preview && paint.effect_changes!==undefined && request.multi_edit!==true)
             throw Error('未确认多条渐变叠加预览');
           const changes=preview?paint.effect_changes:value.changes;
-          const changeKey=changes===undefined?undefined:valueKey(changes);
+          const order=preview?paint.effect_order:value.order;
+          if(preview && order!==undefined){
+            if(request.reorder!==true || request.multi_edit!==true)throw Error('未确认渐变叠加重排预览');
+            checkOrder(before,order);
+          }
+          const changeKey=changes===undefined && order===undefined?undefined:valueKey([changes,order]);
           if(changeKey===liveChanges && samePaint(live.gradient,paint.fill))return {changed:false};
           const stack=preview?patchSiblings(before,index,changes):initial;
           const next=patchEffect(stack.effects,paint.fill,before.gradient);
           const verified=overlayPaint(next),expectedStyle=protectedEffect({...before.effects,gradientFill:next.gradientFill});
           if(!samePaint(verified,paint.fill) || protectedEffect(before.effects)!==expectedStyle)
             throw Error('叠加渐变含有无法保留的样式数据');
+          const payload=unpackEffect(next,index);
+          if(order)payload.gradientFillMulti=order.map(i=>payload.gradientFillMulti[i]);
           const command={_obj:'set',_target:[{_ref:'property',_property:'layerEffects'},
             {_ref:'layer',_id:expected.active_layer_id},{_ref:'document',_id:expected.document_id}],
-            to:effectPayload(unpackEffect(next,index)),_options:{dialogOptions:'dontDisplay'}};
+            to:effectPayload(payload),_options:{dialogOptions:'dontDisplay'}};
           let receipt;
           if(refreshView)receipt=await refreshView(command,nav);
           else {
@@ -702,10 +727,10 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             if(!reply || reply._obj==='error')throw Error(reply?.message || 'Photoshop 未确认叠加渐变写入');
           }
           const read={};
-          const after=await readEffect(expected,read,{compareProperties:false,index});
+          const after=await readEffect(expected,read,{compareProperties:false,index:order?order.indexOf(index):index});
           const cancelled=!!context.isCancelled,expired=!preview && !(Date.now()<=request.expires_at_ms);
           const paintMatches=samePaint(after.gradient,verified),fieldsMatch=after.fields===before.fields;
-          const checked=after.gradient?stack.verify(after.effects):null;
+          const checked=after.gradient?stack.verify(originalSlots(after,index,order)):null;
           const actualStyle=checked?protectedEffect(checked):null;
           const styleMatches=actualStyle===null?null:actualStyle===expectedStyle;
           if(cancelled || expired || !paintMatches || !fieldsMatch || !styleMatches) {

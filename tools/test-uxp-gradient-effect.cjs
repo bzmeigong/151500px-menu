@@ -201,6 +201,39 @@ async function verifyDurableReceipt(rollbackLost) {
 }
 
 async function main() {
+  for(const mode of ['move','edit','corrupt','disabled','duplicate','short','invalid']){
+    const f=fixture(),fx=f.native().layerEffects;
+    fx.gradientFillMulti=[clone(fx.gradientFill),clone(fx.gradientFill),clone(fx.gradientFill)];
+    delete fx.gradientFill;
+    fx.gradientFillMulti[1].opacity._value=57;
+    fx.gradientFillMulti[2].mode._value='normal';
+    if(mode==='disabled')fx.gradientFillMulti[2].enabled=false;
+    const obs=await f.read();
+    assert.equal(obs.reorder,mode!=='disabled');
+    const order=({duplicate:[1,1,0],short:[1,0],invalid:[true,0,2]})[mode] || [2,0,1];
+    const gradient=clone(obs.gradient),second=clone(obs.overlays[1]);
+    const effect_gradient={revision:obs.revision,index:0,gradient,order};
+    if(mode==='edit'){
+      gradient.options.angle=38.01;
+      second.options.angle=76.02;
+      effect_gradient.changes=[{index:1,gradient:second}];
+    }
+    f.flags.siblingChanged=mode==='corrupt';
+    const before=clone(f.native()),write=()=>f.write(obs,gradient,{effect_gradient});
+    if(mode==='move'||mode==='edit'){
+      await write();
+      assert.deepEqual(f.events,['suspend','set','commit']);
+      const expected=before.layerEffects.gradientFillMulti;
+      expected[0].angle._value=gradient.options.angle;
+      expected[1].angle._value=second.options.angle;
+      before.layerEffects.gradientFillMulti=order.map(i=>expected[i]);
+      assert.deepEqual(f.native(),before);
+    }else{
+      await assert.rejects(write);
+      assert.deepEqual(f.events,mode==='corrupt'?['suspend','set','rollback']:[]);
+      assert.deepEqual(f.native(),before);
+    }
+  }
   for(const mode of ['both','sibling','duplicate','disabled','changed','corrupt']){
     const f=fixture(),fx=f.native().layerEffects;
     fx.gradientFillMulti=[clone(fx.gradientFill),clone(fx.gradientFill),clone(fx.gradientFill)];

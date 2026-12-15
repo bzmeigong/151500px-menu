@@ -382,6 +382,10 @@ class UxpTransport:
                     raise RuntimeError('请更新并重新加载 UXP 0.3.20，以支持形状羽化／密度；未提交操作')
                 if payload.get('command')=='shape.preview' and (preview is None or version(heartbeat.get('probe_version'))<(0,3,31)):
                     raise RuntimeError('请更新并重新加载 UXP 0.3.31，以支持颜色及蒙版实时预览；未提交操作')
+                if (payload.get('reorder') or 'order' in payload.get('effect_gradient',{})) and (
+                        version(heartbeat.get('probe_version'))<(0,3,240) or
+                        payload.get('target',{}).get('session')!=heartbeat.get('session')):
+                    raise RuntimeError('渐变叠加重排需要同一会话的 UXP 0.3.240 或更高版本')
                 if (payload.get('multi_edit') or 'changes' in payload.get('effect_gradient',{})) and (
                         version(heartbeat.get('probe_version'))<(0,3,236) or
                         payload.get('target',{}).get('session')!=heartbeat.get('session')):
@@ -1487,6 +1491,7 @@ class UxpBridge(PhotoshopBridge):
                     if getattr(preview,'effect_index',None) is not None:
                         native_contract['effect_index']=preview.effect_index
                         if getattr(preview,'multi_edit',False) is True:native_contract['multi_edit']=True
+                        if getattr(preview,'can_reorder',False) is True:native_contract['reorder']=True
                 response=self.transport.call('set_label',preview=preview,native_preview=native,command=command,target=self._captured_target,paint=params,**native_contract,**({'stability_run':_stability_run} if _stability_run else {}))
                 value=validate(response.get('layer_context'),self._captured_app)
                 self.layer_context=value if fresh(value) else unavailable()
@@ -1498,13 +1503,16 @@ class UxpBridge(PhotoshopBridge):
         if _stability_run:capture=lambda:self._capture_stability(_stability_run)
         return await self._execute_task('shape.paint',before_dispatch,capture=capture,execute=write,interactive=preview is not None)
 
-    async def execute_gradient_effect(self, revision, gradient, *, frozen_target, focus_guard, before_dispatch, effect_index=0,effect_changes=None):
+    async def execute_gradient_effect(self, revision, gradient, *, frozen_target, focus_guard, before_dispatch, effect_index=0,effect_changes=None,effect_order=None):
         from .shape_paint import paint
         gradient=paint(gradient)
         if (not isinstance(revision,str) or not revision.startswith('effect-') or len(revision)>128 or
                 gradient['kind']!='gradient' or gradient['enabled'] is not True):
             raise ValueError('无效的叠加渐变草稿')
         payload={'revision':revision,'gradient':gradient}
+        if effect_order is not None:
+            from .mask_preview import checked_effect_order
+            payload['order']=checked_effect_order(effect_order)
         if effect_index:payload['index']=effect_index
         if effect_changes:
             changes=[]

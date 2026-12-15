@@ -7,6 +7,46 @@ import hashlib
 from .paths import resource_root,runtime_dir
 
 
+def _context_library(cache, content):
+    """Bound hook module paths across upgrades, including a live PS update."""
+    from .filter_install import plain_path
+    marker=cache/'primary.slot'
+    plain_path(marker)
+    primary='primary'
+    if marker.exists():
+        # Offline migration can reserve a previously registered cache path.
+        # Only accept a local digest with its original DLL archived intact.
+        primary=marker.read_text('ascii')
+        if len(primary)!=64 or any(c not in '0123456789abcdef' for c in primary):
+            raise RuntimeError('PS输入保护组件缓存标识无效')
+        archive=cache/primary/'original.dll'
+        plain_path(archive)
+        if hashlib.sha256(archive.read_bytes()).hexdigest()!=primary:
+            raise RuntimeError('PS输入保护组件原始缓存校验失败')
+    slots=[cache/name/'InputContext.dll' for name in (primary,'secondary')]
+    for library in slots:
+        plain_path(library)
+        if library.exists() and library.read_bytes()==content:
+            return library
+    for library in slots:
+        library.parent.mkdir(parents=True,exist_ok=True)
+        temporary=library.with_suffix('.'+secrets.token_hex(12)+'.tmp')
+        with temporary.open('xb') as stream:
+            stream.write(content)
+        try:
+            os.replace(temporary,library)
+        except PermissionError as exc:
+            # Windows keeps the previous image mapped while PS is running.
+            if library==slots[0] and getattr(exc,'winerror',None) in (5,32):
+                continue
+            raise
+        finally:
+            temporary.unlink(missing_ok=True)
+        if library.read_bytes()!=content:
+            raise RuntimeError('PS输入保护组件校验失败')
+        return library
+
+
 class NativeImeContext:
     def __init__(self,user,frame_host=None):
         self.user=user;self.hooks={};self.extra_hooks={};self.controls={};self.library=None
@@ -71,17 +111,13 @@ class NativeImeContext:
         # Both sent focus notifications and queued input stay in the PS UI thread.
         if self.library is None:
             content=(resource_root()/'native/InputContext.dll').read_bytes()
-            folder=runtime_dir()/'input-context'/hashlib.sha256(content).hexdigest();folder.mkdir(parents=True,exist_ok=True)
-            library=folder/'InputContext.dll'
-            if not library.exists():
-                temporary=folder/'InputContext.tmp';temporary.write_bytes(content);os.replace(temporary,library)
-            if library.read_bytes()!=content:raise RuntimeError('PS输入保护组件校验失败')
+            library=_context_library(runtime_dir()/'input-context',content)
             self.library=ctypes.WinDLL(str(library))
         identity=tuple(sample['identity'])
         if identity not in self.hooks:
             self.retire_exited_hooks(identity)
             hook=self.user.SetWindowsHookExW(4,ctypes.cast(self.library.InputContextHook,ctypes.c_void_p),self.library._handle,thread)
-            if not hook:raise ctypes.WinError()
+            if not hook:raise ctypes.WinError(ctypes.get_last_error())
             queued=self.user.SetWindowsHookExW(3,ctypes.cast(self.library.InputContextQueueHook,ctypes.c_void_p),self.library._handle,thread)
             if not queued:
                 error=ctypes.get_last_error();self.user.UnhookWindowsHookEx(hook);raise ctypes.WinError(error)

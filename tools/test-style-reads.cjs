@@ -6,7 +6,7 @@ async function main(){
  let selected=[1],active=1,fault='',full=0,narrow=0,writes=0,rollbacks=0,commits=0,clipboard=structuredClone(original),saved,rollbackFault=false,commitFault=false;
  let treeReads=0,total=6,positions=new Map([[1,[6,-1]],[2,[5,-1]],[3,[4,-1]]]);
  layers.push({id:4,kind:'group',get layers(){treeReads++;return [{id:5,kind:'pixel'}];}});
- positions.set(4,[3,-1]);
+ positions.set(4,[3,-1]);positions.set(5,[2,4]);
  const styles=new Map([[1,structuredClone(original)]]);
  const doc={id:10,layers,mode:'RGB',bitsPerChannel:8,get activeLayers(){return layers.filter(l=>selected.includes(l.id));}};
  const ps={app:{documents:[doc],activeDocument:doc},constants:{LayerKind:{NORMAL:'pixel',GROUP:'group'},DocumentMode:{RGB:'RGB'},BitsPerChannelType:{EIGHT:8}},
@@ -41,30 +41,21 @@ async function main(){
    if(fault==='both')return {_obj:'error',result:-1};
    return {layerID:id,...(styles.has(id)?{layerEffects:structuredClone(styles.get(id))}:{}),unrelated:'not needed'};
   }
-  if(command._obj==='select'){
-   assert.equal(command.makeVisible,false);
-   active=command._target[0]._id;
-   if(fault==='wrong-selected' && active===4 && !command.selectionModifier)active=3;
-   selected=command.selectionModifier?[...selected,active]:[active];return {};
-  }
   writes++;
   if(command._obj==='copyEffects'){clipboard=structuredClone(styles.get(active));return {};}
   if(command._obj==='pasteEffects'){
-   assert.ok(!selected.includes(4),'native paste would overwrite unselected group members');
-   for(const id of selected)styles.set(id,structuredClone(clipboard));
+   assert.equal(command.allowPasteFXOnLayerSet,selected.includes(4)?true:undefined);
+   for(const id of selected){
+     if(id===4 && fault==='partial')return {_obj:'error',message:'rejected group'};
+     if(id===4 && fault==='ignored-flag'){styles.set(5,structuredClone(clipboard));continue;}
+     if(fault!=='missing-group' || id!==4)styles.set(id,structuredClone(clipboard));
+   }
+   if(fault==='wrong-selected')active=2;
    if(fault==='post-write')styles.set(selected[0],'invalid');
    if(fault==='post-count')total++;
    if(fault==='post-position')positions.set(selected[0],[1,-1]);
    if(fault==='post-parent')positions.set(selected[0],[5,4]);
    if(fault==='post-selection')active=selected[0];
-   return {};
-  }
-  if(command._obj==='set' && command._options.dialogOptions==='silent'){
-   const id=command._target[1]._id;
-   assert.deepEqual(command._target,[{_ref:'property',_property:'layerEffects'},{_ref:'layer',_id:id},{_ref:'document',_id:10}]);
-   assert.deepEqual(selected,[id]);assert.deepEqual(command.to,original);
-   if(fault==='partial' && id===4)return {_obj:'error',message:'rejected group'};
-   styles.set(id,fault==='different' && id===4?{scale:10}:structuredClone(command.to));
    return {};
   }
   assert.equal(command._obj,'set');assert.equal(command._options.dialogOptions,'display');
@@ -73,8 +64,10 @@ async function main(){
  const api=create(ps,'session');
  const run=async command=>api.setLabel({command,target:await api.capture(),expires_at_ms:Date.now()+10000});
  selected=[4];active=4;
- await assert.rejects(run('pasteStyle'),/Caps\+C/);
- assert.equal(writes,0);assert.equal(rollbacks,1);
+ // A native Photoshop copy can precede the first Caps operation.
+ await run('pasteStyle');
+ assert.equal(writes,1);assert.equal(commits,1);assert.deepEqual(styles.get(4),original);
+ assert.equal(styles.has(5),false);styles.delete(4);commits=0;treeReads=0;
  selected=[1];active=1;narrow=0;rollbacks=0;
  await run('copyStyle');assert.equal(full,0);assert.equal(narrow,1);assert.deepEqual(clipboard,original);assert.equal(treeReads,0);
  await run('editStyle');assert.equal(full,0);assert.deepEqual(styles.get(1),original);
@@ -83,12 +76,13 @@ async function main(){
  assert.equal(treeReads,0,'Multi-layer style paste checks only target positions and document count');assert.equal(commits,1);
  fault='legacy-position';await run('pasteStyle');assert.equal(treeReads,2,'Absent positions retain the full, before-and-after order check');
  selected=[2,4];active=4;
- for(const problem of ['partial','different','wrong-selected']){
+ for(const problem of ['partial','ignored-flag','missing-group','wrong-selected']){
    fault=problem;
-   styles.set(4,{scale:10});styles.delete(2);
+   if(problem==='missing-group')styles.delete(4);else styles.set(4,{scale:10});
+   styles.set(5,{preserved:true});styles.delete(2);
    const before=writes,old=structuredClone(styles);
-   await assert.rejects(run('pasteStyle'),/rejected group|读回核验|选择已改变/);
-   assert.equal(writes,before+(problem==='wrong-selected'?1:2));assert.deepEqual(styles,old);
+   await assert.rejects(run('pasteStyle'),/rejected group|读回核验|target changed/);
+   assert.equal(writes,before+1);assert.deepEqual(styles,old);
  }
  for(const route of ['legacy-position','']){
    fault=route;
@@ -97,9 +91,14 @@ async function main(){
    assert.deepEqual(selected,[2,4]);assert.equal(active,4);
    assert.equal(commits,before+1);
    assert.deepEqual(styles.get(4),original);assert.deepEqual(styles.get(2),original);
-   assert.equal(styles.has(5),false);
+   assert.deepEqual(styles.get(5),{preserved:true});
  }
- fault='';selected=[4];active=4;await run('copyStyle');await run('pasteStyle');
+ fault='';selected=[4];active=4;await run('copyStyle');
+ // Replace the Photoshop clipboard outside Caps, keeping the cached route.
+ clipboard={_obj:'layerEffects',solidFill:{enabled:true}};
+ await run('pasteStyle');
+ assert.deepEqual(styles.get(4),clipboard);
+ assert.deepEqual(styles.get(5),{preserved:true});
  selected=[1];active=1;
  for(const error of ['unsupported','throw']){fault=error;const before=full;await run('copyStyle');assert.equal(full,before+1);assert.deepEqual(clipboard,original);}
  for(const error of ['identity','malformed','invalid-style']){fault=error;const before=writes,reads=full;await assert.rejects(run('copyStyle'),/readback unavailable|target changed/);assert.equal(writes,before);assert.equal(full,reads,'Corrupt identities must not fall back');}

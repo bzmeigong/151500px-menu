@@ -25,6 +25,9 @@ static constexpr wchar_t frameActiveRootProp[]=L"PhotoshopMenu.FrameKey.ActiveRo
 static constexpr wchar_t capsClaimTickProp[]=L"PhotoshopMenu.Caps.ClaimTick.v1";
 static constexpr wchar_t capsMissedName[]=L"PhotoshopMenu.Caps.Missed.v1";
 static constexpr wchar_t keyMissedName[]=L"PhotoshopMenu.Key.Missed.v1";
+static constexpr wchar_t tabFallbackName[]=L"PhotoshopMenu.Tab.Fallback.v1";
+static constexpr wchar_t tabFallbackFocusProp[]=L"PhotoshopMenu.Tab.Focus.v1";
+static constexpr wchar_t tabFallbackTickProp[]=L"PhotoshopMenu.Tab.Tick.v1";
 static constexpr wchar_t capsClaimMapPrefix[]=L"Local\\PhotoshopMenu.CapsClaim.v1.";
 static constexpr std::size_t claimRingCapacity = 64;
 struct ClaimEntry {
