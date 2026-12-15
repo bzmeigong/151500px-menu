@@ -1656,14 +1656,24 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
             // key-down, before the first mouse gesture, without replaying input.
             // Background textInput also means "monitor timed out". Only allow
             // this notification on verified canvas focus, never a local edit.
+            static HWND zoomEditor=nullptr;
+            static DWORD zoomDown=0;
+            if(logical=='Z' && down && !repeated)zoomEditor=nullptr;
             if(editing && down && !repeated && !keys.held[VK_CAPITAL] &&
                GradientNavigation::navigationIntent(logical,keys.modified() || (input.flags&LLKHF_ALTDOWN)) &&
-               !GradientNavigation::sampling(config.gradient) && gradientCanvasFocused(foreground,config))
+               !GradientNavigation::sampling(config.gradient) && gradientCanvasFocused(foreground,config)){
+                if(logical=='Z'){zoomEditor=config.gradient;zoomDown=input.time;}
                 PostMessageW(config.gradient,GradientNavigation::navigationDown,
                     reinterpret_cast<WPARAM>(config.gradientOwner),reinterpret_cast<LPARAM>(foreground));
-            if(editing && !down && logical!='F' && GradientNavigation::navigationIntent(logical,false))
-                PostMessageW(config.gradient,GradientNavigation::navigationUp,
+            }
+            if(editing && !down && logical!='F' && GradientNavigation::navigationIntent(logical,false)){
+                // After a rotation PS can retain Zoom even on a long scrub.
+                // The same release packet lets PS verify the tool before acting.
+                const bool zoomReleased=logical=='Z' && zoomEditor==config.gradient && DWORD(input.time-zoomDown)<30000;
+                zoomEditor=nullptr;
+                PostMessageW(config.gradient,zoomReleased?GradientNavigation::zoomTapUp:GradientNavigation::navigationUp,
                     reinterpret_cast<WPARAM>(config.gradientOwner),reinterpret_cast<LPARAM>(foreground));
+            }
             if(down && logical==VK_ESCAPE && !frameActive && !(GetAsyncKeyState(VK_CONTROL)&0x8000) &&
                 !(input.flags&LLKHF_ALTDOWN) && !((GetAsyncKeyState(VK_LWIN)|GetAsyncKeyState(VK_RWIN))&0x8000)){
                 if(!repeated)PostMessageW(config.gradient,editing && GradientNavigation::sampling(config.gradient)?

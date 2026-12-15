@@ -437,17 +437,76 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     }
     return {doc,anchor,effects,raw,fields,identity,history,signature:valueKey([fields,raw]),gradient};
   }
-  async function observeEffect(expected) {
+  // Stable source indices refer to the immutable observation, even after
+  // duplicates are edited independently, reordered or removed.
+  const blendModes=new Set(['normal','dissolve','darken','multiply','colorBurn','linearBurn','darkerColor',
+    'lighten','screen','colorDodge','linearDodge','lighterColor','overlay','softLight','hardLight',
+    'vividLight','linearLight','pinLight','hardMix','difference','exclusion','subtract','divide',
+    'hue','saturation','color','luminosity']);
+  function stackInfo(raw) {
+    if(!raw || raw.masterFXSwitch===false || ('gradientFill' in raw)===('gradientFillMulti' in raw))return null;
+    const list=raw.gradientFillMulti || [raw.gradientFill];
+    if(!Array.isArray(list) || !list.length || list.length>32)return null;
+    const rows=[],fills=[];
+    for(const [source,item] of list.entries()){
+      if(typeof item?.enabled!=='boolean' || item.mode?._enum!=='blendMode' ||
+         !blendModes.has(item.mode._value) || item.opacity?._unit!=='percentUnit' ||
+         !Number.isFinite(item.opacity._value) || item.opacity._value<0 || item.opacity._value>100)return null;
+      const fill=overlayPaint({gradientFill:{...item,enabled:true}});
+      if(!fill)return null;
+      fills.push(fill);
+      rows.push({source,enabled:item.enabled,mode:item.mode._value,opacity:item.opacity._value});
+    }
+    return {list,rows,fills};
+  }
+  function patchStack(raw,rows) {
+    const base=stackInfo(raw);
+    if(!base || !Array.isArray(rows) || rows.length<1 || rows.length>32)throw Error('无效的渐变叠加列表');
+    const items=rows.map(row=>{
+      const i=row?.source;
+      if(!Number.isInteger(i) || !base.list[i] || typeof row.enabled!=='boolean' ||
+         !blendModes.has(row.mode) || !Number.isFinite(row.opacity) || row.opacity<0 || row.opacity>100 ||
+         Object.keys(row).some(k=>!['source','mode','opacity','enabled','gradient'].includes(k)))
+        throw Error('渐变叠加属性无效');
+      const original=base.list[i];
+      let item=original;
+      if(row.gradient!==undefined){
+        const fill=row.gradient;
+        if(fill?.kind!=='gradient' || fill.enabled!==true)throw Error('渐变叠加类型无效');
+        validatePaint(fill);
+        const slot={gradientFill:{...original,enabled:true}},patched=patchEffect(slot,fill,base.fills[i]);
+        if(!samePaint(overlayPaint(patched),fill) || protectedEffect(patched)!==protectedEffect(slot))
+          throw Error('渐变叠加含有无法保留的样式数据');
+        item=patched.gradientFill;
+      }
+      return {...item,enabled:row.enabled,mode:{...item.mode,_value:row.mode},opacity:{...item.opacity,_value:row.opacity}};
+    });
+    const {gradientFill,gradientFillMulti,...other}=raw;
+    const payload=items.length===1?{...other,gradientFill:items[0]}:{...other,gradientFillMulti:items};
+    return {payload,verify:actual=>{
+      const result=stackInfo(actual);
+      if(!result || result.list.length!==items.length)return false;
+      const {gradientFill,gradientFillMulti,...rest}=actual;
+      return valueKey(other)===valueKey(rest) && items.every((item,pos)=>{
+        const got=result.list[pos],row=rows[pos];
+        return samePaint(result.fills[pos],row.gradient || base.fills[row.source]) &&
+          protectedEffect({gradientFill:item})===protectedEffect({gradientFill:got});
+      });
+    }};
+  }
+  async function observeEffect(expected,allowStack=false) {
     const diagnostic={schema:1};
     const state=await readEffect(expected,diagnostic);
-    const overlays=state.effects?.__siblings && diagnostic.guard!=='layer_fx_hidden'?
+    const stack=allowStack && diagnostic.guard!=='layer_fx_hidden'?stackInfo(state.raw):null;
+    const overlays=stack?stack.fills:state.effects?.__siblings && diagnostic.guard!=='layer_fx_hidden'?
       state.raw.gradientFillMulti.map((_,i)=>overlayPaint(effectSlot(state.raw,i))):null;
     const index=overlays?overlays.findIndex(Boolean):0;
     if(index<0 || !overlays && !state.gradient)return {available:false,diagnostic};
     const revision='effect-'+(++effectRevision);
-    effectObservation={revision,history:state.history,signature:state.signature,target:valueKey(expected)};
+    effectObservation={revision,history:state.history,signature:state.signature,target:valueKey(expected),stack:!!stack};
     let documentPath='';try {if(typeof state.doc.path==='string')documentPath=state.doc.path;}catch(_){}
     return {available:true,revision,gradient:overlays?overlays[index]:state.gradient,target:expected,
+      ...(stack?{stack:stack.rows}:{}),
       ...(overlays?{overlays,overlay_index:index,multi_edit:overlays.length>1,reorder:overlays.length>1 && overlays.every(Boolean)}:{}),
       color:documentColor(state.doc),
       document_path:documentPath,document_name:state.doc.name,layer_name:state.anchor.name};
@@ -677,7 +736,10 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       const current=()=>!context.isCancelled && Date.now()<=request.expires_at_ms;
       if(!current())throw Error('叠加渐变请求已取消或过期');
       const before=await readEffect(expected,null,{index}),cached=effectObservation;
-      if(!before.gradient || cached?.revision!==value.revision || cached.history!==before.history ||
+      const structural=preview?request.effect_stack_v1===true:value.stack!==undefined;
+      if(structural && (!cached?.stack || index!==0 || request.reorder || request.multi_edit ||
+          value.order!==undefined || value.changes!==undefined))throw Error('渐变叠加列表未确认');
+      if((!before.gradient && !structural) || cached?.revision!==value.revision || cached.history!==before.history ||
         cached.signature!==before.signature || cached.target!==valueKey(expected))throw Error('叠加渐变已改变，请重新打开编辑器');
       if(!current())throw Error('叠加渐变请求已取消或过期');
       const identity={documentID:expected.document_id,layerID:expected.active_layer_id};
@@ -687,8 +749,10 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       if(beforePath.active!==before.history)throw Error('叠加渐变历史已改变，请重新打开编辑器');
       if(!current())throw Error('叠加渐变请求已取消或过期');
       if(!preview)checkOrder(before,value.order);
-      if(!preview && value.order===undefined && value.changes===undefined && samePaint(before.gradient,value.gradient))return {verified:true,count:0,placement_moves:0,target:expected};
-      const initial=patchSiblings(before,index,value.changes);
+      if(!preview && !structural && value.order===undefined && value.changes===undefined && samePaint(before.gradient,value.gradient))return {verified:true,count:0,placement_moves:0,target:expected};
+      const initial=structural?(preview?null:patchStack(before.raw,value.stack)):patchSiblings(before,index,value.changes);
+      if(structural && !preview && valueKey(initial.payload)===valueKey(before.raw))
+        return {verified:true,count:0,placement_moves:0,target:expected};
       const history=await context.hostControl.suspendHistory({documentID:expected.document_id,name:'Gradient Overlay'});
       let historyOpen=true,live=before,stats,liveChanges;
       try {
@@ -700,6 +764,9 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             if(actual.identity!==before.identity || actual.signature!==live.signature || actual.history!==live.history)throw Error('预览期间叠加渐变已改变');
           }
           if(paint.fill.kind!=='gradient' || paint.fill.enabled!==true)throw Error('叠加渐变类型已改变');
+          if(preview && paint.effect_stack!==undefined && !structural)throw Error('未确认渐变叠加列表预览');
+          if(structural && (paint.effect_order!==undefined || paint.effect_changes!==undefined))
+            throw Error('渐变叠加编辑协议冲突');
           if(preview && paint.effect_changes!==undefined && request.multi_edit!==true)
             throw Error('未确认多条渐变叠加预览');
           const changes=preview?paint.effect_changes:value.changes;
@@ -709,14 +776,22 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             checkOrder(before,order);
           }
           const changeKey=changes===undefined && order===undefined?undefined:valueKey([changes,order]);
-          if(changeKey===liveChanges && samePaint(live.gradient,paint.fill))return {changed:false};
-          const stack=preview?patchSiblings(before,index,changes):initial;
-          const next=patchEffect(stack.effects,paint.fill,before.gradient);
-          const verified=overlayPaint(next),expectedStyle=protectedEffect({...before.effects,gradientFill:next.gradientFill});
-          if(!samePaint(verified,paint.fill) || protectedEffect(before.effects)!==expectedStyle)
-            throw Error('叠加渐变含有无法保留的样式数据');
-          const payload=unpackEffect(next,index);
-          if(order)payload.gradientFillMulti=order.map(i=>payload.gradientFillMulti[i]);
+          let stack,verified,expectedStyle,payload;
+          if(structural){
+            stack=preview?patchStack(before.raw,paint.effect_stack):initial;
+            payload=stack.payload;
+            if(valueKey(payload)===valueKey(live.raw))return {changed:false};
+          }else{
+            if(changeKey===liveChanges && samePaint(live.gradient,paint.fill))return {changed:false};
+            stack=preview?patchSiblings(before,index,changes):initial;
+            const next=patchEffect(stack.effects,paint.fill,before.gradient);
+            verified=overlayPaint(next);
+            expectedStyle=protectedEffect({...before.effects,gradientFill:next.gradientFill});
+            if(!samePaint(verified,paint.fill) || protectedEffect(before.effects)!==expectedStyle)
+              throw Error('叠加渐变含有无法保留的样式数据');
+            payload=unpackEffect(next,index);
+            if(order)payload.gradientFillMulti=order.map(i=>payload.gradientFillMulti[i]);
+          }
           const command={_obj:'set',_target:[{_ref:'property',_property:'layerEffects'},
             {_ref:'layer',_id:expected.active_layer_id},{_ref:'document',_id:expected.document_id}],
             to:effectPayload(payload),_options:{dialogOptions:'dontDisplay'}};
@@ -729,6 +804,12 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           const read={};
           const after=await readEffect(expected,read,{compareProperties:false,index:order?order.indexOf(index):index});
           const cancelled=!!context.isCancelled,expired=!preview && !(Date.now()<=request.expires_at_ms);
+          if(structural){
+            if(cancelled || expired || after.fields!==before.fields || !stack.verify(after.raw))
+              throw Error('渐变叠加的顺序、属性或保留样式读回不符');
+            live=after;
+            return {changed:true,receipt,fill:paint.fill};
+          }
           const paintMatches=samePaint(after.gradient,verified),fieldsMatch=after.fields===before.fields;
           const checked=after.gradient?stack.verify(originalSlots(after,index,order)):null;
           const actualStyle=checked?protectedEffect(checked):null;

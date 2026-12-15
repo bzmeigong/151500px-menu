@@ -7,7 +7,7 @@ import asyncio
 import logging
 from pathlib import Path
 
-from .shape_paint import parameters
+from .shape_paint import parameters, paint as checked_paint
 from .tasks import TaskCancelled
 
 
@@ -19,12 +19,38 @@ def checked_effect_order(order, count=None):
     return order.copy()
 
 
+EFFECT_MODES=frozenset('''normal dissolve darken multiply colorBurn linearBurn darkerColor lighten screen
+    colorDodge linearDodge lighterColor overlay softLight hardLight vividLight linearLight pinLight hardMix
+    difference exclusion subtract divide hue saturation color luminosity'''.split())
+
+
+def checked_effect_stack(rows, count=32):
+    if not isinstance(rows,list) or not 1<=len(rows)<=32:
+        raise ValueError('渐变叠加需保留 1 至 32 条')
+    result=[]
+    for row in rows:
+        if (not isinstance(row,dict) or set(row)-{'source','mode','opacity','enabled','gradient'} or
+                type(row.get('source')) is not int or not 0<=row['source']<count or
+                type(row.get('enabled')) is not bool or not isinstance(row.get('mode'),str) or row['mode'] not in EFFECT_MODES or
+                type(row.get('opacity')) not in (int,float) or not 0<=row['opacity']<=100):
+            raise ValueError('渐变叠加属性无效')
+        item=dict(row)
+        if 'gradient' in item:
+            fill=checked_paint(item['gradient'])
+            if fill['kind']!='gradient' or fill['enabled'] is not True:
+                raise ValueError('渐变叠加类型无效')
+            item['gradient']=fill
+        result.append(item)
+    return result
+
+
 class MaskPreview:
     def __init__(self, epoch, paint, *, trace=False):
         self.epoch = epoch
         self.trace = trace is True
         self.paint = parameters(paint)
         self.effect_changes = []
+        self.effect_stack = None
         self.effect_order = []
         self.can_reorder = False
         self.multi_edit = False
@@ -77,12 +103,15 @@ class MaskPreview:
             except (OSError,ValueError,TypeError):return False
         return self.execution_exited
 
-    def update(self, paint, commit=False, return_to_menu=False, *, immediate=False, effect_changes=None, effect_order=None):
+    def update(self, paint, commit=False, return_to_menu=False, *, immediate=False, effect_changes=None, effect_order=None, effect_stack=None):
         if type(return_to_menu) is not bool or return_to_menu and not commit:
             raise ValueError("返回菜单只能确认当前预览")
         value = parameters(paint)
         changes=effect_changes or []
         order=checked_effect_order(effect_order) if effect_order is not None else []
+        if (self.effect_stack is None)!=(effect_stack is None) or effect_stack is not None and (order or changes):
+            raise ValueError('渐变叠加预览协议已改变')
+        if effect_stack is not None:effect_stack=checked_effect_stack(effect_stack)
         if order and not (self.multi_edit and self.can_reorder):
             raise ValueError('当前预览不支持渐变叠加重排')
         if changes and not self.multi_edit:
@@ -94,8 +123,9 @@ class MaskPreview:
                 return False
             # Drag events can quantize to the same mask or gradient. A commit
             # always gets its own sequence, even when its paint is unchanged.
-            if not commit and value == self.paint and changes==self.effect_changes and order==self.effect_order:
+            if not commit and value == self.paint and changes==self.effect_changes and order==self.effect_order and effect_stack==self.effect_stack:
                 return True
+            self.effect_stack=effect_stack
             self.effect_changes=changes
             self.effect_order=order
             self.paint = value
@@ -255,6 +285,8 @@ class MaskPreview:
                 if key==self.published and time.monotonic()-self.published_at<.5:return
                 value = {**identity, 'seq': self.seq, 'phase': self.phase,
                          'lease_until_ms': int(time.time()*1000)+4000, 'paint': self.paint}
+                if self.effect_stack is not None and self.phase!='cancel':
+                    value['paint']={**self.paint,'effect_stack':self.effect_stack}
                 if self.effect_changes and self.phase!='cancel':
                     value['paint']={**self.paint,'effect_changes':self.effect_changes}
                 if self.effect_order and self.phase!='cancel':

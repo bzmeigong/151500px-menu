@@ -425,16 +425,20 @@ static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp
         if(wp && gradientPanel.overlay)SetTimer(hwnd,gradientReleaseTimer,20,nullptr);
         return 0;
     }
-    if(msg==GradientNavigation::navigationUp){
+    static ULONGLONG zoomTapUntil=0;
+    if(msg==GradientNavigation::navigationUp || msg==GradientNavigation::zoomTapUp){
         if(gradientPanel.overlay && gradientOwner.hwnd==reinterpret_cast<HWND>(wp) &&
-           GetForegroundWindow()==reinterpret_cast<HWND>(lp))
+           GetForegroundWindow()==reinterpret_cast<HWND>(lp)){
+            zoomTapUntil=msg==GradientNavigation::zoomTapUp?GetTickCount64()+100:0;
             SetTimer(hwnd,gradientReleaseTimer,20,nullptr);
+        }
         return 0;
     }
     if(msg==WM_TIMER && wp==gradientReleaseTimer){
         // Let Photoshop process the release first. Re-check the live state:
         // a new pan, a held mouse button or a focus change cancels the shortcut.
         KillTimer(hwnd,gradientReleaseTimer);
+        const bool zoomTap=std::exchange(zoomTapUntil,0ULL)>GetTickCount64();
         if(!gradientFocusing && !gradientOwner.hidden && gradientPanel.overlay &&
            gradientPanel.editable() && !gradientLoadingEpoch && !gradientGestureHeld() &&
            gradientOwner.foreground(GetForegroundWindow()) && gradientOwner.alive() &&
@@ -443,7 +447,7 @@ static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp
             if(gradientViewDirty && !gradientGeometryCheck && gradientRefreshAt){
                 gradientNavigationUntil=0;
                 gradientRefreshAt=GetTickCount64();
-                if(!gradientPanel.viewWaiting)requestGradientView(true);
+                if(!gradientPanel.viewWaiting)requestGradientView(true,false,zoomTap);
             }
         }
         return 0;

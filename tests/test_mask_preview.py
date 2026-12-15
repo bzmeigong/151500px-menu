@@ -26,6 +26,24 @@ class MaskPreviewTests(unittest.TestCase):
         self.request={'id':'a'*32,'session':'test-session','token':'local-only'}
         self.path=self.folder/('mask-preview-'+self.request['id']+'.json')
 
+    def test_stack_only_edits_publish_new_frames_and_cancel_without_metadata(self):
+        preview=MaskPreview(8,paint())
+        original=[dict(source=0,enabled=True,mode='normal',opacity=84)]
+        preview.effect_stack=original
+        preview.bind(self.folder,self.request)
+        self.assertEqual(json.loads(self.path.read_bytes())['paint']['effect_stack'],original)
+        modified=[dict(original[0],enabled=False,mode='multiply',opacity=42),original[0]]
+        self.assertTrue(preview.update(paint(),effect_stack=modified,immediate=True))
+        preview.publish()
+        self.assertEqual(json.loads(self.path.read_bytes())['paint']['effect_stack'],modified)
+        with self.assertRaises(ValueError):preview.update(paint())
+        self.assertTrue(preview.update(paint(),effect_stack=original,immediate=True))
+        preview.publish()
+        self.assertEqual(json.loads(self.path.read_bytes())['paint']['effect_stack'],original)
+        preview.cancel()
+        preview.publish()
+        self.assertNotIn('effect_stack',json.loads(self.path.read_bytes()).get('paint',{}))
+
     def test_prepare_flag_never_follows_a_paint_or_cancel(self):
         preview=MaskPreview(8,paint())
         preview.prepared=True

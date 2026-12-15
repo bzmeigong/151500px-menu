@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from backend.gradient_acceptance import MAKE_GRADIENT
 from backend.gradient_css import export_gradient, import_gradient
-from backend.gradient_editor import GradientEditor, GradientWindow, VIEW_SCRIPT, checked_draft, checked_view, draft_path, load_draft, map_window_ready
+from backend.gradient_editor import GradientEditor, GradientWindow, OverlayStack, VIEW_SCRIPT, checked_draft, checked_view, draft_path, load_draft, map_window_ready
 from backend.settings import DEFAULTS, DEFAULT_GRADIENT_TINT, validate
 from backend.shared_gradient_map import SharedMapHost, SharedMapIpc, SharedMapTransportError
 from backend.uxp_recovery import PendingUxp
@@ -30,6 +30,38 @@ BASE = {
 }
 
 class GradientEditorTests(unittest.TestCase):
+    def test_overlay_stack_uses_original_sources_and_restores_independent_copies(self):
+        first=deepcopy(BASE['fill'])
+        second=deepcopy(first)
+        second['options']['angle']=135
+        original=dict(source=0,mode='normal',opacity=84,enabled=True)
+        sibling=dict(source=1,mode='multiply',opacity=57,enabled=True)
+        stack=OverlayStack([first,second],[original,sibling])
+        draft=deepcopy(BASE)
+        draft['fill']['options']['angle']=75
+        copy=dict(sibling,enabled=False,opacity=42,gradient=draft['fill'])
+        rows,value=stack.validate([sibling,copy,original],1,draft,BASE)
+        with tempfile.TemporaryDirectory() as root:
+            path=Path(root)/'overlay.json'
+            path.write_text(json.dumps(dict(value,overlay_index=1,overlay_base=stack.original,overlay_stack=rows)),encoding='utf8')
+            self.assertEqual(stack.restore(path,BASE),(1,value,False))
+            self.assertTrue(stack.changed)
+            self.assertEqual(stack.select(0),(second,second))
+            self.assertEqual(stack.select(1),(second,draft['fill']))
+            self.assertEqual(stack.select(2),(first,first))
+            with self.assertRaises(ValueError):
+                OverlayStack([first,second],[original,dict(sibling,opacity=50)]).restore(path,BASE)
+            legacy=dict(value,overlay_index=1,overlay_order=[1,0],overlay_edits=[dict(index=0,gradient=first)])
+            path.write_text(json.dumps(legacy),encoding='utf8')
+            self.assertEqual(stack.restore_legacy(path,BASE),(0,value,False))
+            self.assertEqual(stack.select(0),(second,draft['fill']))
+            self.assertEqual(stack.select(1),(first,first))
+            self.assertEqual(json.loads(path.read_text('utf8')),legacy)
+        for bad in ([],[dict(copy,source=True)],[dict(copy,source=2)],[dict(copy,opacity=-1)],
+                    [dict(copy,mode='bad')],[original],[copy]*33):
+            with self.assertRaises(ValueError):
+                stack.validate(bad,0,draft,BASE)
+
     def test_preview_handoff_never_grants_focus_to_a_foreign_window_or_expired_target(self):
         gui=Mock()
         editor=GradientEditor(SimpleNamespace(desktop=SimpleNamespace(gui=gui)))
@@ -50,6 +82,18 @@ class GradientEditorTests(unittest.TestCase):
         editor.cancel_requested=True
         with self.assertRaises(RuntimeError):editor.require_preview_focus()
         editor.require_focus.assert_called_once_with()
+
+    def test_focus_handoff_between_preview_checks_rechecks_the_original_owner(self):
+        gui=Mock()
+        editor=GradientEditor(SimpleNamespace(desktop=SimpleNamespace(gui=gui)))
+        editor.owner,editor.hwnd,editor.legacy_preview=12,24,True
+        editor.await_preview_scope=Mock(return_value=True)
+        editor.require_focus=Mock(side_effect=[RuntimeError(),None,RuntimeError()])
+        gui.GetForegroundWindow.side_effect=[0,99]
+        editor.require_preview_focus()
+        with self.assertRaises(RuntimeError):editor.require_preview_focus()
+        self.assertEqual(editor.require_focus.call_count,3)
+        self.assertEqual(editor.await_preview_scope.call_count,3)
 
     def test_tint_setting_migrates_and_only_accepts_rgb_or_off(self):
         old = {key:value for key,value in DEFAULTS.items() if key != 'gradient_layer_tint'}
@@ -1353,6 +1397,12 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 patch('backend.gradient_editor.running_application') as attach:
             self.assertEqual(await editor.read_view('moveTool'),view)
             bridge.restore_gradient_tool.assert_not_awaited()
+            transport.call.reset_mock()
+            self.assertEqual(await editor.read_view('moveTool',zoom_tap=True),view)
+            transport.call.assert_not_called()
+            bridge.restore_gradient_tool.assert_awaited_once()
+            bridge.restore_gradient_tool.await_args.args[3]()
+            bridge.restore_gradient_tool.reset_mock()
             transport.call.return_value={'session':'s','gradient_view':{**view,'tool':'zoomTool'}}
             self.assertEqual(await editor.read_view('moveTool'),view)
             args=bridge.restore_gradient_tool.await_args.args
@@ -1361,6 +1411,24 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
             editor.view_generation+=1
             with self.assertRaises(RuntimeError):args[3]()
             attach.assert_not_called()
+
+    async def test_paused_fit_only_reuses_confirmed_matching_view(self):
+        editor=GradientEditor(SimpleNamespace())
+        editor.phase='editing'
+        editor.target={'session':'s','document_id':3,'active_layer_id':7,'layer_ids':[7]}
+        editor.overlay_tool='moveTool'
+        editor.refresh_revision=True
+        editor.send=AsyncMock()
+        editor.in_scope=Mock(return_value=True)
+        view={'matrix':[0,-1,1,0,0,0],'viewport':[100,100,800,600],
+              'document':[700,500],'layer':None,'tool':'moveTool'}
+        frame=SimpleNamespace(gradient_target=editor.target,gradient_view=view)
+        await editor.finish_frame(frame)
+        self.assertEqual(editor.send.await_args.args[0]['view'],view)
+        for target,actual in (({**editor.target,'session':'old'},view),(editor.target,{}),
+                (editor.target,{**view,'tool':'zoomTool'}),(editor.target,{**view,'matrix':[0]*6})):
+            await editor.finish_frame(SimpleNamespace(gradient_target=target,gradient_view=actual))
+            self.assertEqual(editor.send.await_args.args[0],{'type':'gradient.focus','active':False})
 
     async def test_temporary_hand_tool_keeps_overlay_but_settled_tool_change_closes_it(self):
         editor = GradientEditor(SimpleNamespace(operation_lock=asyncio.Lock()))

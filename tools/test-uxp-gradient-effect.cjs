@@ -201,6 +201,38 @@ async function verifyDurableReceipt(rollbackLost) {
 }
 
 async function main() {
+  for(const mode of ['edit','corrupt','stale','invalid','legacy']){
+    const f=fixture(),obs=await f.labels.observeEffectGradient(f.target,mode!=='legacy');
+    const original={source:0,enabled:true,mode:'multiply',opacity:87};
+    if(mode!=='legacy')assert.deepEqual(obs.stack,[original]);
+    const gradient=clone(obs.gradient);
+    gradient.options.angle=72;
+    const copy={...original,enabled:false,mode:'screen',opacity:42,gradient};
+    if(mode==='invalid')copy.source=1;
+    if(mode==='stale')f.native().layerEffects.gradientFill.opacity._value=63;
+    f.flags.siblingChanged=mode==='corrupt';
+    const before=clone(f.native());
+    const apply=(state,stack)=>f.write(state,state.gradient,{effect_gradient:{
+      revision:state.revision,gradient:state.gradient,stack}});
+    if(mode!=='edit'){
+      await assert.rejects(()=>apply(obs,[copy,original]));
+      assert.deepEqual(f.events,mode==='corrupt'?['suspend','set','rollback']:[]);
+      assert.deepEqual(f.native(),before);
+      continue;
+    }
+    await apply(obs,[copy,original]);
+    const pair=await f.labels.observeEffectGradient(f.target,true);
+    assert.equal(pair.overlays[0].options.angle,72);
+    assert.deepEqual(pair.stack,[{source:0,enabled:false,mode:'screen',opacity:42},{...original,source:1}]);
+    assert.deepEqual(f.native().layerEffects.gradientFillMulti[1],before.layerEffects.gradientFill);
+    await apply(pair,[pair.stack[0]]);
+    assert.ok(!f.native().layerEffects.gradientFillMulti);
+    assert.deepEqual(f.native().layerEffects.dropShadow,before.layerEffects.dropShadow);
+    const muted=await f.labels.observeEffectGradient(f.target,true);
+    assert.equal(muted.stack[0].enabled,false);
+    await apply(muted,[{...muted.stack[0],enabled:true}]);
+    assert.equal(f.native().layerEffects.gradientFill.enabled,true);
+  }
   for(const mode of ['move','edit','corrupt','disabled','duplicate','short','invalid']){
     const f=fixture(),fx=f.native().layerEffects;
     fx.gradientFillMulti=[clone(fx.gradientFill),clone(fx.gradientFill),clone(fx.gradientFill)];

@@ -349,6 +349,25 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             if(!slots.selectNextOverlay() || slots.overlayIndex!=2 || slots.draft["fill"]["options"]["angle"]!=84 ||
                slots.moveOverlay(1) || !slots.selectNextOverlay() || slots.overlayIndex!=1)
                 throw std::runtime_error("Overlay selection ignored display order");
+            GradientPanel stack;
+            stack.phase="editing";stack.multiEdit=stack.canReorder=true;
+            stack.overlays=stack.overlayDrafts=Json::array({gradient});
+            stack.overlayOrder={0};stack.baseDraft=stack.draft=Json{{"fill",gradient}};
+            stack.overlayStack=Json::array({Json{{"source",0},{"enabled",true},{"opacity",84},{"mode","normal"}}});
+            stack.draft["fill"]["options"]["angle"]=17;
+            if(stack.resizeOverlay(false) || !stack.resizeOverlay(true) || stack.overlayPosition()!=1 ||
+               stack.orderedStack()[1]["gradient"]["options"]["angle"]!=17 || stack.resizeOverlay(false))
+                throw std::runtime_error("Gradient duplicate or pending guard failed");
+            stack.dirty=stack.released=false;
+            stack.draft["fill"]["options"]["angle"]=58;
+            stack.overlayStack[1]["enabled"]=false;
+            if(!stack.moveOverlay(-1) || stack.orderedStack()[0]["enabled"]!=false ||
+               stack.orderedStack()[1]["gradient"]["options"]["angle"]!=17)
+                throw std::runtime_error("Duplicated overlay shared edits with its source");
+            stack.dirty=stack.released=false;
+            if(!stack.resizeOverlay(false) || stack.orderedStack().size()!=1 ||
+               stack.draft["fill"]["options"]["angle"]!=17 || stack.overlayIndex!=0)
+                throw std::runtime_error("Removing an overlay lost its neighbour");
             Canvas::View orientation;
             orientation.m={.5,0,0,.5,-30,19};
             if(orientation.rotated())throw std::runtime_error("Zoom or pan treated as rotation");

@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.241';
+const probeVersion = '0.3.246';
 let moveGuard=null;
 const smartPasteCommand = 'clipboard.smartPaste';
 const mapWriteCommand = 'gradient.mapDiagnostic';
@@ -864,7 +864,7 @@ async function probe(reason) {
       else if(request.operation==='inspect'&&request.gradient_view_target!==undefined)
         response.gradient_view=await labels.inspectGradientView(request.gradient_view_target);
       else if(request.operation==='inspect'&&request.effect_gradient_target!==undefined)
-        response.effect_gradient={...await labels.observeEffectGradient(request.effect_gradient_target),
+        response.effect_gradient={...await labels.observeEffectGradient(request.effect_gradient_target,request.effect_stack_v1===true),
           native_preview:hostVersion==='24.0.1' && legacyPreview};
       else if(request.operation==='inspect'&&request.gradient_map_target!==undefined)
         response.gradient_map=await labels.gradientMap.observe(request.gradient_map_target);

@@ -1,4 +1,4 @@
-function createLayerView(ps,session,capture) {
+function createLayerView(ps,session,capture,captureGradient=capture,interactiveNavigation=false) {
   const isolations=new Map();
   const property=name=>({_obj:'get',_target:[{_ref:'property',_property:name},{_ref:'document',_enum:'ordinal',_value:'targetEnum'}],_options:{dialogOptions:'silent'}});
   const number=v=>typeof v==='number'?v:v?._value;
@@ -31,9 +31,11 @@ function createLayerView(ps,session,capture) {
     const live=states.map((r,i)=>{if(r.result?.commandID!==ids[i]||typeof r.result?.checked!=='boolean')throw Error('PS原生边缘实时状态不可用');return {command:ids[i],checked:r.result.checked};});
     return {edge:live[0],extras:live[1]};
   }
-  async function view(withTransform=false) {
+  async function view(withTransform=false,fit=false,immediate=false) {
     const props=withTransform?['zoom','center','viewTransform']:['zoom','center'];
-    const [z,c,t]=await batch(props.map(property)),zoom=number(z.zoom),x=number(c.center?.horizontal),y=number(c.center?.vertical);
+    const commands=props.map(property);
+    if(fit)commands.unshift({_obj:'select',_target:[{_ref:'menuItemClass',_enum:'menuItemType',_value:'fitLayersOnScreen'}],_options:{dialogOptions:'silent'}});
+    const [z,c,t]=(await batch(commands,immediate?{synchronousExecution:true,...(fit && interactiveNavigation?{immediateRedraw:true}:{})}:{})).slice(fit?1:0),zoom=number(z.zoom),x=number(c.center?.horizontal),y=number(c.center?.vertical);
     if(!Number.isFinite(zoom)||zoom<=0||!Number.isFinite(x)||!Number.isFinite(y))throw Error('无法核验PS视图位置');
     return withTransform?{zoom,x,y,matrix:t.viewTransform?.map(number)}:{zoom,x,y};
   }
@@ -61,18 +63,23 @@ function createLayerView(ps,session,capture) {
   }
   const zoomCommand=zoom=>({_obj:'set',_target:property('zoom')._target,to:{_obj:'zoom',zoom},_options:{dialogOptions:'silent'}});
   async function inspect() {return {menus:await menus(),view:await view()};}
-  async function gradient(expected) {
-    async function guard() {
+  async function gradientGuard(expected) {
       if(expected?.session!==session || expected.layer_ids?.length!==1)
         throw Error('渐变画布会话或图层选择已改变');
-      const actual=await capture();
+      const actual=await captureGradient();
       if(actual.document_id!==expected.document_id || actual.active_layer_id!==expected.active_layer_id ||
           actual.layer_ids.length!==1 || actual.layer_ids[0]!==expected.layer_ids[0])
         throw Error('渐变画布目标已改变');
-    }
-    await guard();
+  }
+  async function gradient(expected) {
+    await gradientGuard(expected);
+    return readGradientView(expected);
+  }
+  // Only called immediately after a fresh document/selection check. Check
+  // again after the host read so a selection change never unlocks handles.
+  async function readGradientView(expected) {
     const doc=ps.app.activeDocument,layer=doc.activeLayers[0];
-    const [transform,info]=await batch(['viewTransform','viewInfo'].map(property));
+    const [transform,info]=await batch(['viewTransform','viewInfo'].map(property),{synchronousExecution:true});
     const rect=value=>['left','top','right','bottom'].map(k=>number(value?.[k]));
     const matrix=Array.isArray(transform.viewTransform)?transform.viewTransform.map(number):[];
     const viewport=rect(info.viewInfo?.activeView?.globalBounds);
@@ -80,7 +87,7 @@ function createLayerView(ps,session,capture) {
     if(matrix.length!==6 || ![...matrix,...viewport,...dimensions].every(Number.isFinite))
       throw Error('Photoshop 画布变换或视口不可用');
     const tool=ps.app.currentTool.id;
-    await guard();
+    await gradientGuard(expected);
     return {matrix,viewport,document:dimensions,layer:bounds.every(Number.isFinite)?bounds:null,tool};
   }
   async function restoreTool(request) {
@@ -89,17 +96,19 @@ function createLayerView(ps,session,capture) {
        typeof previous!=='string' || !/^[a-zA-Z][a-zA-Z0-9_]{0,91}Tool$/.test(previous) || previous===temporary)
       throw Error('渐变导航工具无效');
     return ps.core.executeAsModal(async context=>{
-      const current=await gradient(target);
+      await gradientGuard(target);
+      const current=ps.app.currentTool.id;
       if(context.isCancelled || Date.now()>request.expires_at_ms || !Number.isFinite(request.expires_at_ms))
         throw Error('导航已取消或过期');
-      if(current.tool===previous)return {verified:true,view:current};
-      if(current.tool!==temporary || ps.app.currentTool.id!==temporary)
-        throw Error('导航工具已改变');
-      await batch([{_obj:'select',_target:[{_ref:previous}],_options:{dialogOptions:'dontDisplay'}}]);
-      const result=await gradient(target);
+      if(current!==previous){
+        if(current!==temporary || ps.app.currentTool.id!==temporary)throw Error('导航工具已改变');
+        await batch([{_obj:'select',_target:[{_ref:previous}],_options:{dialogOptions:'dontDisplay'}}],
+          {synchronousExecution:true});
+      }
+      const result=await (current===previous?readGradientView(target):gradient(target));
       if(result.tool!==previous)throw Error('原工具恢复未确认');
       return {verified:true,view:result};
-    },{commandName:'恢复渐变导航前的工具',timeOut:0});
+    },{commandName:'恢复渐变导航前的工具',timeOut:0,...(interactiveNavigation?{interactive:true}:{})});
   }
   async function visibility(changes) {
     if(!changes.length)return;
@@ -117,7 +126,7 @@ function createLayerView(ps,session,capture) {
     const prepared=await ps.core.executeAsModal(async context=>{
       const expected=request.target;
       async function documentGuard() {
-        const target=await capture();
+        const target=await (overlay?captureGradient:capture)();
         if(expected?.session!==session||target.session!==session||target.document_id!==expected.document_id)throw Error('聚焦文档已改变，未操作其他文档');
         return target;
       }
@@ -230,15 +239,17 @@ function createLayerView(ps,session,capture) {
       async function focus(){
         const boxes=[];
         for(const layer of layers) {
-          if(typeof layer.visible!=='boolean')throw Error('图层可见性无法确认');
-          for(let parent=layer;parent&&parent!==doc;parent=parent.parent)if(parent.visible===false)throw Error('不能显示隐藏的目标图层边界');
+          const visible=layer.visible;
+          if(typeof visible!=='boolean')throw Error('图层可见性无法确认');
+          if(!visible)throw Error('不能显示隐藏的目标图层边界');
+          for(let parent=layer.parent;parent&&parent!==doc;parent=parent.parent)if(parent.visible===false)throw Error('不能显示隐藏的目标图层边界');
           const b=layer.boundsNoEffects,rect=['left','top','right','bottom'].map(k=>number(b?.[k]));
           if(!rect.every(Number.isFinite))throw Error('图层边界无法确认');
           if(rect[2]>rect[0]&&rect[3]>rect[1])boxes.push(rect);
         }
         if(!boxes.length)throw Error('所选图层没有可聚焦的内容边界');
         const bounds=[Math.min(...boxes.map(b=>b[0])),Math.min(...boxes.map(b=>b[1])),Math.max(...boxes.map(b=>b[2])),Math.max(...boxes.map(b=>b[3]))];
-        const saved=overlay?{view:await view()}:await inspect();let changed=false;
+        const saved=overlay?{view:await view(false,false,true)}:await inspect();let changed=false;
         async function restoreDisplay(){
           if(!overlay)await display(saved.menus.edge.checked,(await menus()).extras.checked && saved.menus.extras.checked);
         }
@@ -265,8 +276,10 @@ function createLayerView(ps,session,capture) {
         }
         try {
           await guard();changed=true;
-          await batch([{_obj:'select',_target:[{_ref:'menuItemClass',_enum:'menuItemType',_value:'fitLayersOnScreen'}],_options:{dialogOptions:'silent'}}]);
-          const fitted=await view(overlay);
+          // Keep the ordinary F path intact. During an overlay fit, read back
+          // the command in the same modal turn instead of yielding for repaint.
+          if(!overlay)await batch([{_obj:'select',_target:[{_ref:'menuItemClass',_enum:'menuItemType',_value:'fitLayersOnScreen'}],_options:{dialogOptions:'silent'}}]);
+          const fitted=await view(overlay,overlay,overlay);
           const zoom=Math.max(.0001,Math.min(4,overlay?gradientFitZoom(doc,fitted):fitted.zoom));
           if(zoom!==fitted.zoom){await guard();await batch([zoomCommand(zoom)]);}
           if(!overlay)await display(true,true);
@@ -290,7 +303,13 @@ function createLayerView(ps,session,capture) {
               if(!overlay)await display(false,(await menus()).extras.checked && saved.menus.extras.checked);
             };
             if(!overlay||phase==='cancel')await ps.core.executeAsModal(finishView,{commandName:'结束临时聚焦',timeOut:0});
-            return {verified:true,bounds,zoom_percent:after.view.zoom*100,selection_count:layers.length,native_layer_edges:false,view_restored:phase==='cancel',cancelled:phase==='cancel'};
+            // Only the committed, still-bound fit can supply the handle view.
+            // A failed optional read must never replay or undo a completed fit.
+            let finalView;
+            if(overlay && phase==='commit' && request.return_gradient_view===true){
+              try{finalView=await readGradientView(expected);}catch(_){}
+            }
+            return {verified:true,...(finalView?{gradient_view:finalView}:{}),bounds,zoom_percent:after.view.zoom*100,selection_count:layers.length,native_layer_edges:false,view_restored:phase==='cancel',cancelled:phase==='cancel'};
           };
           return null;
         } catch(error) {
@@ -299,7 +318,7 @@ function createLayerView(ps,session,capture) {
           throw error;
         }
       }
-    },{commandName:'聚焦所选图层',timeOut:0});
+    },{commandName:'聚焦所选图层',timeOut:0,...(overlay && interactiveNavigation?{interactive:true}:{})});
     if(!finishPreview)return prepared;
     // Native layer edges paint after the modal exits; holding F keeps this same request open.
     try{return await finishPreview();}

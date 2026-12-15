@@ -1,9 +1,9 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync(require.resolve('../uxp/offline-probe/src/layer-view.js'),'utf8');
-function fixture(){
+function fixture(interactive=false){
  const state={zoom:1,x:200,y:100,edge:false,extras:true,writes:0,fail:false,badMenu:false,failToggle:false,captures:0,modal:false};
  const target={session:'s',document_id:9,active_layer_id:11,layer_ids:[11]};const doc={id:9,width:900,height:650,activeLayers:[{id:11,visible:true,parent:null,boundsNoEffects:{left:400,top:200,right:500,bottom:250}}]};
- const ps={app:{activeDocument:doc,currentTool:{id:'moveTool'}},core:{redrawDocument:async()=>{},executeAsModal:async fn=>{assert.equal(state.modal,false);state.modal=true;try{return await fn({isCancelled:false,hostControl:state.history});}finally{state.modal=false;}},performMenuCommand:async({commandID})=>{state.writes++;if(state.failToggle)return false;if(commandID===1&&!state.extras)state.extras=true;else state[commandID===1?'edge':'extras']=!state[commandID===1?'edge':'extras'];return true;}},action:{batchPlay:async commands=>commands.map(c=>{
+ const ps={app:{activeDocument:doc,currentTool:{id:'moveTool'}},core:{redrawDocument:async()=>{},executeAsModal:async (fn,options)=>{state.interactive=options?.interactive;assert.equal(state.modal,false);state.modal=true;try{return await fn({isCancelled:false,hostControl:state.history});}finally{state.modal=false;}},performMenuCommand:async({commandID})=>{state.writes++;if(state.failToggle)return false;if(commandID===1&&!state.extras)state.extras=true;else state[commandID===1?'edge':'extras']=!state[commandID===1?'edge':'extras'];return true;}},action:{batchPlay:async commands=>commands.map(c=>{
   if(c._obj==='show'||c._obj==='hide'){state.members.find(l=>l.id===c._target[0]._id).visible=c._obj==='show';return {};}
   if(c._obj==='wait'){assert.equal(c.state._value,'redrawComplete');state.redraws=(state.redraws||0)+1;return {};}
   if(c._obj==='uiInfo')return {result:{commandID:c.commandID,checked:state[c.commandID===1?'edge':'extras']}};
@@ -25,7 +25,7 @@ function fixture(){
   if(c._obj==='set'&&c.to._obj==='center'){state.x=c.to.horizontal._value;state.y=c.to.vertical._value;return {};}
   throw Error('unexpected action');
  })}};
- let clock=Date.now();const context={module:{exports:{}},Date:{now:()=>clock},setTimeout:fn=>{clock+=40;fn();},ps,session:'s',capture:async()=>{state.captures++;return {...target,layer_ids:[...target.layer_ids]};}};vm.createContext(context);vm.runInContext(source+'\nthis.tool=module.exports(ps,session,capture);',context);
+ let clock=Date.now();const context={module:{exports:{}},Date:{now:()=>clock},setTimeout:fn=>{clock+=40;fn();},ps,interactive,session:'s',capture:async()=>{state.captures++;return {...target,layer_ids:[...target.layer_ids]};}};vm.createContext(context);vm.runInContext(source+'\nthis.tool=module.exports(ps,session,capture,capture,interactive);',context);
  return {state,target,doc,ps,tool:context.tool,request:()=>({id:'f',session:'s',token:'t',target:structuredClone(target),expires_at_ms:Date.now()+5000})};
 }
 (async()=>{
@@ -57,14 +57,16 @@ function fixture(){
   if(phase==='cancel')assert.deepEqual([g.state.zoom,g.state.x,g.state.y],[1,200,100]);
  }
  for(const phase of ['commit','cancel']){
-  const g=fixture();
+  const g=fixture(true);
   g.state.badMenu=true;g.state.edge=true;g.state.extras=false;
   let shown=false,seq=0;
-  const outcome=await g.tool.frame({...g.request(),gradient_frame:true},{
+  const outcome=await g.tool.frame({...g.request(),gradient_frame:true,return_gradient_view:true},{
    read:async()=>({id:'f',session:'s',token:'t',seq:++seq,phase:shown?phase:'preview',lease_until_ms:Date.now()+4000}),
    applied:async r=>{shown=true;assert.equal(r.native_layer_edges,false);}
   });
   assert.ok(shown && outcome.verified && g.state.edge && !g.state.extras);
+  if(phase==='commit')assert.equal(g.state.interactive,true);
+  assert.equal(outcome.gradient_view?.tool,phase==='commit'?'moveTool':undefined);
   assert.equal(outcome.view_restored,phase==='cancel');
   assert.equal(g.state.zoom,phase==='cancel'?1:4);
  }

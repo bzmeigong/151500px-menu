@@ -12,6 +12,7 @@ inline constexpr UINT applyOverlay=WM_APP+48;
 inline constexpr UINT deleteStops=WM_APP+49;
 inline constexpr UINT navigationDown=WM_APP+91;
 inline constexpr UINT navigationUp=WM_APP+92;
+inline constexpr UINT zoomTapUp=WM_APP+98;
 inline constexpr wchar_t liveProperty[]=L"PhotoshopMenu.GradientNavigation.Live.v1";
 inline constexpr UINT liveDrag=WM_APP+93;
 inline constexpr UINT liveRotate=WM_APP+94;

@@ -17,7 +17,8 @@ module.exports = function createLabels(ps, session, options={}) {
   const layerSearch=createLayerSearch(ps,session,captureSelection);
   const textTools=createTextTools(ps,session,captureSelection,creationTree,options);
   const layerMove=createLayerMove(ps,session,captureSelection,creationTree);
-  const layerView=createLayerView(ps,session,captureSelection);
+  const layerView=createLayerView(ps,session,captureSelection,
+    options.hostVersion==='24.0.1'?capture:captureSelection,options.hostVersion==='24.0.1' && options.legacyPreview===true);
   // A bounded work-planning hint only. Every result still reads and validates
   // current identity/count/locks; this never supplies target capabilities.
   const nativePlan={total:null,single:true};

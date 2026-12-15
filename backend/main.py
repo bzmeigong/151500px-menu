@@ -1100,8 +1100,12 @@ class Application(web.Application):
                     # arriving during that work is rejected, never postponed.
                     if not self.bridge.busy:
                         await self.broadcast({"type":"operation","busy":True,"action":name})
-                    await asyncio.to_thread(self.desktop.require_action_focus)
-                    frame_input=await asyncio.to_thread(self.desktop.require_layer_frame,args.get('input_guard'),accepted=frame_context) if not exit_id and name in ('layer.frame','view.screenMode') else None
+                    # require_layer_frame includes a fresh action-focus check.
+                    frame_input=None
+                    if not exit_id and name in ('layer.frame','view.screenMode'):
+                        frame_input=await asyncio.to_thread(self.desktop.require_layer_frame,args.get('input_guard'),accepted=frame_context)
+                    else:
+                        await asyncio.to_thread(self.desktop.require_action_focus)
                     if name in ('moveToTop','moveToBottom','moveUp','moveDown','moveDocumentTop','moveDocumentBottom'):
                         await asyncio.to_thread(self.desktop.require_move_context,name)
                     async with self.panel_lock:
@@ -1127,7 +1131,12 @@ class Application(web.Application):
                                     raise TaskCancelled('剪贴板目标工作区已改变')
                             elif 'menu_epoch' in args and hasattr(self.desktop,'require_menu_layer_target'):
                                 await asyncio.to_thread(self.desktop.require_menu_layer_target,name,target)
-                            if not return_to_menu:await asyncio.to_thread(self.desktop.hide)
+                            # A paused gradient already closed Caps. Avoid sending another
+                            # hide and hotkey configuration while Photoshop is fitting.
+                            if not return_to_menu and not (gradient and frame_preview.gradient_target and
+                                    not self.desktop.visible and not self.desktop.menu_tools_active and
+                                    not self.desktop.mask_preview):
+                                await asyncio.to_thread(self.desktop.hide)
                     # Frozen menu targets stay bound; direct UXP Caps actions capture
                     # in their single request and revalidate inside the write transaction.
                     if name=='view.screenMode':
@@ -1167,7 +1176,7 @@ class Application(web.Application):
                     frame_stopped.set()
                     await asyncio.gather(frame_publisher,return_exceptions=True)
                     if getattr(self,'_frame_preview',None) is frame_preview:self._frame_preview=None
-                if gradient:await gradient.send({'type':'gradient.focus','active':False})
+                if gradient:await gradient.finish_frame(frame_preview)
                 if isinstance(self.bridge,PhotoshopBridge):
                     await self.broadcast({'type':'operation','busy':self.bridge.busy,'queue_ready':False,'queue_count':len(self.bridge._queue)})
                 else:await self.broadcast({"type": "operation", "busy": self.bridge.busy})

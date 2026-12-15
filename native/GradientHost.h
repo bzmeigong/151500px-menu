@@ -92,7 +92,7 @@ static bool gradientCanPauseRotation=false;
 static unsigned gradientPausedRotation=0;
 static bool gradientGeometryCheck=false;
 static bool gradientPassiveView=false;
-static bool gradientFocusing=false;
+static bool gradientFocusing=false,gradientFitInterrupted=false;
 static GradientNavigation::FocusRecovery gradientFocusRecovery;
 static void stopGradientSample();
 static void endGradientNavigation(){
@@ -107,7 +107,7 @@ static void endGradientNavigation(){
     RemovePropW(window,GradientNavigation::editorIdleProperty);
     gradientFocusRecovery={};
 }
-static void requestGradientView(bool refresh,bool tracking=false){
+static void requestGradientView(bool refresh,bool tracking=false,bool zoomTap=false){
     if(gradientPanel.mapMode() || gradientPanel.viewWaiting || gradientPanel.terminal)return;
     gradientRefreshAt=0;
     gradientPanel.viewWaiting=true;
@@ -115,7 +115,7 @@ static void requestGradientView(bool refresh,bool tracking=false){
     std::cout<<Json{{"type","gradient.view"},{"serial",++gradientViewSerial},{"refresh",refresh},
         {"rotate_gesture",tracking?gradientPausedRotation:0u},
         {"tracking",tracking},{"entering",!gradientPanel.overlay},
-        {"focus_return",gradientPassiveView}}.dump()<<std::endl;
+        {"zoom_tap",zoomTap},{"focus_return",gradientPassiveView}}.dump()<<std::endl;
 }
 // A verified key-down must release a modal preview before the first mouse
 // gesture. The 80 ms owner tick is only needed for subsequent tracking.
@@ -152,6 +152,7 @@ static void startGradientOverlay(){
     requestGradientView(gradientViewDirty);
 }
 static void invalidateGradientView(bool geometryOnly=false){
+    if(gradientFocusing)gradientFitInterrupted=true;
     if(gradientPanel.mapMode() || gradientPanel.terminal || gradientPanel.phase=="error")return;
     stopGradientSample();
     gradientViewDirty=true;

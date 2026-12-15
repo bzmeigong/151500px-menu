@@ -353,6 +353,20 @@ class UxpDiscoveryTests(unittest.TestCase):
         self.assertIsNotNone(self.transport.pending.value)
         self.assertTrue((folder/'probe-request.json').exists())
 
+    def test_stack_edits_require_matching_live_plugin_before_publication(self):
+        folder=self.heartbeat(24)
+        self.transport.config.write_text(json.dumps({'token':'a'*64}),'utf-8')
+        for version,session in [('0.3.243','s'),('0.3.244','old')]:
+            (folder/'probe-last.json').write_text(json.dumps({'session':'s','probe_version':version,
+                'photoshop_version':'24.0.1','plugin_time_ms':time.time()*1000}),'utf-8')
+            for payload in [dict(command='gradient.effect',effect_gradient={'stack':[]}),
+                            dict(command='shape.preview',preview=object(),effect_stack_v1=True)]:
+                with patch('backend.uxp_bridge.publish_request') as publish:
+                    with self.assertRaisesRegex(RuntimeError,'0.3.244'):
+                        self.transport.call('set_label',target={'session':session},**payload)
+                    publish.assert_not_called()
+                self.assertIsNone(self.transport.pending.value)
+
     def test_overlay_order_requires_supported_live_session_before_publication(self):
         folder=self.heartbeat(24)
         self.transport.config.write_text(json.dumps({'token':'a'*64}),'utf-8')
@@ -949,6 +963,7 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
             fast=paused and not solo
             self.assertEqual([item.args[0] for item in calls],['set_label'] if fast else ['capture','set_label'])
             self.assertEqual(calls[-1].kwargs.get('gradient_frame',False),fast)
+            self.assertEqual(calls[-1].kwargs.get('return_gradient_view',False),fast)
             self.assertEqual(calls[-1].kwargs['target'],self.target)
             self.assertIs(calls[-1].kwargs['preview'],preview)
 

@@ -11,6 +11,7 @@ class FramePreview:
         self.identity = identity
         self.solo = solo
         self.gradient_target = None
+        self.gradient_view = None
         self.phase = 'preview'
         self.seq = 1
         self.binding = None
