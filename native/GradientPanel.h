@@ -14,7 +14,8 @@ struct GradientPanel {
     static constexpr float fieldWidth=76,minSpan=64;
     Json draft;
     Json clipboard;
-    Json offeredPaint,openedDraft,baseDraft,overlays;
+    Json offeredPaint,openedDraft,baseDraft,overlays,overlayDrafts;
+    bool multiEdit=false;
     int overlayIndex=0;
     std::vector<Json> history;
     size_t historyIndex=0;
@@ -57,6 +58,21 @@ struct GradientPanel {
     }
     void resetDraft(){
         if(baseDraft.is_object() && draft!=baseDraft){checkpoint();replaceDraft(baseDraft);checkpoint();flush(true);}
+    }
+    bool selectNextOverlay(){
+        if(overlays.size()<2 || !editable() || pending || dirty || comparing || clipboardPending ||
+           (!multiEdit && (phase!="editing" || draft!=baseDraft)))return false;
+        int next=overlayIndex;
+        do {next=(next+1)%int(overlays.size());}while(next!=overlayIndex && overlays[next].is_null());
+        if(next==overlayIndex)return false;
+        overlayDrafts[overlayIndex]=draft.at("fill");
+        overlayIndex=next;
+        baseDraft["fill"]=overlays[next];
+        openedDraft=baseDraft;
+        openedDraft["fill"]=overlayDrafts[next];
+        replaceDraft(openedDraft);
+        history={draft};historyIndex=0;dirty=historyDirty=released=false;
+        return true;
     }
     // Photoshop stores each interval midpoint on its right stop, even for opacity.
     bool hasCustomMidpoint(bool selectedOnly=false) const {
@@ -256,6 +272,10 @@ struct GradientPanel {
     void open(const Json& state){
         draft=state.at("draft");live=state.value("live",false);
         overlays=state.value("overlays",Json::array());overlayIndex=state.value("overlay_index",0);
+        multiEdit=state.value("multi_edit",false);
+        overlayDrafts=overlays;
+        for(const auto& edit:state.value("overlay_edits",Json::array()))
+            overlayDrafts.at(edit.at("index").get<size_t>())=edit.at("gradient");
         legacyCssToken.clear();
         offeredPaint=nullptr;refreshBar=true;++paintRevision;
         clipboard=state.value("clipboard",Json());
@@ -387,6 +407,7 @@ struct GradientPanel {
         unflushed=!mapMode() && !terminal && !released;
         pending=true;dirty=released=false;lastSent=GetTickCount64();
         Json event{{"type",action},{"draft",draft},{"pointerReleased",finalSample}};
+        if(multiEdit)event["overlay_index"]=overlayIndex;
         if(mapMode()){
             event["map_generation"]=mapGeneration;
             if(mapEventSink){mapEventSink(event);return;}
@@ -1387,17 +1408,16 @@ struct GradientPanel {
                 ImGui::EndDisabled();
                 if(overlays.size()>1){
                     ImGui::SameLine();
-                    ImGui::BeginDisabled(!canEdit || pending || draft!=baseDraft || phase!="editing");
+                    ImGui::BeginDisabled(!canEdit || pending || dirty || comparing || clipboardPending ||
+                        (!multiEdit && (draft!=baseDraft || phase!="editing")));
                     const auto label="叠加 "+std::to_string(overlayIndex+1)+"/"+std::to_string(overlays.size());
-                    if(MenuControls::button(label.c_str(),scale,true)){
-                        do {overlayIndex=(overlayIndex+1)%int(overlays.size());}while(overlays[overlayIndex].is_null());
-                        baseDraft["fill"]=overlays[overlayIndex];openedDraft=baseDraft;
-                        replaceDraft(baseDraft);history={draft};historyIndex=0;dirty=historyDirty=false;
-                        std::cout<<Json{{"type","gradient.slot"},{"index",overlayIndex}}.dump()<<std::endl;
+                    const int previous=overlayIndex;
+                    if(MenuControls::button(label.c_str(),scale,true) && selectNextOverlay()){
+                        std::cout<<Json{{"type","gradient.slot"},{"previous",previous},{"index",overlayIndex}}.dump()<<std::endl;
                     }
                     ImGui::EndDisabled();
                     if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip|ImGuiHoveredFlags_AllowWhenDisabled))
-                        MenuControls::tip("点击切换可编辑的渐变叠加，修改后请先应用或还原",scale);
+                        MenuControls::tip(multiEdit?"切换渐变叠加，应用时一起保存各条修改":"点击切换可编辑的渐变叠加，修改后请先应用或还原",scale);
                 }
                 if(paint().at("options").at("style")!="radial"){
                     const float angleX=closeX-fieldWidth*scale-ImGui::GetStyle().ItemSpacing.x;

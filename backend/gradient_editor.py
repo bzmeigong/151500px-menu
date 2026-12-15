@@ -134,14 +134,20 @@ def checked_draft(base, draft):
 LEGACY_CSS_DRAFT_REVISION = 'legacy-css-draft:v1'
 
 
-def load_draft(path, base, *, include_css_mode=False):
+def load_draft(path, base, *, include_css_mode=False, overlay_edits=None):
     if not path.exists():
         return (base, False) if include_css_mode else base
     if path.stat().st_size > 65536:
         raise ValueError('原渐变草稿过大，已保留')
     try:
         value = json.loads(path.read_text('utf-8'))
-        if isinstance(value,dict):value.pop('overlay_index',None)
+        if not isinstance(value,dict):raise ValueError('无效草稿')
+        value.pop('overlay_index',None)
+        if 'overlay_edits' in value:
+            edits=value.pop('overlay_edits')
+            if overlay_edits is None or not isinstance(edits,list):
+                raise ValueError('当前版本不能加载多条渐变叠加')
+            overlay_edits.extend(edits)
         for channel in ('fill', 'stroke'):
             if base[channel]['kind'] == 'gradient' and isinstance(value.get(channel), dict):
                 options = value[channel].get('options')
@@ -222,6 +228,8 @@ class GradientEditor:
         self.message = ''
         self.effect_target = False
         self.effect_slots = []
+        self.effect_edits = {}
+        self.multi_edit = False
         self.effect_index = 0
         self.map_context = None
         self.map_generation = None
@@ -663,6 +671,7 @@ class GradientEditor:
             await self.send({'type':'gradient.open','phase':self.phase,'message':self.message,'draft':self.draft,'base':self.base,
                              'title':self.title,'live':self.live,'theme':self.theme,'font':self.font,'channel':self.channel,
                              'overlays':self.effect_slots,'overlay_index':self.effect_index,
+                             'multi_edit':self.multi_edit,'overlay_edits':self.other_effects(self.effect_index),
                              'legacy_preview':self.legacy_preview,'clipboard':None if self.map_context else self.clipboard_for_document(),
                              'vector':self.vector,'layer_tint':self.tint if len(self.target['layer_ids'])==1 else '',
                              **self.map_tags()})
@@ -765,7 +774,7 @@ class GradientEditor:
             except (RuntimeError, OSError):
                 return
             value = self.base if active else self.draft
-            if preview.update({**value, 'revision': self.revision or value['revision']}, immediate=True):
+            if self.update_preview(preview,value,original=active):
                 self.compared_preview = preview if active else None
                 self.compare_release_pending = False
 
@@ -812,13 +821,20 @@ class GradientEditor:
                 self.preview.navigate(event, view=self.view)
             return view_task
         if action == 'gradient.slot':
-            index=event.get('index')
-            if (not self.effect_target or self.phase!='editing' or self.preview or self.draft!=self.base or
-                    type(index) is not int or not 0<=index<len(self.effect_slots) or not self.effect_slots[index]):
-                raise ValueError('当前不可切换渐变叠加')
-            await self.flush_draft()
-            self.effect_index=index
-            self.base=self.draft={**self.base,'fill':self.effect_slots[index]}
+            async with self.lock:
+                index=event.get('index')
+                if (not self.effect_target or self.phase not in ('editing','preview') or
+                        not self.multi_edit and (self.preview or self.draft!=self.base) or
+                        event.get('previous',self.effect_index)!=self.effect_index or
+                        type(index) is not int or not 0<=index<len(self.effect_slots) or not self.effect_slots[index]):
+                    raise ValueError('当前不可切换渐变叠加')
+                await self.flush_draft()
+                self.effect_index=index
+                self.base={**self.base,'fill':self.effect_slots[index]}
+                self.draft={**self.base,'fill':self.effect_edits.get(index,self.effect_slots[index])}
+                if self.effect_edits:
+                    self.draft_dirty=True
+                    await self.flush_draft()
             return view_task
         if action == 'gradient.compare':
             await self.compare_original(event.get('active'))
@@ -1040,7 +1056,7 @@ class GradientEditor:
         # restored drafts on Photoshop's own canvas until an actual edit.
         if (generation == self.view_generation and (not self.legacy_preview and entering and not self.initial_preview_attempted or self.resume_preview_after_view)
                 and self.live and view is not None
-                and self.phase == 'editing' and not self.cancel_requested and self.draft != self.base):
+                and self.phase == 'editing' and not self.cancel_requested and (self.draft != self.base or self.effect_edits)):
             if self.legacy_preview:
                 # F/rotation require the PS view command to finish first. A
                 # changed, unsupported view must not start blocking COM.
@@ -1297,7 +1313,19 @@ class GradientEditor:
                         raise ValueError('原叠加渐变草稿位置不匹配')
                     self.base={**self.base,'fill':slots[index]}
                 self.effect_slots,self.effect_index=slots,index
-                self.draft, saved_css = await asyncio.to_thread(load_draft, self.path, self.base, include_css_mode=True)
+                self.multi_edit=len(slots)>1 and observed.get('multi_edit') is True
+                self.effect_edits={}
+                edits=[]
+                self.draft, saved_css = await asyncio.to_thread(load_draft, self.path, self.base, include_css_mode=True,
+                    overlay_edits=edits if self.multi_edit else None)
+                for edit in edits:
+                    i=edit.get('index') if isinstance(edit,dict) else None
+                    if (type(i) is not int or not 0<=i<len(slots) or i==index or not slots[i] or
+                            i in self.effect_edits or set(edit)!={'index','gradient'}):
+                        raise ValueError('多条叠加渐变草稿位置不匹配，已保留')
+                    self.effect_edits[i]=checked_draft({**self.base,'fill':slots[i]},
+                        {**self.base,'fill':edit['gradient']})['fill']
+                if self.multi_edit and self.base!=self.draft:self.effect_edits[index]=self.draft['fill']
                 if map_context:
                     gradient_map.gradient(self.draft['fill'])
                 self.target, self.owner, self.panel_hint, self.channel = target, owner, panel_hint, channel
@@ -1325,7 +1353,7 @@ class GradientEditor:
                 if effect:self.title += ' · 叠加渐变'
                 if map_edit:self.title = '渐变映射' if not any(shape.get(k) for k in ('document_name','layer_name')) else self.title+' · 渐变映射'
                 self.phase = 'editing'
-                self.message = '已恢复上次草稿' if self.draft != self.base else ''
+                self.message = '已恢复上次草稿' if self.draft != self.base or self.effect_edits else ''
                 if self.live and self.legacy_preview:
                     # Prime only the module search order during editor setup.
                     # Preview start always performs its own current checks.
@@ -1342,8 +1370,28 @@ class GradientEditor:
                 await asyncio.to_thread(desktop.hide_if_epoch, epoch, False)
         return {'message': '渐变编辑已打开'}
 
+    def other_effects(self,index):
+        return [{'index':i,'gradient':fill} for i,fill in sorted(self.effect_edits.items()) if i!=index]
+
+    def update_preview(self,preview,value,*,original=False,commit=None):
+        options={'immediate':True}
+        if commit is not None:options['commit']=commit
+        if self.multi_edit:
+            # Keep the original preview slot fixed. Every frame represents all
+            # pending edits, even if a fast drag skipped an intermediate frame.
+            anchor=preview.effect_index
+            fill=self.effect_slots[anchor]
+            if not original:
+                fill=self.effect_edits.get(anchor,fill)
+                options['effect_changes']=self.other_effects(anchor)
+            value={**value,'fill':fill}
+        return preview.update({**value,'revision':self.revision or value['revision']},**options)
+
     async def save(self, value):
         if value == self.draft:return False
+        if self.multi_edit:
+            if value==self.base:self.effect_edits.pop(self.effect_index,None)
+            else:self.effect_edits[self.effect_index]=value['fill']
         self.draft = value
         self.draft_dirty = True
         if self.draft_timer:self.draft_timer.cancel()
@@ -1370,6 +1418,10 @@ class GradientEditor:
                 value, local_css = self.draft, self.legacy_css_draft
                 stored = {**value, 'revision':LEGACY_CSS_DRAFT_REVISION} if local_css else value
                 if self.effect_slots:stored={**stored,'overlay_index':self.effect_index}
+                edits=self.other_effects(self.effect_index)
+                if edits:stored={**stored,'overlay_edits':edits}
+                if self.multi_edit and len(json.dumps(stored,ensure_ascii=False,indent=2).replace('\n',os.linesep).encode('utf-8'))>65536:
+                    raise ValueError('叠加渐变草稿超出保存上限，请减少色标或分次应用')
                 await asyncio.to_thread(write_draft, self.path, stored)
                 if value is self.draft and local_css == self.legacy_css_draft:
                     self.draft_dirty = False
@@ -1442,12 +1494,15 @@ class GradientEditor:
         preview.gradient_view = self.view
         preview.prepared = preparing
         if self.effect_target:preview.effect_index=self.effect_index
+        if self.multi_edit:
+            preview.multi_edit=True
+            preview.effect_changes=self.other_effects(self.effect_index)
         if self.legacy_preview and released:
             preview.release_drag()
         preview.owner_hwnd = self.owner
         preview.panel_hint = self.panel_hint
         if commit:
-            preview.update(value, commit=True)
+            self.update_preview(preview,value,commit=True)
         self.phase = 'applying' if commit else 'preview'
         self.preview = self.app._mask_preview = self.app.desktop.mask_preview = preview
         self.task = self.app._mask_preview_task = asyncio.create_task(self.run_live(preview))
@@ -1463,6 +1518,8 @@ class GradientEditor:
             if self.phase not in allowed:
                 raise RuntimeError('渐变编辑已结束或正在确认')
             cancel = action == 'gradient.cancel'
+            if self.multi_edit and 'draft' in args and view_generation is None and args.get('overlay_index')!=self.effect_index:
+                raise ValueError('叠加渐变位置已改变')
             if cancel:
                 self.cancel_requested = True
             value = self.check_window_draft(args.get('draft')) if not cancel or 'draft' in args else None
@@ -1509,15 +1566,14 @@ class GradientEditor:
                     self.phase = 'closing'
                     self.preview.cancel()
                     return
-                if (changed or commit) and not self.preview.update(
-                        {**value, 'revision':self.revision or value['revision']}, commit=commit, immediate=True):
+                if (changed or commit) and not self.update_preview(self.preview,value,commit=commit):
                     raise RuntimeError('上次渐变预览正在结束，草稿已保留')
                 if commit:
                     self.phase = 'applying'
                 elif self.legacy_preview and args.get('pointerReleased') is True:
                     self.preview.release_drag()
                 if delayed_flush:await self.flush_draft()
-            elif value != self.base and (commit or self.live and (changed or not self.legacy_preview or view_generation is not None)):
+            elif (value != self.base or self.effect_edits) and (commit or self.live and (changed or not self.legacy_preview or view_generation is not None)):
                 require_available(self.app)
                 if self.live and self.view is None:
                     try:self.view = await self.read_view()
@@ -1597,7 +1653,9 @@ class GradientEditor:
                            'baseline':self.base['fill'],'gradient':value['fill']}
                 result = await self.app.bridge.execute_gradient_map(payload,**routing)
             elif self.effect_target:
-                result = await self.app.bridge.execute_gradient_effect(value['revision'],value['fill'],**routing,**({'effect_index':self.effect_index} if self.effect_slots else {}))
+                if self.effect_slots:routing['effect_index']=self.effect_index
+                if self.multi_edit:routing['effect_changes']=self.other_effects(self.effect_index)
+                result = await self.app.bridge.execute_gradient_effect(value['revision'],value['fill'],**routing)
             else:
                 result = await self.app.bridge.execute_shape(value,**routing)
             await self.finished(result)

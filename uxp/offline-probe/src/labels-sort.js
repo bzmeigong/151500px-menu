@@ -1,4 +1,4 @@
-const {sameDescriptor,documentLayerCount,readLayerEffects}=require('./core.js');
+const {sameDescriptor,documentLayerCount,readLayerEffects,effectPayload}=require('./core.js');
 
 // One mark per Photoshop session. Only selecting destination layers can
 // change the selection without invalidating the original move.
@@ -310,7 +310,7 @@ function createLayerMove(ps,session,capture,readNativeTree) {
 
 // Fixed reference-Caps actions. No menu letters, synthetic keys or IME changes.
 function createCapsActions(ps,session,capture,selectionContext,readNativeTree,captureSelection,nativeSelection=false,clipboardLayerWritable) {
-  let styleClipboard=false;
+  let styleClipboard=null;
   // The native strategy prepares fresh feedback after modal exit; its DOM copy is discarded.
   const readFeedback=()=>nativeSelection?null:selectionContext();
   const commands=['moveDocumentTop','moveDocumentBottom','selectAbove','selectBelow','extendAbove','extendBelow','moveUp','moveDown','copyStyle','pasteStyle','editStyle','convertSmartObject','convertSmartObjectsIndividually','renameLayer'];
@@ -337,7 +337,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
         ids.some((id,index)=>!Number.isSafeInteger(id) || id<1 || index>0 && ids[index-1]>=id))throw Error('Caps target changed');
     const sameTarget=value=>value.session===session && value.document_id===target.document_id &&
       value.active_layer_id===target.active_layer_id && value.layer_ids.join(',')===ids.join(',');
-    const layerFields=['layerID','layerEffects','itemIndex','parentLayerID','layerLocking','background','visible'];
+    const layerFields=['layerID','layerEffects','itemIndex','parentLayerID','layerLocking','background','visible','layerSection'];
     const docID=target.document_id;
     const documentProperty=name=>({_obj:'get',_target:[{_ref:'property',_property:name},{_ref:'document',_id:docID}],
       _options:{dialogOptions:'dontDisplay'}});
@@ -393,7 +393,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       const parents=rows.map(row=>row.parentLayerID);
       const missingDOM=row=>typeof row.background!=='boolean' || typeof row.visible!=='boolean' ||
         typeof row.layerLocking?.protectAll!=='boolean' || typeof row.layerLocking?.protectPosition!=='boolean';
-      const selected=clipboardProof || parents.some(id=>id>0) || rows.some(missingDOM)?selectedLayers(doc):null;
+      const selected=clipboardProof || parents.some(id=>id>0) || rows.some(row=>missingDOM(row) || !row.layerSection)?selectedLayers(doc):null;
       const position=rows.map(row=>{
         const layer=selected?.get(row.layerID);
         const known=(native,dom)=>typeof native==='boolean'?native:dom;
@@ -402,11 +402,15 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
         const visible=known(row.visible,layer?.visible);
         if(locks.some(value=>typeof value!=='boolean') || typeof visible!=='boolean')throw Error('图层锁定或可见性读回不完整');
         checkUnlocked(locks.some(Boolean) || clipboardProof && !clipboardLayerWritable(layer,true));
-        return [row.layerID,row.itemIndex,row.parentLayerID,visible];
+        const section=row.layerSection?._value;
+        if(section!==undefined && !['layerSectionStart','layerSectionContent'].includes(section) ||
+           section===undefined && layer?.kind==null)throw Error('无法核对图层组类型');
+        const group=section===undefined?layer.kind===ps.constants.LayerKind.GROUP:section==='layerSectionStart';
+        return [row.layerID,row.itemIndex,row.parentLayerID,visible,group];
       });
       const ancestors=ancestorState(parents,selected,clipboardProof);
       checkDocument();
-      return {scope:'native',effects:rows.map(row=>row.layerEffects??null),
+      return {scope:'native',hasGroup:position.some(row=>row[4]),effects:rows.map(row=>row.layerEffects??null),
         structure:[total,position,ancestors]};
     }
     async function legacySnapshot(doc,clipboardProof) {
@@ -429,7 +433,8 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       }
       walk(doc.layers,null);
       if(ids.some(id=>!tree.some(row=>row[0]===id)) || !sameTarget(await capture()))throw Error('Caps target changed');
-      return {scope:'legacy',effects:rows.map(row=>row.layerEffects??null),structure:[tree,ancestors]};
+      return {scope:'legacy',hasGroup:ids.some(id=>selected.get(id).kind===ps.constants.LayerKind.GROUP),
+        effects:rows.map(row=>row.layerEffects??null),structure:[tree,ancestors]};
     }
     async function snapshot(doc,scope,clipboardProof=false){
       checkDocument();
@@ -439,6 +444,38 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
         if(scope==='native')throw Error('粘贴样式图层状态读回不完整');
       }
       return legacySnapshot(doc,clipboardProof);
+    }
+    async function play(commands) {
+      const results=await ps.action.batchPlay(commands,{});
+      if(!Array.isArray(results) || results.length!==commands.length)throw Error('图层样式粘贴回执不完整');
+      for(const result of results)if(!result || result._obj==='error'){
+        const error=Error(result?.message || 'Photoshop rejected command');error.cancelled=result?.result===-128;throw error;
+      }
+    }
+    async function pasteGroupSelection(source,check) {
+      const select=(id,add=false)=>({_obj:'select',_target:[{_ref:'layer',_id:id},{_ref:'document',_id:docID}],
+        ...(add?{selectionModifier:{_enum:'selectionModifierType',_value:'addToSelection'}}:{}),
+        makeVisible:false,_options:{dialogOptions:'silent'}});
+      const set=id=>({_obj:'set',_target:[{_ref:'property',_property:'layerEffects'},
+        {_ref:'layer',_id:id},{_ref:'document',_id:docID}],to:effectPayload(source),_options:{dialogOptions:'silent'}});
+      if(ids.length===1)return play([set(ids[0])]);
+      // PS rejects Set on a multi-selection even with an explicit layer ID.
+      // Restore the original active layer last, within the suspended history.
+      const order=ids.filter(id=>id!==target.active_layer_id).concat(target.active_layer_id);
+      try {
+        for(const id of ids){
+          check();checkDocument();
+          await play([select(id)]);
+          const current=await captureSelection();
+          if(current.session!==session || current.document_id!==docID || current.active_layer_id!==id ||
+             current.layer_ids.length!==1 || current.layer_ids[0]!==id)throw Error('样式目标选择已改变');
+          check();checkDocument();
+          await play([set(id)]);
+        }
+      } finally {
+        checkDocument();
+        await play(order.map((id,i)=>select(id,i>0)));
+      }
     }
     let uncertain=false,committed=false;
     try{return await ps.core.executeAsModal(async context=>{
@@ -460,14 +497,17 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
         // batch is the final check before Photoshop's selection-based paste.
         try {before=await snapshot(doc,null,knownStyle);}
         finally {timings.before_snapshot_ms=Date.now()-at;at=Date.now();}
+        // Photoshop 24 pasteEffects descends through groups, even into
+        // unselected children. Address every selected ID in a mixed batch.
+        const source=before.hasGroup?styleClipboard:null;
+        if(before.hasGroup && !source)throw Error('请先用 Caps+C 复制图层样式，再粘贴到组');
         check();attempted=true;
-        const [result]=await ps.action.batchPlay([{_obj:'pasteEffects',_options:{dialogOptions:'dontDisplay'}}],{});
+        if(source)await pasteGroupSelection(source,check);
+        else await play([{_obj:'pasteEffects',_options:{dialogOptions:'dontDisplay'}}]);
         timings.write_ms=Date.now()-at;at=Date.now();
-        if(!result || result._obj==='error'){
-          const error=Error(result?.message || 'Photoshop rejected command');error.cancelled=result?.result===-128;throw error;
-        }
         const after=await snapshot(doc,before.scope);
-        if(after.effects.some(value=>!value) || !sameDescriptor(after.structure,before.structure))
+        if(after.effects.some(value=>!value || source && !sameDescriptor(source,value)) ||
+           after.hasGroup!==before.hasGroup || !sameDescriptor(after.structure,before.structure))
           throw Error('粘贴样式未通过读回核验');
         timings.after_snapshot_ms=Date.now()-at;at=Date.now();
         const feedback=readFeedback();
@@ -542,7 +582,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
         if(source)source.check();
         if(timings)timings.postcheck_ms=Date.now()-after;
         const feedback=source?null:readFeedback();
-        styleClipboard=true;
+        styleClipboard=effects;
         return {verified:true,count:ids.length,command,selection_context:feedback,...(timings?{copy_timing:timings}:{})};
       }catch(error){
         uncertain=!!error.resultUnknown;
@@ -792,7 +832,7 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
       }
     },{commandName:'Menu '+command,interactive:command==='editStyle' || command==='renameLayer',timeOut:0});
   }
-  return {commands,execute,styleClipboard:()=>styleClipboard};
+  return {commands,execute,styleClipboard:()=>!!styleClipboard,clearStyle:()=>{styleClipboard=null;}};
 }
 
 // Snapshot a host-backed color once. Small endpoint rounding errors from a

@@ -16,6 +16,8 @@ class MaskPreview:
         self.epoch = epoch
         self.trace = trace is True
         self.paint = parameters(paint)
+        self.effect_changes = []
+        self.multi_edit = False
         self.has_mask = 'mask' in self.paint
         self.revision = self.paint['revision']
         self.phase = 'preview'
@@ -65,10 +67,13 @@ class MaskPreview:
             except (OSError,ValueError,TypeError):return False
         return self.execution_exited
 
-    def update(self, paint, commit=False, return_to_menu=False, *, immediate=False):
+    def update(self, paint, commit=False, return_to_menu=False, *, immediate=False, effect_changes=None):
         if type(return_to_menu) is not bool or return_to_menu and not commit:
             raise ValueError("返回菜单只能确认当前预览")
         value = parameters(paint)
+        changes=effect_changes or []
+        if changes and not self.multi_edit:
+            raise ValueError('当前预览不支持多条叠加渐变')
         if value['revision'] != self.revision or ('mask' in value) != self.has_mask or value.get('mask_batch')!=self.paint.get('mask_batch'):
             raise ValueError('预览草稿身份已改变')
         with self.lock:
@@ -76,8 +81,9 @@ class MaskPreview:
                 return False
             # Drag events can quantize to the same mask or gradient. A commit
             # always gets its own sequence, even when its paint is unchanged.
-            if not commit and value == self.paint:
+            if not commit and value == self.paint and changes==self.effect_changes:
                 return True
+            self.effect_changes=changes
             self.paint = value
             self.seq += 1
             self.paint_seq = self.seq
@@ -235,6 +241,8 @@ class MaskPreview:
                 if key==self.published and time.monotonic()-self.published_at<.5:return
                 value = {**identity, 'seq': self.seq, 'phase': self.phase,
                          'lease_until_ms': int(time.time()*1000)+4000, 'paint': self.paint}
+                if self.effect_changes and self.phase!='cancel':
+                    value['paint']={**self.paint,'effect_changes':self.effect_changes}
                 if self.navigation and self.phase=='preview':
                     value['navigation']=self.navigation
                 if self.phase=='cancel' and self.rotation_exit:

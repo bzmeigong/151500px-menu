@@ -5,6 +5,19 @@ function implicitShapeStroke(raw) {
     (!width || ['pixelsUnit','pointsUnit'].includes(width._unit) && Math.abs(width._value-1)<=.01);
 }
 
+// Full layer reads include empty shadow slots. Serializing their default
+// contour through batchPlay can change its name. Leave only absent, disabled
+// singleton slots to Photoshop. Compare the complete readback including them.
+function effectPayload(fx){
+    const payload={...fx,_obj:'layerEffects'};
+    for(const key of ['innerShadowMulti','dropShadowMulti']){
+        const list=fx[key],shadow=list?.[0],curve=shadow?.transferSpec;
+        if(Array.isArray(list)&&list.length===1&&shadow?.enabled===false&&shadow.present===false&&
+           ['Linear','$$/Contours/Defaults/Linear=Linear'].includes(curve?.name)&&Object.keys(curve).every(k=>k==='_obj'||k==='name'))delete payload[key];
+    }
+    return payload;
+}
+
 function sameDescriptor(left,right) {
   if(left===right)return true;
   if(!left || !right || typeof left!=='object' || typeof right!=='object' || Array.isArray(left)!==Array.isArray(right))return false;
@@ -160,4 +173,4 @@ function createStabilityFixture(ps,session,capture,documentTarget) {
   return {read,guard,accept,execute};
 }
 
-module.exports={implicitShapeStroke,sameDescriptor,documentLayerCount,readLayerEffects,createStabilityFixture};
+module.exports={implicitShapeStroke,effectPayload,sameDescriptor,documentLayerCount,readLayerEffects,createStabilityFixture};

@@ -58,6 +58,7 @@ function fixture(historyIds=[88,89,90]) {
     assert.ok(suspended);
     const originalEffects=native.layerEffects;
     events.push('set');native.layerEffects=clone(d.to);
+    if(flags.siblingChanged)native.layerEffects.gradientFillMulti[1].opacity._value=17;
     if(Object.hasOwn(originalEffects,'_obj'))native.layerEffects._obj=originalEffects._obj;
     else delete native.layerEffects._obj;
     if(flags.storedAngle!==undefined)native.layerEffects.gradientFill.angle._value=flags.storedAngle;
@@ -200,6 +201,36 @@ async function verifyDurableReceipt(rollbackLost) {
 }
 
 async function main() {
+  for(const mode of ['both','sibling','duplicate','disabled','changed','corrupt']){
+    const f=fixture(),fx=f.native().layerEffects;
+    fx.gradientFillMulti=[clone(fx.gradientFill),clone(fx.gradientFill),clone(fx.gradientFill)];
+    delete fx.gradientFill;
+    fx.gradientFillMulti[1].opacity={_unit:'percentUnit',_value:57};
+    if(mode==='disabled')fx.gradientFillMulti[1].enabled=false;
+    const obs=await f.read();assert.equal(obs.multi_edit,true);
+    const gradient=clone(obs.overlays[0]),second=clone(obs.overlays[1]||gradient);
+    if(mode!=='sibling')gradient.options.angle=31.01;
+    second.options.angle=83.02;
+    const changes=[{index:1,gradient:second}];
+    if(mode==='duplicate')changes.push(changes[0]);
+    if(mode==='changed')fx.gradientFillMulti[2].enabled=false;
+    f.flags.siblingChanged=mode==='corrupt';
+    const before=clone(f.native());
+    const write=()=>f.write(obs,gradient,{effect_gradient:{revision:obs.revision,index:0,gradient,changes}});
+    if(mode==='both'||mode==='sibling'){
+      await write();
+      assert.deepEqual(f.events,['suspend','set','commit']);
+      const list=f.native().layerEffects.gradientFillMulti;
+      assert.equal(list[0].angle._value,gradient.options.angle);
+      assert.equal(list[1].angle._value,83.02);
+      assert.equal(list[1].opacity._value,57);
+      assert.deepEqual(list[2],before.layerEffects.gradientFillMulti[2]);
+    }else{
+      await assert.rejects(write);
+      assert.deepEqual(f.events,mode==='corrupt'?['suspend','set','rollback']:[]);
+      assert.deepEqual(f.native(),before);
+    }
+  }
   for(const mismatch of [false,true]){
     const f=fixture(),fx=f.native().layerEffects;
     fx.gradientFillMulti=[clone(fx.gradientFill),clone(fx.gradientFill)];delete fx.gradientFill;

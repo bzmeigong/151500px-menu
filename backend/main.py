@@ -1179,12 +1179,16 @@ class Application(web.Application):
                     return {"message":"已忽略旧菜单事件"}
                 if action in ("panel.open","panel.context") or action=="panel.toggle" and not self.desktop.visible:
                     await self.broadcast({"type":"popup.prepare","mode":"context" if action=="panel.context" else "quick"})
+                options={}
+                tick=args.get('event_tick_ms')
+                if action in ('panel.hold_begin','panel.toggle') and type(tick) is int and 0<tick<2**64:
+                    options['trigger_tick']=tick
                 if action in ("panel.hold_begin","panel.hold_release") and 'cursor' in args:
                     cursor=args['cursor']
                     if not isinstance(cursor,list) or len(cursor)!=2 or any(type(v) is not int or not -2147483648<=v<=2147483647 for v in cursor):
                         raise ValueError('无效的松键鼠标坐标')
-                    return await asyncio.to_thread(getattr(self.desktop,action.split('.')[1]),cursor=cursor)
-                return await asyncio.to_thread(getattr(self.desktop, action.split(".")[1]))
+                    options['cursor']=cursor
+                return await asyncio.to_thread(getattr(self.desktop, action.split(".")[1]),**options)
         if action == "overlay.ready":
             if not self.desktop:
                 raise RuntimeError("原生菜单未启动")
@@ -1344,7 +1348,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
         try:
             event_args = {}
             if isinstance(action, dict):
-                event_args = {key:action[key] for key in ('menu_epoch','cursor','params','after_action','return_to_menu','input_guard','frame_id','frame_solo') if key in action}
+                event_args = {key:action[key] for key in ('menu_epoch','cursor','params','after_action','return_to_menu','input_guard','frame_id','frame_solo','event_tick_ms') if key in action}
                 action = action['action']
                 if 'menu_epoch' in event_args and (not app.desktop or event_args['menu_epoch'] != app.desktop.menu_epoch):
                     return

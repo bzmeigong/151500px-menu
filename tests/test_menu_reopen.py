@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -15,6 +16,27 @@ def pie_bounds(*args, **kwargs):
 
 
 class MenuFocusTests(unittest.TestCase):
+    def test_early_first_frame_waits_for_its_own_open_timing(self):
+        desktop=Desktop('http://localhost',lambda action:None)
+        desktop.hook_event_log=Mock()
+        started=threading.Event()
+        def frames():
+            started.set()
+            for epoch in (3,3,4):
+                yield json.dumps(dict(type='menu.first_frame',epoch=epoch,tick_ms=1042))
+        process=desktop.process=SimpleNamespace(stdout=frames())
+        worker=threading.Thread(target=desktop._menu_events,args=(process,))
+        with desktop.window_lock:
+            worker.start()
+            self.assertTrue(started.wait(2))
+            desktop._open_e2e_by_epoch[3]=dict(hook_tick_ms=1000,setup_ms=1.2,show_ms=60.1)
+            desktop._open_e2e_by_epoch[4]=dict(hook_tick_ms=0,setup_ms=2,show_ms=3)
+        worker.join(2)
+        self.assertFalse(worker.is_alive())
+        rows=[c.kwargs for c in desktop.hook_event_log.append.call_args_list]
+        self.assertEqual(rows,[dict(epoch=3,e2e_ms=42,setup_ms=1.2,show_ms=60.1),
+                               dict(epoch=4,e2e_ms=None,setup_ms=2,show_ms=3)])
+
     def test_floating_document_popup_uses_main_owner_and_survives_document_hide(self):
         desktop = Desktop('http://localhost', lambda action:None)
         desktop.hwnd = 2
@@ -272,8 +294,17 @@ class MenuFocusTests(unittest.TestCase):
         desktop.visible = False
         desktop.open = Mock(return_value={'message':'opened'})
         desktop.hold_begin()
-        desktop.open.assert_called_once_with(hold=True,origin=None,activate=False)
+        desktop.open.assert_called_once_with(hold=True,origin=None,activate=False,trigger_tick=0)
         self.assertTrue(desktop.hold_active)
+
+    def test_trigger_clock_belongs_only_to_the_open_that_received_it(self):
+        desktop = Desktop('http://localhost', lambda action:None)
+        desktop.visible = False
+        desktop._open = Mock()
+        desktop.hold_begin(trigger_tick=123)
+        desktop.toggle(trigger_tick=456)
+        desktop.open(context=True)
+        self.assertEqual([c.kwargs['trigger_tick'] for c in desktop._open.call_args_list], [123,456,0])
 
     def test_hold_release_is_once_and_hidden_menu_does_not_execute(self):
         desktop = Desktop('http://localhost', lambda action:None)
@@ -320,7 +351,7 @@ class MenuFocusTests(unittest.TestCase):
     def test_deferred_begin_keeps_the_original_physical_press_position(self):
         desktop=Desktop('http://localhost',lambda action:None);desktop.open=Mock(return_value={'message':'opened'})
         desktop.hold_begin(cursor=[-400,200])
-        desktop.open.assert_called_once_with(hold=True,origin=[-400,200],activate=False)
+        desktop.open.assert_called_once_with(hold=True,origin=[-400,200],activate=False,trigger_tick=0)
 
     def test_hold_release_after_focus_change_cancels_without_execution(self):
         desktop = Desktop('http://localhost', lambda action:None)
@@ -399,7 +430,7 @@ class MenuFocusTests(unittest.TestCase):
         desktop.open = Mock(side_effect=reopen)
         desktop.hold_begin()
         self.assertTrue(desktop.visible and desktop.hold_active)
-        desktop.open.assert_called_once_with(hold=True,origin=None,activate=False)
+        desktop.open.assert_called_once_with(hold=True,origin=None,activate=False,trigger_tick=0)
 
     def test_close_never_restores_over_another_application(self):
         desktop = Desktop('http://localhost', lambda action:None)

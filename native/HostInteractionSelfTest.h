@@ -324,6 +324,20 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         const auto gradient=Json::parse(R"({"kind":"gradient","method":"perceptual","stops":[{"location":0,"midpoint":30,"rgb":[24,60,92]},{"location":4096,"midpoint":50,"rgb":[255,255,255]}],"opacity_stops":[{"location":0,"midpoint":40,"opacity":90},{"location":4096,"midpoint":50,"opacity":100}],"options":{"style":"linear","angle":90,"scale":100,"smoothness":4096,"reverse":false,"dither":true,"align":true}})");
         {
             using Canvas=GradientCanvasPanel;
+            GradientPanel slots;
+            slots.phase="preview";slots.multiEdit=true;
+            slots.overlays=slots.overlayDrafts=Json::array({gradient,nullptr,gradient});
+            slots.baseDraft=slots.draft=Json{{"fill",gradient}};
+            slots.draft["fill"]["options"]["angle"]=37.5;
+            slots.pending=true;
+            if(slots.selectNextOverlay())throw std::runtime_error("Unacknowledged overlay switched");
+            slots.pending=false;
+            if(!slots.selectNextOverlay() || slots.overlayIndex!=2 || slots.draft!=slots.baseDraft)
+                throw std::runtime_error("Could not skip a disabled overlay");
+            slots.draft["fill"]["options"]["angle"]=84;
+            if(!slots.selectNextOverlay() || slots.overlayIndex!=0 || slots.draft["fill"]["options"]["angle"]!=37.5 ||
+               slots.overlayDrafts[2]["options"]["angle"]!=84 || slots.baseDraft["fill"]!=gradient)
+                throw std::runtime_error("Overlay draft lost across switches");
             Canvas::View orientation;
             orientation.m={.5,0,0,.5,-30,19};
             if(orientation.rotated())throw std::runtime_error("Zoom or pan treated as rotation");

@@ -1,4 +1,4 @@
-const {implicitShapeStroke,readLayerEffects}=require('./core.js');
+const {implicitShapeStroke,readLayerEffects,effectPayload}=require('./core.js');
 const {nativeSelectionProperty}=require('./layer-context.js');
 
 function createShapePaint(ps,session,capture,selectionContext,legacyPreview=false) {
@@ -409,18 +409,6 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     const {gradientFill,__siblings,...rest}=value;
     return {...rest,gradientFillMulti:__siblings.map((item,i)=>i===index?gradientFill:item)};
   }
-  // Full layer reads include empty shadow slots. Serializing their default
-  // contour through batchPlay can change its name. Leave only absent, disabled
-  // singleton slots to Photoshop. Compare the complete readback including them.
-  function effectPayload(fx){
-      const payload={...fx,_obj:'layerEffects'};
-      for(const key of ['innerShadowMulti','dropShadowMulti']){
-          const list=fx[key],shadow=list?.[0],curve=shadow?.transferSpec;
-          if(Array.isArray(list)&&list.length===1&&shadow?.enabled===false&&shadow.present===false&&
-             ['Linear','$$/Contours/Defaults/Linear=Linear'].includes(curve?.name)&&Object.keys(curve).every(k=>k==='_obj'||k==='name'))delete payload[key];
-      }
-      return payload;
-  }
   async function readEffect(expected,diagnostic=null,{compareProperties=true,index=0}={}) {
     const {doc,anchor,identity}=effectTarget(expected),history=effectHistory(doc);
     const [row]=await readLayerEffects(ps,doc,[anchor.id],true,false,false,['adjustment','layerFXVisible','layerLocking','layerKind'],
@@ -460,7 +448,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     effectObservation={revision,history:state.history,signature:state.signature,target:valueKey(expected)};
     let documentPath='';try {if(typeof state.doc.path==='string')documentPath=state.doc.path;}catch(_){}
     return {available:true,revision,gradient:overlays?overlays[index]:state.gradient,target:expected,
-      ...(overlays?{overlays,overlay_index:index}:{}),
+      ...(overlays?{overlays,overlay_index:index,multi_edit:overlays.length>1}:{}),
       color:documentColor(state.doc),
       document_path:documentPath,document_name:state.doc.name,layer_name:state.anchor.name};
   }
@@ -623,6 +611,41 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     }
     return diagnostic;
   }
+  // A frame describes the entire change set against the original stack. This
+  // also restores a sibling removed from the change set by reset or compare.
+  function patchSiblings(before,index,changes) {
+    const original=before.effects.__siblings;
+    if(changes===undefined)return {effects:before.effects,verify:effects=>effects};
+    if(!original || !Array.isArray(changes) || !changes.length || changes.length>=original.length)
+      throw Error('叠加渐变数量无效');
+    const siblings=original.slice(),checked=new Map();
+    for(const change of changes){
+      const i=change?.index,fill=change?.gradient;
+      if(!Number.isInteger(i) || i===index || !original[i] || checked.has(i) ||
+         fill?.kind!=='gradient' || fill.enabled!==true)throw Error('叠加渐变位置无效');
+      validatePaint(fill);
+      const slot=effectSlot(before.raw,i),base=overlayPaint(slot);
+      if(!base)throw Error('不能修改未启用或不支持的渐变叠加');
+      const next=patchEffect(slot,fill,base);
+      if(!samePaint(overlayPaint(next),fill) || protectedEffect(next)!==protectedEffect(slot))
+        throw Error('叠加渐变含有无法保留的样式数据');
+      siblings[i]=next.gradientFill;
+      checked.set(i,fill);
+    }
+    return {effects:{...before.effects,__siblings:siblings},verify:effects=>{
+      if(!effects?.__siblings || effects.__siblings.length!==original.length)return null;
+      const restored=effects.__siblings.slice();
+      for(const [i,fill] of checked){
+        // Check each edited fill with the normal Photoshop numeric tolerances.
+        // Match its unowned fields exactly, then compare the untouched stack.
+        const slot={gradientFill:restored[i]};
+        if(!overlayPaint(slot) || !samePaint(overlayPaint(slot),fill) ||
+           protectedEffect(slot)!==protectedEffect({gradientFill:original[i]}))return null;
+        restored[i]=original[i];
+      }
+      return {...effects,__siblings:restored};
+    }};
+  }
   async function applyEffect(request,reportWriteMismatch,io=null) {
     const preview=request.command==='shape.preview',expected=request.target;
     if(preview && (!legacyPreview || !io?.gradientView || request.gradient_view_v1!==true ||
@@ -646,9 +669,10 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       const beforePath=effectHistoryPath(before.doc);
       if(beforePath.active!==before.history)throw Error('叠加渐变历史已改变，请重新打开编辑器');
       if(!current())throw Error('叠加渐变请求已取消或过期');
-      if(!preview && samePaint(before.gradient,value.gradient))return {verified:true,count:0,placement_moves:0,target:expected};
+      if(!preview && value.changes===undefined && samePaint(before.gradient,value.gradient))return {verified:true,count:0,placement_moves:0,target:expected};
+      const initial=patchSiblings(before,index,value.changes);
       const history=await context.hostControl.suspendHistory({documentID:expected.document_id,name:'Gradient Overlay'});
-      let historyOpen=true,live=before,stats;
+      let historyOpen=true,live=before,stats,liveChanges;
       try {
         const frame=async (paint,nav)=>{
           if(context.isCancelled || !preview && (!current() || effectTarget(expected).identity!==before.identity))
@@ -658,9 +682,14 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             if(actual.identity!==before.identity || actual.signature!==live.signature || actual.history!==live.history)throw Error('预览期间叠加渐变已改变');
           }
           if(paint.fill.kind!=='gradient' || paint.fill.enabled!==true)throw Error('叠加渐变类型已改变');
-          if(samePaint(live.gradient,paint.fill))return {changed:false};
-          const next=patchEffect(before.effects,paint.fill,before.gradient);
-          const verified=overlayPaint(next),expectedStyle=protectedEffect(next);
+          if(preview && paint.effect_changes!==undefined && request.multi_edit!==true)
+            throw Error('未确认多条渐变叠加预览');
+          const changes=preview?paint.effect_changes:value.changes;
+          const changeKey=changes===undefined?undefined:valueKey(changes);
+          if(changeKey===liveChanges && samePaint(live.gradient,paint.fill))return {changed:false};
+          const stack=preview?patchSiblings(before,index,changes):initial;
+          const next=patchEffect(stack.effects,paint.fill,before.gradient);
+          const verified=overlayPaint(next),expectedStyle=protectedEffect({...before.effects,gradientFill:next.gradientFill});
           if(!samePaint(verified,paint.fill) || protectedEffect(before.effects)!==expectedStyle)
             throw Error('叠加渐变含有无法保留的样式数据');
           const command={_obj:'set',_target:[{_ref:'property',_property:'layerEffects'},
@@ -676,7 +705,8 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           const after=await readEffect(expected,read,{compareProperties:false,index});
           const cancelled=!!context.isCancelled,expired=!preview && !(Date.now()<=request.expires_at_ms);
           const paintMatches=samePaint(after.gradient,verified),fieldsMatch=after.fields===before.fields;
-          const actualStyle=after.gradient?protectedEffect(after.effects):null;
+          const checked=after.gradient?stack.verify(after.effects):null;
+          const actualStyle=checked?protectedEffect(checked):null;
           const styleMatches=actualStyle===null?null:actualStyle===expectedStyle;
           if(cancelled || expired || !paintMatches || !fieldsMatch || !styleMatches) {
             const checks={cancelled,expired,paint_matches:paintMatches,layer_fields_match:fieldsMatch,
@@ -686,7 +716,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             catch(_) {} // A diagnostic formatting error cannot replace the primary failure.
             throw Error('叠加渐变或保留样式读回不符');
           }
-          live=after;
+          live=after;liveChanges=changeKey;
           return {changed:true,receipt,fill:live.gradient};
         };
         if(preview){
@@ -818,6 +848,23 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       const k=Math.hypot(a,b);
       return (b!==0 || a<0) && Math.abs(a-d)<1e-7 && Math.abs(b+c)<1e-7 && k>=.5-1e-7 && k<=2+1e-7;
     };
+    // PS 24 can round the two physical extents independently after a rotated
+    // fit. In that case the ROWS of the inverse transform stay orthogonal.
+    // Only admit a whole-pixel projection of this document at the read zoom.
+    function roundedScale([a,b,c,d],z){
+      if(!b || a*d-b*c<=0 || Math.abs(a*b+c*d)>=1e-7)return 0;
+      const sx=Math.hypot(a,c),sy=Math.hypot(b,d),dpi=Math.round(sx*z);
+      if((dpi!==1 && dpi!==2) || (unit!==undefined && Math.abs(dpi-unit)>1e-4) ||
+         Math.min(sx,sy)<.5 || Math.max(sx,sy)>2 || Math.abs(sx-sy)>.005*Math.min(sx,sy))return 0;
+      const doc=ps.app.activeDocument;
+      if(doc.id!==identity.documentID)return 0;
+      for(const [n,k] of [[doc.width,sx],[doc.height,sy]]){
+        const pixels=n*dpi/k;
+        if(!Number.isInteger(n) || n<1 || n>2048 || pixels<1 ||
+           Math.abs(pixels-Math.round(pixels))>=1e-5 || Math.abs(pixels-n*z)>1)return 0;
+      }
+      return dpi;
+    }
     // PS can round the origin by a fraction of a pixel when pulsing zoom
     // after a native rotation. Check each pulse AND cap total displacement
     // from the last gesture at one quarter of a logical display pixel.
@@ -899,15 +946,16 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       const ack=reply[0],matrix=reply[reply.length-2].viewTransform,z=reply[reply.length-1].zoom;
       if(first && (ack.pxViewVersion!==1 || ack.pxViewReceipt!==seq || !Object.keys(expected).every(k=>ack[k]===expected[k])))invalid();
       if(!Array.isArray(matrix) || matrix.length!==6 || !matrix.every(Number.isFinite) ||
-         !validAxes(matrix) ||
-         !z || !hasUnit(z,'percentUnit') || z._value<.5 || z._value>4 ||
-         (first?!initialAxes(matrix):Math.abs(z._value-wanted)>1e-6 ||
-          !matchesScale(axes(matrix),z._value) ||
+         !z || !hasUnit(z,'percentUnit') || z._value<.5 || z._value>4)invalid();
+      const standard=validAxes(matrix) && (first?initialAxes(matrix):matchesScale(axes(matrix),z._value));
+      const rounded=standard?0:roundedScale(matrix,z._value);
+      if(!standard && !rounded)invalid();
+      if(!first && (Math.abs(z._value-wanted)>1e-6 ||
           !rotation &&
-          (Math.abs(matrix[1]*baseline[0]-matrix[0]*baseline[1])>1e-5 || matrix[0]*baseline[0]+matrix[1]*baseline[1]<=0) ||
+          (Math.abs(matrix[2]*baseline[0]-matrix[0]*baseline[2])>1e-5 || matrix[0]*baseline[0]+matrix[2]*baseline[2]<=0) ||
           !nav && !unchangedView(matrix)))invalid();
       if(readback)readback.push(...reply.slice(readStart,-2));
-      if(first)unit=Math.hypot(matrix[0],matrix[1])*z._value;
+      if(first)unit=rounded || Math.hypot(matrix[0],matrix[1])*z._value;
       if(first || nav)baseline=matrix;
       lastView=matrix;
       ratio=z._value;

@@ -5,6 +5,20 @@ from backend.uxp_bridge import gradient_view_candidate
 
 
 class GradientViewTests(unittest.TestCase):
+    def test_rotated_coprime_fit_requires_physical_pixel_extents_and_new_executor(self):
+        hb=dict(photoshop_version='24.0.1',probe_version='0.3.237',
+                document_redraw_available=False,legacy_preview_available=True)
+        def accepts(matrix):
+            view=dict(document=[601,449],matrix=matrix+[0,0])
+            return gradient_view_candidate(hb,SimpleNamespace(gradient_overlay=True,gradient_view=view),
+                                           {'fill':{'kind':'gradient'}})
+        a,b,c,d=.5380205953707365,-.59741561509287,.5974707949695722,.5379709060631324
+        self.assertTrue(accepts([a,b,c,d]))
+        for bad in ([a,b,c+.001,d],[a,-b,c,-d],[a*1.0001,b,c*1.0001,d],[0,1,-1.2,0]):
+            self.assertFalse(accepts(bad))
+        hb['probe_version']='0.3.236'
+        self.assertFalse(accepts([a,b,c,d]))
+
     def test_rotation_reentry_needs_new_executor_and_matching_axes(self):
         hb=dict(photoshop_version='24.0.1', probe_version='0.3.232',
                 document_redraw_available=False, legacy_preview_available=True)

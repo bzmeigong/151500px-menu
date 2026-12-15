@@ -81,14 +81,22 @@ def gradient_view_candidate(heartbeat, preview, paint):
     if (not isinstance(matrix,(list,tuple)) or len(matrix)!=6 or
             not all(type(n) in (int,float) and math.isfinite(n) for n in matrix)):
         return False
+    if (not isinstance(doc,(list,tuple)) or len(doc)!=2 or
+            not all(type(n) in (int,float) and 0<n<=2048 for n in doc)):
+        return False
     a,b,c,d=matrix[:4]
     aligned = b == c == 0 and a == d and a in (.5,1,2)
     # A fresh native rotation may have a negative or zero diagonal. Only
     # accept orthogonal, equally scaled axes with the original handedness.
     rotated = ((caps.executor or ()) >= (0,3,232) and (b != 0 or a < 0) and
                abs(a-d)<1e-7 and abs(b+c)<1e-7 and .5-1e-7 <= math.hypot(a,b) <= 2+1e-7)
-    return (caps.host == (24,0,1) and (caps.executor or ()) >= (0,3,220)
-            and (aligned or rotated) and len(doc) == 2 and 0 < min(doc) <= max(doc) <= 2048)
+    if not rotated and (caps.executor or ()) >= (0,3,237) and b and a*d-b*c>0 and abs(a*b+c*d)<1e-7:
+        # PS rounds each rotated document extent in physical pixels. The
+        # executor verifies the actual zoom and DPI before the first write.
+        sx,sy=math.hypot(a,c),math.hypot(b,d)
+        if .5<=min(sx,sy)<=max(sx,sy)<=2 and abs(sx-sy)<=.005*min(sx,sy):
+            rotated=all(int(n)==n and abs(n*2/k-round(n*2/k))<1e-5 for n,k in zip(doc,(sx,sy)))
+    return caps.host == (24,0,1) and (caps.executor or ()) >= (0,3,220) and (aligned or rotated)
 
 
 _gradient_module_hint = None
@@ -374,6 +382,10 @@ class UxpTransport:
                     raise RuntimeError('请更新并重新加载 UXP 0.3.20，以支持形状羽化／密度；未提交操作')
                 if payload.get('command')=='shape.preview' and (preview is None or version(heartbeat.get('probe_version'))<(0,3,31)):
                     raise RuntimeError('请更新并重新加载 UXP 0.3.31，以支持颜色及蒙版实时预览；未提交操作')
+                if (payload.get('multi_edit') or 'changes' in payload.get('effect_gradient',{})) and (
+                        version(heartbeat.get('probe_version'))<(0,3,236) or
+                        payload.get('target',{}).get('session')!=heartbeat.get('session')):
+                    raise RuntimeError('多条渐变叠加需要同一会话的 UXP 0.3.236 或更高版本')
                 if 'effect_index' in payload and (payload.get('gradient_view_v1') is not True or
                         version(heartbeat.get('probe_version'))<(0,3,221) or not payload['paint']['revision'].startswith('effect-')):
                     raise RuntimeError('叠加渐变预览协议不匹配')
@@ -1474,6 +1486,7 @@ class UxpBridge(PhotoshopBridge):
                     preview.pause_rotation=(UxpCapabilities.from_heartbeat(heartbeat).executor or ()) >= (0,3,232)
                     if getattr(preview,'effect_index',None) is not None:
                         native_contract['effect_index']=preview.effect_index
+                        if getattr(preview,'multi_edit',False) is True:native_contract['multi_edit']=True
                 response=self.transport.call('set_label',preview=preview,native_preview=native,command=command,target=self._captured_target,paint=params,**native_contract,**({'stability_run':_stability_run} if _stability_run else {}))
                 value=validate(response.get('layer_context'),self._captured_app)
                 self.layer_context=value if fresh(value) else unavailable()
@@ -1485,19 +1498,34 @@ class UxpBridge(PhotoshopBridge):
         if _stability_run:capture=lambda:self._capture_stability(_stability_run)
         return await self._execute_task('shape.paint',before_dispatch,capture=capture,execute=write,interactive=preview is not None)
 
-    async def execute_gradient_effect(self, revision, gradient, *, frozen_target, focus_guard, before_dispatch, effect_index=0):
+    async def execute_gradient_effect(self, revision, gradient, *, frozen_target, focus_guard, before_dispatch, effect_index=0,effect_changes=None):
         from .shape_paint import paint
         gradient=paint(gradient)
         if (not isinstance(revision,str) or not revision.startswith('effect-') or len(revision)>128 or
                 gradient['kind']!='gradient' or gradient['enabled'] is not True):
             raise ValueError('无效的叠加渐变草稿')
+        payload={'revision':revision,'gradient':gradient}
+        if effect_index:payload['index']=effect_index
+        if effect_changes:
+            changes=[]
+            used={effect_index}
+            for item in effect_changes:
+                index=item.get('index') if isinstance(item,dict) else None
+                if type(index) is not int or not 0<=index<32 or index in used:
+                    raise ValueError('无效的叠加渐变位置')
+                used.add(index)
+                fill=paint(item.get('gradient'))
+                if fill['kind']!='gradient' or fill['enabled'] is not True:
+                    raise ValueError('无效的叠加渐变草稿')
+                changes.append({'index':index,'gradient':fill})
+            payload['changes']=changes
         if self.execution_guard:self.execution_guard()
         def write(action):
             focus_guard()
             self.transport.task_id=self._active_task_id;self._uxp_worker_active=True
             try:
                 response=self.transport.call('set_label',command=action,target=self._captured_target,
-                                             effect_gradient={'revision':revision,'gradient':gradient,**({'index':effect_index} if effect_index else {})})
+                                             effect_gradient=payload)
                 value=validate(response.get('layer_context'),self._captured_app)
                 self.layer_context=value if fresh(value) else unavailable()
                 return json.dumps(response['result'])

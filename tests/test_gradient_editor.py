@@ -634,6 +634,76 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         editor.in_scope=Mock(return_value=True)
         return editor,target,snapshot
 
+    async def test_multi_overlay_switch_persist_reopen_and_commit_from_unchanged_slot(self):
+        editor,_,snapshot=self.overlay_opening()
+        snapshot.update(overlays=[deepcopy(snapshot['gradient']),None,deepcopy(snapshot['gradient'])],
+                        overlay_index=0,multi_edit=True)
+        snapshot['overlays'][2]['options']['angle']=135
+        editor.owns_window=Mock(return_value=True)
+        async def switch(i):
+            await editor.dispatch_window_event(SimpleNamespace(shared=False),{'type':'gradient.slot','index':i,'previous':editor.effect_index},None)
+        with patch('backend.gradient_editor.require_available'):
+            await editor.open({'menu_epoch':6},effect=True)
+            draft=deepcopy(editor.base)
+            draft['fill']['options']['angle']=73
+            await editor.request('gradient.update',{'overlay_index':0,'draft':draft})
+            with self.assertRaises(ValueError):await switch(1)
+            await switch(2)
+            self.assertEqual(editor.draft['fill']['options']['angle'],135)
+            with self.assertRaises(ValueError):
+                await editor.request('gradient.apply',{'overlay_index':0,'draft':draft})
+            await editor.request('gradient.cancel',{'overlay_index':2,'draft':editor.draft})
+            editor.app.bridge.execute_gradient_effect.assert_not_awaited()
+            await editor.open({'menu_epoch':6},effect=True)
+            self.assertEqual(editor.effect_index,2)
+            await switch(0)
+            self.assertEqual(editor.draft,draft)
+            await switch(2)
+            await editor.request('gradient.apply',{'overlay_index':2,'draft':editor.draft})
+            await editor.task
+        call=editor.app.bridge.execute_gradient_effect.await_args
+        self.assertEqual(call.kwargs['effect_changes'],[{'index':0,'gradient':draft['fill']}])
+        self.assertEqual(call.kwargs['effect_index'],2)
+        self.assertFalse(editor.path.exists())
+
+    async def test_multi_overlay_preview_keeps_anchor_and_compares_the_whole_stack(self):
+        from backend.mask_preview import MaskPreview
+        editor,_,snapshot=self.overlay_opening()
+        snapshot.update(overlays=[deepcopy(snapshot['gradient']),deepcopy(snapshot['gradient'])],
+                        overlay_index=0,multi_edit=True)
+        snapshot['overlays'][1]['options']['angle']=135
+        with patch('backend.gradient_editor.require_available'):
+            await editor.open({'menu_epoch':6},effect=True)
+        preview=MaskPreview(6,editor.base)
+        preview.multi_edit=True
+        preview.effect_index=0
+        folder=Path(editor.app.runtime)
+        preview.bind(folder,{'id':'c'*32,'session':'s','token':'local-test'})
+        editor.preview,editor.phase,editor.live=preview,'preview',True
+        editor.owns_window=Mock(return_value=True)
+        for i,angle in enumerate((73,23)):
+            if i:
+                await editor.dispatch_window_event(SimpleNamespace(shared=False),
+                    {'type':'gradient.slot','index':1,'previous':0},None)
+            draft=deepcopy(editor.base)
+            draft['fill']['options']['angle']=angle
+            await editor.request('gradient.update',{'overlay_index':i,'draft':draft,'pointerReleased':True})
+        def read():
+            preview.publish()
+            return json.loads((folder/('mask-preview-'+'c'*32+'.json')).read_bytes())
+        latest=read()
+        self.assertEqual(latest['paint']['fill']['options']['angle'],73)
+        self.assertEqual(latest['paint']['effect_changes'],[{'index':1,'gradient':draft['fill']}])
+        await editor.compare_original(True)
+        self.assertNotIn('effect_changes',read()['paint'])
+        self.assertEqual(read()['paint']['fill'],editor.effect_slots[0])
+        await editor.compare_original(False)
+        self.assertEqual(read()['paint'],latest['paint'])
+        await editor.request('gradient.apply',{'overlay_index':1,'draft':draft})
+        final=read()
+        self.assertEqual(final['phase'],'commit')
+        self.assertEqual(final['paint'],latest['paint'])
+
     async def test_overlay_opens_fixed_target_and_only_applies_through_the_effect_transaction(self):
         editor,target,_=self.overlay_opening()
         app=editor.app

@@ -339,7 +339,7 @@ async function main() {
   const effect=await smart({effect_gradient_target:clipboardTarget});
   assert.equal(effect.response.phase,'completed');
   assert.deepEqual(effect.response.effect_gradient,
-    {available:false,diagnostic:{schema:1,route:'multiGet',guard:'layer_effects_missing'}});
+    {available:false,native_preview:false,diagnostic:{schema:1,route:'multiGet',guard:'layer_effects_missing'}});
   assert.equal(effect.response.token,undefined);
   assert.equal(effect.durable,undefined);
   assert.equal(effectInspects,1);

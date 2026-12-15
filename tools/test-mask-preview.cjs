@@ -6,6 +6,7 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
  let siblingReads=0,catalogReads=0;
  let fitted=false;
  const doc={id:12,width:600,height:450,activeLayers:[layer],get layers(){siblingReads++;return [layer];},mode:'rgb',bitsPerChannel:8,resolution:72};
+ if(viewFault.startsWith('rounded-'))Object.assign(doc,{width:601,height:449});
  let fill={_obj:'solidColorLayer',color:{_obj:'RGBColor',red:12,grain:34,blue:56}};
  let stroke={_obj:'strokeStyle',strokeStyleVersion:2,strokeEnabled:false,fillEnabled:true,
   strokeStyleLineWidth:{_unit:'pixelsUnit',_value:1},strokeStyleContent:{_obj:'solidColorLayer',color:{_obj:'RGBColor',red:0,grain:0,blue:0}}};
@@ -48,6 +49,14 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
   if(c._obj==='select' && c._target[0]._value==='fitLayersOnScreen'){fitted=true;return {};}
   if(fitted && c._target?.[0]._property==='zoom')return {zoom:{_unit:'percentUnit',_value:3.91555555555556}};
   if(fitted && c._target?.[0]._property==='viewTransform')return {viewTransform:[600/(viewFault==='badFit'?1176:1175),0,0,450/881,-23,-15]};
+  if(viewFault.startsWith('rounded-')){
+    if(c._target?.[0]._property==='zoom')return {zoom:{_unit:'percentUnit',_value:viewFault==='rounded-bad-zoom'?2.49:2.4876}};
+    if(c._target?.[0]._property==='viewTransform'){
+      const x=viewFault==='rounded-fraction'?1.0001:1;
+      return {viewTransform:[.5380205953707365*x,-.59741561509287,.5974707949695722*x,
+        viewFault==='rounded-shear'?.538:.5379709060631324,44,55]};
+    }
+  }
   if(c._target?.[0]._property==='zoom')return {zoom:{_unit:'percentUnit',_value:redraws && viewFault==='zoom'?2:1}};
   if(c._target?.[0]._property==='viewTransform' && viewFault==='reflected')return {viewTransform:[0,2,2,0,44,55]};
   if(c._target?.[0]._property==='viewTransform' && viewFault.startsWith('origin-')){
@@ -112,6 +121,16 @@ async function fixture(ordinary=false,gradient=false,coreRedraw=true,stripModalF
 }
 async function main(){
  let count=0;
+ for(const fault of ['rounded-fit','rounded-fraction','rounded-shear','rounded-bad-zoom']){
+   const f=await fixture(false,true,false,false,true,fault),original=f.raw();
+   const frames=['preview','preview','cancel'].map((phase,i)=>f.packet(i+1,phase,f.request.paint.mask));
+   frames.forEach((p,i)=>{p.paint.fill.stops[0].rgb=[90+i,80,70];});
+   const run=f.api.setLabel({...f.request,gradient_view_v1:true},{gradientView:true,read:async()=>frames.shift()});
+   if(fault==='rounded-fit')assert.equal((await run).rollback_verified,true);
+   else await assert.rejects(run,/视口/);
+   assert.equal(f.state().sets,fault==='rounded-fit'?2:0);
+   assert.deepEqual(original,f.raw());count++;
+ }
  for(const fault of ['combined','wrong-paint','wrong-base','cancel','profile','locked']){
    const f=await fixture(false,true,false,false,true,fault),old=f.raw(),mask=f.request.paint.mask;
    const prepare={...f.packet(1,'preview',mask),prepare_only:true};

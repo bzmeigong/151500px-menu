@@ -255,7 +255,6 @@ class Desktop:
         self._activation_log_sig=None
         self._activation_log_suppressed=0
         self._activation_log_at=0.0
-        self._last_trigger_tick_ms=0
         self._open_e2e_by_epoch={}
         self.slow_next_hook_streak=0
         self.slow_next_hook_peak_ms=0
@@ -593,13 +592,11 @@ class Desktop:
                     if self.input_focus:self.input_focus.edit_end(event.get('input_epoch'))
                 elif event.get("type") == "action":
                     logging.info('Native hook action: %s cursor=%s', event['action'], event.get('cursor'))
-                    if event.get('action') in ('hold_begin', 'toggle') and event.get('event_tick_ms'):
-                        self._last_trigger_tick_ms = int(event['event_tick_ms'])
                     if event.get('action') in ('layer.frame','view.screenMode') and event.get('native_non_input') is True:
                         with self.frame_grant_lock:
                             self.frame_grants[event.get('frame_id')]=dict(event.get('input_guard') or {})
                             while len(self.frame_grants)>8:self.frame_grants.pop(next(iter(self.frame_grants)))
-                    args={key:event[key] for key in ('action','cursor','input_guard','frame_id','frame_solo') if key in event}
+                    args={key:event[key] for key in ('action','cursor','input_guard','frame_id','frame_solo','event_tick_ms') if key in event}
                     if event['action']=='layer.move.cancel' and 'move_epoch' in event:
                         args['params']={'epoch':event['move_epoch']}
                     self.notify(args if len(args)>1 else event['action'])
@@ -890,7 +887,13 @@ class Desktop:
                 if event.get('type') == 'menu.first_frame':
                     ep = event.get('epoch')
                     frame_tick = int(event.get('tick_ms') or 0)
-                    rec = self._open_e2e_by_epoch.pop(ep, None)
+                    # Present can finish while _open still owns window_lock.
+                    # Pair the original frame tick only after setup/show are
+                    # published. Never hold the window lock during log I/O.
+                    with self.window_lock:
+                        if self.process is not process:
+                            continue
+                        rec = self._open_e2e_by_epoch.pop(ep, None)
                     if rec and frame_tick:
                         hook_tick = rec.get('hook_tick_ms') or 0
                         e2e_ms = (frame_tick - hook_tick) if (hook_tick and 0 <= frame_tick - hook_tick < 60000) else None
@@ -1878,8 +1881,8 @@ class Desktop:
         if ime_changed and self.input_language:self.input_language.activity()
 
     @per_monitor_dpi
-    def open(self, context=False, hold=False, origin=None, keyboard_anchor=False, *, activate=True):
-        return self._open(context,hold,origin,keyboard_anchor=keyboard_anchor,activate=activate)
+    def open(self, context=False, hold=False, origin=None, keyboard_anchor=False, *, activate=True, trigger_tick=0):
+        return self._open(context,hold,origin,keyboard_anchor=keyboard_anchor,activate=activate,trigger_tick=trigger_tick)
 
     def begin_stability_menu(self, pid, check, observe_busy=False):
         """Owned read-only inspection; production popup/context path, no input injection."""
@@ -1963,7 +1966,7 @@ class Desktop:
             logging.debug('Photoshop layer tooltip unavailable',exc_info=True)
 
     @window_transition
-    def _open(self, context=False, hold=False, origin=None, _inspection=None, keyboard_anchor=False, clipboard_only=False, *, activate=True):
+    def _open(self, context=False, hold=False, origin=None, _inspection=None, keyboard_anchor=False, clipboard_only=False, *, activate=True, trigger_tick=0):
         open_started = time.perf_counter()
         shape_not_before_ms = int(time.time()*1000) + 40 if hold else None
         import win32api
@@ -2122,7 +2125,7 @@ class Desktop:
         setup_ms = round((context_ready-open_started)*1000, 1)
         show_ms = round((time.perf_counter()-context_ready)*1000, 1)
         self._open_e2e_by_epoch[self.menu_epoch] = {
-            'hook_tick_ms': self._last_trigger_tick_ms,
+            'hook_tick_ms': trigger_tick,
             'setup_ms': setup_ms,
             'show_ms': show_ms,
         }
@@ -2346,12 +2349,12 @@ class Desktop:
             except Exception:logging.debug('Windows declined Caps activation',exc_info=True)
 
     @window_transition
-    def hold_begin(self, cursor=None):
+    def hold_begin(self, cursor=None, *, trigger_tick=0):
         if self.caps_tip_visible:
             self.update_shortcut_tip(False)
         if self.visible:
             self.hide()
-        result=self.open(hold=True,origin=cursor,activate=False)
+        result=self.open(hold=True,origin=cursor,activate=False,trigger_tick=trigger_tick)
         self.hold_active = True
         return result
 
@@ -2465,7 +2468,7 @@ class Desktop:
         logging.info('Preview terminal focus handoff: before=%s after=%s target=%s',foreground,after,self.target)
 
     @window_transition
-    def toggle(self):
+    def toggle(self, *, trigger_tick=0):
         if self.visible:
             # Closing is a menu action, not a script action: text-input guards
             # must not prevent CapsLock from closing a paused menu.
@@ -2476,7 +2479,7 @@ class Desktop:
                 self._menu_message(self.hwnd,0x8016,0,0)
                 return {'message':'已结束形状颜色调整'}
             return self.hide()
-        return self.open()
+        return self.open(trigger_tick=trigger_tick)
 
     def close(self):
         self.stop.set()

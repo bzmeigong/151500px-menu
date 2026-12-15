@@ -117,6 +117,7 @@ function createClipboardRoutes(ps,session,captureSelection,paintClipboard,caps,s
   function rememberClipboardCopy(command,result) {
     if(result.verified && !result.cancelled && result.count>0){
       const part=paintClipboardPart(command);
+      if(part)caps.clearStyle?.();
       lastPasteCommand=part?'shape.paste'+part:'pasteStyle';
     }
   }
