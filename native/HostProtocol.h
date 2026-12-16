@@ -30,6 +30,7 @@ static void acceptGradientWindowEvent(const Json& event,const std::string& type)
         gradientLoadingEpoch=epoch;
         gradientAwaitingPointer=type=="gradient.offer";
         if(gradientAwaitingPointer){
+            gradientPanel.setInvitation(event);
             gradientPanel.offeredPaint=event.value("paint",Json());
             if(gradientPanel.offeredPaint.is_object() && !gradientPanel.offeredPaint.contains("opacity_stops"))
                 gradientPanel.offeredPaint["opacity_stops"]=Json::array();

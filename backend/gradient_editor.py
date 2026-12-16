@@ -637,6 +637,9 @@ class GradientEditor:
                  'font':status.get('ui_font_size') or 'small'}
         snapshot = desktop.menu_layer_context or {}
         active = desktop.layer_context or {}
+        if channel=='fill' and snapshot.get('gradient_invitation') in ('convert','split','style'):
+            event['invitation']=snapshot['gradient_invitation']
+            if snapshot.get('style_paint'):event['style_paint']=snapshot['style_paint']
         if (channel in ('fill','stroke') and fresh(active) and
                 all(snapshot.get(key)==active.get(key) for key in ('session','document_id','layer_ids'))):
             paint = metadata(snapshot.get('shape_editor')).get(channel, {})
@@ -649,7 +652,8 @@ class GradientEditor:
         owner = desktop.target
         def current():
             return (desktop.visible and desktop.menu_epoch == epoch and desktop.target == owner and
-                    desktop.color_editor_active and desktop.settings.get('gradient_direct_overlay'))
+                    (desktop.color_editor_active or (desktop.menu_layer_context or {}).get('gradient_invitation')=='style') and
+                    desktop.settings.get('gradient_direct_overlay'))
         if not current():
             return
         if not legacy and self.shared_offer_enabled(desktop):
@@ -1288,7 +1292,7 @@ class GradientEditor:
         if any(target.get(key) != value for key, value in self.target.items()):
             raise RuntimeError('渐变目标已改变，本次未修改')
 
-    async def inspect_effect_target(self, desktop, epoch, owner, menu, target):
+    async def inspect_effect_target(self, desktop, epoch, owner, menu, target, convert=None):
         def guard():
             desktop.require_action_focus()
             self.require_loading_menu(desktop, menu, owner, epoch)
@@ -1303,9 +1307,12 @@ class GradientEditor:
         # confirm the current layer, its ancestors and its editable effect.
         await asyncio.to_thread(guard)
         result = await asyncio.to_thread(self.app.bridge.transport.call, 'inspect', effect_gradient_target=target,
+                                         **({'convert_fill_revision':convert} if convert else {}),
                                          expected_session=target['session'], before_publish=guard)
         await asyncio.to_thread(guard)
         observed = result.get('effect_gradient', {})
+        if convert and (observed.get('convert_fill_revision')!=convert or observed.get('creating') is not True or not observed.get('stack')):
+            raise RuntimeError('未能核对原渐变填充，未转换')
         return observed, effect_gradient_base(observed, target)
 
     async def inspect_map_target(self, desktop, epoch, owner, menu, target):
@@ -1348,6 +1355,13 @@ class GradientEditor:
             snapshot = desktop.menu_layer_context or {}
             source = snapshot.get('shape_editor', {})
             request = args.get('params', {})
+            convert=None
+            if effect and request=={'convert_fill':True} and request.get('convert_fill') is True:
+                if (snapshot.get('gradient_invitation')!='convert' or not desktop.color_editor_active or
+                        source.get('fill',{}).get('kind')!='gradient' or not source.get('revision')):
+                    raise RuntimeError('转换入口已失效，请重新打开菜单')
+                convert=source['revision']
+                request={}
             if separate_fill:
                 if request or not desktop.panel_context or desktop.panel_context.current.get('kind') != 'layers':
                     raise RuntimeError('请从 Photoshop 图层面板菜单打开渐变')
@@ -1419,7 +1433,7 @@ class GradientEditor:
                     shape = {**observed,'baseline':baseline}
                 elif effect:
                     target = frozen
-                    observed, base = await self.inspect_effect_target(desktop, epoch, owner, menu, target)
+                    observed, base = await self.inspect_effect_target(desktop, epoch, owner, menu, target, **({'convert':convert} if convert else {}))
                     slots=[effect_gradient_base({**observed,'gradient':item},target)['fill'] if item else None
                            for item in observed.get('overlays',[])]
                     index=observed.get('overlay_index',0)
@@ -1430,6 +1444,7 @@ class GradientEditor:
                         stack=OverlayStack(slots,observed['stack'],creating=observed.get('creating') is True,
                                            can_clear=observed.get('can_clear') is True,names=observed.get('overlay_names'))
                         if stack.creating:identity['creating']=True
+                        if convert:identity['convert_fill']=True
                         identity['stack']=stack.original
                     baseline = json.dumps(identity,sort_keys=True)
                     if observed.get('native_preview') is True:
@@ -1473,6 +1488,8 @@ class GradientEditor:
                         if old_path.exists() and old_path.stat().st_size<=65536:
                             self.path,restore=old_path,stack.restore_legacy
                     self.effect_index,self.draft,saved_css=await asyncio.to_thread(restore,self.path,self.base)
+                    if convert and not self.path.exists():
+                        stack.rows=[dict(stack.original[0]),dict(stack.original[0])]
                     self.base={**self.base,'fill':stack.select(self.effect_index)[0]}
                 else:
                     self.draft, saved_css = await asyncio.to_thread(load_draft, self.path, self.base, include_css_mode=True,
@@ -1514,6 +1531,7 @@ class GradientEditor:
                 if map_edit:self.title = '渐变映射' if not any(shape.get(k) for k in ('document_name','layer_name')) else self.title+' · 渐变映射'
                 self.phase = 'editing'
                 self.message = '已恢复上次草稿' if self.draft != self.base or self.effect_edits or self.effect_order or self.stack and self.stack.changed else ''
+                if convert:self.message='应用后将填充改为首个色标的纯色，两条渐变保存在图层样式中'
                 if self.live and self.legacy_preview:
                     # Prime only the module search order during editor setup.
                     # Preview start always performs its own current checks.

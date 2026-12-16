@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.253';
+const probeVersion = '0.3.255';
 let moveGuard=null;
 const smartPasteCommand = 'clipboard.smartPaste';
 const mapWriteCommand = 'gradient.mapDiagnostic';
@@ -373,7 +373,9 @@ async function refreshMenuContext(folder,now,onCommand) {
     readDone=Date.now();contextReadAt=generation===contextGeneration?readDone:0;
     needsShape=!context.locked && !context.background && (context.kind==='shape-fill' && context.layer_ids.length===1 || context.layer_ids.length>=2 && context.layer_ids.length<=128);
     needsText=context.kind==='smart' && context.layer_ids.length===1 && !context.locked;
-    basic={...context,shape_editor:{available:false},schema:1,plugin_time_ms:readDone,
+    const styleOnly=!context.locked && !context.background && context.layer_ids.length===1 &&
+      ['pixel','text','group','smart','adjustment'].includes(context.kind) && labels.gradientStyleEligible?.(context);
+    basic={...context,...(styleOnly?{gradient_invitation:'style'}:{}),shape_editor:{available:false},schema:1,plugin_time_ms:readDone,
       menu_request_id:request.id,menu_phase:needsShape||needsText?'basic':'completed',timings_ms:{selection_ms:readDone-started}};
     // Offer basic controls even while optional shape metadata is deferred.
     await record(folder,'menu-context-result.json',basic);
@@ -401,8 +403,12 @@ async function refreshMenuContext(folder,now,onCommand) {
     if(generation===contextGeneration)
       await record(folder,'menu-context-result.json',{...basic,text_source_xmp:xmp,menu_phase:'completed'});
   }else if(needsShape) {
-    let shape={available:false},error='';
-    try {await checkpoint(true);shape=await labels.observeShape(context,true,null,checkpoint,true);await checkpoint(true);}
+    const details={};
+    let shape={available:false},error='',invitation='';
+    try {await checkpoint(true);shape=await labels.observeShape(context,true,null,checkpoint,true);await checkpoint(true);
+      if(shape.available && context.layer_ids.length===1 && labels.gradientInvitation){
+        invitation=await labels.gradientInvitation(context,shape,details);await checkpoint(true);
+      }}
     catch(e){if(e.menuReadInterrupted)return true;error=String(e).slice(0,200);}
     let nativeLatest=null;
     if(nativeSelection){try{nativeLatest=await labels.selectionContextFresh(checkpoint);}catch(e){if(e.menuReadInterrupted)return true;throw e;}}
@@ -417,7 +423,7 @@ async function refreshMenuContext(folder,now,onCommand) {
       try {await checkpoint(true);}catch(error){if(error.menuReadInterrupted)return true;throw error;}
       if(latest.document_id===context.document_id && latest.layer_ids.join(',')===context.layer_ids.join(','))
         await record(folder,'menu-context-result.json',{...basic,...latest,plugin_time_ms:done-readDone>=1000?Date.now():readDone,
-          shape_editor:shape,menu_phase:'completed',timings_ms:{...basic.timings_ms,shape_ms:done-readDone}});
+          ...(invitation?{gradient_invitation:invitation,...details}:{}),shape_editor:shape,menu_phase:'completed',timings_ms:{...basic.timings_ms,shape_ms:done-readDone}});
     }
   }
   return true;
@@ -883,7 +889,7 @@ async function probe(reason) {
       else if(request.operation==='inspect'&&request.gradient_view_target!==undefined)
         response.gradient_view=await labels.inspectGradientView(request.gradient_view_target);
       else if(request.operation==='inspect'&&request.effect_gradient_target!==undefined)
-        response.effect_gradient={...await labels.observeEffectGradient(request.effect_gradient_target,request.effect_stack_v1===true,request.effect_empty_v1===true,request.effect_names_v1===true),
+        response.effect_gradient={...await labels.observeEffectGradient(request.effect_gradient_target,request.effect_stack_v1===true,request.effect_empty_v1===true,request.effect_names_v1===true,request.convert_fill_revision),
           native_preview:hostVersion==='24.0.1' && legacyPreview};
       else if(request.operation==='inspect'&&request.gradient_map_target!==undefined)
         response.gradient_map=await labels.gradientMap.observe(request.gradient_map_target);

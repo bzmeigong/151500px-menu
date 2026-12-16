@@ -2273,6 +2273,8 @@ class Desktop:
             if panel.get('kind') not in panels or panel.get('input_focused') or not self._scope():return
             active=not text_target and shape_editor_allowed(panel,shape,True,value)
             envelope={'epoch':pending['epoch'],'flags':flags(value),'shape':shape if active else {'available':False}}
+            if panel.get('kind')=='layers' and value.get('gradient_invitation') and (active or value['kind'] in ('pixel','text','group','smart','adjustment')):
+                envelope['gradient_invitation']=value['gradient_invitation']
             if panel.get('kind')=='layers' and value.get('gradient_map') is True and gradient_map_trial():
                 envelope['gradient_map']=True
             if pending.get('hover_return'):envelope.update(hover_return=True,next_epoch=self.menu_epoch+1)

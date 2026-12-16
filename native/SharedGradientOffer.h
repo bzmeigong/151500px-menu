@@ -25,7 +25,12 @@ class SharedGradientOffer {
         auto* self=reinterpret_cast<SharedGradientOffer*>(GetWindowLongPtrW(candidate,GWLP_USERDATA));
         if(!self)return DefWindowProcW(candidate,message,key,param);
         switch(message){
-        case WM_MOUSEACTIVATE:return MA_NOACTIVATEANDEAT;
+        case WM_MOUSEACTIVATE:return MA_NOACTIVATE;
+        case WM_LBUTTONDOWN:
+            if(self->pointerOutside && self->current() &&
+               self->panel.invitationHit({short(LOWORD(param)),short(HIWORD(param))},true,GetTickCount64())==2 &&
+               SendMessageW(window,WM_APP+37,2,self->epoch))self->dismissed=true;
+            return 0;
         case WM_SETCURSOR:
             if(LOWORD(param)==HTCLIENT){SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}
             break;
@@ -130,6 +135,7 @@ private:
         if(!graphics.open(hwnd,hostSurface,context,flags)){
             fallback();return;
         }
+        panel.setInvitation(event);
         panel.offeredPaint=event.value("paint",Json());
         if(panel.offeredPaint.is_object() && !panel.offeredPaint.contains("opacity_stops"))
             panel.offeredPaint["opacity_stops"]=Json::array();
@@ -165,11 +171,14 @@ public:
         }
         POINT cursor{};
         if(!GetCursorPos(&cursor))return;
-        if(WindowFromPoint(cursor)!=hwnd){pointerOutside=true;return;}
+        if(WindowFromPoint(cursor)!=hwnd){pointerOutside=true;panel.pendingInvitation=-1;return;}
         if(!pointerOutside || ((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000))return;
+        ScreenToClient(hwnd,&cursor);
+        const int route=panel.invitationHit(cursor,false,GetTickCount64());
+        if(route<0)return;
         const LPARAM accepted=epoch;
         close();
-        SendMessageW(window,WM_APP+37,0,accepted);
+        SendMessageW(window,WM_APP+37,route,accepted);
     }
 };
 

@@ -29,13 +29,33 @@ function fixture(historyIds=[88,89,90]) {
   let suspended=null;
   const events=[],propertyReads=[],flags={};
   const ps={app,constants:{DocumentMode:{RGB:'RGBColor'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16}},action:{async batchPlay(descriptors) {
+    if(descriptors[0]._obj==='make'){
+      assert.ok(suspended && native.hasVectorMask===false);
+      const [make,change,remove]=descriptors;
+      assert.equal(make.at._value,'vectorMask');
+      assert.equal(make.using._value,'revealAll');
+      assert.equal(remove._obj,'delete');
+      assert.deepEqual(remove._target,[make.at]);
+      assert.equal(change.to._obj,'shapeStyle');
+      native.adjustment=[clone(change.to.fillContents)];
+      if(flags.maskLeft)native.hasVectorMask=true;
+      events.push('solid');
+      return [{},{},{}];
+    }
     if(descriptors.length===2 && descriptors.every(d=>d._obj==='set')){
+      if(descriptors[0]._target[0]._ref==='contentLayer'){
+        assert.ok(suspended);
+        native.adjustment=[clone(descriptors[0].to.fillContents || descriptors[0].to)];
+        events.push('solid');
+        return [{},...await this.batchPlay([descriptors[1]])];
+      }
       flags.renameBatch=descriptors.map(d=>d.to.gradientFill.opacity._value);
       return [...await this.batchPlay([descriptors[0]]),...await this.batchPlay([descriptors[1]])];
     }
     const [d]=descriptors;
     if(d._obj==='multiGet'){
       assert.deepEqual(d._target._ref,[{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
+      if(d.extendedReference[0].length===3)return [clone(native)];
       assert.ok(['adjustment','layerFXVisible','layerLocking','layerKind'].every(key=>d.extendedReference[0].includes(key)));
       if(flags.compat)return [{_obj:'error'}];
       if(flags.historyReadRace)doc.activeHistoryState.id++;
@@ -45,6 +65,7 @@ function fixture(historyIds=[88,89,90]) {
     }
     if(d._obj==='get' && d._target[0]._ref==='property'){
       const keys=descriptors.map(command=>command._target[0]._property);
+      if(keys[0]==='layerKind')return keys.map(key=>({[key]:clone(native[key])}));
       assert.deepEqual(keys,['layerEffects','layerFXVisible']);
       for(const command of descriptors)
         assert.deepEqual(command._target.slice(1),[{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
@@ -63,6 +84,7 @@ function fixture(historyIds=[88,89,90]) {
     const originalEffects=native.layerEffects;
     events.push('set');native.layerEffects=clone(d.to);
     if(flags.siblingChanged)native.layerEffects.gradientFillMulti[1].opacity._value=17;
+    if(flags.deriveVisibility)native.layerFXVisible=native.layerEffects.gradientFill.enabled;
     if(flags.newStyle){
       native.layerFXVisible=!!native.layerEffects.gradientFill;
       if(native.layerFXVisible)native.layerEffects.gradientFill.gradient.name='Native default';
@@ -240,6 +262,39 @@ async function main() {
     const saved=await f.labels.observeEffectGradient(f.target,true,true);
     assert.deepEqual(saved.stack,stack);
   }
+  for(const plain of [false,true])for(const fail of [false,true]){
+    const f=fixture(),row=f.native(),fx=row.layerEffects,context={document_id:7,kind:'shape-fill',layer_ids:[9]};
+    if(plain){
+      row.hasVectorMask=false;row.layerKind=9;delete row.AGMStrokeStyleInfo;
+    }else row.AGMStrokeStyleInfo={strokeEnabled:true,strokeStyleContent:row.adjustment[0]};
+    row.adjustment=[{...clone(fx.gradientFill),_obj:'gradientLayer'}];
+    row.adjustment[0].offset.vertical=unit('percentUnit',0);
+    const shape=await f.labels.observeShape(context,true,{patterns:[]},null,true);
+    assert.equal(await f.labels.gradientInvitation(context,shape),'split');
+    delete fx.gradientFill;
+    assert.equal(await f.labels.gradientInvitation(context,shape),'convert');
+    const before=clone(row);
+    await assert.rejects(f.labels.observeEffectGradient(f.target,true,true,true,'stale'),/改变/);
+    const state=await f.labels.observeEffectGradient(f.target,true,true,true,shape.revision);
+    assert.equal(state.convert_fill_revision,shape.revision);
+    assert.equal(state.gradient.stops[0].rgb[0],30);
+    assert.deepEqual(f.native(),before);
+    f.flags.privateChanged=fail && !plain;f.flags.maskLeft=fail && plain;
+    const write=f.write(state,state.gradient,{effect_gradient:{revision:state.revision,gradient:state.gradient,stack:[...state.stack,...state.stack]}});
+    if(fail){
+      await assert.rejects(write,/读回/);
+      assert.deepEqual(f.native(),before);
+      assert.equal(f.events.at(-1),'rollback');
+    }else{
+      assert.equal((await write).count,1);
+      assert.deepEqual(f.events,['suspend','solid','set','commit']);
+      assert.equal(row.adjustment[0]._obj,'solidColorLayer');
+      assert.equal(row.layerEffects.gradientFillMulti.length,2);
+      assert.deepEqual(row.AGMStrokeStyleInfo,before.AGMStrokeStyleInfo);
+      assert.deepEqual(row.layerEffects.dropShadow,before.layerEffects.dropShadow);
+      assert.equal(await f.labels.gradientInvitation(context,{...shape,fill:{kind:'solid'}}),'style');
+    }
+  }
   for(const scenario of ['bare','shadow','placeholder','hidden','missing','legacy','tampered','inactive','wrongColor']){
     const f=fixture(),layer=f.native(),fx=layer.layerEffects;
     const observe=()=>f.labels.observeEffectGradient(f.target,true,scenario!=='legacy');
@@ -281,6 +336,21 @@ async function main() {
     assert.equal(f.native().layerEffects.gradientFill,undefined);
     if(scenario==='shadow')assert.deepEqual(f.native().layerEffects,fx);
     assert.equal((await observe()).creating,true);
+  }
+  {
+    const f=fixture(),fx=f.native().layerEffects;
+    delete fx.dropShadow;
+    delete fx.masterFXSwitch;
+    f.flags.deriveVisibility=true;
+    for(const enabled of [false,true]){
+      const state=await f.labels.observeEffectGradient(f.target,true);
+      assert.equal(state.stack[0].enabled,!enabled);
+      await f.write(state,state.gradient,{effect_gradient:{revision:state.revision,
+        gradient:state.gradient,stack:[{...state.stack[0],enabled}]}});
+      assert.equal(f.native().layerFXVisible,enabled);
+    }
+    f.native().layerFXVisible=false;
+    assert.equal((await f.labels.observeEffectGradient(f.target,true)).available,false);
   }
   for(const mode of ['edit','corrupt','stale','invalid','legacy']){
     const f=fixture(),obs=await f.labels.observeEffectGradient(f.target,mode!=='legacy');

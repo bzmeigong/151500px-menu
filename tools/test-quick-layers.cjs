@@ -3,7 +3,7 @@ const create=require('../uxp/offline-probe/labels.js');
 const k={NORMAL:'pixel',GROUP:'group',SOLIDFILL:'fill',CURVES:'curves',HUESATURATION:'hue',COLORBALANCE:'balance',BLACKANDWHITE:'bw'};
 const doc={id:1,mode:'RGB',bitsPerChannel:8,layers:[{id:1,kind:'pixel'},{id:2,kind:'pixel'}]};
 doc.activeLayers=[doc.layers[0]];let next=3,writes=0,histories=0,rollbacks=0,wrongKind=false,consumeEmpty=true;
-let foregroundRead=null,expectedColor={_obj:'RGBColor',red:12,grain:34,blue:56};
+let solidMakes=0,rejectSolid=false,foregroundReads=0,cancelAtAnchor=false;
 let nativeReads=0,nativeFault=null,modalContext=null;
 function nativeRows() {
   const rows=[];
@@ -14,11 +14,11 @@ function nativeRows() {
   rows.forEach((row,i)=>row.itemIndex=rows.length-i);return rows;
 }
 const ps={constants:{LayerKind:k,DocumentMode:{RGB:'RGB',GRAYSCALE:'gray'},BitsPerChannelType:{EIGHT:8,SIXTEEN:16},ElementPlacement:{PLACEBEFORE:'before',PLACEINSIDE:'inside'}},
-app:{documents:[doc],activeDocument:doc,foregroundColor:{rgb:{red:12,green:34,blue:56}}},
+app:{documents:[doc],activeDocument:doc,get foregroundColor(){foregroundReads++;throw Error('DOM foreground unavailable');}},
 action:{batchPlay:async list=>list.map(d=>{
   if(d._obj==='get' && d._target[0]._property==='foregroundColor'){
     assert.deepEqual(d._target[1],{_ref:'application',_enum:'ordinal',_value:'targetEnum'});
-    return foregroundRead();
+    foregroundReads++;throw Error('Action foreground unavailable');
   }
   if(d._obj==='get' && d._target[0]._property==='numberOfLayers') {
     nativeReads++;return {numberOfLayers:nativeFault==='oversize'?4097:nativeRows().length-(doc.layers.at(-1).isBackgroundLayer?1:0)};
@@ -54,13 +54,17 @@ action:{batchPlay:async list=>list.map(d=>{
     layer.parent=parent;
     if(badMove){doc.layers.unshift(layer);layer.parent=null;}
     else siblings.splice(anchor.kind==='group'?0:siblings.indexOf(anchor),0,layer);
-    doc.activeLayers=[layer];return {};
+    doc.activeLayers=[layer];if(cancelAtAnchor)modalContext.isCancelled=true;return {};
   }
   assert.equal(d.using.name,undefined);
   const type=d.using.type._obj;
   const kind={solidColorLayer:'fill',curves:'curves',hueSaturation:'hue',colorBalance:'balance',blackAndWhite:'bw'}[type];
   assert.equal(d._options.dialogOptions,'dontDisplay');
-  if(type==='solidColorLayer')assert.deepEqual(d.using.type.color,expectedColor);
+  if(type==='solidColorLayer'){
+    solidMakes++;
+    assert.deepEqual(d.using.type,{_obj:'solidColorLayer'});
+    if(rejectSolid)return {_obj:'error'};
+  }
   const anchor=doc.activeLayers[0],bounds=anchor.boundsNoEffects;
   const parent=anchor.kind==='group'?anchor:anchor.parent,siblings=parent?parent.layers:doc.layers;
   const index=anchor.kind==='group'?0:siblings.indexOf(anchor);
@@ -216,39 +220,32 @@ async function main(){
   await assert.rejects(run('layer.new'),/expired/);assert.equal(writes,cancelWrites);nativeFault=null;
   largeFixture(100);wrongKind=true;const failedBatchRollbacks=rollbacks;
   await assert.rejects(run('adjustment.curves'),/核验失败/);assert.equal(rollbacks,failedBatchRollbacks+1);assert.equal(doc.layers.length,100);wrongKind=false;
-  // Every color failure must precede even the disposable anchor.
+  // Native make must be independent of both failing foreground APIs.
   const freshPixel=()=>{doc.layers=[{id:1,kind:'pixel'},{id:2,kind:'pixel'}];doc.activeLayers=[doc.layers[0]];};
+  for(const mode of ['RGB','gray']){
+    freshPixel();doc.mode=mode;
+    const n=solidMakes;
+    assert.equal((await run('layer.solid')).verified,true);
+    assert.equal(solidMakes,n+1);
+  }
+  doc.mode='RGB';
   freshPixel();
-  let reads=0;
-  ps.app.foregroundColor={rgb:{get red(){reads++;return 255.00001;},green:-0.00001,blue:127.125}};
-  expectedColor={_obj:'RGBColor',red:255,grain:0,blue:127.125};
-  await run('layer.solid');assert.equal(reads,1);
-  for(const [raw,expected] of [
-    [{_obj:'RGBColor',red:19,green:234,blue:1},{_obj:'RGBColor',red:19,grain:234,blue:1}],
-    [{_obj:'RGBColor',redFloat:1,greenFloat:.5,blueFloat:0},{_obj:'RGBColor',red:255,grain:127.5,blue:0}],
-    [{_obj:'CMYKColorClass',cyan:11,magenta:21,yellowColor:0,black:91}],
-    [{_obj:'labColor',luminance:91,a:-38,b:1}],[{_obj:'grayscale',gray:90}]
-  ]){
-    freshPixel();const before=histories;
-    ps.app.foregroundColor={get rgb(){throw Error('DOM conversion unavailable');}};
-    expectedColor=expected || raw;
-    foregroundRead=()=>{assert.equal(histories,before);return {foregroundColor:raw};};
-    assert.equal((await run('layer.solid')).verified,true);assert.equal(histories,before+1);
+  const stale=await api.capture(),state=[writes,histories,rollbacks];
+  doc.activeLayers=[doc.layers[1]];
+  await assert.rejects(run('layer.solid',stale),/target changed/);
+  await assert.rejects(api.setLabel({command:'layer.solid',target:await api.capture(),expires_at_ms:1}),/expired/);
+  assert.deepEqual([writes,histories,rollbacks],state);
+  for(const cancel of [false,true]){
+    freshPixel();rejectSolid=!cancel;cancelAtAnchor=cancel;
+    const n=solidMakes,before=rollbacks;
+    await assert.rejects(run('layer.solid'),cancel?/expired/:/拒绝创建/);
+    assert.equal(solidMakes,n+(cancel?0:1));
+    assert.equal(rollbacks,before+1);
+    assert.deepEqual(doc.layers.map(l=>l.id),[1,2]);
+    assert.equal(doc.activeLayers[0].id,1);
   }
-  ps.app.foregroundColor={rgb:{red:NaN,green:3,blue:1}};
-  for(const read of [
-    ()=>({_obj:'error'}),()=>{throw Error('read denied');},
-    ()=>({foregroundColor:{_obj:'RGBColor',red:1000,grain:0,blue:0}}),
-    ()=>({foregroundColor:{_obj:'RGBColor',redFloat:null,greenFloat:0,blueFloat:0}}),
-    ()=>({foregroundColor:{_obj:'labColor',luminance:91,a:-38}}),
-    ()=>{doc.activeLayers=[doc.layers[1]];return {foregroundColor:expectedColor};},
-    ()=>{modalContext.isCancelled=true;return {foregroundColor:expectedColor};}
-  ]){
-    freshPixel();foregroundRead=read;const state=[writes,histories,rollbacks];
-    await assert.rejects(run('layer.solid'),/前景色|read denied|target changed|expired/);
-    assert.deepEqual([writes,histories,rollbacks],state);
-  }
-  console.log('PASS foreground snapshot, precision, native fallback, focus/target changes and failed reads before history');
+  assert.equal(foregroundReads,0);
+  console.log('PASS native foreground without color reads, stale targets, cancellation, no replay and anchor rollback');
   console.log('PASS small DOM boundary, large root/nested/background batch, malformed/unsupported/oversize fallback, fresh target after await');
   console.log('PASS '+placementChecks+' creation placements, native group-inside, zero moves, multi-focus, consumed/retained placeholder, native naming descriptors, wrong insertion rollback');
   console.log('PASS seven commands, RGB foreground, exact group membership, target/eligibility before history, failed readback rollback');

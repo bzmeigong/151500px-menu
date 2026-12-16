@@ -5,6 +5,7 @@ static bool gradientWindow=false;
 static bool gradientLaunching=false;
 static bool gradientOffered=false,gradientAwaitingPointer=false,gradientPointerWasOutside=false;
 static bool gradientOfferFailed=false;
+static std::string gradientInvitation;
 static GradientPanel gradientPanel;
 static GradientCanvasPanel gradientCanvas;
 static GradientLayerTint gradientLayerTint;

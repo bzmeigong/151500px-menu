@@ -539,6 +539,7 @@ module.exports = function createLabels(ps, session, options={}) {
     return ps.core.executeAsModal(context=>{if(context.isCancelled)throw Error("Read cancelled");return shapePaint.observe(...args);},{commandName:"Read menu color",timeOut:0});
   },
     paintClipboardAvailable:paintClipboard.available,observeEffectGradient:shapePaint.observeEffect,
+    gradientInvitation:shapePaint.gradientInvitation,gradientStyleEligible:shapePaint.gradientStyleEligible,
     prepareLegacyShape:shapePaint.prepareLegacy,finishLegacyShape:shapePaint.finishLegacy,
     prepareLegacyText:textTools.prepareObject,finishLegacyText:textTools.finishObject};
 };

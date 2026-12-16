@@ -867,6 +867,29 @@ class GradientWindowLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(editor.path.exists())
         self.assertFalse(app.operation_lock.locked())
 
+    async def test_fill_conversion_requires_fresh_source_and_starts_with_two_rows(self):
+        for stale in (False,True):
+            editor,target,snapshot=self.overlay_opening()
+            app=editor.app
+            app.desktop.color_editor_active=True
+            app.desktop.menu_layer_context.update(gradient_invitation='convert',
+                shape_editor={'revision':'shape-1','fill':BASE['fill']})
+            snapshot.update(convert_fill_revision='old' if stale else 'shape-1',creating=True,
+                stack=[dict(source=0,enabled=True,opacity=100,mode='normal')],overlays=[snapshot['gradient']])
+            with patch('backend.gradient_editor.require_available'):
+                opening=editor.open({'menu_epoch':6,'params':{'convert_fill':True}},effect=True)
+                if stale:
+                    with self.assertRaisesRegex(RuntimeError,'未能核对'):await opening
+                    editor.start_window.assert_not_awaited()
+                else:
+                    await opening
+                    self.assertEqual(editor.stack.rows,editor.stack.original*2)
+                    self.assertIsNot(editor.stack.rows[0],editor.stack.rows[1])
+                    self.assertEqual(editor.target,target)
+                self.assertEqual(app.bridge.transport.call.call_args.kwargs['convert_fill_revision'],'shape-1')
+                app.bridge.execute_gradient_effect.assert_not_awaited()
+                app.bridge.execute_shape.assert_not_awaited()
+
     async def test_overlay_old_menu_reuses_one_authoritative_same_target_inspect(self):
         editor,target,response=self.overlay_opening()
         app=editor.app

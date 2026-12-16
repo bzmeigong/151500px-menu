@@ -110,7 +110,7 @@ struct ShapeColorEditor {
             auto& g=gradients[channel];
             g.embeddedPaint=&p;g.applyRgb(rgb);g.embeddedPaint=nullptr;g.dirty=false;
         }else p["stops"][stop]["rgb"]=rgb;
-        p["enabled"]=true;changed();
+        colorChanged();
     }
     bool nativePaint(){const auto& p=current();return !nativeModel.empty() || p.contains("native") || p.contains("stops") && std::any_of(p["stops"].begin(),p["stops"].end(),[](const Json& s){return s.contains("native");});}
     static Json colorOf(const Json& p){return p.contains("native")?Json{{"native",p["native"]}}:Json{{"rgb",p.value("rgb",Json::array({0,0,0}))}};}
@@ -118,6 +118,12 @@ struct ShapeColorEditor {
     bool ready() const {return available && holdMode && panelKind==2 && layerAware && (batchMask ? layerCount==batchCount : layerKind==6 && layerCount==1)
         && !layerLocked && !layerBackground && !inputFocused
         && (canExecute() || maskPreviewStarted && allowed && !taskBusy && !busyFeedback) && !holdFinished;}
+    void colorChanged(){
+        auto& p=current();
+        p["enabled"]=true;
+        if(channel && p.value("width",0.)<=0.)p["width"]=1.;
+        changed();
+    }
     void changed(){
         gradients[channel].refreshBar=true;
         if(!batchMask)for(int i=0;i<2;++i){
@@ -358,7 +364,7 @@ static void shapeHexInput(Json& rgb,float width) {
     ImGui::SetCursorScreenPos(at);if(ImGui::InvisibleButton("##hex-prefix",{prefixWidth,height}))ImGui::SetKeyboardFocusHere();
     ImGui::SetCursorScreenPos({at.x+prefixWidth,at.y});ImGui::SetNextItemWidth(inputWidth-prefixWidth);
     if(ImGui::InputText("##hex",shapeEditor.hexInput,7,ImGuiInputTextFlags_CharsUppercase|ImGuiInputTextFlags_CharsHexadecimal)){
-        Json parsed;if(parseShapeHex(shapeEditor.hexInput,parsed)){rgb=parsed;shapeEditor.current()["enabled"]=true;shapeEditor.changed();}
+        Json parsed;if(parseShapeHex(shapeEditor.hexInput,parsed)){rgb=parsed;shapeEditor.colorChanged();}
     }
     if(ImGui::IsItemHovered() || ImGui::IsItemActive()){
         draw->ChannelsSetCurrent(0);draw->AddRectFilled(at,{at.x+inputWidth,at.y+height},ImGui::GetColorU32(ImGui::IsItemActive()?ImGuiCol_HeaderActive:ImGuiCol_HeaderHovered),rounding,ImDrawFlags_RoundCornersLeft);
@@ -1110,7 +1116,7 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
             Json& color=paintKind=="solid"?p:p["stops"][shapeEditor.stop];
             const auto model=color.contains("native")?color["native"]["model"].get<std::string>():std::string();
             {MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("%s",model=="cmyk"?"CMYK 原生通道":model=="lab"?"Lab 原生通道":model=="gray"?"灰度原生通道":"RGB 原始颜色");}
-            if(shapeRgbInputs(color.contains("native")?color["native"]["values"]:color["rgb"],inner,model)){p["enabled"]=true;shapeEditor.changed();}
+            if(shapeRgbInputs(color.contains("native")?color["native"]["values"]:color["rgb"],inner,model))shapeEditor.colorChanged();
             {MenuTextStyle text(MenuTextRole::Secondary);ImGui::TextWrapped("确认后更新PS；颜色以画布为准。");}
         } else {
         Json& c=paintKind=="solid"?p["rgb"]:p["stops"][shapeEditor.stop]["rgb"];
@@ -1118,13 +1124,13 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
         const float pickerWidth=fixedRgbPicker?std::max(120*scale,inner-pickerReduction):std::min(inner,std::max(120*scale,ImGui::GetContentRegionAvail().y-reserve+(2*menuPanelGap+menuHueBarWidth+menuHarmonyLaneWidth)*scale));
         if(solidRgb && pickerWidth<inner)ImGui::SetCursorPosX(ImGui::GetCursorPosX()+std::floor((inner-pickerWidth)*.5f));
         ImGui::SetNextItemWidth(pickerWidth);
-        if(drawShapePicker(c,pickerWidth)){p["enabled"]=true;shapeEditor.changed();}
+        if(drawShapePicker(c,pickerWidth))shapeEditor.colorChanged();
         const std::string hexKey=std::to_string(shapeEditor.channel)+paintKind+std::to_string(shapeEditor.stop);
         const ImGuiID hexId=ImGui::GetID("##hex");
         if(shapeEditor.hexKey!=hexKey){if(ImGui::GetActiveID()==hexId)ImGui::ClearActiveID();shapeEditor.hexKey=hexKey;}
         if(ImGui::GetActiveID()!=hexId){const auto value=shapeHex(c).substr(1);std::copy(value.begin(),value.end(),shapeEditor.hexInput);shapeEditor.hexInput[6]=0;}
         const auto valuesAt=ImGui::GetCursorScreenPos();const float rgbWidth=wrapValues?inner:inner-gap-hexMinimum;
-        if(shapeRgbInputs(c,rgbWidth)){p["enabled"]=true;shapeEditor.changed();const auto hex=shapeHex(c).substr(1);std::copy(hex.begin(),hex.end(),shapeEditor.hexInput);shapeEditor.hexInput[6]=0;}
+        if(shapeRgbInputs(c,rgbWidth)){shapeEditor.colorChanged();const auto hex=shapeHex(c).substr(1);std::copy(hex.begin(),hex.end(),shapeEditor.hexInput);shapeEditor.hexInput[6]=0;}
         ImGui::SetCursorScreenPos(wrapValues?ImVec2{valuesAt.x,valuesAt.y+row}:ImVec2{valuesAt.x+rgbWidth+gap,valuesAt.y});
         shapeHexInput(c,wrapValues?inner:hexMinimum);
         ImGui::SetCursorScreenPos({valuesAt.x,valuesAt.y+row*(wrapValues?2:1)});
@@ -1147,6 +1153,18 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
     if(paintKind!="pattern" && MenuControls::button("收藏",scale,true)){
         if(!PaintHistory::save(p,true))notice="收藏保存失败或已满";
         else notice="已收藏到历史";
+    }
+    if(!shapeEditor.vector && solidRgb){
+        const float right=actionsAt.x+inner;
+        const float restoreWidth=ImGui::CalcTextSize("还原原色").x+2*menuControlPadding*scale;
+        if(ImGui::GetItemRectMax().x+gap+restoreWidth<=right){
+            ImGui::SetCursorScreenPos({right-restoreWidth,actionsAt.y});
+            ImGui::BeginDisabled(p==shapeEditor.original.at("fill"));
+            if(MenuControls::button("还原原色",scale,true)){
+                p=shapeEditor.original.at("fill");shapeEditor.changed();
+            }
+            ImGui::EndDisabled();
+        }
     }
     ImGui::SetCursorScreenPos({actionsAt.x,actionsAt.y+iconRow*(wrapActions?2:1)});
     }
@@ -1203,6 +1221,12 @@ static void drawShapeEditor(const RECT& anchor) {
     shapeTipCandidate=-1;shapeTipRows={};gradientPasteBounds={};
     shapeEditor.bounds=shapeEditor.maskBounds=shapeEditor.copyBounds=shapeEditor.gradientBounds=shapeEditor.featherBounds=shapeEditor.densityBounds=shapeEditor.hexBounds={};shapeEditor.rgbBounds={};
     shapeEditor.channelBounds={};
+    if(gradientInvitation=="style" && shapeDirectGradient && !pieAnimating && !holdFinished && !gradientLaunching &&
+       !gradientOffered && !gradientOfferFailed && !inputFocused && !shapeEditor.channel && !shapeEditor.dirty &&
+       !maskPreviewStarted && canExecute() && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput){
+        gradientOffered=true;
+        send("gradient.offer",{{"channel","fill"}});
+    }
     drawShapeModeSwitch(anchor);
     if(shapeEditor.ready() && shapeEditor.vector && !shapeEditor.batchMask && !IsRectEmpty(&shapeModeBounds)){
         const auto saved=ImGui::GetCursorScreenPos();
@@ -1217,6 +1241,7 @@ static void drawShapeEditor(const RECT& anchor) {
         if(shapeSegment("shape-channel",{"填充","描边","吸管","交换"},action,width,false,{11,12,34,18},-1,
                         {true,true,sample,true},{0,1,shapeEyedropTip,10})){
             if(action<2){
+                if(shapeEditor.channel!=action){gradientOffered=false;shapeEditor.hexKey.clear();}
                 shapeEditor.channel=action;shapeEditor.stop=0;shapeEditor.gradientDragging=false;
                 shapeHoverMode=shapePaintIndex(shapeEditor.current().at("kind"));shapePanelOpen=true;shapeExpansion={};
             }else if(action==2){

@@ -826,47 +826,6 @@ function createCapsActions(ps,session,capture,selectionContext,readNativeTree,ca
   return {commands,execute,styleClipboard:()=>styleClipboard,clearStyle:()=>{styleClipboard=false;}};
 }
 
-// Snapshot a host-backed color once. Small endpoint rounding errors from a
-// profile conversion must not turn black or white into a failed creation.
-function foregroundRGB(red,green,blue) {
-  const values=[red,green,blue];
-  if(!values.every(v=>Number.isFinite(v) && v>=-0.001 && v<=255.001))return null;
-  const [r,g,b]=values.map(v=>Math.min(255,Math.max(0,v)));
-  return {_obj:'RGBColor',red:r,grain:g,blue:b};
-}
-function foregroundFromDOM(ps) {
-  try {
-    const rgb=ps.app.foregroundColor.rgb;
-    return foregroundRGB(rgb.red,rgb.green,rgb.blue);
-  }catch(_){return null;}
-}
-async function foregroundFromAction(ps) {
-  // This is a second read only. Never retry a make or reuse a previous color.
-  const [result]=await ps.action.batchPlay([{_obj:'get',_target:[{_property:'foregroundColor'},
-    {_ref:'application',_enum:'ordinal',_value:'targetEnum'}],_options:{dialogOptions:'dontDisplay'}}],{});
-  const color=result?.foregroundColor;
-  if(!color || result._obj==='error')return null;
-  if(color._obj==='RGBColor'){
-    if(['redFloat','greenFloat','blueFloat'].some(key=>key in color))
-      return foregroundRGB(...[color.redFloat,color.greenFloat,color.blueFloat].map(v=>Number.isFinite(v)?v*255:NaN));
-    return foregroundRGB(color.red,color.grain??color.green,color.blue);
-  }
-  // Let Photoshop convert a native foreground to the document profile.
-  const channels={
-    CMYKColorClass:{cyan:[0,100],magenta:[0,100],yellowColor:[0,100],black:[0,100]},
-    labColor:{luminance:[0,100],a:[-128,127],b:[-128,127]},
-    grayscale:{gray:[0,100]}
-  };
-  if(!Object.prototype.hasOwnProperty.call(channels,color._obj))return null;
-  const value={_obj:color._obj};
-  for(const [key,[min,max]] of Object.entries(channels[color._obj])){
-    const v=color[key];
-    if(!Number.isFinite(v) || v<min || v>max)return null;
-    value[key]=v;
-  }
-  return value;
-}
-
 function createLayerCommand(ps,session,{extendedColors,nativeSelection,capture,selectionContext,
   creationTree,inheritedLabels,quickCommands,shapeTools,selectShapeTool}) {
   const colors = new Set(['none','red','orange','yellowColor','grain','blue','violet','gray','seafoam','indigo','magenta','fuchsia']);
@@ -903,18 +862,6 @@ function createLayerCommand(ps,session,{extendedColors,nativeSelection,capture,s
         '当前文档模式／位深或选择不支持此操作；打组需同一父组、非背景且未锁定':command==='label'?'当前图层类型未识别，未修改图层':
         command==='select'?'当前选择没有可选的组内／相邻图层':
         '当前选择不可排序：背景、位置锁定、跨组选择或已经位于目标位置');
-      let foreground;
-      if(command==='layer.solid'){
-        foreground=foregroundFromDOM(ps);
-        if(!foreground){
-          foreground=await foregroundFromAction(ps);
-          if(!foreground)throw Error('无法确认 Photoshop 前景色，未新建填充图层');
-          const current=await capture();
-          if(current.document_id!==actual.document_id || current.active_layer_id!==actual.active_layer_id ||
-             current.layer_ids.join(',')!==actual.layer_ids.join(','))throw Error('Creation target changed during foreground read');
-        }
-        if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
-      }
       timings.eligibility_ms=Date.now()-stageStarted;stageStarted=Date.now();
       const history = await context.hostControl.suspendHistory({documentID:actual.document_id,name:quickIndex>=0?'Menu '+command:'Menu layer label'});
       timings.history_open_ms=Date.now()-stageStarted;stageStarted=Date.now();
@@ -1006,7 +953,11 @@ function createLayerCommand(ps,session,{extendedColors,nativeSelection,capture,s
             }
             let type;
             if(command==='layer.solid') {
-              type={_obj:'solidColorLayer',color:foreground};
+              // An empty solidColorLayer descriptor tells Photoshop to use
+              // its current foreground in the make itself. Reading it via
+              // UXP first can fail or lose precision during RGB conversion.
+              if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+              type={_obj:'solidColorLayer'};
             } else {
               const defaults={
                 'adjustment.curves':{_obj:'curves',presetKind:{_enum:'presetKindType',_value:'presetKindDefault'}},

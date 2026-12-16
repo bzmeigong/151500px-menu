@@ -53,6 +53,7 @@ static void setHoldMode(bool enabled) {
     capsTrigger=false;
     gradientMapMenuEpoch=0;
     globalSettings.visible=globalSettings.pending=globalSettings.saved=false;
+    gradientInvitation.clear();
     gradientOffered=gradientLaunching=gradientOfferFailed=false;
     busyMenuWake=enabled && taskBusy && supportsBusyWake();
     holdMode=enabled;holdFinished=false;pinned=false;holdMoved=false;resetMenu();focusSearch=false;
@@ -92,7 +93,7 @@ static void applyMenuOpenFlags(WPARAM wp,LPARAM lp) {
 }
 static void finishHold(POINT point,bool requireHighlight=false,const POINT* currentOverride=nullptr) {
     if (!holdMode || holdFinished || pinned) return;
-    if(gradientLaunching || (gradientOffered && !shapeAutoExpanded)){pinned=true;return;}
+    if(gradientLaunching || (gradientOffered && !shapeAutoExpanded && gradientInvitation!="style")){pinned=true;return;}
     int chosen=holdActionAt(point);
     const int frozenHit=chosen;
     if (requireHighlight && chosen!=renderedHit) chosen=-1;

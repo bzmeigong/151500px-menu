@@ -3471,6 +3471,23 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
     POINT paintPoint={(shapeEditor.bounds.left+shapeEditor.bounds.right)/2,(shapeEditor.bounds.top+shapeEditor.bounds.bottom)/2};
     renderedHit=100;finishHold(paintPoint,true,&paintPoint);
     if(testedActions.back()!="hide")throw std::runtime_error("Unchanged paint submitted");
+    {
+        GradientPanel offer;
+        offer.setInvitation({{"invitation","split"}});
+        offer.invitationBounds={0,0,500,210};
+        if(offer.invitationHit({100,10},false,1)!=-1 || offer.invitationHit({100,10},false,182)!=0 ||
+           offer.invitationHit({100,105},false,184)!=-1 || offer.invitationHit({100,180},false,190)!=-1 ||
+           offer.invitationHit({100,180},false,400)!=1)throw std::runtime_error("Gradient invitation rows crossed");
+        offer.invitation="convert";offer.plusBounds={6,6,54,54};
+        if(offer.invitationHit({15,15},false,600)!=-1 || offer.invitationHit({15,90},true,700)!=-1 ||
+           offer.invitationHit({15,15},true,800)!=2)throw std::runtime_error("Gradient conversion requires a plus click");
+        shapeEditor.prepare(shapeFixture);
+        shapeEditor.channel=1;shapeEditor.current()["width"]=0.;
+        const auto originalFill=shapeEditor.draft.at("fill");
+        shapeEditor.setRgb(Json::array({91,42,16}));
+        if(shapeEditor.draft.at("fill")!=originalFill || shapeEditor.current().at("width")!=1. ||
+           shapeEditor.current().at("enabled")!=true)throw std::runtime_error("Invisible stroke color change");
+    }
     auto resetShape=[&]{shapeEditor.prepare(shapeFixture);setHoldMode(true);shapePanelOpen=true;numberFrame(ImGuiKey_None,false);holdMoved=true;};
     resetShape();
     for(const bool live:{false,true}){

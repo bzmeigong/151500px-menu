@@ -283,7 +283,8 @@ static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp
         gradientPanel.numericTick=DWORD(GetMessageTime());
     if(msg==WM_SETFOCUS && gradientPanel.overlay && ImGui::GetCurrentContext())
         windowNavigationIme(hwnd,!GImGui->PlatformImeData.WantTextInput);
-    if(gradientAwaitingPointer && (msg==WM_MOUSEMOVE || (msg==WM_TIMER && wp==gradientOwnerTimer))){
+    if(gradientAwaitingPointer && msg==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
+    if(gradientAwaitingPointer && (msg==WM_LBUTTONDOWN || msg==WM_MOUSEMOVE || (msg==WM_TIMER && wp==gradientOwnerTimer))){
         const HWND front=GetForegroundWindow();
         DWORD_PTR valid=0;
         if(!IsWindowVisible(gradientAnchor) || (front!=gradientAnchor && !gradientOwner.foreground(front)) ||
@@ -293,9 +294,13 @@ static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp
             SetWindowLongPtrW(hwnd,GWLP_HWNDPARENT,0);return 0;
         }
         POINT at{};GetCursorPos(&at);
-        if(WindowFromPoint(at)!=hwnd)gradientPointerWasOutside=true;
-        else if(gradientPointerWasOutside && !((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000) &&
-                SendMessageW(gradientAnchor,WM_APP+37,0,gradientLoadingEpoch)){
+        if(WindowFromPoint(at)!=hwnd){gradientPointerWasOutside=true;gradientPanel.pendingInvitation=-1;return 0;}
+        ScreenToClient(hwnd,&at);
+        const bool click=msg==WM_LBUTTONDOWN;
+        const int route=gradientPanel.invitationHit(at,click,GetTickCount64());
+        if(route>=0 && gradientPointerWasOutside && !(GetAsyncKeyState(VK_RBUTTON)&0x8000) &&
+                (click || !(GetAsyncKeyState(VK_LBUTTON)&0x8000)) &&
+                SendMessageW(gradientAnchor,WM_APP+37,route,gradientLoadingEpoch)){
             gradientAwaitingPointer=false;
             frameDirty=true;
         }
@@ -647,6 +652,8 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
                 if(hoverReturn || busyWake){menuEpoch=value.at("next_epoch").get<LPARAM>();shapeReturning=hoverReturnConfirmed=busyMenuWake=false;
                     busyFeedback=taskHasResult=taskFailed=false;completionStarted=0;notice.clear();taskError.clear();previewProgress.clear();
                     shapePanelOpen=shapeAutoExpanded=false;shapeExpansion={};shapeHoverReady=false;holdFinished=false;pinned=true;allowed=capable&&!taskBusy;}
+                gradientInvitation=holdMode && panelKind==2 && !inputFocused && layerCount==1 && !layerLocked &&
+                    !layerBackground && layerKind>=2 && layerKind<=7?value.value("gradient_invitation",""):"";
                 const bool mapReported=value.contains("gradient_map") && value.at("gradient_map")==true;
                 gradientMapMenuEpoch=!hoverReturn && !busyWake && mapReported && panelKind==2 && !inputFocused &&
                     layerKind==7 && layerCount==1 && !layerLocked && !layerBackground?menuEpoch:0;
@@ -684,9 +691,19 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
     }
     if(msg==WM_APP+36 || msg==WM_APP+37){
-        if(!gradientOffered || menuEpoch!=lp || !IsWindowVisible(hwnd) || !shapeGradientReady() ||
-           shapeHoverMode!=1 || shapeEditor.current().at("kind")!="gradient" || shapeEditor.dirty || maskPreviewStarted)return FALSE;
-        if(msg==WM_APP+37)openShapeGradient();
+        if(!gradientOffered || menuEpoch!=lp || !IsWindowVisible(hwnd) || shapeEditor.dirty || maskPreviewStarted ||
+           !holdMode || panelKind!=2 || inputFocused || layerCount!=1 || layerLocked || layerBackground || gradientLaunching)return FALSE;
+        const bool style=gradientInvitation=="style" && !shapeEditor.channel;
+        if(style?!canExecute() || holdFinished:!shapeGradientReady() || shapeHoverMode!=1 ||
+           shapeEditor.current().at("kind")!="gradient")return FALSE;
+        if(msg==WM_APP+37){
+            if(wp==0 && !style)openShapeGradient();
+            else if(!shapeEditor.channel && ((wp==1 && (style || gradientInvitation=="split")) ||
+                    (wp==2 && gradientInvitation=="convert"))){
+                gradientOffered=false;gradientLaunching=true;pinned=true;
+                send("gradient.effect.open",wp==2?Json{{"convert_fill",true}}:Json());
+            }else return FALSE;
+        }
         return TRUE;
     }
     if(msg==WM_APP+42){frameDirty=true;return 0;}

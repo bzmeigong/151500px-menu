@@ -19,6 +19,18 @@ class LayerContextTests(unittest.TestCase):
                         {'background':True},{'kind':'unknown'}):
             self.assertEqual(validate({**self.value,**changes},'one',self.now)['mask'],0)
         self.assertEqual(validate(self.value,'one',self.now)['mask'],15)
+    def test_gradient_invitation_requires_single_unlocked_eligible_target(self):
+        def invitation(**kw):
+            return validate({**self.value,'gradient_invitation':'style',**kw},'one',self.now).get('gradient_invitation')
+        for kind in ('pixel','group','smart','adjustment','text'):
+            self.assertEqual(invitation(kind=kind),'style')
+            self.assertIsNone(invitation(kind=kind,gradient_invitation='convert'))
+        for changes in ({'kind':'mixed'},{'locked':True},{'layer_ids':[2,3]},{'session':'old'},
+                        {'gradient_invitation':'unknown'},{'plugin_time_ms':self.now-3000}):
+            self.assertIsNone(invitation(**changes))
+        for route in ('convert','split','style'):
+            self.assertEqual(invitation(kind='shape-fill',gradient_invitation=route),route)
+
     def test_packed_metadata_preserves_old_panel_bits(self):
         value=validate(self.value,'one',self.now)
         packed=flags(value)

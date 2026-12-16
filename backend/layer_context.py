@@ -33,6 +33,16 @@ def validate(value,session,now_ms=None):
     if type(quick) is not int or not 0<=quick<=127 or quick and not ids:
         return unavailable()
     result={**value,'label':LABELS[kind]}
+    style=result.pop('style_paint',None)
+    invitation=result.pop('gradient_invitation',None)
+    if (len(ids)==1 and not value.get('locked') and not value.get('background') and
+            (kind=='shape-fill' and invitation in ('convert','split','style') or
+             kind in ('pixel','text','group','smart','adjustment') and invitation=='style')):
+        result['gradient_invitation']=invitation
+        if invitation in ('style','split') and isinstance(style,dict) and style.get('kind')=='gradient':
+            from .shape_paint import paint
+            try:result['style_paint']=paint(style)
+            except (ValueError,TypeError):pass
     map_candidate=result.pop('gradient_map',None)
     if map_candidate is True and kind=='adjustment' and len(ids)==1 and not value.get('locked') and not value.get('background'):
         result['gradient_map']=True

@@ -437,7 +437,8 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     }
     const {layerFXVisible:visible,...content}=protectedLayer;
     return {doc,anchor,effects,raw,fields,identity,history,signature:valueKey([fields,raw]),gradient,
-      visible,content:valueKey(content),kind:row.layerKind,vector:row.hasVectorMask===true};
+      visible,content:valueKey(content),fill:row.adjustment?.[0],stroke:row.AGMStrokeStyleInfo,
+      locks:valueKey(row.layerLocking),kind:row.layerKind,vector:row.hasVectorMask===true,plain:row.hasVectorMask===false};
   }
   // Stable source indices refer to the immutable observation, even after
   // duplicates are edited independently, reordered or removed.
@@ -483,9 +484,15 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       key==='_obj'?['null','layerEffects'].includes(v):key==='scale'?hasUnit(v,'percentUnit') && v._value===100:
       ['dropShadowMulti','innerShadowMulti','solidFillMulti','gradientFillMulti','frameFXMulti'].includes(key) && placeholder(v));
   }
+  // PS 24 reports layerFXVisible=false when the last enabled effect is
+  // unchecked. Only infer this for an otherwise empty, intact gradient stack.
+  function mutedGradients(raw,info) {
+    return !!info && info.list.every(item=>item.enabled===false && item.present===true) &&
+      emptyStyle(withoutGradients(raw));
+  }
   function canCreate(state) {
     const {raw,doc,visible,kind}=state,c=ps.constants;
-    if(!([1,3,4].includes(kind) || state.vector && [9,10,11].includes(kind)) || !c?.DocumentMode || doc.mode!==c.DocumentMode.RGB ||
+    if(!([1,2,3,4,5,7].includes(kind) || (state.vector || state.fill?._obj==='gradientLayer' || state.fill?._obj==='solidColorLayer') && [9,10,11].includes(kind)) || !c?.DocumentMode || doc.mode!==c.DocumentMode.RGB ||
        ![c.BitsPerChannelType.EIGHT,c.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel))return false;
     if(raw===undefined)return visible===false;
     return !!raw && typeof raw==='object' && !Array.isArray(raw) && noGradient(raw) &&
@@ -525,7 +532,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       return {payload:other,verify:after=>noGradient(after.raw) && sameOthers(after.raw) &&
         (after.visible===before.visible || after.visible===false && emptyStyle(after.raw))};
     }
-    const base=stackInfo(cached.creating?{gradientFill:firstOverlay()}:raw);
+    const base=stackInfo(cached.creating?{gradientFill:cached.conversion?.overlay || firstOverlay()}:raw);
     if(!base || !Array.isArray(rows) || rows.length<1 || rows.length>32)throw Error('无效的渐变叠加列表');
     const items=rows.map(row=>{
       const i=row?.source;
@@ -554,7 +561,9 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     const payload=items.length===1?{...other,gradientFill:items[0]}:{...other,gradientFillMulti:items};
     return {payload,verify:after=>{
       const result=stackInfo(after.raw);
-      if(!result || result.list.length!==items.length || after.visible!==(cached.creating?true:before.visible))
+      const visible=cached.creating || before.visible || mutedGradients(raw,base)?true:before.visible;
+      if(!result || result.list.length!==items.length ||
+          after.visible!==visible && !(after.visible===false && mutedGradients(after.raw,result)))
         throw Error('渐变叠加数量或可见性读回不符');
       if(!sameOthers(after.raw))throw Error('渐变叠加之外的保留样式读回不符');
       return items.every((item,pos)=>{
@@ -572,14 +581,46 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       });
     }};
   }
-  async function observeEffect(expected,allowStack=false,allowEmpty=false,allowNames=false) {
+  function gradientStyleEligible(context) {
+    const doc=ps.app.activeDocument,c=ps.constants;
+    return doc && doc.id===context.document_id && doc.mode===c.DocumentMode.RGB &&
+      [c.BitsPerChannelType.EIGHT,c.BitsPerChannelType.SIXTEEN].includes(doc.bitsPerChannel);
+  }
+  async function gradientInvitation(context,shape,details=null) {
+    if(!gradientStyleEligible(context) || !shape.available || shape.native_model)return '';
+    const doc=ps.app.activeDocument,id=context.layer_ids[0];
+    const [row]=await readLayerEffects(ps,doc,[id],false,false,false,['layerFXVisible']);
+    if(row.layerID!==id || ps.app.activeDocument.id!==doc.id || doc.activeLayers.length!==1 || doc.activeLayers[0].id!==id)return '';
+    const gradient=shape.fill.kind==='gradient' && shape.fill.enabled;
+    if(noGradient(row.layerEffects))return gradient?'convert':'';
+    const info=stackInfo(row.layerEffects);
+    if(!info || row.layerFXVisible===false && !mutedGradients(row.layerEffects,info))return '';
+    if(details)details.style_paint=info.fills[0];
+    return gradient?'split':'style';
+  }
+  async function observeEffect(expected,allowStack=false,allowEmpty=false,allowNames=false,convertRevision) {
     const diagnostic={schema:1};
     const state=await readEffect(expected,diagnostic);
     const creating=allowStack && allowEmpty && canCreate(state) &&
       (state.raw!==undefined || diagnostic.property_get?.properties?.layerEffects==='missing' &&
        diagnostic.property_get.layer_fx_visible===false);
-    const stack=creating?stackInfo({gradientFill:firstOverlay()}):
-      allowStack && diagnostic.guard!=='layer_fx_hidden'?stackInfo(state.raw):null;
+    let conversion=null;
+    if(convertRevision!==undefined) {
+      if(!creating || typeof convertRevision!=='string' || !convertRevision || cache?.data?.revision!==convertRevision ||
+         cache.key!==state.doc.id+':'+state.anchor.id || !state.fill || valueKey(cache.raw.fill)!==valueKey(state.fill) ||
+         !cache.data.fill.enabled || cache.data.fill.kind!=='gradient' || !state.fill.gradient ||
+         state.fill.gradient.gradientForm?._value!=='customStops')throw Error('渐变填充或图层样式已改变，请重新打开菜单');
+      const fill=gradientDetail(cache.data.fill,state.fill);
+      validatePaint(fill);
+      if(!fill.stops.every(stop=>stop.rgb))throw Error('仅支持 RGB 渐变填充转换');
+      const overlay={...firstOverlay(),...clone(state.fill),_obj:'gradientFill',enabled:true,present:true,showInDialog:true};
+      if(!samePaint(overlayPaint({gradientFill:overlay}),fill))throw Error('当前渐变无法无损转换为图层样式');
+      if(!state.vector && !state.plain)throw Error('无法核对矢量蒙版，未转换');
+      conversion={overlay,solid:{kind:'solid',enabled:true,rgb:fill.stops[0].rgb}};
+    }
+    const existing=allowStack && !creating?stackInfo(state.raw):null;
+    const stack=creating?stackInfo({gradientFill:conversion?.overlay || firstOverlay()}):
+      diagnostic.guard==='layer_fx_hidden' && !mutedGradients(state.raw,existing)?null:existing;
     const canClear=!!stack && allowEmpty && !creating;
     const names=!!stack && allowNames && stack.list.every(item=>{
       const name=item.gradient.name;
@@ -590,9 +631,9 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     const index=overlays?overlays.findIndex(Boolean):0;
     if(index<0 || !overlays && !state.gradient)return {available:false,diagnostic};
     const revision='effect-'+(++effectRevision);
-    effectObservation={revision,history:state.history,signature:state.signature,target:valueKey(expected),stack:!!stack,creating,canClear,names};
+    effectObservation={revision,history:state.history,signature:state.signature,target:valueKey(expected),stack:!!stack,creating,canClear,names,conversion};
     let documentPath='';try {if(typeof state.doc.path==='string')documentPath=state.doc.path;}catch(_){}
-    return {available:true,revision,gradient:overlays?overlays[index]:state.gradient,target:expected,
+    return {available:true,revision,...(conversion?{convert_fill_revision:convertRevision}:{}),gradient:overlays?overlays[index]:state.gradient,target:expected,
       ...(names?{overlay_names:stack.list.map(item=>item.gradient.name || '')}:{}),
       ...(stack?{stack:stack.rows,...(creating?{creating:true}:canClear?{can_clear:true}:{})}:{}),
       ...(overlays?{overlays,overlay_index:index,multi_edit:overlays.length>1,reorder:overlays.length>1 && overlays.every(Boolean)}:{}),
@@ -888,7 +929,29 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
             {_ref:'layer',_id:expected.active_layer_id},{_ref:'document',_id:expected.document_id}],
             to:effectPayload(payload),_options:{dialogOptions:'dontDisplay'}};
           let receipt;
-          const write=structural && cached.names?renameBatch(live.raw,payload,command):command;
+          let write=structural && cached.names?renameBatch(live.raw,payload,command):command;
+          if(cached.conversion && noGradient(live.raw)!==noGradient(payload)){
+            if(!structural || !cached.creating || !payload || commit && noGradient(payload))
+              throw Error('转换渐变需要已确认的叠加列表');
+            const solid=noGradient(payload)?clone(before.fill):build(cached.conversion.solid);
+            const replace={_obj:'set',_target:[{_ref:'contentLayer',_enum:'ordinal',_value:'targetEnum'}],
+              to:{_obj:'shapeStyle',fillContents:solid},_options:{dialogOptions:'silent'}};
+            if(before.vector)write=[replace].concat(write);
+            else {
+              // PS 24 ignores shapeStyle on plain fills. A reveal-all vector mask
+              // enables it without replacing the layer or touching its pixel mask.
+              // Only remove the mask created here, inside this suspended history.
+              if(!before.plain || !live.plain)throw Error('原图层矢量蒙版状态未确认');
+              const path={_ref:'path',_enum:'path',_value:'vectorMask'};
+              const make={_obj:'make',_target:[{_ref:'path'}],at:path,
+                using:{_enum:'vectorMaskEnabled',_value:'revealAll'},_options:{dialogOptions:'silent'}};
+              const remove={_obj:'delete',_target:[path],_options:{dialogOptions:'silent'}};
+              const results=await ps.action.batchPlay([make,replace,remove],{continueOnError:false});
+              if(results?.length!==3 || results.some(r=>!r || r._obj==='error') || context.isCancelled ||
+                 effectTarget(expected).identity!==before.identity || !preview && !current())
+                throw Error('普通填充层转换失败，已请求回滚');
+            }
+          }
           if(refreshView)receipt=await refreshView(write,nav);
           else {
             const commands=Array.isArray(write)?write:[write];
@@ -901,7 +964,13 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
           const after=await readEffect(expected,read,{compareProperties:false,index:order?order.indexOf(index):index});
           const cancelled=!!context.isCancelled,expired=!preview && !(Date.now()<=request.expires_at_ms);
           if(structural){
-            if(after.content!==before.content || after.identity!==before.identity)
+            const converted=cached.conversion && !noGradient(payload);
+            const contentOK=converted?after.vector===before.vector && after.plain===before.plain && after.locks===before.locks &&
+              after.fill?._obj==='solidColorLayer' && samePaint({kind:'solid',...channels(after.fill.color),enabled:true},cached.conversion.solid) &&
+              (valueKey(after.stroke)===valueKey(before.stroke) || !before.stroke && implicitShapeStroke(after.stroke)):
+              after.content===before.content;
+            if(!contentOK || after.identity!==before.identity || converted && live!==before &&
+                !noGradient(live.raw) && after.content!==live.content)
               throw Error('渐变叠加目标、填充或描边读回不符');
             if(cancelled || expired || !stack.verify(after))
               throw Error('渐变叠加的顺序、属性或保留样式读回不符');
@@ -1590,7 +1659,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       return summary;
     } catch(error) {if(uncertain)error.resultUnknown=true;throw error;}
   }
-  return {observe,apply,prepareLegacy,finishLegacy,documentColor,gradientPaste,gradientPasted,observeEffect,applyEffect};
+  return {observe,apply,prepareLegacy,finishLegacy,documentColor,gradientPaste,gradientPasted,gradientInvitation,gradientStyleEligible,observeEffect,applyEffect};
 }
 
 // Selected vector masks only. No selection changes, paint setters or per-frame history.

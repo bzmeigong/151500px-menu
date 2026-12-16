@@ -307,6 +307,36 @@ struct GradientPanel {
         const LONG room=timeline.right-timeline.left-MulDiv(minWidth+int(menuPanelGap),dpi,96);
         return room<MulDiv(120,dpi,96)?0:std::min(room,LONG(MulDiv(stylesWidth,dpi,96)));
     }
+    std::string invitation;
+    Json offeredStyle;
+    RECT plusBounds{},invitationBounds{};
+    ULONGLONG invitationSince=0;
+    int pendingInvitation=-1;
+    void setInvitation(const Json& event){
+        invitation=event.value("invitation","");
+        offeredStyle=event.value("style_paint",Json());
+        invitationBounds=plusBounds={};pendingInvitation=-1;
+    }
+    // Return 0 for fill, 1 for style, 2 for an explicit conversion click.
+    int invitationHit(POINT p,bool click,ULONGLONG now){
+        if(!PtInRect(&invitationBounds,p)){pendingInvitation=-1;return -1;}
+        if(invitation=="convert" && p.x<=plusBounds.right){
+            pendingInvitation=-1;
+            return click && PtInRect(&plusBounds,p)?2:-1;
+        }
+        if(click)return -1;
+        int route=invitation=="style"?1:0;
+        if(invitation=="split"){
+            const auto mid=(invitationBounds.top+invitationBounds.bottom)/2;
+            if(std::abs(p.y-mid)<=1){pendingInvitation=-1;return -1;}
+            route=p.y>mid?1:0;
+        }
+        if(invitation=="split" || invitation=="convert"){
+            if(route!=pendingInvitation){pendingInvitation=route;invitationSince=now;}
+            if(now-invitationSince<180)return -1;
+        }
+        return route;
+    }
     static RECT dockTimeline(RECT frame,UINT dpi,bool loading=false){
         return {frame.left,frame.bottom-MulDiv(loading?105:overlayHeight,dpi,96),
             frame.right-MulDiv(pickerWidth+int(menuPanelGap),dpi,96),frame.bottom};
@@ -1607,7 +1637,46 @@ struct GradientPanel {
                 ImGui::SetCursorPosX(ImGui::GetCursorPosX()+2*radius+menuPanelGap*scale);
             }
             if(awaitingPointer){
+                invitationBounds=timelineRect;
+                if(invitation=="split" || invitation=="style"){
+                    const int rows=invitation=="split"?2:1;
+                    const float step=size.y/rows;
+                    auto* draw=ImGui::GetWindowDrawList();
+                    if(rows==2)draw->AddLine({at.x,at.y+step},{at.x+size.x,at.y+step},ImGui::GetColorU32(ImGuiCol_Border),scale);
+                    for(int i=0;i<rows;++i){
+                        MenuTextStyle text(MenuTextRole::Secondary);
+                        const char* label=i==rows-1?"图层样式 · 移入编辑渐变":"填充 · 移入编辑渐变";
+                        ImGui::SetCursorScreenPos({at.x+menuPanelGap*scale,at.y+step*(i+.5f)-menuControlHeight*scale*.5f});
+                        const float width=ImGui::CalcTextSize(label).x+2*menuPanelGap*scale;
+                        MenuControls::countLabel(label,width,scale);
+                        const auto& swatch=i==rows-1?offeredStyle:offeredPaint;
+                        if(!swatch.is_object() || !swatch.contains("stops"))continue;
+                        const auto& colors=swatch.at("stops");
+                        if(colors.empty() || !std::all_of(colors.begin(),colors.end(),[](const Json& c){return c.contains("rgb");}))continue;
+                        const auto opacity=swatch.value("opacity_stops",Json::array());
+                        const auto method=swatch.value("method","classic");
+                        const float x=at.x+width+3*menuPanelGap*scale,y=at.y+step*(i+.5f);
+                        const float w=at.x+size.x-menuPanelGap*scale-x,h=menuPanelGap*scale;
+                        if(w<=0)continue;
+                        auto left=rampColor(colors,opacity,0,method);
+                        for(int j=1;j<=128;++j){
+                            const auto right=rampColor(colors,opacity,4096.f*j/128,method);
+                            draw->AddRectFilledMultiColor({x+w*(j-1)/128,y-h},{x+w*j/128,y+h},left,right,right,left);
+                            left=right;
+                        }
+                    }
+                    ImGui::End();return;
+                }
                 MenuTextStyle text(MenuTextRole::Secondary);
+                if(invitation=="convert"){
+                    const auto pos=ImGui::GetCursorScreenPos();
+                    const float side=menuControlHeight*scale;
+                    MenuControls::surface(ImGui::GetWindowDrawList(),pos,{pos.x+side,pos.y+side},scale,false);
+                    const auto glyph=ImGui::CalcTextSize("+");
+                    ImGui::GetWindowDrawList()->AddText({pos.x+(side-glyph.x)*.5f,pos.y+(side-glyph.y)*.5f},ImGui::GetColorU32(ImGuiCol_Text),"+");
+                    plusBounds={LONG(pos.x-origin.x),LONG(pos.y-origin.y),LONG(pos.x-origin.x+side),LONG(pos.y-origin.y+side)};
+                    ImGui::SetCursorScreenPos({pos.x+side+menuPanelGap*scale,pos.y});
+                }
                 const char* label="移入编辑渐变";
                 MenuControls::countLabel(label,ImGui::CalcTextSize(label).x+2*menuPanelGap*scale,scale);
             }else MenuControls::detailLine("正在核对 Photoshop 画布…",scale);
