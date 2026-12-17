@@ -237,6 +237,21 @@ class ToolObservation:
                 self.retry_after=None;self.recheck_generation+=1;return True
             return False
 
+    def finish_for_restart(self):
+        """After the observers stop, retire only a provably settled read. Never publish."""
+        if not self.lock.acquire(blocking=False):
+            return False
+        try:
+            if not self.path.exists():
+                return True
+            try:
+                self.read(publish=False, wait=False, identity=self.identity, new_request=True)
+            except (RuntimeError, OSError, ValueError, TypeError):
+                return False
+            return not self.path.exists()
+        finally:
+            self.lock.release()
+
     def reconciler(self):
         """Each worker observes recovery of the shared mailbox independently."""
         seen=self.recheck_generation

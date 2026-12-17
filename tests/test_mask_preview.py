@@ -513,7 +513,7 @@ class PreviewPendingFeedbackTests(unittest.TestCase):
 
 
 class PreviewDispatchTests(unittest.IsolatedAsyncioTestCase):
-    async def exercise(self,reopen,busy_after=False,host_exited=False):
+    async def exercise(self,reopen,busy_after=False,host_exited=False,cleanup_failure=False):
         from unittest.mock import Mock
         focus=threading.Event();entered=threading.Event();calls=[];events=[]
         desktop=SimpleNamespace(menu_epoch=7,visible=True,color_editor_active=True,
@@ -541,6 +541,16 @@ class PreviewDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(app.operation_lock.locked())
         await dispatch_preview(app,'mask.preview.update',{'menu_epoch':7,'params':paint(10)})
         await dispatch_preview(app,'mask.preview.commit',{'menu_epoch':7,'params':paint(25,40)})
+        if cleanup_failure:
+            def fail():raise RuntimeError('exit observation failed')
+            app._mask_preview.execution_finished=fail
+            focus.set()
+            with self.assertRaisesRegex(RuntimeError,'exit observation failed'):
+                await app._mask_preview_task
+            self.assertFalse(app.operation_lock.locked())
+            self.assertTrue(bridge.busy)
+            self.assertIsNone(desktop.mask_preview)
+            return
         focus.set();await app._mask_preview_task
         self.assertEqual(len(calls),1)
         self.assertEqual(calls[0]['mask'],{'feather':25,'density':40})
@@ -548,6 +558,9 @@ class PreviewDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(app._mask_preview)
         self.assertEqual(desktop.visible,reopen)
         self.assertEqual(desktop.finish_preview_focus.call_count,0 if busy_after and not host_exited else 1)
+
+    async def test_cleanup_failure_releases_local_lock_but_not_unknown_write(self):
+        await self.exercise(False,busy_after=True,cleanup_failure=True)
 
     async def test_confirmed_host_exit_releases_focus_while_plugin_result_is_pending(self):
         await self.exercise(False,busy_after=True,host_exited=True)

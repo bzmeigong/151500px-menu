@@ -13,6 +13,7 @@ import time
 import threading
 from .photoshop_bridge import PhotoshopBridge, worker_deadline
 from .photoshop_com_default import running_application
+from .com_call import BoundScript, ComCall
 from .capabilities import UxpCapabilities, compatible_executor as compatible, legacy_preview_available
 from .commands import PAINT_CLIPBOARD, SHAPE_TOOLS, validate_command
 from .tasks import TaskCancelled
@@ -172,6 +173,8 @@ class UxpTransport:
         self.task_id=None
         self.task_history=None
         self.response_timeout=120
+        self.terminal_timeout=15
+        self.native_future=None
         self._token_cache=None
         self._publication_cache=None
         self._publication_lock=threading.Lock()
@@ -523,11 +526,11 @@ class UxpTransport:
                     deadline=min(task_deadline,deadline) if deadline is not None else task_deadline
                 if text_read and read_trace:
                     logging.info('Typeset epoch=%s request=%s UXP request=%s stage=published',*read_trace,identity)
-                checked=0;native_started=False;native_error_at=None
+                checked=0;native_started=False;native_error_at=None;native_wait=None
                 while deadline is None or time.monotonic()<deadline:
                     try:
                         response=self.pending.read_result(allow_unknown=True) if modifying else json.loads(response_path.read_text('utf-8-sig'))
-                        if response is not None and response.get('id')==identity:
+                        if response is not None and response.get('id')==identity and (native_wait is None or native_wait.done()):
                             if smart_copy and (response.get('schema')!=1 or
                                     any(response.get(key)!=request[key] for key in ('session','operation'))):
                                 raise UxpRequestFailed('剪贴板读取回执身份不符')
@@ -559,27 +562,45 @@ class UxpTransport:
                         except (OSError,ValueError):pass
                         if isinstance(ready,dict) and ready.get('phase')=='prepared' and ready.get('schema')==1 and all(ready.get(k)==request[k] for k in ('id','session','operation','token')):
                             native_started=True  # A COM error never permits invoking this again.
-                            try:
+                            def record(native_value):
+                                # This also runs after a wait has timed out. Only a
+                                # matching actual return can publish the exit proof.
                                 from .legacy_preview import returned_result
-                                native_value=native_preview(folder,request,ready)
-                                native_exit['returned']=returned_result(native_value,request)
-                                if native_exit['returned']:
-                                    # UXP must not publish a final legacy outcome
-                                    # from a receipt written just before COM returns.
-                                    from .settings import atomic_json
-                                    try:atomic_json(folder/('legacy-exited-'+identity+'.json'),{
-                                        **{k:request[k] for k in ('id','session','operation','token')},'schema':1,'exited':True,
-                                        **({'engine':'backend-preflight','not_started':True} if json.loads(native_value).get('execution_exit')=={'engine':'backend-preflight','not_started':True,'exited':True} else {'engine':'standalone-extendscript'})})
-                                    finally:
-                                        if preview is not None:getattr(preview,'execution_finished',preview.execution_check)()
+                                if not returned_result(native_value,request):
+                                    raise ValueError('原生脚本退出回执与请求不符')
+                                native_exit['returned']=True
+                                from .settings import atomic_json
+                                preflight=json.loads(native_value).get('execution_exit')=={
+                                    'engine':'backend-preflight','not_started':True,'exited':True}
+                                try:
+                                    atomic_json(folder/('legacy-exited-'+identity+'.json'),{
+                                        **{k:request[k] for k in ('id','session','operation','token')},
+                                        'schema':1,'exited':True,
+                                        **({'engine':'backend-preflight','not_started':True} if preflight else
+                                           {'engine':'standalone-extendscript'})})
+                                finally:
+                                    if preview is not None:getattr(preview,'execution_finished',preview.execution_check)()
+                            try:
+                                if isinstance(native_preview,BoundScript):
+                                    native_wait=self.native_future=native_preview.start(folder,request,ready,record)
                                 else:
-                                    logging.warning('Legacy Photoshop exit return did not match request %s (type=%s, characters=%s)',
-                                                    identity,type(native_value).__name__,len(native_value) if isinstance(native_value,str) else None)
-                                    native_error_at=time.monotonic()
+                                    record(native_preview(folder,request,ready))
                             except Exception as exc:
                                 logging.warning('Legacy Photoshop call or exit receipt failed for %s: %s',identity,type(exc).__name__)
                                 native_error_at=time.monotonic()
-                            continue  # Read the original UXP terminal BEFORE checking host state.
+                            continue
+                    if native_wait is not None and native_wait.done():
+                        if native_wait.exception() is not None:
+                            logging.warning('Legacy Photoshop call failed for %s: %s',identity,type(native_wait.exception()).__name__)
+                            native_error_at=time.monotonic()
+                        native_wait=None
+                        continue
+                    # Keep a live interactive edit open indefinitely. Only bound
+                    # preparation and a requested end, never an idle user.
+                    terminal=getattr(preview,'terminal_requested_at',None)
+                    if ((isinstance(terminal,(float,int)) and time.perf_counter()-terminal>self.terminal_timeout)
+                            or (legacy and not native_started and time.monotonic()-started>self.terminal_timeout)):
+                        raise UxpResultUnknown('等待 Photoshop 结束预览超时，保留原请求核对，不重发')
                     if native_error_at is not None and time.monotonic()-native_error_at>5:
                         raise UxpResultUnknown('旧版原生预览调用结果待核对；不重发')
                     if interactive and time.monotonic()-checked>=1:
@@ -657,7 +678,12 @@ class UxpBridge(PhotoshopBridge):
                 self._active_task_id=pending['task_id']
                 if 'task_record' in pending:self.tasks.restore_uxp_task(pending['task_record'])
 
+    def native_running(self):
+        future=getattr(self.transport,'native_future',None)
+        return future is not None and not future.done()
+
     def has_active_operation(self):
+        if self.native_running():return True
         worker = getattr(self, '_operation_future', None)
         if getattr(self, '_uxp_worker_active', False) or (worker is not None and not worker.done()):
             return True
@@ -669,13 +695,13 @@ class UxpBridge(PhotoshopBridge):
     def can_resume_reconciliation(self):
         pending = self.transport.pending
         worker = getattr(self, '_operation_future', None)
-        if (not pending.value or pending.error or self.tasks.persistence_error or
+        if (not pending.value or pending.error or self.tasks.persistence_error or self.native_running() or
                 getattr(self, '_uxp_worker_active', False) or worker and not worker.done()):
             return False
         try:
             task = self.tasks.get(pending.value['task_id'])
             return (task['state'] == 'result-unknown' and task.get('channel') == 'uxp-local-files' and pending.matches_task(task) and
-                    json.loads(pending.path.read_text('utf-8')) == pending.value)
+                    pending.matches_disk())
         except (KeyError, OSError, ValueError):
             return False
 
@@ -720,6 +746,10 @@ class UxpBridge(PhotoshopBridge):
             if not isinstance(pending,PendingUxp):return {'active':False}
             if not pending.value:return pending.snapshot()
             self.busy=True
+            if not pending.matches_disk():
+                return {**pending.snapshot(),'phase':'identity-changed','message':'待核对记录已变化，已暂停修改'}
+            if self.native_running() or getattr(self,'_uxp_worker_active',False):
+                return {**pending.snapshot(),'phase':'running','message':'Photoshop 正在执行原请求，等待退出'}
             task_id=pending.value['task_id']
             try:task=self.tasks.get(task_id)
             except ValueError:return {**pending.snapshot(),'message':'原任务历史记录缺失，保留待核对记录并阻止修改'}
@@ -908,6 +938,10 @@ class UxpBridge(PhotoshopBridge):
         value['layer_context']=self.layer_context
         recovery=self.transport.pending.snapshot() if isinstance(self.transport.pending,PendingUxp) else {'active':False}
         if recovery['active']:
+            if self.native_running() or getattr(self,'_uxp_worker_active',False):
+                recovery.update(phase='running',message='Photoshop 正在执行原请求，等待退出')
+            elif self.transport.pending.value and not self.transport.pending.matches_disk():
+                recovery.update(phase='identity-changed',message='待核对记录已变化，已暂停修改')
             value.update(message=recovery['message'],status_wait_reason='uxp-result-pending',status_fresh=False,busy=True)
         elif self._recovery_feedback:recovery['message']=self._recovery_feedback
         value['uxp_recovery']=recovery
@@ -1310,9 +1344,9 @@ class UxpBridge(PhotoshopBridge):
         def write(_):
             nonlocal proof_frame
             if guard:guard()
-            application=running_application(self._application)
+            call=ComCall('native',lambda:running_application(self._application))
             self.transport.task_id=self._active_task_id;self._uxp_worker_active=True
-            def native(folder,request,ready):
+            def native(application,folder,request,ready):
                 import hashlib
                 from .settings import atomic_json
                 from .text_object_native import invoke
@@ -1447,7 +1481,7 @@ class UxpBridge(PhotoshopBridge):
                 if progress:progress('正在核对 Photoshop 回执')
                 return result
             try:
-                response=self.transport.call('set_label',command='text.object',target=self._captured_target,text=dispatch,native_preview=native,
+                response=self.transport.call('set_label',command='text.object',target=self._captured_target,text=dispatch,native_preview=BoundScript(call,native),
                     **({'list_v1_mixed_fixture':True} if fixture_edit else {}),
                     **({'object_proof':True,'proof_scale':proof_scale} if proof_scale is not None else {}),
                     **({'proof_isolated':True} if proof_isolated else {}),
@@ -1459,7 +1493,9 @@ class UxpBridge(PhotoshopBridge):
                     proof_frame=staged_frame(Path(pending['folder']),response,self._captured_target,scale=proof_scale,isolated=proof_isolated)
                 value=validate(response.get('layer_context'),self._captured_app);self.layer_context=value if fresh(value) else unavailable()
                 return json.dumps(response['result'])
-            finally:self._uxp_worker_active=False
+            finally:
+                call.close()
+                self._uxp_worker_active=False
         try:
             result=await self._execute_task('text.proof' if proof_scale is not None else 'text.object',before_dispatch,
                                             capture=lambda:self._bind_menu_target(target,focus_guard=guard),execute=write)
@@ -1475,6 +1511,7 @@ class UxpBridge(PhotoshopBridge):
         if self.execution_guard:self.execution_guard()
         def write(action):
             self.transport.task_id=self._active_task_id;self._uxp_worker_active=True
+            call=None
             try:
                 sync_view=False
                 native=None;command='shape.preview' if preview else 'shape.paint'
@@ -1496,15 +1533,15 @@ class UxpBridge(PhotoshopBridge):
                             import win32process
                             pid=win32process.GetWindowThreadProcessId(owner)[1]
                             if not pid:raise RuntimeError('无法核对 Photoshop 窗口')
-                            application=running_application(self._application,pid)
+                            call=ComCall('native',lambda:running_application(self._application,pid))
                         else:
-                            application=running_application(self._application)
+                            call=ComCall('native',lambda:running_application(self._application))
                         from .legacy_preview import invoke
                         # Only the dedicated gradient dock can rely on Photoshop's
                         # normal end-of-script repaint. Never change the UXP envelope.
                         overlay = getattr(preview, 'gradient_overlay', False) is True
-                        native=lambda folder,request,ready:invoke(application,folder,
-                            {**request, 'gradient_overlay': True} if overlay else request,ready)
+                        native=BoundScript(call,lambda application,folder,request,ready:invoke(application,folder,
+                            {**request, 'gradient_overlay': True} if overlay else request,ready))
                         command='shape.legacy.preview'
                 # Versioned handshake: UXP may reuse the observed expectation
                 # only when this executor performs an exact fresh native
@@ -1524,7 +1561,9 @@ class UxpBridge(PhotoshopBridge):
                 value=validate(response.get('layer_context'),self._captured_app)
                 self.layer_context=value if fresh(value) else unavailable()
                 return json.dumps(response['result'])
-            finally:self._uxp_worker_active=False
+            finally:
+                if call:call.close()
+                self._uxp_worker_active=False
         capture=self._capture_target
         if frozen_target is not None:
             capture=(lambda:self._bind_batch_mask_target(frozen_target)) if params.get('mask_batch') else (lambda:self._bind_menu_target(frozen_target,**({'focus_guard':focus_guard} if focus_guard else {})))

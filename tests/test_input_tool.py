@@ -20,6 +20,22 @@ class ToolObservationTests(unittest.TestCase):
         self.reply(request,completed_at_ms=1700000000100)
         return request
 
+    def test_restart_archives_stopped_read_without_publishing_another(self):
+        old = self.old_session()
+        self.reader.identity = self.identity
+        with patch('backend.input_tool.previous_tool_producer_exited', return_value=False):
+            self.assertFalse(self.reader.finish_for_restart())
+        self.assertTrue(self.reader.path.exists())
+        self.reader.retirement_retry_after = 0
+        with patch('backend.input_tool.previous_tool_producer_exited', return_value=True):
+            self.assertTrue(self.reader.finish_for_restart())
+        self.assertFalse(self.reader.path.exists())
+        archive, = (self.root/'ime-readonly-archive').glob('*.json')
+        evidence = json.loads(archive.read_text())
+        self.assertEqual(evidence['state'], 'unknown')
+        self.assertEqual(evidence['request'], old)
+        self.assertFalse(evidence['original_republished'])
+
     def test_previous_session_is_archived_unknown_before_an_independent_read(self):
         old=self.old_session();raw=self.reader.path.read_bytes();published=[]
         def publish(source,destination):

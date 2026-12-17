@@ -503,14 +503,78 @@ int main(int argc,char** argv) {
                     check(SetKeyboardState(modified)!=0 && !takeMissedTab(tab),"Modified Tab intercepted");
                 }
                 check(SetKeyboardState(saved)!=0,"Tab modifier restore");
+                auto toolMessage=[&](UINT msg,WPARAM key,LPARAM bits=1){
+                    MSG m{policyCanvas,msg,key,bits,GetTickCount(),{}};
+                    toolOverlap.filter(m);
+                    return m;
+                };
+                auto overlap=[&](){
+                    toolOverlap.clear();
+                    std::copy(saved,saved+256,modified);modified['A']=0x80;
+                    check(SetKeyboardState(modified)!=0,"Tool rollover key state");
+                    check(toolMessage(WM_KEYDOWN,'A').wParam=='A',"A down swallowed");
+                    check(!toolMessage(WM_KEYDOWN,'T').message,"Overlapping T dispatched before A release");
+                    check(!toolMessage(WM_KEYDOWN,'A',1LL<<30).message,"A repeat reclaimed T");
+                };
+                overlap();
+                check(!toolMessage(WM_KEYUP,'T').message,"Early T release leaked");
+                check(toolMessage(WM_KEYUP,'A').wParam=='A',"A release swallowed");
+                MSG queuedTool{};
+                check(PeekMessageW(&queuedTool,control,toolWake,toolWake,PM_REMOVE) &&
+                      queuedTool.hwnd==policyCanvas && queuedTool.message==WM_KEYDOWN && queuedTool.wParam=='T',
+                      "Overlapping T was not delivered after A");
+                check(PeekMessageW(&queuedTool,control,toolWake,toolWake,PM_REMOVE) &&
+                      queuedTool.message==WM_KEYUP && queuedTool.wParam=='T',"T release lost");
+                overlap();
+                toolMessage(WM_KEYUP,'A');
+                check(!toolMessage(WM_KEYUP,'T').message,"T release overtook the pending T down");
+                for(UINT kind:{WM_KEYDOWN,WM_KEYUP})
+                    check(PeekMessageW(&queuedTool,control,toolWake,toolWake,PM_REMOVE) &&
+                          queuedTool.message==kind && queuedTool.wParam=='T',"Rapid release order changed");
+                overlap();
+                toolMessage(WM_KEYUP,'A');
+                SetFocus(edit);
+                check(PeekMessageW(&queuedTool,control,toolWake,toolWake,PM_REMOVE) &&
+                      queuedTool.message==toolWake,"Deferred tool key entered an edit");
+                SetFocus(policyCanvas);
+                for(int vk:{VK_SHIFT,VK_CONTROL,VK_MENU,VK_LWIN,VK_RWIN,VK_CAPITAL,VK_SPACE}){
+                    std::copy(saved,saved+256,modified);modified[vk]=modified['A']=0x80;
+                    check(SetKeyboardState(modified)!=0,"Modifier state");
+                    toolMessage(WM_KEYDOWN,'A');
+                    check(toolMessage(WM_KEYDOWN,'T').wParam=='T',"Modified T delayed");
+                }
+                check(SetKeyboardState(saved)!=0,"Tool modifier restore");
                 SetFocus(edit);tab.hwnd=edit;SetPropW(host,tabFallbackFocusProp,edit);
                 check(!takeMissedTab(tab),"Tab intercepted in edit");
                 SetFocus(policyCanvas);tab.hwnd=policyCanvas;
                 check(!takeMissedTab(tab),"Stale Tab focus accepted");
                 SetPropW(host,tabFallbackFocusProp,policyCanvas);
                 tab.time=GetTickCount();
+                for(int key:{'T','V','A'}){
+                    SendMessageW(policyCanvas,WM_KEYDOWN,key,1);
+                    check(!typeToolKnown && !frameNonInput(),"Tool switch prematurely authorized F");
+                    tab.time=GetTickCount();
+                    check(takeMissedTab(tab),"Tab leaked while waiting for the tool report");
+                    tab.message=WM_KEYUP;
+                    check(takeMissedTab(tab),"Tool transition Tab release leaked");
+                    check(PeekMessageW(&request,host,tabFallbackMessage,tabFallbackMessage,PM_REMOVE),"Tool transition lost menu request");
+                    tab.message=WM_KEYDOWN;
+                }
+                entryPending=true;
+                check(!takeMissedTab(tab),"Tab intercepted during pending canvas input");
+                entryPending=false;
+                canvasTextEditing=true;
+                check(!takeMissedTab(tab),"Tab intercepted during canvas input");
+                canvasTextEditing=false;
+                toolIntentWallMs=0;
+                check(!takeMissedTab(tab),"Unknown tool without a recent intent authorized Tab");
+                typeToolKnown=true;
                 recordKeyClaim(&claims,VK_TAB,tab.time,GetTickCount64(),2);
                 check(!takeMissedTab(tab),"Deliberately passed Tab intercepted");
+                tab.time-=40;
+                check(takeMissedTab(tab),"Another Tab claim disabled fallback");
+                tab.message=WM_KEYUP;
+                check(takeMissedTab(tab),"Independent Tab release leaked");
                 RemovePropW(host,tabFallbackFocusProp);
                 capsClaimView=previous;
             }
@@ -558,6 +622,11 @@ int main(int argc,char** argv) {
         const auto previousTool=wallMilliseconds();
         SendMessageW(policyCanvas,WM_KEYDOWN,'V',0);
         canvasPush(13,(previousTool<<1)|1);
+        canvasPush(13,((wallMilliseconds()+1)<<1)|1);
+        check(!typeToolActive,"In-flight T observation overrode held V");
+        SendMessageW(policyCanvas,WM_KEYUP,'V',0);
+        canvasPush(13,(toolIntentWallMs<<1)|1);
+        check(!typeToolActive,"Pre-release T observation reclaimed V");
         SendMessageW(policyCanvas,WM_LBUTTONDOWN,0,0);
         check(!typeToolActive && !canvasTextEditing && associated(policyCanvas)==nullptr,
               "A late confirmed T observation reclaimed a V canvas click");

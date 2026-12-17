@@ -1221,7 +1221,7 @@ static void drawShapeEditor(const RECT& anchor) {
     shapeTipCandidate=-1;shapeTipRows={};gradientPasteBounds={};
     shapeEditor.bounds=shapeEditor.maskBounds=shapeEditor.copyBounds=shapeEditor.gradientBounds=shapeEditor.featherBounds=shapeEditor.densityBounds=shapeEditor.hexBounds={};shapeEditor.rgbBounds={};
     shapeEditor.channelBounds={};
-    if(gradientInvitation=="style" && shapeDirectGradient && !pieAnimating && !holdFinished && !gradientLaunching &&
+    if(layerKind==6 && gradientInvitation=="style" && shapeDirectGradient && !pieAnimating && !holdFinished && !gradientLaunching &&
        !gradientOffered && !gradientOfferFailed && !inputFocused && !shapeEditor.channel && !shapeEditor.dirty &&
        !maskPreviewStarted && canExecute() && !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput){
         gradientOffered=true;

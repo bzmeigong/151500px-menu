@@ -2641,11 +2641,12 @@ class Tray:
                         g.AppendMenu(menu, c.MF_STRING, 1, label)
                         g.AppendMenu(menu, c.MF_STRING, 3, "恢复扩展" if self.paused else "暂停扩展（保持后台运行）")
                         g.AppendMenu(menu, c.MF_SEPARATOR, 0, "")
+                        g.AppendMenu(menu, c.MF_STRING, 4, "重启后台")
                         g.AppendMenu(menu, c.MF_STRING, 2, "完全退出后台")
                         g.SetForegroundWindow(hwnd)
                         selected = g.TrackPopupMenu(menu, c.TPM_RETURNCMD | c.TPM_RIGHTBUTTON, *win32api.GetCursorPos(), 0, hwnd, None)
                         if selected:
-                            action_map = {1: "control", 2: "quit", 3: "toggle_pause"}
+                            action_map = {1: "control", 2: "quit", 3: "toggle_pause", 4: "service.restart"}
                             if selected in action_map:
                                 self.notify(action_map[selected])
                         g.PostMessage(hwnd, c.WM_NULL, 0, 0)

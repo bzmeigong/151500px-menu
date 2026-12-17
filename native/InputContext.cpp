@@ -655,7 +655,12 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
             // Background push: current tool is a type tool (horizontal,
             // vertical or mask variant). Stored only; no window is touched.
             const auto stamp=static_cast<ULONGLONG>(lParam)>>1;
-            if(operation==6 || stamp>toolIntentWallMs || (stamp==toolIntentWallMs && typeToolActive==bool(lParam&1))){
+            // Sampling between down and release can still report the
+            // previous (or temporary) tool. Fence both edges of the press.
+            if(operation==6)endToolPress();
+            const bool agrees=typeToolActive==bool(lParam&1);
+            if(operation==6 || (stamp>=toolIntentWallMs &&
+                (agrees || (!heldTool && stamp>toolIntentWallMs)))){
                 typeToolActive=(lParam&1)!=0;typeToolKnown=true;frameTypeUntil=0;
             }
             return state(GetFocus());
@@ -690,6 +695,7 @@ static LRESULT CALLBACK procedure(HWND window,UINT message,WPARAM wParam,LPARAM 
                     else restoreFocus(PolicyEnable);
                 }
             } else if(focusPolicy) {
+                toolOverlap.clear();
                 focusPolicy=false;
                 clearCanvasState(CanvasNone);
                 restoreFocus(PolicyOff);
@@ -853,6 +859,13 @@ static void canvasInputMessage(const CWPSTRUCT& event) {
     }
 }
 static void observeMessage(const CWPSTRUCT& event) {
+        if(event.message==WM_KILLFOCUS || event.message==WM_SETFOCUS || event.message==WM_ACTIVATEAPP ||
+           event.message==WM_INPUTLANGCHANGE || event.message==WM_IME_STARTCOMPOSITION ||
+           event.message==WM_SYSKEYDOWN || event.message==WM_LBUTTONDOWN || event.message==WM_RBUTTONDOWN ||
+           event.message==WM_MBUTTONDOWN){
+            toolOverlap.clear();
+            endToolPress();
+        }
         frameInputChanged(event);
         if((disabledWindow || focusPolicy) && event.message==WM_ACTIVATEAPP && !event.wParam)
             menuHandoff=ownMenuThread(DWORD(event.lParam)) || ownMenu(GetForegroundWindow());
@@ -948,6 +961,8 @@ static bool attach(HWND rootWindow,DWORD ownerProcess,ULONG_PTR nonceValue) {
     frameKeyOwned=false;frameDrainUp=false;framePressId=framePressTick=0;
     focusCount=0;focusPolicy=false;policyRestoreFailed=false;contextChangeQueued=false;policyReason=0;policyTick=0;
     canvasTextEditing=false;entryPending=false;canvasEntryWindow=nullptr;compositionActive=false;candidateLists=0;traceFirstToolKey=false;
+    toolOverlap.clear();
+    endToolPress();
     typeToolActive=false;typeToolKnown=false;frameTypeUntil=toolIntentWallMs=0;
     canvasEntryTick=canvasExitTick=0;canvasEntryTrigger=canvasExitTrigger=CanvasNone;
     canvasEntryWallMs=canvasExitWallMs=0;canvasEpoch=1;canvasCorrections=0;
@@ -997,6 +1012,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK InputContextQueueHook(int code
            frameKeyboard(HC_ACTION,message.wParam,message.lParam,message.time)) {
             message.message=WM_NULL;message.wParam=message.lParam=0;
         }
+        toolOverlap.filter(message);
         if(takeMissedTab(message)){
             message.message=WM_NULL;message.wParam=message.lParam=0;
         }

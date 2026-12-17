@@ -7,7 +7,9 @@ Photoshop operations are neither cancelled nor replayed.
 import asyncio
 from collections import deque
 import copy
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
+from http.client import IncompleteRead
 import hashlib
 import json
 import os
@@ -40,6 +42,7 @@ MIRRORS = (
     'https://ghfast.top/',
 )
 TRUSTED_GITHUB_HOSTS = ('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com')
+OFFICIAL_HEAD_START = 1.0
 STALL_CHECK_SECONDS = 5.0
 STALL_MIN_BPS = 150 * 1024
 MAX_DOWNLOAD = 128 * 1024 * 1024
@@ -223,6 +226,20 @@ def opener(extra_hosts=(), target_url=None, bypass_proxy=False):
             handlers.append(ProxyHandler(pac))
     handlers.append(ReleaseRedirects(extra_hosts))
     return build_opener(*handlers)
+
+
+def local_https_proxy():
+    proxy = getproxies().get('https', '')
+    try:
+        host = urlsplit(proxy if '://' in proxy else '//' + proxy).hostname
+    except ValueError:
+        return False
+    return host in ('127.0.0.1', 'localhost', '::1')
+
+
+def close_unused_response(future):
+    if not future.cancelled() and future.exception() is None:
+        future.result()[0].close()
 
 
 def mirror_url(mirror, target):
@@ -474,7 +491,9 @@ class ApplicationUpdates:
         self.worker=asyncio.create_task(work())
         return {'message':self.data['message']}
 
-    def _open_url(self, req, timeout, extra_hosts=()):
+    def _open_url(self, req, timeout, extra_hosts=(), *, direct=False):
+        if direct:
+            return opener(target_url=req.full_url, bypass_proxy=True).open(req, timeout=timeout)
         if not extra_hosts:
             return opener(target_url=req.full_url).open(req, timeout=timeout)
         return opener(extra_hosts, req.full_url, bypass_proxy=bool(getproxies())).open(req, timeout=timeout)
@@ -538,75 +557,160 @@ class ApplicationUpdates:
         if self.on_checked:
             self.on_checked(release['version'] if release['available'] else '')
 
+    def _asset_stream(self, url, headers, hosts, timeout, label):
+        # Only a public release asset may take the alternate route. Never
+        # forward credentials, a signed redirect URL or a mirror's headers.
+        def connect(direct):
+            request = Request(url, headers=headers)
+            response = self._open_url(request, timeout=timeout, extra_hosts=hosts, direct=direct)
+            try:
+                if self.closing.is_set():
+                    raise RuntimeError('后台正在退出，下载已停止；当前应用未更改')
+                started = time.monotonic()
+                first = getattr(response, 'read1', response.read)(64 * 1024)
+                return response, first, 'GitHub 直连' if direct else label, started
+            except BaseException:
+                response.close()
+                raise
+
+        if hosts or not url.startswith(RELEASES + '/download/') or not local_https_proxy():
+            return connect(False)
+
+        # The loser never touches files or progress. Do not block a fast
+        # download on its socket timeout, even when both replies arrive at once.
+        pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='update-read')
+        pending = set()
+        try:
+            pending.add(pool.submit(connect, False))
+            alternate = False
+            while pending:
+                done, _ = wait(pending, timeout=None if alternate else OFFICIAL_HEAD_START,
+                               return_when=FIRST_COMPLETED)
+                for future in done:
+                    pending.remove(future)
+                    try:
+                        return future.result()
+                    except (URLError, OSError, IncompleteRead) as error:
+                        if isinstance(error, HTTPError):
+                            error.close()
+                        if alternate and not pending:
+                            raise
+                if not alternate:
+                    if self.closing.is_set():
+                        raise RuntimeError('后台正在退出，下载已停止；当前应用未更改')
+                    pending.add(pool.submit(connect, True))
+                    alternate = True
+        finally:
+            for future in pending:
+                future.add_done_callback(close_unused_response)
+            pool.shutdown(wait=False, cancel_futures=True)
+
     def _fetch_once(self, url, item, destination, extra_hosts, label, allow_stall_switch):
-        headers={'User-Agent':'PhotoshopMenu/'+self.current,'Accept':'application/octet-stream'}
-        req=Request(url,headers=headers)
-        if destination:
+        with (Path(destination).open('xb') if destination else nullcontext()) as file:
+            return self._transfer(url, item, file, extra_hosts, label, allow_stall_switch)
+
+    def _transfer(self, url, item, file, extra_hosts, label, allow_stall_switch):
+        headers={'User-Agent':'PhotoshopMenu/'+self.current,'Accept':'application/octet-stream',
+                 'Accept-Encoding':'identity'}
+        size=item['size']
+        total=file.tell() if file else 0
+        if total:
+            headers['Range']=f'bytes={total}-'
+        if self.closing.is_set():
+            raise RuntimeError('后台正在退出，下载已停止；当前应用未更改')
+        if file:
             self.download_source=label
-            self.progress=0
+            self.progress=min(99,round(100*total/size))
             self.speed_bps=0
-            self.change(phase='downloading',message=f'正在下载更新包（{label}）')
-        with self._open_url(req, timeout=12 if allow_stall_switch else 30, extra_hosts=extra_hosts) as response:
-            chunks=[];total=0;digest=hashlib.sha256();started=time.monotonic()
-            samples=deque([(started,0)])
+            self.change(phase='downloading',message=f'正在连接更新源（{label}）')
+        response,chunk,source,started=self._asset_stream(url,headers,extra_hosts,12 if allow_stall_switch else 30,label)
+        with response:
+            status=getattr(response,'status',200)
+            if status==206:
+                if not total or response.headers.get('Content-Range')!=f'bytes {total}-{size-1}/{size}':
+                    raise ValueError('更新包续传位置与发行附件不符')
+            elif status!=200:
+                raise ValueError('更新包响应状态异常')
+            elif total:
+                # A server that ignored Range sent the full file instead.
+                file.seek(0)
+                file.truncate()
+                total=0
+            if file:
+                self.download_source=source
+                self.progress=min(99,round(100*total/size))
+                self.change(phase='downloading',message=f'正在{"续传" if total else "下载"}更新包（{source}）')
+            chunks=[]
+            digest=hashlib.sha256()
+            if total:
+                file.seek(0)
+                while block:=file.read(256*1024):
+                    digest.update(block)
+            samples=deque([(started,total)])
             read=getattr(response,'read1',response.read)
-            dest_path=Path(destination) if destination else None
-            if dest_path and dest_path.exists():
-                dest_path.unlink(missing_ok=True)
-            with (dest_path.open('xb') if dest_path else nullcontext()) as file:
-                while True:
-                    if self.closing.is_set():raise RuntimeError('后台正在退出，下载已停止；当前应用未更改')
-                    chunk=read(64*1024)
-                    now=time.monotonic()
-                    if now-started>600:raise TimeoutError('下载超时，可重新下载；当前应用未更改')
-                    if not chunk:break
-                    total+=len(chunk)
-                    if total>item['size']:raise ValueError('下载内容超过发行附件大小')
-                    digest.update(chunk)
-                    if file:
-                        file.write(chunk)
-                        self.progress=min(99, round(100*total/item['size']))
-                        if now-samples[-1][0]>=0.15:samples.append((now,total))
-                        while len(samples)>1 and now-samples[1][0]>=STALL_CHECK_SECONDS:
-                            samples.popleft()
-                        elapsed=now-samples[0][0]
-                        if elapsed>=0.15:
-                            self.speed_bps=int((total-samples[0][1])/elapsed)
-                        if (allow_stall_switch and item['size']>=1024*1024 and
-                                elapsed>=STALL_CHECK_SECONDS and total<item['size']*0.5 and
-                                self.speed_bps<STALL_MIN_BPS):
-                            raise TimeoutError(f'{label} 下载过慢，切换镜像')
-                    else:
-                        chunks.append(chunk)
-        if total!=item['size']:raise ValueError('下载不完整')
+            while chunk:
+                if self.closing.is_set():raise RuntimeError('后台正在退出，下载已停止；当前应用未更改')
+                now=time.monotonic()
+                if now-started>600:raise TimeoutError('下载超时，可重新下载；当前应用未更改')
+                total+=len(chunk)
+                if total>size:raise ValueError('下载内容超过发行附件大小')
+                digest.update(chunk)
+                if file:
+                    file.write(chunk)
+                    self.progress=min(99,round(100*total/size))
+                    if now-samples[-1][0]>=0.15:samples.append((now,total))
+                    while len(samples)>1 and now-samples[1][0]>=STALL_CHECK_SECONDS:
+                        samples.popleft()
+                    elapsed=now-samples[0][0]
+                    if elapsed>=0.15:
+                        self.speed_bps=int((total-samples[0][1])/elapsed)
+                    if (allow_stall_switch and size>=1024*1024 and
+                            elapsed>=STALL_CHECK_SECONDS and total<size*0.5 and self.speed_bps<STALL_MIN_BPS):
+                        raise TimeoutError(f'{source} 下载过慢，切换线路')
+                else:
+                    chunks.append(chunk)
+                chunk=read(64*1024)
+        if total!=size:
+            if file and total and item.get('digest'):
+                raise IncompleteRead(b'', size-total)
+            raise ValueError('下载不完整')
         if item.get('digest') and item['digest']!='sha256:'+digest.hexdigest():raise ValueError('发行附件 SHA256 不匹配')
-        return b''.join(chunks) if not destination else digest.hexdigest()
+        return b''.join(chunks) if not file else digest.hexdigest()
 
     def fetch(self, item, destination=None):
-        candidates=[('GitHub 直连', item['url'], ())] + [
+        candidates=[('GitHub 官方源', item['url'], ())] + [
             (f'镜像 {mirror_host(m)}', mirror_url(m, item['url']), (mirror_host(m),)) for m in MIRRORS
         ]
-        last_error=None
-        for idx, (label, url, hosts) in enumerate(candidates):
-            has_next=idx+1<len(candidates)
-            try:
-                return self._fetch_once(url, item, destination, hosts, label, allow_stall_switch=has_next)
-            except (URLError, HTTPError, TimeoutError, OSError) as error:
-                if destination:
-                    Path(destination).unlink(missing_ok=True)
-                if self.closing.is_set():
-                    raise
-                last_error=error
-                continue
-            except ValueError:
-                if destination:
-                    Path(destination).unlink(missing_ok=True)
-                # Direct GitHub corruption/truncation must fail loudly without hiding behind mirrors;
-                # if a mirror returned tampered/corrupt bytes, fall back to the next mirror.
-                if idx==0 or not has_next:
-                    raise
-                continue
-        raise last_error or RuntimeError('下载失败')
+        path=Path(destination) if destination else None
+        output=path.open('xb+') if path else nullcontext()
+        try:
+            with output as file:
+                retry=True
+                while candidates:
+                    label,url,hosts=candidates.pop(0)
+                    try:
+                        return self._transfer(url,item,file,hosts,label,bool(candidates))
+                    except (URLError, OSError, IncompleteRead) as error:
+                        if isinstance(error,HTTPError):error.close()
+                        if self.closing.is_set() or not candidates:raise
+                        if isinstance(error,OSError) and not isinstance(error,(URLError,TimeoutError,ConnectionError,socket.gaierror,ssl.SSLError)):
+                            raise
+                        # Keep a partial package only when an independently
+                        # verified digest pins every byte of the final result.
+                        if file and 0<file.tell()<item['size'] and item.get('digest'):
+                            if not hosts and retry and not isinstance(error,HTTPError):
+                                candidates.insert(0,(label,url,hosts))
+                                retry=False
+                            continue
+                    except ValueError:
+                        # Never hide an official integrity failure behind a mirror.
+                        if not hosts or not candidates:raise
+                    if file:
+                        file.seek(0)
+                        file.truncate()
+        except BaseException:
+            if path:path.unlink(missing_ok=True)
+            raise
 
     def download(self):
         cached=copy.deepcopy(self.data.get('release'))
@@ -615,19 +719,33 @@ class ApplicationUpdates:
         if not release['available']:raise ValueError('没有更高版本的正式更新')
         # A mirror may carry bytes, but cannot vouch for its own checksum.
         # Older persisted release records have no provenance either.
-        checksum=release['checksum']
-        if cached.get('official_metadata') is True and (release['asset']['digest'] or checksum['digest']):
-            body=self.fetch(checksum)
-        else:
-            body=self._fetch_once(checksum['url'],checksum,None,(),'GitHub',False)
-        expected=parse_checksum(body,release['asset']['name'])
-        if release['asset'].get('digest') and release['asset']['digest']!='sha256:'+expected:
-            raise ValueError('发行摘要与 SHA256 文件不一致')
+        checksum,asset=release['checksum'],release['asset']
+        official=cached.get('official_metadata') is True
+        def verified_checksum():
+            if official and (asset['digest'] or checksum['digest']):
+                body=self.fetch(checksum)
+            else:
+                body=self._fetch_once(checksum['url'],checksum,None,(),'GitHub',False)
+            expected=parse_checksum(body,asset['name'])
+            if asset['digest'] and asset['digest']!='sha256:'+expected:
+                raise ValueError('发行摘要与 SHA256 文件不一致')
+            return expected
+
         folder=self.root/uuid.uuid4().hex;folder.mkdir(parents=True)
         package=folder/'package.zip'
         try:
-            asset={**release['asset'],'digest':'sha256:'+expected}
-            if self.fetch(asset,package)!=expected:raise ValueError('统一安装包 SHA256 不匹配')
+            if official and asset['digest']:
+                # The official package hash already pins the download. Both
+                # checks must still finish successfully before any extraction.
+                with ThreadPoolExecutor(max_workers=1,thread_name_prefix='update-checksum') as pool:
+                    check=pool.submit(verified_checksum)
+                    actual=self.fetch(asset,package)
+                    expected=check.result()
+            else:
+                expected=verified_checksum()
+                actual=self.fetch({**asset,'digest':'sha256:'+expected},package)
+            if actual!=expected:raise ValueError('统一安装包 SHA256 不匹配')
+            if self.closing.is_set():raise RuntimeError('后台正在退出，下载已停止；当前应用未更改')
             self.progress=100
             self.speed_bps=0
             self.change(phase='downloading',message='下载完成，正在解压并校验文件…')
@@ -639,6 +757,8 @@ class ApplicationUpdates:
             # Only files created in this unique stage; retain other stages/backups.
             for name in ('package.zip','151500px-menu.exe'):(folder/name).unlink(missing_ok=True)
             if (folder/'_internal').exists():shutil.rmtree(folder/'_internal',ignore_errors=True)
+            try:folder.rmdir()
+            except OSError:pass
             raise
 
     def set_auto(self, enabled):

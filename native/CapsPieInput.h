@@ -6,6 +6,16 @@ static void openGradientMapMenu() {
     gradientLaunching=true;
     send("gradient.map.open");
 }
+static bool gradientStyleTarget() {
+    return gradientInvitation=="style" && layerKind>=2 && layerKind<=7 && layerKind!=6 &&
+        holdMode && panelKind==2 && layerAware && layerCount==1 && !layerLocked && !layerBackground &&
+        !holdFinished && !gradientLaunching && !shapeEditor.dirty && !stabilityInspection && canExecute();
+}
+static void openGradientStyle() {
+    if(!gradientStyleTarget())return;
+    gradientLaunching=true;pinned=true;
+    send("gradient.effect.open");
+}
 static bool quickDividerAt(int i,POINT point) {
     return (i!=0 && i!=3 && point.x<quickRows[i].left+scale) ||
         (i!=2 && i!=6 && point.x>=quickRows[i].right-scale);
@@ -28,6 +38,7 @@ static int holdActionAt(POINT point) {
     if(panelKind==1 && canExecute() && PtInRect(&newTextToolRow,point))return 103;
     if(panelKind==1 && canExecute() && PtInRect(&tableToolRow,point))return tableToolAction;
     if(toolEnabled(1) && PtInRect(&toolRow,point))return 71;
+    if(gradientStyleTarget() && PtInRect(&gradientStyleRow,point))return gradientStyleToolAction;
     if(!gradientLaunching && gradientMapMenuTarget() && PtInRect(&gradientMapToolRow,point))return gradientMapToolAction;
     for(int i=showHeldShortcuts()?0:capsBottomCount();i<int(capsRows.size());++i)if(capsEnabled(i) && PtInRect(&capsRows[i],point)){
         if(capsDividerAt(i,point))return -1;
@@ -53,7 +64,7 @@ static void setHoldMode(bool enabled) {
     capsTrigger=false;
     gradientMapMenuEpoch=0;
     globalSettings.visible=globalSettings.pending=globalSettings.saved=false;
-    gradientInvitation.clear();
+    gradientInvitation.clear();gradientStyleRow=gradientStyleGroup={};
     gradientOffered=gradientLaunching=gradientOfferFailed=false;
     busyMenuWake=enabled && taskBusy && supportsBusyWake();
     holdMode=enabled;holdFinished=false;pinned=false;holdMoved=false;resetMenu();focusSearch=false;
@@ -114,6 +125,7 @@ static void finishHold(POINT point,bool requireHighlight=false,const POINT* curr
     if(chosen==103){pinned=true;pieReady=false;menuTools.open("new-text");return;}
     if(chosen==tableToolAction){pinned=true;pieReady=false;menuTools.open("table");return;}
     if(chosen==71){pinned=true;pieReady=false;menuTools.open("typeset");return;}
+    if(chosen==gradientStyleToolAction){openGradientStyle();return;}
     if(chosen==gradientMapToolAction){pinned=true;openGradientMapMenu();return;}
     if(chosen==100){commitShapeDraft();holdFinished=true;pieReady=false;setOpacity(0.f);return;}
     holdFinished=true;pieReady=false;

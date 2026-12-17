@@ -21,6 +21,7 @@ from .mask_preview import MaskPreview, checked_effect_order, checked_effect_stac
 from .operation_target import guarded_script, validate_target
 from .paths import overlay_command
 from .photoshop_com_default import PhotoshopComUnavailable, running_application
+from .com_call import ComCall
 from .settings import atomic_json
 from .shape_paint import metadata, parameters
 from .shared_gradient_map import SharedMapDock, SharedMapTransportError
@@ -459,6 +460,7 @@ class GradientEditor:
     async def read_view(self, restore_tool=None, *, focus_return=False, navigation=None, zoom_tap=False):
         bridge = self.app.bridge
         release_generation = self.view_generation
+        target = self.target
         paused = bool(restore_tool and self.legacy_preview and self.refresh_revision and
                       not self.resume_preview_after_view and not navigation and not self.preview)
         body = VIEW_SCRIPT
@@ -476,16 +478,19 @@ class GradientEditor:
         script = guarded_script(body, self.target)
         def capture():
             self.require_focus()
+            if self.view_generation != release_generation or self.target is not target:
+                raise RuntimeError('渐变导航或 Photoshop 会话已改变')
             _, heartbeat = bridge.transport.observe()
-            if heartbeat.get('session') != self.target['session']:
+            if heartbeat.get('session') != target['session']:
                 raise RuntimeError('Photoshop 会话已改变')
             import win32process
             owner_pid = win32process.GetWindowThreadProcessId(self.owner)[1]
             def inspect_view(*, allow_temporary=False):
                 if not owner_pid or photoshop_process_ids() != (owner_pid,):
                     raise RuntimeError('无法确认唯一的 Photoshop 进程')
-                response = bridge.transport.call('inspect', gradient_view_target=self.target)
-                if response.get('session') != self.target['session'] or photoshop_process_ids() != (owner_pid,):
+                response = bridge.transport.call('inspect', gradient_view_target=target,
+                                                 expected_session=target['session'], timeout=1.5)
+                if response.get('session') != target['session'] or photoshop_process_ids() != (owner_pid,):
                     raise RuntimeError('Photoshop 会话已改变')
                 view = checked_view(response.get('gradient_view'))
                 if not allow_temporary and restore_tool and view.get('tool') in ('handTool','zoomTool','rotateTool') and view['tool'] != restore_tool:
@@ -503,24 +508,31 @@ class GradientEditor:
                     return None  # Only the restore command can confirm the tool and view.
                 return inspect_view(allow_temporary=True)
             # COM can repeatedly raise the workspace in front of the dock during focus return.
-            if focus_return and UxpCapabilities.from_heartbeat(heartbeat).gradient_view:
+            if (focus_return or not (navigation or restore_tool)) and UxpCapabilities.from_heartbeat(heartbeat).gradient_view:
                 return inspect_view()
+            # A hung ROT lookup or script must not occupy the UXP executor.
+            # The bound proxy never leaves its own apartment.
+            def inspect_com(application):
+                self.require_focus()
+                if (release_generation != self.view_generation or self.target is not target or self.cancel_requested or
+                        bridge.transport.observe()[1].get('session') != target['session'] or
+                        photoshop_process_ids() != (owner_pid,)):
+                    raise RuntimeError('渐变导航或 Photoshop 会话已改变')
+                if navigation and (self.view_generation != generation or self.phase != 'editing' or
+                                   self.held_navigation() != tool):
+                    return None
+                value = checked_view(json.loads(application.DoJavaScript(script)))
+                if photoshop_process_ids() != (owner_pid,):
+                    raise RuntimeError('Photoshop 会话已改变')
+                return value
             try:
-                application = running_application(bridge._application, owner_pid)
+                call = ComCall('view', lambda: running_application(bridge._application, owner_pid), timeout=.75)
             except PhotoshopComUnavailable:
                 return inspect_view()
-            if navigation:
-                self.require_focus()
-                if (self.view_generation != generation or self.phase != 'editing' or self.cancel_requested or
-                        self.held_navigation() != tool or photoshop_process_ids() != (owner_pid,)):
-                    return None
-            value = checked_view(json.loads(application.DoJavaScript(script)))
-            if photoshop_process_ids() != (owner_pid,):
-                raise RuntimeError('Photoshop 会话已改变')
-            return value
+            return call.submit(inspect_com).result(timeout=1)
         if self.view_read and not self.view_read.done():
             raise RuntimeError('上一项 Photoshop 画布读取尚未退出')
-        self.view_read = asyncio.get_running_loop().run_in_executor(bridge.executor, capture)
+        self.view_read = asyncio.create_task(asyncio.to_thread(capture))
         self.view_read.add_done_callback(lambda future: None if future.cancelled() else future.exception())
         view = await asyncio.wait_for(asyncio.shield(self.view_read), 2)
         temporary='zoomTool' if paused and zoom_tap and view is None else (view or {}).get('tool')

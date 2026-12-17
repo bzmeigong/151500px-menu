@@ -1,0 +1,85 @@
+"""Bounded, single-use STA calls. Never pass a Photoshop proxy across threads."""
+import sys
+import threading
+from concurrent.futures import Future
+
+
+_local = threading.local()
+_slots = {name: threading.Lock() for name in ('view', 'native')}
+
+
+def in_apartment():
+    return getattr(_local, 'sta', False)
+
+
+class ComCall:
+    """Bind before publication. A timed-out bind can never start a script."""
+
+    def __init__(self, channel, attach, timeout=2):
+        self._slot = _slots[channel]
+        self._command = Future()
+        self._result = Future()
+        ready = Future()
+        if not self._slot.acquire(blocking=False):
+            raise RuntimeError('上次 Photoshop COM 调用尚未退出，未开始新的调用')
+        thread = threading.Thread(target=self._worker, args=(attach, ready),
+                                  name='photoshop-sta-'+channel, daemon=True)
+        try:
+            thread.start()
+        except BaseException:
+            self._slot.release()
+            raise
+        try:
+            ready.result(timeout)
+        except BaseException:
+            self.close()
+            raise
+
+    def _worker(self, attach, ready):
+        app = result = error = None
+        initialized = False
+        try:
+            if sys.platform == 'win32':
+                import pythoncom
+                pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
+                initialized = True
+            _local.sta = True
+            app = attach()
+            ready.set_result(None)
+            command = self._command.result()
+            if command is not None:
+                result = command(app)
+        except BaseException as exc:
+            error = exc.with_traceback(None)
+        finally:
+            app = None
+            try:
+                if initialized:
+                    pythoncom.CoUninitialize()
+            finally:
+                self._slot.release()
+        if error is not None:
+            (self._result if ready.done() else ready).set_exception(error)
+        else:
+            self._result.set_result(result)
+
+    def submit(self, command):
+        self._command.set_result(command)
+        return self._result
+
+    def close(self):
+        # Release a preflight reservation only. Never cancel an in-flight write.
+        if not self._command.done():
+            self._command.set_result(None)
+
+
+class BoundScript:
+    def __init__(self, call, invoke):
+        self.call = call
+        self.invoke = invoke
+
+    def start(self, folder, request, ready, record):
+        return self.call.submit(lambda app: record(self.invoke(app, folder, request, ready)))
+
+    def __call__(self, folder, request, ready):
+        return self.start(folder, request, ready, lambda value: value).result()

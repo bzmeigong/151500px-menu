@@ -247,11 +247,20 @@ class PendingUxp:
             if temporary.exists(): temporary.unlink()
         self.value = value
 
+    def matches_disk(self):
+        try:
+            return (self.value is not None and self.path.stat().st_size <= 131072 and
+                    json.loads(self.path.read_text('utf-8')) == self.value)
+        except (OSError, ValueError):
+            return False
+
     def clear(self):
         # Only after a proven terminal result and durable task history, or a
         # publication failure known to precede dispatch. Never erase on timeout.
         with self._execution_lock:
             value=self.value
+            if value and not self.matches_disk():
+                raise RuntimeError('原待核对记录已变化，停止清理')
             if self.path.exists(): self.path.unlink()
             self.value = None
             if value:
@@ -385,5 +394,11 @@ class PendingUxp:
             message = 'UXP 通讯不可用，等待原任务最终记录；不自动重发'
         exited=self.execution_has_exited()
         if exited:message='脚本已退出，PS可正常使用；恢复结果待核对，已暂停插件修改，不自动重发'
-        return {'active':True, 'state':'checking', 'message':message,'execution_exited':exited,
+        result=self.read_result(allow_unknown=True)
+        phase='awaiting-result' if exited else 'exit-unconfirmed'
+        if result and result.get('result_unknown'):
+            phase='result-unknown'
+        elif result:
+            phase='confirmed-failure' if result['phase']=='failed' else 'confirmed-success'
+        return {'active':True, 'state':'checking', 'phase':phase, 'message':message,'execution_exited':exited,
                 'task_id':value['task_id'], 'request_id':value['id'], 'session_current':session_current}

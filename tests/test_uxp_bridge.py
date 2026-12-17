@@ -339,6 +339,53 @@ class UxpDiscoveryTests(unittest.TestCase):
         self.assertEqual(exited['engine'],'standalone-extendscript')
         self.assertTrue(exited['exited']);self.assertNotIn('not_started',exited)
 
+    def test_stalled_com_after_cancel_keeps_one_request_and_records_only_real_exit(self):
+        import threading
+        from types import SimpleNamespace
+        from backend.com_call import ComCall, BoundScript
+        folder=self.heartbeat(24)
+        self.transport.config.write_text(json.dumps({'token':'a'*64}),'utf-8')
+        (folder/'probe-last.json').write_text(json.dumps({'session':'s','probe_version':'0.3.255',
+            'photoshop_version':'24.0.1','legacy_preview_available':True,'document_redraw_available':False,
+            'plugin_time_ms':time.time()*1000}),'utf-8')
+        self.transport.pending.storage=self.transport.storage
+        self.transport.task_id='c'*32
+        self.transport.terminal_timeout=.2
+        preview=SimpleNamespace(bind=Mock(),trace=False,terminal_requested_at=None)
+        release=threading.Event()
+        starts=[]
+        def publish(source,destination):
+            request=json.loads(source.read_text('utf-8'))
+            ready={**{k:request[k] for k in ('id','session','operation','token')},'schema':1,'phase':'prepared'}
+            (folder/('legacy-prepared-'+request['id']+'.json')).write_text(json.dumps(ready),'utf-8')
+            source.replace(destination)
+        def script(app,path,request,ready):
+            starts.append(request['id'])
+            preview.terminal_requested_at=time.perf_counter()
+            self.assertTrue(release.wait(3))
+            return json.dumps({**ready,'phase':'failed','error':'cancelled'})
+        call=ComCall('native',object)
+        try:
+            with patch('backend.uxp_bridge.publish_request',side_effect=publish) as published, \
+                    patch('backend.uxp_management.photoshop_running',return_value=True):
+                with self.assertRaises(UxpResultUnknown):
+                    self.transport.call('set_label',preview=preview,native_preview=BoundScript(call,script),
+                                        command='shape.legacy.preview',target={'session':'s'})
+                published.assert_called_once()
+            pending=self.transport.pending
+            self.assertEqual(starts,[pending.value['id']])
+            self.assertEqual(pending.snapshot()['phase'],'exit-unconfirmed')
+            self.assertFalse(pending.execution_has_exited())
+        finally:
+            release.set()
+            call.close()
+        self.transport.native_future.result(2)
+        self.assertTrue((folder/('legacy-exited-'+starts[0]+'.json')).exists())
+        self.assertTrue(pending.execution_has_exited())
+        self.assertEqual(pending.snapshot()['phase'],'awaiting-result')
+        self.assertTrue(pending.matches_disk())
+        self.assertIsNone(pending.read_result())
+
     def test_host_exit_without_matching_preview_terminal_keeps_unknown_request(self):
         from types import SimpleNamespace
         folder=self.heartbeat(26)

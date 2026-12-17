@@ -553,33 +553,37 @@ async def run_preview(app, preview, target, editor=None):
         await app.broadcast({'type':'notice','scope':'operation','action':'shape.paint','ok':False,'message':str(error)})
         logging.exception('Mask preview ended with error')
     finally:
-        stopped.set();publish_wake.set();await publisher
-        if set_notifier:set_notifier(None)
-        host_exited=not app.bridge.busy or await asyncio.to_thread(preview.execution_finished)
-        finish_guard=getattr(app.desktop,'finish_preview_input_guard',None)
-        if finish_guard:
-            pending=getattr(getattr(app.bridge,'transport',None),'pending',None)
-            identity=dict(pending.value or {}) if pending else {}
-            def verified_terminal():
-                if preview.execution_finished():return True
-                if not identity or pending.value or pending.error:return False
-                try:task=app.bridge.tasks.get(identity['task_id'])
-                except (ValueError,KeyError):return False
-                return (task.get('state') in ('succeeded','failed') and
-                    task.get('uxp_request_id')==identity['id'] and task.get('uxp_session')==identity['session'])
+        try:
+            stopped.set();publish_wake.set();await publisher
+            if set_notifier:set_notifier(None)
+            host_exited=not app.bridge.busy or await asyncio.to_thread(preview.execution_finished)
+            finish_guard=getattr(app.desktop,'finish_preview_input_guard',None)
+            if finish_guard:
+                pending=getattr(getattr(app.bridge,'transport',None),'pending',None)
+                identity=dict(pending.value or {}) if pending else {}
+                def verified_terminal():
+                    if preview.execution_finished():return True
+                    if not identity or pending.value or pending.error:return False
+                    try:task=app.bridge.tasks.get(identity['task_id'])
+                    except (ValueError,KeyError):return False
+                    return (task.get('state') in ('succeeded','failed') and
+                        task.get('uxp_request_id')==identity['id'] and task.get('uxp_session')==identity['session'])
+                try:
+                    await asyncio.to_thread(finish_guard,preview,host_exited,verified_terminal)
+                except Exception:logging.exception('Preview input guard release pending; terminal unchanged')
+            finish_focus=getattr(app.desktop,'finish_preview_focus',None)
+            if finish_focus and host_exited and not editor:
+                try:await asyncio.to_thread(finish_focus,preview)
+                except Exception:logging.exception('Preview focus feedback failed; terminal unchanged')
+            if menu_confirmed and host_exited and app.desktop.menu_epoch==preview.epoch and app.desktop.visible:
+                app.desktop.event({'type':'preview.menu.confirmed','epoch':preview.epoch})
+        finally:
             try:
-                await asyncio.to_thread(finish_guard,preview,host_exited,verified_terminal)
-            except Exception:logging.exception('Preview input guard release pending; terminal unchanged')
-        finish_focus=getattr(app.desktop,'finish_preview_focus',None)
-        if finish_focus and host_exited and not editor:
-            try:await asyncio.to_thread(finish_focus,preview)
-            except Exception:logging.exception('Preview focus feedback failed; terminal unchanged')
-        if menu_confirmed and host_exited and app.desktop.menu_epoch==preview.epoch and app.desktop.visible:
-            app.desktop.event({'type':'preview.menu.confirmed','epoch':preview.epoch})
-        preview.close()
-        app.operation_lock.release()
-        app._mask_preview=app.desktop.mask_preview=None
-        if editor:editor.preview=None
+                preview.close()
+            finally:
+                app._mask_preview=app.desktop.mask_preview=None
+                if editor:editor.preview=None
+                app.operation_lock.release()
         app.desktop.event({'type':'mask.preview','active':False})
         await app.broadcast({'type':'operation','busy':app.bridge.busy})
         requested=getattr(preview,'terminal_requested_at',None)

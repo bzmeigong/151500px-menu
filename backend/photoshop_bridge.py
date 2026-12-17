@@ -67,7 +67,8 @@ class PhotoshopBridge:
     def _application(self, prog_id='Photoshop.Application'):
         import pythoncom
         import win32com.client
-        if not self.initialized:
+        from .com_call import in_apartment
+        if not self.initialized and not in_apartment():
             pythoncom.CoInitialize()
             self.initialized = True
         # Attach only: do not launch Photoshop implicitly.

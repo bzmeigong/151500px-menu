@@ -2904,6 +2904,8 @@ static int selfTest() {
         check(state.event(VK_F2,false,true,c,false,a,1080) && a==None);
         CapsClaimShared claimTest{};
         recordKeyClaim(&claimTest,VK_TAB,12345,5000,1);
+        check(lookupKeyClaim(&claimTest,VK_TAB,12385,5040)==0);
+        check(lookupKeyClaim(&claimTest,VK_TAB,12345,5040)==1);
         recordKeyClaim(&claimTest,VK_F2,12400,5020,1);
         recordKeyClaim(&claimTest,VK_ESCAPE,12450,5040,2);
         check(lookupKeyClaim(&claimTest,VK_TAB,12345,5050)==1);
@@ -3514,6 +3516,7 @@ static void hookThreadMain(HookThreadStart* start) {
     start->ok.store(true,std::memory_order_release);
     SetEvent(start->readyEvent);
     ULONGLONG prevQpcUs=microseconds();
+    ULONGLONG retryRenewAt=0;
     bool deferredRenewPending=false;
     ULONGLONG deferredRenewDeadline=0;
     auto doRenew=[&]() {
@@ -3523,12 +3526,15 @@ static void hookThreadMain(HookThreadStart* start) {
         lastRenewUs.store(elapsed,std::memory_order_relaxed);
         lastRenewAttempted.store(true,std::memory_order_relaxed);
         lastRenewOk.store(ok,std::memory_order_release);
+        retryRenewAt=0;
         if(ok) {
             lastRenewTickMs.store(GetTickCount64(),std::memory_order_release);
             renewalFailures.store(0,std::memory_order_relaxed);
         } else {
             emit(Error);
-            if(renewalFailures.fetch_add(1,std::memory_order_relaxed)+1>=3) stop();
+            const auto failures=renewalFailures.fetch_add(1,std::memory_order_relaxed)+1;
+            if(failures>=3) stop();
+            else retryRenewAt=GetTickCount64()+250*failures;
         }
         deferredRenewPending=false;
     };
@@ -3544,7 +3550,10 @@ static void hookThreadMain(HookThreadStart* start) {
         updateAtomicMax(hookGapInNextPeakMs,inNextMs);
         updateAtomicMax(hookGapOtherPeakMs,otherMs);
         const auto now=GetTickCount64();
-        if(deferredRenewPending && (!anyHookInputHeld() || now>=deferredRenewDeadline)) {
+        // A failed renewal must not require another real keypress to
+        // recover. Only retry a confirmed failure, never a healthy hook.
+        if((retryRenewAt && now>=retryRenewAt) ||
+           (deferredRenewPending && (!anyHookInputHeld() || now>=deferredRenewDeadline))) {
             doRenew();
         }
     };

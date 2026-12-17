@@ -277,6 +277,8 @@ static bool layerSearchReady=false,textSplitReady=false,layerPreviewReady=false;
 static RECT toolRow{},tableToolRow{},newTextToolRow{},gradientMapToolRow{};
 static constexpr int tableToolAction=102;
 static constexpr int gradientMapToolAction=104;
+static constexpr int gradientStyleToolAction=105;
+static RECT gradientStyleRow{},gradientStyleGroup{};
 static constexpr int shapeToolFirst=72;
 static constexpr std::array<const char*,5> shapeToolActions={"tool.rectangle","tool.ellipse","tool.triangle","tool.polygon","tool.line"};
 static constexpr std::array<const char*,5> shapeToolLabels={"矩形工具","椭圆工具","三角形工具","多边形工具","直线工具"};

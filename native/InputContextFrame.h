@@ -5,6 +5,13 @@ static HWND frameHost=nullptr,frameLayerClick=nullptr;
 static ULONGLONG frameInputEpoch=1,framePressId=0,framePressTick=0;
 static bool frameKeyOwned=false,frameDrainUp=false;
 static ULONGLONG frameTypeUntil=0;
+static WPARAM heldTool=0;
+static HWND heldToolFocus=nullptr;
+static void endToolPress() {
+    if(heldTool)toolIntentWallMs=wallMilliseconds();
+    heldTool=0;
+    heldToolFocus=nullptr;
+}
 static bool frameTypePending() {return GetTickCount64()<frameTypeUntil;}
 static UINT frameBeginMessage=0,frameCommitMessage=0,frameRestoreMessage=0,frameReleaseMessage=0,capsMissedMessage=0,keyMissedMessage=0;
 static UINT tabFallbackMessage=0;
@@ -125,6 +132,8 @@ static void frameInputChanged(const CWPSTRUCT& event) {
        (event.message==WM_PARENTNOTIFY && (LOWORD(event.wParam)==WM_CREATE || LOWORD(event.wParam)==WM_DESTROY)))
         cachedLayerWindow=nullptr;
     if(event.hwnd==control)return;
+    if(event.message==WM_KEYUP && event.wParam==heldTool && event.hwnd==heldToolFocus)
+        endToolPress();
     if(event.message==WM_KEYDOWN && event.wParam!='F'){
         frameLayerClick=nullptr;
         if(focusPolicy && policyTsfForeground() && !canvasTextEditing &&
@@ -135,6 +144,8 @@ static void frameInputChanged(const CWPSTRUCT& event) {
             // physical shortcut. Only observations made after this intent may
             // arm the next canvas click for text entry.
             if((GetKeyState(VK_LWIN)|GetKeyState(VK_RWIN))&0x8000)return;
+            heldTool=event.wParam;
+            heldToolFocus=event.hwnd;
             toolIntentWallMs=wallMilliseconds();
             typeToolActive=event.wParam=='T';
             typeToolKnown=false;
@@ -148,7 +159,87 @@ static void frameInputChanged(const CWPSTRUCT& event) {
     ++frameInputEpoch;
     if(control)SetPropW(control,frameCurrentProp,reinterpret_cast<HANDLE>(frameInputEpoch));
 }
-static bool frameNonInput(bool* executable=nullptr) {
+static bool protectedToolFocus(HWND focus) {
+    return focusIndex(focus)>=0 && !policyRestoreFailed && !associated(focus) &&
+        tsf.state()!=InputContextTsf::State::NotDisabled;
+}
+
+// Photoshop can treat the second tool as temporary if its key goes down
+// before the previous tool key comes up. Hold only that unprocessed message
+// until PS has received the first release. The private wake-up carries no
+// key or HWND and is validated again before returning the original message.
+static constexpr UINT toolWake=WM_APP+52;
+struct ToolOverlap {
+    HWND focus=nullptr;
+    WPARAM first=0;
+    DWORD start=0;
+    MSG down{},up{};
+    ULONG_PTR wake=0;
+
+    static bool plain(HWND w) {
+        if(!control || !focusPolicy || changing || canvasTextEditing || entryPending ||
+           compositionActive || candidateLists || GetForegroundWindow()!=root ||
+           !ownFocus(w) || !(w==root || canvasTarget(w)) || !protectedFocus(w))return false;
+        for(int vk:{VK_SHIFT,VK_CONTROL,VK_MENU,VK_LWIN,VK_RWIN,VK_CAPITAL,VK_SPACE})
+            if(GetKeyState(vk)&0x8000)return false;
+        GUITHREADINFO info{};info.cbSize=sizeof(info);
+        return GetGUIThreadInfo(GetCurrentThreadId(),&info) && info.hwndFocus==w &&
+            !info.hwndCaret && !info.hwndCapture && !info.hwndMenuOwner && !info.hwndMoveSize;
+    }
+    static bool ready(HWND w) {
+        return plain(w) && protectedToolFocus(w) && !compositionBusy(w);
+    }
+    void clear(){*this={};}
+    bool schedule() {
+        static ULONG_PTR sequence=0;
+        wake=++sequence;
+        return PostMessageW(control,toolWake,wake,0)!=FALSE;
+    }
+    void filter(MSG& m) {
+        if(m.hwnd==control && m.message==toolWake){
+            if(!wake || m.wParam!=wake)return;
+            if(!down.message || DWORD(GetTickCount()-down.time)>2000 || !ready(focus)){clear();return;}
+            const auto next=down;
+            if(up.message){
+                down=up;up={};
+                if(!schedule()){clear();return;}
+            }else{
+                clear();
+                if(next.message==WM_KEYDOWN){first=next.wParam;focus=next.hwnd;start=next.time;}
+            }
+            m=next;
+            return;
+        }
+        if(m.message!=WM_KEYDOWN && m.message!=WM_KEYUP)return;
+        const bool press=m.message==WM_KEYDOWN;
+        const auto key=m.wParam;
+        if(key!='A' && key!='V' && key!='T'){if(press)clear();return;}
+        // Pair by the UI thread's ordered down/up events. A keyboard
+        // snapshot may already reflect a later release under load.
+        if(focus && (focus!=m.hwnd || DWORD(m.time-start)>2000))clear();
+        if(!press){
+            if(first && key==first){
+                if(!down.message || !ready(focus) || !schedule())clear();
+                else first=0;
+            }else if(down.message==WM_KEYDOWN && key==down.wParam && ready(focus)){
+                up=m;m={};
+            }
+            return;
+        }
+        if(m.lParam&(1LL<<30)){
+            if(down.message && (key==first || key==down.wParam) && ready(focus))m={};
+            return;
+        }
+        if(first && key!=first && !down.message && ready(focus)){
+            down=m;m={};return;
+        }
+        clear();
+        if(plain(m.hwnd)){focus=m.hwnd;first=key;start=m.time;}
+    }
+};
+static ToolOverlap toolOverlap;
+
+static bool frameNonInput(bool* executable=nullptr,bool tab=false) {
     if(executable)*executable=false;
     if(!focusPolicy || !frameHost || !policyForeground())return false;
     GUITHREADINFO info{};info.cbSize=sizeof(info);
@@ -159,7 +250,13 @@ static bool frameNonInput(bool* executable=nullptr) {
     if(wcscmp(name,L"Edit")==0 || wcscmp(name,L"RichEdit20W")==0 || wcscmp(name,L"RichEdit50W")==0 || wcscmp(name,L"ComboBox")==0)return false;
     if(compositionBusy(focus))return false;
     const bool layer=frameLayerList(focus) || (frameLayerClick && frameLayerList(frameLayerClick) && (focus==root || canvasTarget(focus)));
-    const bool known=layer || (protectedFocus(focus) && typeToolKnown && !frameTypePending() && !canvasTextEditing && !entryPending && !compositionActive);
+    // T selects a tool. Only a click, Enter or a validated modal event starts
+    // editing. During the tool poll gap Tab still has a live host-approved
+    // focus and must not leak through to Photoshop's hide-all shortcut.
+    const bool switching=tab && !typeToolKnown && toolIntentWallMs &&
+        wallMilliseconds()-toolIntentWallMs<2000 && protectedToolFocus(focus);
+    const bool known=layer || (protectedFocus(focus) && ((typeToolKnown && !frameTypePending()) || switching) &&
+        !canvasTextEditing && !entryPending && !compositionActive);
     if(executable)*executable=known && !info.hwndCapture && !canvasTextEditing && !entryPending;
     return known;
 }
@@ -182,7 +279,7 @@ static bool takeMissedTab(const MSG& message) {
     for(int vk:{VK_SHIFT,VK_CONTROL,VK_MENU,VK_LWIN,VK_RWIN,VK_CAPITAL})
         if(GetKeyState(vk)&0x8000)return false;
     bool allowed=false;
-    if(!frameNonInput(&allowed) || !allowed || compositionActive || candidateLists || frameTypePending())return false;
+    if(!frameNonInput(&allowed,true) || !allowed || compositionActive || candidateLists)return false;
     const auto tick=GetTickCount64();
     if(!tick || DWORD(tick-message.time)>250 || keyClaimedRecently(VK_TAB,tick,message.time,true) || !capsClaimView)return false;
     if(!SetPropW(control,tabFallbackTickProp,reinterpret_cast<HANDLE>(ULONG_PTR(tick))))return false;

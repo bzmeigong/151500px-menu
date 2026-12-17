@@ -662,7 +662,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         }
         catch(...) {
             if(data->dwData==openTag)return FALSE;
-            if(data->dwData==0x4d435458)gradientMapMenuEpoch=0;
+            if(data->dwData==0x4d435458){gradientMapMenuEpoch=0;gradientInvitation.clear();}
             shapeEditor.prepare(Json{{"available",false}});
         }
         frameDirty=true;
@@ -693,7 +693,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==WM_APP+36 || msg==WM_APP+37){
         if(!gradientOffered || menuEpoch!=lp || !IsWindowVisible(hwnd) || shapeEditor.dirty || maskPreviewStarted ||
            !holdMode || panelKind!=2 || inputFocused || layerCount!=1 || layerLocked || layerBackground || gradientLaunching)return FALSE;
-        const bool style=gradientInvitation=="style" && !shapeEditor.channel;
+        const bool style=layerKind==6 && gradientInvitation=="style" && !shapeEditor.channel;
         if(style?!canExecute() || holdFinished:!shapeGradientReady() || shapeHoverMode!=1 ||
            shapeEditor.current().at("kind")!="gradient")return FALSE;
         if(msg==WM_APP+37){

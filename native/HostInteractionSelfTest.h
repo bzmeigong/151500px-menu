@@ -3757,6 +3757,46 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         setHoldMode(true);
         if(gradientMapMenuTarget() || !IsRectEmpty(&gradientMapToolRow))
             throw std::runtime_error("A reopened menu retained a Gradient Map grant or row");
+        update["gradient_invitation"]="style";
+        const auto prior=testedActions.size();
+        const bool originalDirect=shapeDirectGradient;
+        shapeDirectGradient=true;
+        for(int kind:{2,3,4,5,7}){
+            update["flags"]=(flags&~(uint64_t(15)<<12))|(uint64_t(kind)<<12);
+            if(!packet(update))throw std::runtime_error("Style grant rejected");
+            pinned=true;holdMoved=true;
+            for(bool side:{false,true}){
+                shapePanelRight=side;numberFrame(ImGuiKey_None,false);
+                const RECT row=gradientStyleRow;
+                const POINT button{(row.left+row.right)/2,(row.top+row.bottom)/2},title{button.x,row.top-2};
+                RECT overlap{};
+                if(IsRectEmpty(&row) || !PtInRect(&gradientStyleGroup,title) || holdActionAt(title)!=-1 ||
+                   holdActionAt(button)!=gradientStyleToolAction || IntersectRect(&overlap,&gradientStyleGroup,&toolRow) ||
+                   IntersectRect(&overlap,&gradientStyleGroup,&gradientMapToolRow))
+                    throw std::runtime_error("Style heading or gradient button hit test failed");
+                pointer(float(button.x),float(button.y));numberFrame(ImGuiKey_None,false);
+                if(gradientOffered || gradientLaunching || testedActions.size()!=prior)
+                    throw std::runtime_error("Hover opened a layer style without explicit activation");
+            }
+        }
+        const auto row=gradientStyleRow;
+        const POINT button{(row.left+row.right)/2,(row.top+row.bottom)/2};
+        io.AddMouseButtonEvent(0,true);numberFrame(ImGuiKey_None,false);
+        io.AddMouseButtonEvent(0,false);numberFrame(ImGuiKey_None,false);
+        openGradientStyle();
+        if(testedActions.size()!=prior+1 || testedActions.back()!="gradient.effect.open" || !gradientLaunching)
+            throw std::runtime_error("A gradient style click did not dispatch exactly once");
+        accept({{"type","gradient.open.failed"},{"epoch",menuEpoch}});
+        pinned=false;holdMoved=true;numberFrame(ImGuiKey_None,false);finishHold(button);
+        if(!pinned || !gradientLaunching || testedActions.size()!=prior+2 || testedActions.back()!="gradient.effect.open")
+            throw std::runtime_error("Release on a gradient style button did not dispatch once");
+        accept({{"type","gradient.open.failed"},{"epoch",menuEpoch}});
+        update["flags"]=flags|(uint64_t(1)<<25);
+        if(!packet(update) || gradientStyleTarget())throw std::runtime_error("Locked target exposed a gradient entry");
+        update["flags"]=flags;
+        if(!packet(update) || layerLocked || !gradientStyleTarget())
+            throw std::runtime_error("An unlocked style target did not recover");
+        setHoldMode(true);shapePanelRight=originalSide;shapeDirectGradient=originalDirect;
         menuEpoch=originalEpoch;layerKind=2;testedActions.resize(actionCount);
     }
     setHoldMode(true);shapePanelOpen=true;holdMoved=true;numberFrame(ImGuiKey_None,false);

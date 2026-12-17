@@ -248,6 +248,73 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         pending.path.write_bytes(b'{}')
         self.assertFalse(self.bridge.can_resume_reconciliation())
 
+    async def test_recovery_waits_for_worker_and_never_clears_replaced_journal(self):
+        await self.unknown()
+        pending=self.bridge.transport.pending
+        self.receipt()
+        future=self.bridge.transport.native_future=asyncio.get_running_loop().create_future()
+        self.assertEqual((await self.bridge.reconcile_result())['phase'],'running')
+        self.assertTrue(self.bridge.has_active_operation())
+        self.assertFalse(self.bridge.can_resume_reconciliation())
+        future.set_result(None)
+        pending.path.write_bytes(b'{}')
+        self.assertEqual((await self.bridge.reconcile_result())['phase'],'identity-changed')
+        with self.assertRaises(RuntimeError):pending.clear()
+        self.assertEqual(pending.path.read_bytes(),b'{}')
+        self.assertTrue(self.bridge.busy)
+
+    async def test_full_restart_reconciles_late_receipt_before_releasing_com(self):
+        from backend.main import Application
+        task = await self.unknown()
+        app = Application(15151, runtime=self.root, bridge=self.bridge)
+        self.receipt()
+        with patch.object(self.bridge.transport, 'call', side_effect=AssertionError('replayed')):
+            await app.dispatch('service.restart', {})
+        self.assertEqual(self.bridge.tasks.get(task)['state'], 'succeeded')
+        self.assertFalse(self.bridge.transport.pending.path.exists())
+        self.assertFalse(self.bridge.busy)
+        self.assertTrue(app.closing and app.restart_requested and app.restart_via_desktop)
+        with self.assertRaises(RuntimeError):
+            await app.dispatch('service.restart', {})
+
+    async def test_full_restart_preserves_unknown_and_rejects_running_worker(self):
+        from backend.main import Application
+        task = await self.unknown()
+        app = Application(15151, runtime=self.root, bridge=self.bridge)
+        pending = self.bridge.transport.pending
+        original = pending.path.read_bytes()
+        worker = asyncio.get_running_loop().create_future()
+        self.bridge._operation_future = worker
+        with self.assertRaises(RuntimeError):
+            await app.dispatch('service.restart', {})
+        self.assertFalse(app.closing or app.restart_requested)
+        self.assertFalse(worker.cancelled())
+        worker.set_result(None)
+        result = await app.dispatch('service.restart.desktop', {})
+        self.assertIn('继续核对', result['message'])
+        self.assertEqual(pending.path.read_bytes(), original)
+        self.assertEqual(self.bridge.tasks.get(task)['state'], 'result-unknown')
+        self.assertTrue(self.bridge.busy and app.restart_via_desktop)
+
+    async def test_restart_saves_failed_gradient_but_never_interrupts_preview(self):
+        from backend.main import Application
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        app = Application(15151, runtime=self.root, bridge=self.bridge)
+        editor = app.gradient_editor = SimpleNamespace(hwnd=1, phase='error', preview=object(),
+                                                        task=None, flush_draft=AsyncMock())
+        with self.assertRaises(RuntimeError):
+            await app.dispatch('service.restart', {})
+        editor.preview = None
+        editor.flush_draft.side_effect = OSError('draft')
+        with self.assertRaises(OSError):
+            await app.dispatch('service.restart', {})
+        self.assertFalse(app.restart_requested or app.closing or app.restart_preparing)
+        editor.flush_draft.side_effect = None
+        await app.dispatch('service.restart', {})
+        self.assertEqual(editor.flush_draft.await_count, 2)
+        self.assertTrue(app.restart_requested)
+
     def receipt(self, **changes):
         pending = self.bridge.transport.pending.value
         data = {key:pending[key] for key in ('id','session','operation')}

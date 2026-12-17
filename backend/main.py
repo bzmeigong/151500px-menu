@@ -230,6 +230,7 @@ class Application(web.Application):
         self.updating = False
         self.closing = False
         self.restart_requested = False
+        self.restart_preparing = False
         self.headless = self.no_desktop = False
         super().__init__([
             (r"/websocket", WSHandler), (r"/api/health", HealthHandler),
@@ -312,6 +313,51 @@ class Application(web.Application):
             (self.bridge.busy or pending and (pending.value or pending.error)) and not resume_recovery):
             raise RuntimeError(f'请先完成当前操作或核对未知结果，再{operation}')
         if self.desktop and self.desktop.visible:raise RuntimeError(f'请先收起操作菜单，再{operation}')
+
+    def check_restart(self, *, recovering=False):
+        editor = getattr(self, 'gradient_editor', None)
+        if editor and (editor.preview or editor.task and not editor.task.done() or
+                       editor.hwnd and editor.phase != 'error'):
+            raise RuntimeError('请先退出渐变编辑并等待预览结束，再重启后台')
+        if self.stability.active or self.stability.report.get('native_request', {}).get('phase') in ('submitted','unknown'):
+            raise RuntimeError('请先完成稳定性测试或核对原生请求，再重启后台')
+        if self.application_updates.worker and not self.application_updates.worker.done():
+            raise RuntimeError('请先等待应用更新检查或下载完成')
+        self.require_update_idle('重启后台', resume_recovery=recovering)
+
+    async def restart_backend(self):
+        # Do not queue multiple launches or race a new write while reading the
+        # original receipt. The operation lock remains available to its owner.
+        if self.restart_preparing:
+            raise RuntimeError('正在准备重启后台')
+        self.restart_preparing = True
+        try:
+            bridge = self.bridge
+            uxp = isinstance(bridge, UxpBridge)
+            pending = bridge.transport.pending if uxp else None
+            self.check_restart(recovering=bool(pending and pending.value))
+            if uxp and bridge.has_active_operation():
+                raise RuntimeError('Photoshop 调用仍在执行，已保留当前任务，请等待退出后重启')
+            if pending and pending.value:
+                if not pending.matches_disk():
+                    raise RuntimeError('待核对记录已变化，保留原记录并停止重启')
+                await bridge.reconcile_result()
+                await bridge.tasks.flush()
+            editor = getattr(self, 'gradient_editor', None)
+            if editor and editor.hwnd:
+                await editor.flush_draft()
+            # Revalidate after every asynchronous recovery step. No stale
+            # busy flag is cleared by force and no command is submitted again.
+            resume = uxp and bridge.can_resume_reconciliation()
+            self.check_restart(recovering=resume)
+            if self.closing or uxp and bridge.has_active_operation():
+                raise RuntimeError('后台正在退出或 Photoshop 调用仍在执行')
+            self.restart_via_desktop = True
+            self.restart_requested = self.closing = True
+            asyncio.get_running_loop().call_later(.2, self.stop_event.set)
+            return {'message': '后台正在重启，原任务将继续核对' if resume else '正在通过桌面重新启动后台'}
+        finally:
+            self.restart_preparing = False
 
     async def sync_filter(self, *, authorize=False, force=False, enabled=None):
         import time
@@ -1258,21 +1304,7 @@ class Application(web.Application):
             await self.broadcast({"type": "status", "data": await self.dispatch("status", {})})
             return {"message": "脚本包已切换并生效", "plugin": result}
         if action in ("service.restart", "service.restart.desktop"):
-            editor = getattr(self, 'gradient_editor', None)
-            if editor and (editor.hwnd or editor.preview or editor.task and not editor.task.done()):
-                raise RuntimeError('请先退出渐变编辑并等待预览结束，再重启后台')
-            if self.stability.active or self.stability.report.get('native_request', {}).get('phase') in ('submitted','unknown'):
-                raise RuntimeError('请先完成稳定性测试或核对原生请求，再重启后台')
-            if self.application_updates.worker and not self.application_updates.worker.done():
-                raise RuntimeError('请先等待应用更新检查或下载完成')
-            resume = isinstance(self.bridge, UxpBridge) and self.bridge.can_resume_reconciliation()
-            self.require_update_idle('重启后台', resume_recovery=resume)
-            self.restart_via_desktop = (action == "service.restart.desktop")
-            self.restart_requested = self.closing = True
-            asyncio.get_running_loop().call_later(.2, self.stop_event.set)
-            if self.restart_via_desktop:
-                return {'message': '正在通过桌面重新启动后台'}
-            return {'message': '后台正在重启，原任务将继续核对' if resume else '后台正在重启'}
+            return await self.restart_backend()
         if action == "service.quit":
             if self.filter_installing:raise RuntimeError('请先完成或取消滤镜安装，再退出后台')
             if self.canvas_installing:raise RuntimeError('请先完成或取消画布组件安装，再退出后台')
@@ -1362,6 +1394,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 if 'menu_epoch' in event_args and (not app.desktop or event_args['menu_epoch'] != app.desktop.menu_epoch):
                     return
             mapping = {"toggle": "panel.toggle", "context": "panel.context", "open": "panel.open", "hide": "panel.hide", "dismiss": "panel.dismiss", "hold_begin": "panel.hold_begin", "hold_release": "panel.hold_release", "hold_cancel": "panel.hold_cancel", "control": "control.open", "quit": "service.quit"}
+            mapping['service.restart'] = 'service.restart'
             mapping['hold_pin'] = 'panel.hold_pin'
             mapping['menu.settings.save'] = 'menu.settings.save'
             mapping['tools.search']='menu.tools.open'
@@ -1447,11 +1480,12 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 app.desktop._send_menu_event({'type':'gradient.open.failed','epoch':event_args.get('menu_epoch'),'message':str(exc)})
             if action in ('mask.preview.update','mask.preview.commit') and not getattr(app,'_mask_preview',None) and app.desktop:
                 app.desktop.event({'type':'mask.preview','active':False})
-            if action == 'service.quit' and os.name == 'nt' and app.tray:
+            if action in ('quit','service.quit','service.restart') and os.name == 'nt' and app.tray:
+                title = '无法重启后台' if action == 'service.restart' else '无法退出后台'
                 def _notify_quit_error(message=str(exc)):
                     try:
                         import ctypes
-                        ctypes.windll.user32.MessageBoxW(0, message, '151500px-menu — 无法退出后台', 0x00000030)
+                        ctypes.windll.user32.MessageBoxW(0, message, '151500px-menu — ' + title, 0x00000030)
                     except Exception:
                         pass
                 import threading
@@ -1516,7 +1550,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
                 app.desktop.thumbnail_allowed=lambda:app.uxp.enabled and not app.updating and not app.bridge.busy and not (
                     app.operation_lock.locked() or app.panel_lock.locked() or app.stability.active or app.photoshop_launcher.active)
                 from .input_tool import ToolObservation
-                tool_observer=ToolObservation(app.bridge.transport)
+                tool_observer=app.tool_observer=ToolObservation(app.bridge.transport)
                 app.desktop.input_language_tool=tool_observer.read
                 app.desktop.input_language_reconcile=tool_observer.reconciler()
                 app.desktop.input_focus_reconcile=tool_observer.reconciler()
@@ -1565,6 +1599,9 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             client.close()
         if app.desktop:
             await asyncio.to_thread(app.desktop.close)
+        if app.restart_requested and getattr(app, 'tool_observer', None):
+            if not await asyncio.to_thread(app.tool_observer.finish_for_restart):
+                logging.warning('Retaining unconfirmed read-only tool observation across restart')
         if app.tray:
             await asyncio.to_thread(app.tray.close)
         await asyncio.to_thread(app.control.close, True)

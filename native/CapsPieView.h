@@ -394,7 +394,7 @@ static ImVec4 actionTipBounds(int action) {
         for(auto r:quickRows)if(tipOverlaps(tip,r,2*scale))return false;
         for(auto r:shapeToolRows)if(tipOverlaps(tip,r,2*scale))return false;
         if(tipOverlaps(tip,toolRow,2*scale) || tipOverlaps(tip,tableToolRow,2*scale) || tipOverlaps(tip,newTextToolRow,2*scale) ||
-           tipOverlaps(tip,gradientMapToolRow,2*scale))return false;
+           tipOverlaps(tip,gradientMapToolRow,2*scale) || tipOverlaps(tip,gradientStyleGroup,2*scale))return false;
         for(auto r:recentRows)if(tipOverlaps(tip,r,2*scale))return false;
         if(tipOverlaps(tip,shapeModeBounds,2*scale) || tipOverlaps(tip,shapeEditor.channelBounds,2*scale))return false;
         if(tipOverlaps(tip,shapeEditor.maskBounds,2*scale))return false;
@@ -635,12 +635,14 @@ static void drawToolBar() {
     // Keep the editing stack on the fill side, opposite adjacent selection.
     const bool onRight=holdRows[0].right<pieCenter.x;
     const auto row=[&](RECT& bounds,const char* label,const char* id,auto activate,LONG top,bool enabled,int icon,
-                      bool requireVisible=false){
+                      bool requireVisible=false,const char* heading=nullptr){
         auto* font=menuFont(MenuTextRole::Control);
         const auto extent=font->CalcTextSizeA(basicLabelSize(),FLT_MAX,0,label);
         const float indent=figmaBasicLeftPadding*scale;
         const float iconWidth=icon?menuIconContent*scale+menuCompactGap*scale:0.f;
-        const LONG width=LONG(std::ceil(extent.x+2*indent+iconWidth));
+        auto* secondary=menuFont(MenuTextRole::Secondary);
+        const auto title=heading?secondary->CalcTextSizeA(secondary->LegacySize,FLT_MAX,0,heading):ImVec2{};
+        const LONG width=LONG(std::ceil(std::max(extent.x+iconWidth,title.x)+2*indent));
         const LONG anchor=LONG(std::lround(pieCenter.x+(onRight?menuQuickGroupOffset:-menuQuickGroupOffset)*scale));
         const LONG left=onRight?anchor:anchor-width;
         if(requireVisible){
@@ -650,7 +652,14 @@ static void drawToolBar() {
         bounds={left,top,left+width,top+LONG(std::lround(h))};
         const ImVec2 a={float(bounds.left),float(top)},b={float(bounds.right),float(bounds.bottom)};
         const bool hover=enabled && !pieAnimating && PtInRect(&bounds,cursor);
-        MenuControls::surface(draw,a,b,scale);MenuControls::segment(draw,a,b,true,true,hover,scale);
+        const ImVec2 start={a.x,heading?a.y-std::ceil(title.y+2*menuCompactGap*scale):a.y};
+        MenuControls::surface(draw,start,b,scale);
+        if(heading){
+            gradientStyleGroup={left,LONG(start.y),bounds.right,bounds.bottom};
+            draw->AddText(secondary,secondary->LegacySize,{start.x+indent,start.y+menuCompactGap*scale},
+                tint(ImGuiCol_Text),heading);
+        }
+        MenuControls::segment(draw,a,b,!heading,true,hover,scale,heading!=nullptr);
         const auto ink=tint(enabled?ImGuiCol_Text:ImGuiCol_TextDisabled);
         if(icon)drawStyledMenuIcon(draw,icon,{a.x+indent,a.y+(h-menuIconContent*scale)*.5f},menuIconContent*scale,ink,tint(ImGuiCol_Button));
         draw->AddText(font,basicLabelSize(),{a.x+indent+iconWidth,a.y+(h-extent.y)*.5f},ink,label);
@@ -658,11 +667,16 @@ static void drawToolBar() {
             ImGui::SetCursorScreenPos(a);
             if(ImGui::InvisibleButton(id,{b.x-a.x,b.y-a.y}))activate();
         }
-        MenuControls::outline(draw,a,b,scale);
+        MenuControls::outline(draw,start,b,scale);
     };
     if(hasTextToolTarget())row(toolRow,textToolLabel(),"##typeset-tool",[]{menuTools.open("typeset");},holdRows[0].top,toolEnabled(1),0);
     if(gradientMapMenuTarget())row(gradientMapToolRow,gradientMapMenuLabel,"##gradient-map-tool",openGradientMapMenu,
         holdRows[0].top,!gradientLaunching,14,true);
+    if(gradientStyleTarget()){
+        const bool occupied=!IsRectEmpty(&toolRow) || !IsRectEmpty(&gradientMapToolRow);
+        const auto top=holdRows[0].top-(occupied?LONG(std::ceil(h+quickGroupGap*scale)):0);
+        row(gradientStyleRow,"渐变","##gradient-style",openGradientStyle,top,true,14,true,"图层样式");
+    }
     if(panelKind==1){
         const auto top=holdRows[0].top-(toolRow.right?LONG(std::ceil(h+menuCompactGap*scale)):0);
         row(tableToolRow,"表格","##canvas-table-tool",[]{menuTools.open("table");},top,canExecute(),86);
@@ -670,7 +684,7 @@ static void drawToolBar() {
     }
 }
 static void drawPie() {
-    gradientMapToolRow={};
+    gradientMapToolRow={};gradientStyleRow=gradientStyleGroup={};
     auto* draw=ImGui::GetWindowDrawList();
     ImVec2 pos=ImGui::GetWindowPos(),size=ImGui::GetWindowSize();
     pieCenter={pos.x+size.x*.5f,pos.y+size.y*.5f};

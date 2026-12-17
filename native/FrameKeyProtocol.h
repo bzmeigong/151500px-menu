@@ -81,7 +81,11 @@ static inline std::uint32_t lookupKeyClaim(const CapsClaimShared* shared, std::u
         const bool timeMatch = (stime != 0 && static_cast<std::uint32_t>(messageTime - stime) <= 80u) ||
                                (stime != 0 && static_cast<std::uint32_t>(stime - messageTime) <= 80u);
         const bool tickMatch = (stick > 0 && nowMs >= stick && (nowMs - stick) <= 250u);
-        if (timeMatch || tickMatch) return sdec;
+        // A pass belongs only to that Tab down. A nearby press may be
+        // the very first one missed by the low-level hook.
+        if (vk == VK_TAB && stime && messageTime) {
+            if (stime == messageTime && tickMatch) return sdec;
+        } else if (timeMatch || tickMatch) return sdec;
     }
     return 0;
 }

@@ -44,13 +44,135 @@ class UpdateValidationTests(unittest.TestCase):
             self.assertEqual(ticks[0],5)
             self.assertEqual(updater.speed_bps,65536)
 
+    def test_official_asset_race_starts_late_and_closes_unused_response(self):
+        from threading import Event
+        body=b'official-zip'
+        item={'url':release_url('v0.4.120','file.zip'),'size':len(body),
+              'digest':'sha256:'+hashlib.sha256(body).hexdigest()}
+        for slow in (False,True):
+            with self.subTest(slow=slow), tempfile.TemporaryDirectory() as directory:
+                updater=ApplicationUpdates(directory)
+                release_first=Event();closed=Event();attempts=[]
+                class First(io.BytesIO):
+                    def read1(self,n):
+                        if slow:release_first.wait(3)
+                        return super().read(n)
+                    def close(self):
+                        super().close();closed.set()
+                def opening(req,*,timeout,extra_hosts,direct):
+                    attempts.append((req.full_url,direct))
+                    self.assertEqual(extra_hosts,())
+                    return io.BytesIO(body) if direct else First(body)
+                path=Path(directory)/'package.zip'
+                with patch('backend.application_updates.local_https_proxy',return_value=True), \
+                     patch('backend.application_updates.OFFICIAL_HEAD_START',.06), \
+                     patch.object(updater,'_open_url',side_effect=opening):
+                    try:
+                        self.assertEqual(updater.fetch(item,path),item['digest'][7:])
+                        self.assertEqual(attempts,[(item['url'],False)]+([(item['url'],True)] if slow else []))
+                        if slow:self.assertFalse(closed.is_set())
+                    finally:release_first.set()
+                    self.assertTrue(closed.wait(2))
+                    self.assertEqual(path.read_bytes(),body)
+
+    def test_dual_route_does_not_trust_a_mirror_checksum(self):
+        with tempfile.TemporaryDirectory() as directory:
+            updater=ApplicationUpdates(directory,'0.4.119')
+            cached=select_release(release(),updater.current)
+            updater.change(release=cached)
+            with patch('backend.application_updates.local_https_proxy',return_value=True), \
+                 patch.object(updater,'_open_url',side_effect=TimeoutError) as calls:
+                with self.assertRaises(TimeoutError):updater.download()
+            self.assertEqual([(c.args[0].full_url,c.kwargs['direct']) for c in calls.call_args_list],
+                [(cached['checksum']['url'],False),(cached['checksum']['url'],True)])
+            self.assertNotIn('staged',updater.data)
+
+    def test_resume_requires_exact_range_and_digest_or_restarts_full(self):
+        payload=b'1234567890'
+        item={'url':release_url('v0.4.120','pkg.zip'),'size':len(payload),
+              'digest':'sha256:'+hashlib.sha256(payload).hexdigest()}
+        class Reset(io.BytesIO):
+            def read1(self,n):
+                if self.tell():raise ConnectionResetError()
+                return super().read(n)
+        for mode in ('range','full','wrong-end','wrong-start','wrong-total','corrupt','mirror','eof'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                updater=ApplicationUpdates(directory)
+                calls=[]
+                def opening(req,**kwargs):
+                    calls.append((req.full_url,req.get_header('Range')))
+                    if len(calls)==1:
+                        return (io.BytesIO if mode=='eof' else Reset)(payload[:3])
+                    if mode=='mirror' and len(calls)==2:raise TimeoutError()
+                    if mode=='full':return io.BytesIO(payload)
+                    body=io.BytesIO(b'damaged' if mode=='corrupt' else payload[3:])
+                    body.status=206
+                    content_range={'wrong-start':'bytes 2-9/10','wrong-end':'bytes 3-7/10',
+                                   'wrong-total':'bytes 3-9/11'}.get(mode,'bytes 3-9/10')
+                    body.headers={'Content-Range':content_range}
+                    return body
+                path=Path(directory)/'package.zip'
+                with patch('backend.application_updates.local_https_proxy',return_value=False), \
+                     patch.object(updater,'_open_url',side_effect=opening):
+                    if mode.startswith('wrong') or mode=='corrupt':
+                        with self.assertRaises(ValueError):updater.fetch(item,path)
+                        self.assertFalse(path.exists())
+                    else:
+                        self.assertEqual(updater.fetch(item,path),item['digest'][7:])
+                        self.assertEqual(path.read_bytes(),payload)
+                self.assertEqual(calls[:2],[(item['url'],None),(item['url'],'bytes=3-')])
+                self.assertEqual(len(calls),3 if mode=='mirror' else 2)
+                if mode=='mirror':self.assertEqual(calls[-1][1],'bytes=3-')
+
+    def test_download_cancel_and_existing_file_never_publish_or_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            updater=ApplicationUpdates(directory)
+            path=Path(directory)/'package.zip'
+            item={'url':release_url('v0.4.120','file.zip'),'size':3}
+            updater.closing.set()
+            with patch.object(updater,'_open_url') as opening:
+                with self.assertRaises(RuntimeError):updater.fetch(item,path)
+                self.assertFalse(path.exists())
+                path.write_bytes(b'previous')
+                with self.assertRaises(FileExistsError):updater.fetch(item,path)
+                self.assertEqual(path.read_bytes(),b'previous')
+                opening.assert_not_called()
+
+
+    def test_parallel_official_checksum_must_match_before_unpack(self):
+        from threading import Event
+        with tempfile.TemporaryDirectory() as directory:
+            updater=ApplicationUpdates(directory,'0.4.119')
+            verified=select_release(release(),updater.current)
+            verified.update(official_metadata=True)
+            verified['asset']['digest']='sha256:'+'b'*64
+            updater.change(release=verified)
+            started,received=Event(),Event()
+            def fetch(item,destination=None):
+                if not destination:
+                    started.set()
+                    self.assertTrue(received.wait(2))
+                    return ('a'*64+'  '+verified['asset']['name']+'\n').encode()
+                self.assertTrue(started.wait(2))
+                self.assertEqual(item['digest'],verified['asset']['digest'])
+                destination.write_bytes(b'test')
+                received.set()
+                return 'b'*64
+            with patch.object(updater,'fetch',side_effect=fetch), \
+                 patch('backend.application_updates.unpack_package') as unpack:
+                with self.assertRaisesRegex(ValueError,'摘要与 SHA256'):updater.download()
+                unpack.assert_not_called()
+            self.assertFalse(list(updater.root.glob('*/package.zip')))
+            self.assertNotIn('staged',updater.data)
+
     def test_mirror_or_old_metadata_cannot_authorize_its_own_checksum(self):
         with tempfile.TemporaryDirectory() as directory:
             updater=ApplicationUpdates(directory,'0.4.119')
             cached=select_release(release(),updater.current)
             cached['asset']['digest']='sha256:'+'1'*64
             updater.change(release=cached)
-            with patch.object(updater,'_open_url',side_effect=TimeoutError) as opening,patch.object(updater,'fetch') as fetch:
+            with patch('backend.application_updates.local_https_proxy',return_value=False), \
+                 patch.object(updater,'_open_url',side_effect=TimeoutError) as opening,patch.object(updater,'fetch') as fetch:
                 with self.assertRaises(TimeoutError):updater.download()
                 opening.assert_called_once()
                 self.assertEqual(opening.call_args.args[0].full_url,cached['checksum']['url'])
@@ -459,7 +581,8 @@ class UpdateAsyncTests(unittest.IsolatedAsyncioTestCase):
                 return io.BytesIO(payload)
 
             dest = Path(directory) / 'pkg.zip'
-            with patch('backend.application_updates.opener', return_value=SimpleNamespace(open=fake_fetch_open)):
+            with patch('backend.application_updates.local_https_proxy',return_value=False), \
+                 patch('backend.application_updates.opener', return_value=SimpleNamespace(open=fake_fetch_open)):
                 got_sha = updater.fetch(item, dest)
             self.assertEqual(got_sha, hashlib.sha256(payload).hexdigest())
             self.assertEqual(dest.read_bytes(), payload)

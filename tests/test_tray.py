@@ -28,6 +28,9 @@ class TrayTests(unittest.TestCase):
                 if message == 'update':
                     tray.set_update_version(wparam)
                     continue
+                if message == 'right-click':
+                    state['procedure'](42, c.WM_USER+1, 1, c.WM_RBUTTONUP)
+                    continue
                 state['procedure'](42, message, wparam, 0)
         with patch('backend.desktop.WindowIcons', return_value=icons), \
              patch.object(g, 'RegisterWindowMessage', return_value=0xc123), \
@@ -47,6 +50,17 @@ class TrayTests(unittest.TestCase):
             notify.side_effect = registration
             tray._run()
         return tray, icons, notify
+
+    def test_restart_is_separate_from_quit_and_pause(self):
+        with patch.object(g, 'CreatePopupMenu', return_value=101), \
+             patch.object(g, 'AppendMenu') as append, patch.object(g, 'DestroyMenu') as destroy, \
+             patch.object(g, 'SetForegroundWindow'), patch.object(g, 'TrackPopupMenu', return_value=4):
+            tray, _, _ = self.run_tray([], [('right-click', 0)])
+        self.assertFalse(tray.error)
+        items = [(call.args[2],call.args[3]) for call in append.call_args_list]
+        self.assertEqual(items[-2:], [(4,'重启后台'),(2,'完全退出后台')])
+        tray.notify.assert_called_once_with('service.restart')
+        destroy.assert_called_once_with(101)
 
     def test_cached_update_live_changes_and_explorer_recovery_keep_version_in_hover(self):
         messages = [('update', '9.0.1'), (0xc123, 0), ('update', '9.0.1'), ('update', '')]
