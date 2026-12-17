@@ -30,6 +30,7 @@ $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/GradientCanvasPane
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/PerceptualPicker.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/EditorColorPicker.h" -Raw -Encoding utf8
 $menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/MenuToolsPanel.h" -Raw -Encoding utf8
+$menuGlyphChars += Get-Content -LiteralPath "$menuRoot/native/CanvasShapePanel.h" -Raw -Encoding utf8
 $menuToolsSources = Join-Path $menuRoot 'native/tools'
 if (Test-Path -LiteralPath $menuToolsSources) {
     Get-ChildItem -LiteralPath $menuToolsSources -Filter '*.h' -File | ForEach-Object {

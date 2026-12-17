@@ -104,12 +104,32 @@ REGISTRY = MappingProxyType({
 })
 
 
+def shape_tool_style(params):
+    if not isinstance(params,dict) or set(params)!={'fill','stroke','width','dash'}:
+        raise ValueError('形状工具设置无效')
+    def color(value):
+        if value is None:return None
+        if isinstance(value,list) and len(value)==3 and all(type(c) is int and 0<=c<=255 for c in value):
+            return list(value)
+        if isinstance(value,dict) and value.get('kind') in ('gradient','pattern') and value.get('enabled') is True:
+            from .shape_paint import paint
+            return paint(value)
+        raise ValueError('形状工具颜色无效')
+    if (params['fill'] is None and params['stroke'] is None or
+            type(params['width']) not in (int,float) or not .1<=params['width']<=1000 or
+            params['dash'] not in ('solid','dashed')):
+        raise ValueError('形状工具颜色或描边设置无效')
+    return {**params,'fill':color(params['fill']),'stroke':color(params['stroke'])}
+
+
 def validate_command(name, params=None):
     if not isinstance(name, str) or name not in REGISTRY and name not in INTERNAL_COMMANDS:
         raise ValueError("未知的图层操作")
     if name=='layer.moveToTarget' and params is not None:
         from .layer_move import move_params
         move_params(params)
+    elif name in SHAPE_TOOLS and params is not None and params!={}:
+        shape_tool_style(params)
     elif name=='shape.paint' and params is not None:
         from .shape_paint import parameters
         parameters(params)

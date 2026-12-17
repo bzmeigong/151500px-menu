@@ -1200,6 +1200,9 @@ class Application(web.Application):
                             terminal=json.loads(result.get('result','{}'))
                             if terminal.get('verified') is not True or terminal.get('cancelled'):
                                 raise RuntimeError('颜色结果未确认，未恢复普通菜单')
+                    elif name in SHAPE_TOOLS and args.get('params'):
+                        result=await self.bridge.execute(name,before_dispatch=before_dispatch,frozen_target=frozen_target,
+                                                         tool_style=args['params'])
                     elif frozen_target is not None:
                         result=await self.bridge.execute(name,before_dispatch=before_dispatch,frozen_target=frozen_target)
                     elif isinstance(self.bridge,UxpBridge) and 'menu_epoch' not in args:

@@ -2,7 +2,7 @@
 const {app} = require('photoshop');
 const uxp = require('uxp');
 const token = require('./probe-config.js');
-const probeVersion = '0.3.255';
+const probeVersion = '0.3.256';
 let moveGuard=null;
 const smartPasteCommand = 'clipboard.smartPaste';
 const mapWriteCommand = 'gradient.mapDiagnostic';
@@ -692,8 +692,10 @@ async function refreshMetadata(folder,checkpoint) {
     let name=null;
     if(count){const document=app.activeDocument;await checkpoint();name=document.title;}
     await checkpoint();
+    const toolPatterns=count && labels.toolPatterns?await labels.toolPatterns():[];
+    await checkpoint();
     const done=Date.now();
-    heartbeatValue={...heartbeatValue,...interfacePreferencesValue,document_count:count,document_name:name,
+    heartbeatValue={...heartbeatValue,...interfacePreferencesValue,tool_patterns:toolPatterns,document_count:count,document_name:name,
       metadata_time_ms:done,metadata_started_at_ms:started,metadata_phase:'ready',metadata_error:''};
     observation.metadata={elapsed_ms:done-started,completed_at_ms:done};
     await publishHeartbeat(folder,'heartbeat',0);

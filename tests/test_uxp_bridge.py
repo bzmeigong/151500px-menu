@@ -999,6 +999,30 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.bridge._application=Mock(side_effect=AssertionError('COM writes forbidden'))
     async def asyncTearDown(self):
         await self.bridge.close();self.temp.cleanup()
+    async def test_canvas_tool_accepts_style_only_for_valid_tool_and_verifies_receipt(self):
+        from backend.commands import validate_command
+        style={'fill':[1,2,3],'stroke':None,'width':1,'dash':'solid'}
+        for bad in ({'width':True},{'stroke':[0,-1,0]},{'fill':None},{'width':float('nan')},{'command':'set'}):
+            with self.assertRaises(ValueError):validate_command('tool.rectangle',{**style,**bad})
+        with self.assertRaises(ValueError):validate_command('label.red',style)
+        validate_command('tool.rectangle',style)
+        pattern={'kind':'pattern','enabled':True,'name':'Leaves'}
+        gradient={'kind':'gradient','enabled':True,'method':'linear','stops':[
+            {'location':0,'rgb':[1,2,3]},{'location':4096,'rgb':[255,255,255]}]}
+        for fill,stroke in ((pattern,gradient),(gradient,pattern)):
+            validate_command('tool.ellipse',{**style,'fill':fill,'stroke':stroke})
+        for bad in ({**pattern,'name':''},{**gradient,'stops':[]},{**pattern,'_target':[]}):
+            with self.assertRaises(ValueError):validate_command('tool.line',{**style,'stroke':bad})
+        self.bridge.transport.call.side_effect=lambda op,**kw: {'result':{'verified':True,'style_verified':True,'tool':'rectangleTool'}}
+        await self.bridge.execute('tool.rectangle',frozen_target=self.target,tool_style=style)
+        sent=self.bridge.transport.call.call_args.kwargs
+        self.assertEqual(sent['tool_style'],style)
+        self.assertEqual(sent['target']['active_layer_id'],2)
+        self.assertNotIn('paint',sent)
+        self.bridge.transport.call.reset_mock()
+        await self.bridge.execute('tool.rectangle',frozen_target=self.target)
+        self.assertNotIn('tool_style',self.bridge.transport.call.call_args.kwargs)
+        self.bridge._application.assert_not_called()
     async def test_all_menu_actions_use_uxp(self):
         for action in ('label.red','label.none','color','select','moveToTop','moveToBottom'):
             result=await self.bridge.execute(action)

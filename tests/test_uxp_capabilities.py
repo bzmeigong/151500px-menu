@@ -112,10 +112,11 @@ class UxpCapabilityDesktopTests(unittest.TestCase):
         snapshot = {'type': 'status', 'data': {'photoshop': {
             'uxp_ready': True, 'extended_label_colors': True, 'uxp_version': '0.3.174',
             'capabilities': {'extended_label_colors': False}, 'private_observation': 'omitted',
+            'tool_patterns': ['Leaves', '水纹'],
         }}}
         desktop._send_menu_event(snapshot)
         desktop._send_menu_event(snapshot)
         sink.write.assert_called_once()
         sent = json.loads(sink.write.call_args.args[0])['data']['photoshop']
         self.assertEqual(sent, {'uxp_ready': True, 'extended_label_colors': True, 'uxp_version': '0.3.174',
-                                'capabilities': {'extended_label_colors': False}})
+                                'capabilities': {'extended_label_colors': False}, 'tool_patterns': ['Leaves', '水纹']})

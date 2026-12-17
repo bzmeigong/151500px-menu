@@ -1024,6 +1024,11 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
                         if(above==host || !IsWindowVisible(above) || IsIconic(above) ||
                            !GetWindowRect(above,&area) || !IntersectRect(&overlap,&area,&footprint))continue;
                         DwmGetWindowAttribute(above,DWMWA_CLOAKED,&cloaked,sizeof(cloaked));
+                        // A click-through cursor overlay can span every monitor. Require
+                        // the real hit to reach our fixture before ignoring its bounds.
+                        constexpr LONG_PTR passive=WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE;
+                        if((GetWindowLongPtrW(above,GWL_EXSTYLE)&passive)==passive &&
+                           WindowFromPoint({x+5,y+5})==workspace)continue;
                         if(!cloaked){clear=false;break;}
                     }
                     if(clear){fixtureAt={x,y};break;}
@@ -2603,6 +2608,39 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         if(testedActions.size()!=beforeShapes+2 || testedActions.back()!=shapeToolActions[i])
             throw std::runtime_error("A canvas shape icon did not dispatch exactly once");
     }
+    shapeStyleReady=true;
+    for(size_t i=0;i<shapeToolRows.size();++i){
+        setHoldMode(true);numberFrame(ImGuiKey_None,false);
+        const auto r=shapeToolRows[i];const POINT pos={(r.left+r.right)/2,(r.top+r.bottom)/2};
+        const auto count=testedActions.size();
+        if(canvasShape.active() || shapePanelVisible() || !canvasShape.begin(pos) || !pinned)
+            throw std::runtime_error("Canvas tool options were not right-click only");
+        finishHold(pos);numberFrame(ImGuiKey_None,false);
+        if(!PtInRect(&canvasShape.bounds,pos) || count!=testedActions.size() || !canvasShape.current())
+            throw std::runtime_error("Canvas tool options lost their anchor or committed on key up");
+        if(i==0){
+            auto& paints=canvasShape.paints;
+            const auto header=canvasShape.bounds;
+            paints.mode(1);numberFrame(ImGuiKey_None,false);
+            if(header.top!=canvasShape.bounds.top || header.left!=canvasShape.bounds.left)
+                throw std::runtime_error("Canvas channel moved while switching to gradient");
+            if(canvasShape.value(0).at("opacity_stops").size()!=2)throw std::runtime_error("Missing tool gradient");
+            paints.patterns=Json::array({"Leaves"});paints.mode(2);numberFrame(ImGuiKey_None,false);
+            if(canvasShape.value(0).at("name")!="Leaves")throw std::runtime_error("Missing tool pattern");
+            paints.mode(0);
+        }
+        const POINT out{canvasShape.bounds.right+2,canvasShape.bounds.top};
+        canvasShape.leave(pos,false,true);
+        canvasShape.leave(out,true,true);
+        canvasShape.leave(out,false,false);
+        if(testedActions.size()!=count)throw std::runtime_error("Canvas style committed while dragging or unfocused");
+        canvasShape.dash=1;canvasShape.enabled[1]=true;canvasShape.width=5;
+        canvasShape.leave(out,false,true);canvasShape.leave(out,false,true);
+        if(testedActions.size()!=count+1 || testedActions.back()!=shapeToolActions[i] ||
+           testedGradientOpen.at("width")!=5 || testedGradientOpen.at("dash")!="dashed")
+            throw std::runtime_error("Canvas tool options did not apply exactly once");
+    }
+    shapeStyleReady=false;setHoldMode(true);
     holdFinished=false;inputFocused=true;numberFrame(ImGuiKey_None,false);
     if(shapeToolsEnabled() || holdActionAt({firstShape.left+2,firstShape.top+2})!=-1)
         throw std::runtime_error("Canvas shape tools bypassed input protection");

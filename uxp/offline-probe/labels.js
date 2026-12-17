@@ -1,5 +1,6 @@
 // Experimental executor: only fixed-target labels, no arbitrary scripts.
 const {extendedLabelColors,selectionKind,selectionQuickMask,nativeSelectionContext,nativeCapture,nativeSelectionProperty}=require('./src/layer-context.js');
+const {validateStyle,applyStyle}=require('./src/shape-tool-style.js');
 const createLayerSearch=require('./src/search.js');
 const createLayerView=require('./src/layer-view.js');
 const createInterfacePreferences=require('./src/interface-preferences.js');
@@ -469,8 +470,9 @@ module.exports = function createLabels(ps, session, options={}) {
           throw Error('Document or layer target changed');
       }
     }
-    // Reading the selected tool is sufficient when this is already the active tool.
-    if(ps.app.currentTool.id===tool){
+    const style=request.tool_style===undefined?null:validateStyle(request.tool_style,shapePaint.toolPaint);
+    // A plain tool selection never changes the current tool's defaults.
+    if(!style && ps.app.currentTool.id===tool){
       await checkTarget();
       return {verified:true,tool,already_active:true,timings_ms:{target_ms:Date.now()-started}};
     }
@@ -482,13 +484,18 @@ module.exports = function createLabels(ps, session, options={}) {
       if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
       const selectedAt=Date.now();
       timings.target_ms=selectedAt-entered;
-      const [response]=await ps.action.batchPlay([{_obj:'select',_target:[{_ref:tool}],
-        _options:{dialogOptions:'dontDisplay'}}],{});
+      if(ps.app.currentTool.id!==tool){
+        const [response]=await ps.action.batchPlay([{_obj:'select',_target:[{_ref:tool}],
+          _options:{dialogOptions:'dontDisplay'}}],{});
+        if(!response || response._obj==='error' || ps.app.currentTool.id!==tool)
+          throw Error('Photoshop 未确认所选形状工具');
+      }
       timings.select_ms=Date.now()-selectedAt;
-      if(!response || response._obj==='error' || ps.app.currentTool.id!==tool)
-        throw Error('Photoshop 未确认所选形状工具');
+      if(style)await applyStyle(ps,tool,style,checkTarget,()=>{
+        if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+      },shapePaint.toolPaint);
       timings.readback_ms=Date.now()-selectedAt-timings.select_ms;
-      return {verified:true,tool,timings_ms:timings};
+      return {verified:true,tool,...(style?{style_verified:true}:{}),timings_ms:timings};
     },{commandName:'Menu shape tool',timeOut:0,interactive:true});
     timings.modal_exit_ms=Date.now()-started-timings.modal_wait_ms-timings.target_ms-timings.select_ms-timings.readback_ms;
     return result;
@@ -532,7 +539,7 @@ module.exports = function createLabels(ps, session, options={}) {
   const {feedbackReadComparison,styleReadComparison,labelInheritanceComparison,nativeReadComparison}=
     createLayerReadDiagnostics(ps,session,{stability,capture,selectionContext,readSelectionContext,nativePlan,inheritedLabels});
   return {createGradientMapProbe:token=>createGradientMapProbe(ps,options.hostVersion,session,token),gradientMap,
-    isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,clipboardSmartCopy,hasKnownStyleClipboard,captureKnownStyleTarget,inspectLayerMove:layerMove.inspect,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
+    toolPatterns:shapePaint.toolPaint?.patterns,isShapeTool:command=>shapeTools.has(command),extendedLabelColors:extendedColors,isolationID:layerView.isolationID,inspectLayerView:layerView.inspect,inspectGradientView:layerView.gradient,clipboardOptions,clipboardSmartCopy,hasKnownStyleClipboard,captureKnownStyleTarget,inspectLayerMove:layerMove.inspect,readText:textTools.read,readTextCanvas:textTools.canvas,readTextFonts:textTools.fonts,observeTextSource:textTools.menuSource,searchLayers:layerSearch.search,previewLayer:layerSearch.preview,styleReadComparison,labelInheritanceComparison,feedbackReadComparison,nativeReadComparison,selectionContextNative:(checkpoint,full=false)=>nativeSelectionContext(ps,session,readSelectionContext,checkpoint,!full,nativePlan),stability,capture,captureSelection,setLabel,documentTarget,createDocument,selectionContext,selectionContextFresh,selectionMatches,interfacePreferences,observeShape:async(...args)=>{
     if(!nativeSelection)return shapePaint.observe(...args);
     // Only explicit optional editor reads enter a short read-only modal scope.
     // Idle selection polling uses batchPlay and never occupies modal execution.

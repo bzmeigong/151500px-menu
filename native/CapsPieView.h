@@ -251,7 +251,12 @@ static ImVec4 footerBounds{};
 // Secondary icons keep the confirmed compact right column beside the ring.
 static float quickGroupY(bool lower) {return menuRadialRadius-(14+labelRowCount()*21)*.5f+(lower?figmaDisplayWidgetHeight+quickGroupGap:0.f);}
 static const char* actionTipText(int action) {
-    if(action>=shapeToolFirst && action<shapeToolFirst+int(shapeToolLabels.size()))return shapeToolLabels[action-shapeToolFirst];
+    if(action>=shapeToolFirst && action<shapeToolFirst+int(shapeToolLabels.size())){
+        static std::string label;
+        label=shapeToolLabels[action-shapeToolFirst];
+        if(shapeStyleReady)label+=" · 右键设置填充和描边";
+        return label.c_str();
+    }
     if(action==205)return shapeEditor.channel?"无描边":"无填充";
     if(action==222){const auto method=shapeEditor.current().value("method",std::string("classic"));return method=="perceptual"?"感知渐变；点击切换线性":method=="linear"?"线性渐变；点击切换经典":"经典渐变；点击切换感知";}
     if((action==213 || action==214) && shapeEditor.ready()){
@@ -706,6 +711,10 @@ static void drawPie() {
     // SetWindowPos(SWP_SHOWWINDOW), our production entry, need not deliver
     // WM_SHOWWINDOW. Query the HWND instead of relying on that message's cache.
     pieFrameOpacity=IsWindowVisible(window) && !holdFinished?fac:0.f;
+    if(canvasShape.active()){
+        canvasShape.draw(pos,size);
+        return;
+    }
     if(menuToolsVisible()) {
         holdRows={};labelRows={};capsRows={};quickRows={};toolRow={};tableToolRow={};newTextToolRow={};pieReady=false;
         const bool localEditing=allowed || (capable && showingTextProof());
@@ -768,7 +777,9 @@ static void drawPie() {
     }
     pieReady=!holdFinished;
     layoutSortSegments();
-    drawShapeEditor(shapeAnchor);
+    // A canvas tool always starts with a plain tool selection. Never render
+    // the selected layer's fill editor during a canvas menu refresh.
+    if(panelKind!=1)drawShapeEditor(shapeAnchor);
     const bool editing=shapeExclusiveEditor() || shapeReturning ||
         ((shapePanelVisible() || shapeDefaultMaskVisible()) && (shapeEditor.dirty || maskPreviewStarted));
     shapeToolRows={};
@@ -784,6 +795,9 @@ static void drawPie() {
     }else {toolRow={};tableToolRow={};newTextToolRow={};}
     POINT cursor{};GetCursorPos(&cursor);
     if(!editing)drawShapeTools(cursor);
+    if(window && shapeStyleReady && shapeToolsEnabled() && !editing && !pieAnimating && !holdFinished &&
+       shapeToolRows.front().right && !GetPropW(window,canvasShapeProperty))
+        SetPropW(window,canvasShapeProperty,window);
     int selected=holdActionAt(cursor);
     if(!preview.empty() && previewCapsHover>=0 && previewCapsHover<int(capsRows.size()) && capsEnabled(previewCapsHover))selected=40+previewCapsHover;
     if(!preview.empty() && previewQuickHover>=0 && previewQuickHover<7 && quickEnabled(previewQuickHover))selected=32+previewQuickHover;

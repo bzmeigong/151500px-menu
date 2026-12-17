@@ -157,7 +157,7 @@ static void publishCapsMenuKeys(bool enabled) {
     else {RemovePropW(window,capsMenuKeysProperty);published=false;}
 }
 static void updateCapsMenuKeys() {
-    publishCapsMenuKeys(!gradientWindow && holdMode && !holdFinished && !clipboardChoice.waiting && !clipboardChoice.active &&
+    publishCapsMenuKeys(!gradientWindow && holdMode && !canvasShapeEditing() && !holdFinished && !clipboardChoice.waiting && !clipboardChoice.active &&
         !globalSettings.visible && !shapeEyedropActive && !gradientLaunching && !shapeEditor.dirty &&
         !stabilityInspection && panelKind!=4 && canExecute() && GImGui &&
         !ImGui::IsAnyItemActive() && !GImGui->IO.WantTextInput && !GImGui->PlatformImeData.WantTextInput &&
@@ -185,8 +185,12 @@ static bool matches(int i,const std::string& query) {
     return true;
 }
 #include "HostGraphics.h"
+#include "CanvasShapePanel.h"
+static bool canvasShapeEditing(){return canvasShape.active();}
 
 static void resetMenu() {
+    canvasShape={};
+    if(window)RemovePropW(window,canvasShapeProperty);
     hoverTip.reset();tipVisual.reset();
     busyFeedback=taskBusy;
     retainTypesetOnCompletion=false;

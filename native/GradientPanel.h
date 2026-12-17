@@ -1118,7 +1118,8 @@ struct GradientPanel {
     void styleRows(bool canEdit){
         MenuTextStyle text(MenuTextRole::Control);
         const float gap=menuPanelGap*scale,h=menuControlHeight*scale;
-        if(ImGui::BeginChild("##styles-list",{0,0},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar)){
+        // Keep the add button reachable when the list scrolls or is in a compact popup.
+        if(ImGui::BeginChild("##styles-list",{0,-h-ImGui::GetStyle().ItemSpacing.y},ImGuiChildFlags_None,ImGuiWindowFlags_AlwaysVerticalScrollbar)){
             int from=-1,to=-1;
             for(int pos=0;pos<int(overlayOrder.size());++pos){
                 const int id=overlayOrder[pos];
@@ -1200,13 +1201,13 @@ struct GradientPanel {
             if(from>=0)dropOverlay(from,to);
         }
         ImGui::EndChild();
+        ImGui::BeginDisabled(!canEdit || renameOverlay>=0 || !stackReady() || overlays.size()>=32);
+        if(MenuControls::button("+##add-overlay",scale,false,h,h))resizeOverlay(true);
+        ImGui::EndDisabled();
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip|ImGuiHoveredFlags_AllowWhenDisabled))
+            MenuControls::tip(overlays.size()>=32?"最多 32 条渐变叠加":"新增渐变叠加，复制当前样式到下一条",scale);
     }
     void stackControls(){
-        ImGui::BeginDisabled(!stackReady() || overlays.size()>=32);
-        if(MenuControls::button("新增",scale,true))resizeOverlay(true);
-        ImGui::EndDisabled();
-        if(ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))MenuControls::tip("复制当前叠加到下一条，可单独修改",scale);
-        ImGui::SameLine();
         const bool last=overlays.size()==1;
         ImGui::BeginDisabled(last?!canClearOverlays():!stackReady());
         if(MenuControls::button("删除",scale,true)){

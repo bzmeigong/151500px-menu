@@ -589,7 +589,12 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     }
     if(msg==WM_RBUTTONDOWN && IsWindowVisible(hwnd) && (holdMode || taskBusy || busyFeedback)){
         POINT point{short(LOWORD(lp)),short(HIWORD(lp))};
-        const bool draftMenu=!taskBusy && !busyFeedback && ClientToScreen(hwnd,&point) && menuTools.ownsDraftContext(point);
+        const bool local=!taskBusy && !busyFeedback && ClientToScreen(hwnd,&point);
+        if(local && canvasShape.begin(point)){
+            rightCancelOwned=true;frameDirty=true;
+            return 0;
+        }
+        const bool draftMenu=local && menuTools.ownsDraftContext(point);
         if(!draftMenu){
             rightCancelOwned=true;
             // A later Caps release must not commit during asynchronous cancellation.

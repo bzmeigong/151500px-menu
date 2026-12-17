@@ -284,7 +284,9 @@ static constexpr std::array<const char*,5> shapeToolActions={"tool.rectangle","t
 static constexpr std::array<const char*,5> shapeToolLabels={"矩形工具","椭圆工具","三角形工具","多边形工具","直线工具"};
 static std::array<RECT,shapeToolActions.size()> shapeToolRows{};
 static constexpr int canvasPieRightInset=int(menuQuickGroupOffset+shapeToolRows.size()*figmaDisplayIconWidth+menuShadow::extent);
-static bool shapeToolsReady=false;
+static Json canvasPatterns=Json::array();
+static bool shapeToolsReady=false,shapeStyleReady=false;
+static bool canvasShapeEditing();
 static bool menuToolsVisible();
 static int capsCount() {return panelKind==2?9:5;}
 static int capsBottomCount() {return 5;}

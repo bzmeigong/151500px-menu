@@ -21,6 +21,11 @@ async function host(initialCommand=false,registration='ready',cssWidth=null){
     setInterval(fn,ms){timers.set(ms,fn);},setTimeout(fn,ms){if(ms===0){completionTimers.push(fn);return;}return setTimeout(fn,ms);},clearTimeout,
     require(name){
       if(name==='photoshop')return {app,action:{addNotificationListener(events,listener){
+        if(events[0]==='copyEvent'){
+          assert.deepEqual(Array.from(events),['copyEvent','copyMerged','cut','paste','save','print','placeEvent','transform',
+            'move','duplicate','show','hide','zoomIn','zoomOut','fitOnScreen','actualPixels']);
+          return Promise.resolve();
+        }
         assert.deepEqual(Array.from(events),['select','make','delete','set','undo','redo','open','close','toolModalStateChanged','modalStateChanged']);
         if(registration==='throw')throw Error('registration failed');
         if(registration==='reject')return Promise.reject(Error('registration failed'));

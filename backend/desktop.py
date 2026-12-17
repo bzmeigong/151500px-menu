@@ -1371,7 +1371,7 @@ class Desktop:
                         ps=data['photoshop']
                         fields=('connected','document','message','busy','queue_ready','queue_count','uxp_recovery',
                                 'photoshop_version','uxp_version','uxp_ready','extended_label_colors','capabilities',
-                                'ui_theme','ui_font_size','layer_preview_available','mask_preview')
+                                'ui_theme','ui_font_size','layer_preview_available','mask_preview','tool_patterns')
                         reduced={k:data[k] for k in ('version','settings','recent_documents','label_colors','gradient_clipboard') if k in data}
                         reduced['photoshop']={k:ps[k] for k in fields if k in ps}
                         event={'type':'status','data':reduced}

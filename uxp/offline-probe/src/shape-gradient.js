@@ -1659,7 +1659,11 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       return summary;
     } catch(error) {if(uncertain)error.resultUnknown=true;throw error;}
   }
-  return {observe,apply,prepareLegacy,finishLegacy,documentColor,gradientPaste,gradientPasted,gradientInvitation,gradientStyleEligible,observeEffect,applyEffect};
+  const toolPaint={patterns,validate:validatePaint,build:value=>build(value,null),matches(raw,wanted){
+    const actual=paint(raw);
+    return !!actual && samePaint({...gradientDetail(actual,raw),enabled:true},wanted);
+  }};
+  return {toolPaint,observe,apply,prepareLegacy,finishLegacy,documentColor,gradientPaste,gradientPasted,gradientInvitation,gradientStyleEligible,observeEffect,applyEffect};
 }
 
 // Selected vector masks only. No selection changes, paint setters or per-frame history.

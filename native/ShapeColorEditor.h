@@ -834,19 +834,19 @@ static void drawSimpleGradientPreview(GradientPanel& model,float width){
     else for(int y=0;y<rows;++y)for(int x=0;x<columns;++x)
         draw->AddRectFilled({at.x+width*x/columns,at.y+height*y/rows},{at.x+width*(x+1)/columns,at.y+height*(y+1)/rows},pixels[y*columns+x]);
 }
-static void drawSimpleGradient(float width,float cell){
-    auto& g=shapeEditor.gradients[shapeEditor.channel];
-    g.embeddedPaint=&shapeEditor.current();g.overlay=true;
+static void drawSimpleGradient(float width,float cell,ShapeColorEditor& editor=shapeEditor){
+    auto& g=editor.gradients[editor.channel];
+    g.embeddedPaint=&editor.current();g.overlay=true;
     if(g.primaryColor<0 && !g.selection[0] && !g.selection[1])g.select(1,0,false,false);
     g.types();
     drawSimpleGradientPreview(g,width);
     g.timeline(scale);
-    shapeEditor.gradientDragging=g.gesture!=GradientPanel::none;
-    if(!shapeEditor.gradientDragging && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+    editor.gradientDragging=g.gesture!=GradientPanel::none;
+    if(!editor.gradientDragging && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
        !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput && !ImGui::GetIO().KeyMods &&
        !ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId) && ImGui::IsKeyPressed(ImGuiKey_Delete,false))g.remove();
     const int target=g.colorTarget();
-    if(target>=0)shapeEditor.stop=target;
+    if(target>=0)editor.stop=target;
     const auto method=g.paint().at("method");
     if(MenuControls::button("参数",scale,true))ImGui::OpenPopup("##simple-gradient-options");
     ImGui::SameLine();
@@ -856,18 +856,64 @@ static void drawSimpleGradient(float width,float cell){
     ImGui::BeginDisabled(!g.hasCustomMidpoint());
     if(MenuControls::button("重置中点",scale,true))g.resetMidpoints();
     ImGui::EndDisabled();ImGui::SameLine();
-    if(shapeIconButton("gradient-editor",14,shapeEditor.dirty || maskPreviewStarted?shapeGradientConfirmTip:shapeGradientEditorTip,cell,
+    if(&editor==&shapeEditor && shapeIconButton("gradient-editor",14,editor.dirty || maskPreviewStarted?shapeGradientConfirmTip:shapeGradientEditorTip,cell,
         shapeGradientReady(),false,figmaDisplayWidgetHeight))openShapeGradient();
+    if(&editor!=&shapeEditor){
+        if(MenuControls::button(method=="perceptual"?"感知":method=="linear"?"线性":"经典",scale,true))
+            g.paint()["method"]=method=="perceptual"?"linear":method=="linear"?"classic":"perceptual";
+    }
     ImGui::SetNextWindowSize({std::min(ImGui::GetMainViewport()->WorkSize.x,GradientPanel::minWidth*scale),0},ImGuiCond_Appearing);
     if(ImGui::BeginPopup("##simple-gradient-options")){g.parameters();ImGui::EndPopup();}
-    if(method!=g.paint().at("method"))shapeEditor.methodExplicit[shapeEditor.channel]=true;
+    if(method!=g.paint().at("method"))editor.methodExplicit[editor.channel]=true;
     const float pickerWidth=std::min(width,std::max(100*scale,ImGui::GetContentRegionAvail().y-2*ImGui::GetFrameHeightWithSpacing()));
     if(g.editingOpacity())g.opacityPicker(pickerWidth);
     else {if(g.hasRgbPicker())g.colorPicker(pickerWidth);g.colorValues();}
-    shapeEditor.stop=std::clamp(shapeEditor.stop,0,int(g.track(1).size())-1);
-    if(g.dirty){g.dirty=false;g.paint()["enabled"]=true;shapeEditor.changed();}
+    editor.stop=std::clamp(editor.stop,0,int(g.track(1).size())-1);
+    if(g.dirty){g.dirty=false;g.paint()["enabled"]=true;editor.changed();}
     g.embeddedPaint=nullptr;
 }
+static void drawPaintPatterns(ShapeColorEditor& editor,float inner,bool needsType){
+    auto& p=editor.current();
+    const float gap=menuPanelGap*scale;
+    std::string name=needsType?"":p.value("name","");ImGui::SetNextItemWidth(inner);
+    static ImGuiTextFilter patternFilter;
+    if(ImGui::BeginCombo("##pattern",name.empty()?"选择图案":name.c_str())){
+        if(ImGui::IsWindowAppearing()){
+            patternFilter.Clear();ImGui::SetKeyboardFocusHere();patternThumbnails::clear();
+            std::cout<<Json{{"type","pattern.thumbnails"},{"epoch",menuEpoch},{"request",++patternThumbnails::request},
+                {"names",editor.patterns}}.dump()<<std::endl;
+        }
+        MenuControls::input("##pattern-filter","搜索图案",patternFilter.InputBuf,sizeof(patternFilter.InputBuf));
+        if(ImGui::IsItemEdited())patternFilter.Build();
+        const float side=menuControlHeight*scale;
+        int index=0;
+        for(const auto& item:editor.patterns){const std::string value=item;
+            if(!patternFilter.PassFilter(value.c_str()))continue;
+            ImGui::PushID(index++);
+            const auto at=ImGui::GetCursorScreenPos();
+            if(ImGui::Selectable("##pattern-choice",value==name,0,{0,side})){
+                if(needsType)editor.mode(2);
+                p["name"]=value;p["enabled"]=true;editor.changed();
+            }
+            if(ImGui::IsItemVisible()){
+                const auto thumb=patternThumbnails::indices.find(value);
+                auto* draw=ImGui::GetWindowDrawList();
+                draw->AddRect(at,{at.x+side,at.y+side},tint(ImGuiCol_Border),ImGui::GetStyle().FrameRounding);
+                if(thumb!=patternThumbnails::indices.end()){
+                    const float count=float(patternThumbnails::indices.size());
+                    const float inset=.5f/patternThumbnails::side;
+                    draw->AddImage((ImTextureID)(intptr_t)patternThumbnails::texture,at,{at.x+side,at.y+side},
+                        {inset,(thumb->second+inset)/count},{1-inset,(thumb->second+1-inset)/count});
+                }
+                draw->AddText({at.x+side+gap,at.y+(side-ImGui::GetFontSize())*.5f},tint(ImGuiCol_Text),value.c_str());
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    if(editor.patterns.empty())ImGui::TextWrapped("没有已加载的图案预设");
+}
+
 static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool gradientAvailable) {
     const bool gradient=gradientAvailable && panelKind==2 && layerKind==6 && layerCount>0 && layerCount<=128 &&
         !layerLocked && (!shapeEditor.ready() || shapeEditor.vector || shapeEditor.current().at("kind")=="gradient");
@@ -1055,43 +1101,7 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
             if(shapeHoverMode==1 && shapeDirectGradient && shapeGradientReady())openShapeGradient();
         }
     } else if(paintKind=="pattern" || needsType){
-        std::string name=needsType?"":p.value("name","");ImGui::SetNextItemWidth(inner);
-        static ImGuiTextFilter patternFilter;
-        if(ImGui::BeginCombo("##pattern",name.empty()?"选择图案":name.c_str())){
-            if(ImGui::IsWindowAppearing()){
-                patternFilter.Clear();ImGui::SetKeyboardFocusHere();patternThumbnails::clear();
-                std::cout<<Json{{"type","pattern.thumbnails"},{"epoch",menuEpoch},{"request",++patternThumbnails::request},
-                    {"names",shapeEditor.patterns}}.dump()<<std::endl;
-            }
-            MenuControls::input("##pattern-filter","搜索图案",patternFilter.InputBuf,sizeof(patternFilter.InputBuf));
-            if(ImGui::IsItemEdited())patternFilter.Build();
-            const float side=menuControlHeight*scale;
-            int index=0;
-            for(const auto& item:shapeEditor.patterns){const std::string value=item;
-                if(!patternFilter.PassFilter(value.c_str()))continue;
-                ImGui::PushID(index++);
-                const auto at=ImGui::GetCursorScreenPos();
-                if(ImGui::Selectable("##pattern-choice",value==name,0,{0,side})){
-                    if(needsType)shapeEditor.mode(2);
-                    p["name"]=value;p["enabled"]=true;shapeEditor.changed();
-                }
-                if(ImGui::IsItemVisible()){
-                    const auto thumb=patternThumbnails::indices.find(value);
-                    auto* draw=ImGui::GetWindowDrawList();
-                    draw->AddRect(at,{at.x+side,at.y+side},tint(ImGuiCol_Border),ImGui::GetStyle().FrameRounding);
-                    if(thumb!=patternThumbnails::indices.end()){
-                        const float count=float(patternThumbnails::indices.size());
-                        const float inset=.5f/patternThumbnails::side;
-                        draw->AddImage((ImTextureID)(intptr_t)patternThumbnails::texture,at,{at.x+side,at.y+side},
-                            {inset,(thumb->second+inset)/count},{1-inset,(thumb->second+1-inset)/count});
-                    }
-                    draw->AddText({at.x+side+gap,at.y+(side-ImGui::GetFontSize())*.5f},tint(ImGuiCol_Text),value.c_str());
-                }
-                ImGui::PopID();
-            }
-            ImGui::EndCombo();
-        }
-        if(shapeEditor.patterns.empty())ImGui::TextWrapped("没有已加载的图案预设");
+        drawPaintPatterns(shapeEditor,inner,needsType);
     } else if(!shapeDirectGradient && paintKind=="gradient" && p.contains("options") && p.contains("opacity_stops")){
         drawSimpleGradient(inner,cell);
     } else {

@@ -2133,7 +2133,8 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
             bool visible=IsWindowVisible(config.overlay);
             // The typeset HWND routes its own right-click. Editable text opens its
             // paste popup and blank Caps surfaces still cancel in the window procedure.
-            if (visible && index==1 && !config.typesetOpen && scope()) {
+            const bool canvasMenu=clicked==config.overlay && clicked && GetPropW(clicked,canvasShapeProperty)==clicked;
+            if (visible && index==1 && !config.typesetOpen && !canvasMenu && scope()) {
                 // Explicit right-click cancellation owns the click, so return
                 // focus through Hide rather than outside-click Dismiss.
                 keys.cancelGesture();

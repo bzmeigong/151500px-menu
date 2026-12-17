@@ -43,7 +43,7 @@ static int runHostFrames(ImGuiIO& io,POINT testOrigin,HostFontAtlas& fontAtlas) 
         previous=current;
     };
     const auto activeAnimation=[&]{
-        return !preview.empty() || pieAnimating || busyFeedback || GetCapture()==window ||
+        return !preview.empty() || pieAnimating || canvasShape.active() || busyFeedback || GetCapture()==window ||
                GetTickCount64()<inputAnimationUntil || GImGui->InputEventsQueue.Size!=0 ||
                hoverTip.pending!=hoverTip.shown || (tipVisual.ready && tipVisual.blend<1.f) ||
                (gradientWindow && (gradientFocusing || gradientViewDirty || gradientPanel.dirty));
