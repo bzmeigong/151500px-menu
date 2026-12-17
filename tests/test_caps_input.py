@@ -6,6 +6,76 @@ from backend.desktop import Desktop
 from backend.settings import Settings,DEFAULTS
 
 class CapsInputTests(unittest.TestCase):
+ def test_early_escape_only_closes_the_opening_that_owns_it(self):
+  desktop=Desktop('',Mock(),runtime=Path('.'))
+  desktop.gui=Mock()
+  desktop._native_config=Mock()
+  desktop._is_menu_window=Mock(return_value=False)
+  desktop.preview_pending_feedback=Mock()
+  desktop.mask_preview=Mock()
+  def show(**options):
+   desktop.menu_epoch+=1
+   desktop.visible=True
+  desktop.open=show
+  request=2**45+12
+  desktop.hold_begin(menu_request=request)
+  self.assertEqual(desktop.menu_ack,request)
+  desktop.hide(menu_request=request-1)
+  self.assertTrue(desktop.visible)
+  desktop.mask_preview.cancel.assert_not_called()
+  desktop.hide(menu_request=request)
+  self.assertFalse(desktop.visible)
+  desktop.mask_preview.cancel.assert_called_once()
+  desktop.hide(menu_request=request)
+  desktop.hold_begin(menu_request=request+1)
+  desktop.hide(menu_request=request)
+  desktop.menu_epoch+=1
+  desktop.hide(menu_request=request+1)
+  desktop.mask_preview.cancel.assert_called_once()
+  self.assertTrue(desktop.visible)
+  desktop.hide()
+  self.assertFalse(desktop.visible)
+ def test_cancel_before_show_or_pin_does_not_activate_menu(self):
+  desktop=Desktop('',Mock(),runtime=Path('.'))
+  desktop.gui=Mock()
+  desktop._native_config=Mock()
+  desktop.open=Mock()
+  desktop.cancelled_opening=76
+  desktop.hold_begin(menu_request=76)
+  desktop.open.assert_not_called()
+  self.assertEqual(desktop.menu_ack,76)
+  desktop._scope=Mock(return_value=True)
+  desktop._is_menu_window=Mock(return_value=False)
+  desktop.preview_pending_feedback=Mock()
+  desktop.opening_menu=(76,desktop.menu_epoch)
+  desktop.visible=desktop.hold_active=True
+  desktop.hold_pin()
+  desktop.gui.SetForegroundWindow.assert_not_called()
+  self.assertFalse(desktop.visible)
+ def test_activation_during_hide_only_restores_our_menu(self):
+  for after in (2,3):
+   desktop=Desktop('',Mock(),runtime=Path('.'))
+   desktop.target,desktop.hwnd=1,2
+   desktop.visible=True
+   desktop.gui=Mock()
+   desktop.gui.GetForegroundWindow.side_effect=[1,after,after]
+   desktop._is_menu_window=Mock(return_value=False)
+   desktop._is_photoshop=Mock(return_value=True)
+   desktop._native_config=Mock()
+   desktop.preview_pending_feedback=Mock()
+   desktop.hide()
+   if after==2:desktop.gui.PostMessage.assert_called_once_with(2,0x8019,1,0)
+   else:desktop.gui.PostMessage.assert_not_called()
+ def test_rejected_open_retires_early_escape(self):
+  desktop=Desktop('',Mock(),runtime=Path('.'))
+  desktop._native_config=Mock()
+  desktop.open=Mock(side_effect=RuntimeError('owner gone'))
+  with self.assertRaisesRegex(RuntimeError,'owner gone'):
+   desktop.hold_begin(menu_request=37)
+  desktop._native_config.assert_called_once()
+  self.assertEqual(desktop.menu_ack,37)
+  self.assertIsNone(desktop.opening_menu)
+  self.assertFalse(desktop.visible)
  def test_f5_migrates_to_conversion_and_later_custom_settings_survive(self):
   with tempfile.TemporaryDirectory() as folder:
    path=Path(folder)/'settings.json';old=copy.deepcopy(DEFAULTS)

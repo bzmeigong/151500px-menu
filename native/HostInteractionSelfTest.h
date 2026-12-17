@@ -167,6 +167,22 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             io.AddMousePosEvent(x,y);frame();io.AddMouseButtonEvent(0,true);frame();io.AddMouseButtonEvent(0,false);frame();
         };
         panel.paint()["options"]={{"style","linear"},{"angle",0}};part=type;frame(true);frame();
+        // No move or hover frame between a warp and a complete click.
+        POINT jump{LONG(from.x+radialX),LONG((from.y+to.y)*.5f)};
+        if((io.ConfigFlags&ImGuiConfigFlags_ViewportsEnable) && !ScreenToClient(window,&jump))
+            throw std::runtime_error("Gradient jump target unavailable");
+        io.AddMousePosEvent(-1000,-1000);frame();
+        const auto at=MAKELPARAM(jump.x,jump.y);
+        procedure(window,WM_LBUTTONDOWN,MK_LBUTTON,at);
+        procedure(window,WM_LBUTTONUP,0,at);
+        frame();frame();
+        if(panel.paint()["options"]["style"]!="radial" || io.MouseDown[0])
+            throw std::runtime_error("First gradient click after cursor jump was lost");
+        queueButtonPosition(window,WM_LBUTTONUP,MAKELPARAM(-5,-11));frame();
+        POINT outside{-5,-11};
+        if(io.ConfigFlags&ImGuiConfigFlags_ViewportsEnable)ClientToScreen(window,&outside);
+        if(io.MousePos.x!=outside.x || io.MousePos.y!=outside.y)
+            throw std::runtime_error("Captured pointer release lost signed coordinates");
         for(int i=0;i<5;++i){
             const char* styles[]={"linear","radial","angle","reflected","diamond"};
             const auto before=panel.paint();panel.dirty=false;

@@ -293,10 +293,13 @@ static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp
             KillTimer(hwnd,gradientOwnerTimer);ShowWindow(hwnd,SW_HIDE);
             SetWindowLongPtrW(hwnd,GWLP_HWNDPARENT,0);return 0;
         }
-        POINT at{};GetCursorPos(&at);
-        if(WindowFromPoint(at)!=hwnd){gradientPointerWasOutside=true;gradientPanel.pendingInvitation=-1;return 0;}
-        ScreenToClient(hwnd,&at);
         const bool click=msg==WM_LBUTTONDOWN;
+        POINT at{short(LOWORD(lp)),short(HIWORD(lp))};
+        if(click){
+            if(!ClientToScreen(hwnd,&at))return 0;
+        }else if(!GetCursorPos(&at))return 0;
+        if(WindowFromPoint(at)!=hwnd){gradientPointerWasOutside=true;gradientPanel.pendingInvitation=-1;return 0;}
+        if(!ScreenToClient(hwnd,&at))return 0;
         const int route=gradientPanel.invitationHit(at,click,GetTickCount64());
         if(route>=0 && gradientPointerWasOutside && !(GetAsyncKeyState(VK_RBUTTON)&0x8000) &&
                 (click || !(GetAsyncKeyState(VK_LBUTTON)&0x8000)) &&
@@ -514,6 +517,24 @@ static std::optional<LRESULT> gradientWindowMessage(HWND hwnd,UINT msg,WPARAM wp
         return 0;
     }
     return std::nullopt;
+}
+
+// A button may arrive without a preceding WM_MOUSEMOVE (cursor warp,
+// coalescing or a no-activate overlay). Queue its own signed coordinates
+// before ImGui consumes the edge. Captured drags may finish outside.
+static void queueButtonPosition(HWND hwnd,UINT msg,LPARAM lp){
+    if(!((msg>=WM_LBUTTONDOWN && msg<=WM_MBUTTONDBLCLK) ||
+         (msg>=WM_XBUTTONDOWN && msg<=WM_XBUTTONDBLCLK)) || !ImGui::GetCurrentContext())return;
+    auto& io=ImGui::GetIO();
+    POINT at{short(LOWORD(lp)),short(HIWORD(lp))};
+    if(io.ConfigFlags&ImGuiConfigFlags_ViewportsEnable){
+        RECT client{};
+        const bool inside=GetClientRect(hwnd,&client) && PtInRect(&client,at);
+        if(!ClientToScreen(hwnd,&at))return;
+        if(inside && hwnd==window && !GetCapture())
+            io.AddMouseViewportEvent(ImGui::GetMainViewport()->ID);
+    }
+    io.AddMousePosEvent(float(at.x),float(at.y));
 }
 
 static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
@@ -823,6 +844,7 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
         send("hide");
         return 0;
     }
+    queueButtonPosition(hwnd,msg,lp);
     if (ImGui_ImplWin32_WndProcHandler(hwnd,msg,wp,lp)) return true;
     switch (msg) {
     case WM_SIZE:

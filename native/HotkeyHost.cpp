@@ -26,7 +26,7 @@ enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, 
 static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyShapeFill", "copyStyle", "copyFillStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace", "cutMove", "layer.move.cancel", "caps.tip.show", "caps.tip.hide", "hook.reconciled", "hook.deaf", "hook.missed_in_ps", "renameLayer"};
 static_assert(std::size(names) == static_cast<size_t>(RenameLayer) + 1, "Action enum and names[] must stay aligned");
 struct Binding { Action action=None; std::array<int,6> keys{}; int count=0; };
-struct Config { bool enabled=false, textInput=false,colorEditor=false,menuTools=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true,shortcutCornerTip=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0; std::array<Binding,19> bindings{}; bool layerMoveActive=false; HWND layerMoveOwner=nullptr; ULONGLONG layerMoveEpoch=0; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
+struct Config { bool enabled=false, textInput=false,colorEditor=false,menuTools=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true,shortcutCornerTip=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0,menuAck=0; bool openingEscape=false; std::array<Binding,19> bindings{}; bool layerMoveActive=false; HWND layerMoveOwner=nullptr; ULONGLONG layerMoveEpoch=0; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
 static TextThumbnailGesture::Clicks thumbnailClicks;
 static TextThumbnailObserver::Observer thumbnailObserver;
 // Opt-in remote clicks qualify only on a matching release in the same verified
@@ -250,7 +250,8 @@ struct KeyMachine {
             if (!menuKeys && ((hasCapsPrefix ? cfg.editorInput : cfg.textInput) || (cfg.colorEditor && visible)) &&
                 ((b.action>=Select && b.action<=Bottom) || b.action>=SelectAbove)) continue;
             if (b.action==CutMove && !menuKeys && (!cfg.searchAllowed || !cfg.evidenceFresh || cfg.textInput || cfg.editorInput))continue;
-            if (!b.count || (!visible && b.action==Hide)) continue;
+            if (!b.count || (!visible && b.action==Hide &&
+                !(cfg.openingEscape && key==VK_ESCAPE && b.count==1))) continue;
             for (int i=0;i<b.count-1;++i) if (b.keys[i]==9) tabPrefix=true;
             if (b.keys[b.count-1]!=key) continue;
             bool matches=true;
@@ -745,7 +746,7 @@ struct HookEvent {
     DWORD ageMs=0;
     bool attempted=false,toggleOn=false,previousToggle=false;
     bool activationAllowed=false,activationActive=false,taskbarSwitching=false,directSwitching=false;
-    ULONGLONG activationIntent=0,inputEpoch=0,guardEpoch=0,frameId=0; int framePhase=2;
+    ULONGLONG activationIntent=0,inputEpoch=0,guardEpoch=0,frameId=0,menuRequest=0; int framePhase=2;
     bool guardAllowed=false,frameSolo=false;
     wchar_t windowClass[64]{};
     char reason[32]{};
@@ -806,6 +807,9 @@ struct InvocationGate {
                 return {transition,e};
             }
         }
+        if(e.action==Hide && e.menuRequest && active && !shown && e.menuRequest==begin.menuRequest){
+            active=false;return {}; // Esc arrived before we sent the opening.
+        }
         if(e.action==Hide || e.action==Dismiss)active=false;
         return {e};
     }
@@ -817,12 +821,12 @@ static ULONGLONG eventIdentity(Action action,ULONGLONG pressId,ULONGLONG frame,U
     // Esc cancels the current move. A previous F press can outlive its frame.
     return action==CancelLayerMove?moveEpoch:(pressId?pressId:frame);
 }
-static void emit(Action action,HWND hwnd=nullptr,HWND root=nullptr,bool nativeFrame=false,ULONGLONG pressId=0,ULONGLONG configSequence=0) {
+static void emit(Action action,HWND hwnd=nullptr,HWND root=nullptr,bool nativeFrame=false,ULONGLONG pressId=0,ULONGLONG configSequence=0,ULONGLONG menuRequest=0) {
     if (action==None) return;
     POINT cursor{};
     if (action==HoldRelease && !GetCursorPos(&cursor)) action=HoldCancel;
     HookEvent ev{};
-    ev.action=action;ev.hwnd=hwnd;ev.root=root;ev.cursor=cursor;
+    ev.action=action;ev.hwnd=hwnd;ev.root=root;ev.cursor=cursor;ev.menuRequest=menuRequest;
     ev.inputEpoch=inputEpoch.load(std::memory_order_acquire);
     ev.frameId=eventIdentity(action,pressId,activeFrameId.load(std::memory_order_relaxed),
                              action==CancelLayerMove?config.layerMoveEpoch:0);
@@ -1530,6 +1534,29 @@ static unsigned physicalModifiers(bool altDown=false) {
     if(altDown && !(down&48))down|=16;
     return down;
 }
+// Only the hook thread owns this state. A tap may have already produced
+// HoldPin while the renderer is still hidden. Keep the press identity across
+// that release, but never through another input, focus or menu generation.
+struct OpeningMenu {
+    ULONGLONG request=0,started=0,epoch=0;
+    HWND owner=nullptr,focus=nullptr,overlay=nullptr;
+
+    void clear(){*this={};}
+    bool accepts(const Config& cfg,HWND foreground,HWND currentFocus,ULONGLONG currentEpoch,ULONGLONG now) const {
+        return request && request!=cfg.menuAck && now-started<=1500 &&
+            owner==foreground && focus && focus==currentFocus && epoch==currentEpoch &&
+            overlay && overlay==cfg.overlay && cfg.enabled && !cfg.editorInput &&
+            !cfg.menuTools && !cfg.typesetOpen && !cfg.guardOwner && !cfg.layerMoveActive;
+    }
+    static HWND inputFocus(HWND foreground){
+        GUITHREADINFO info{};info.cbSize=sizeof(info);
+        const auto tid=GetWindowThreadProcessId(foreground,nullptr);
+        if(!tid || !GetGUIThreadInfo(tid,&info) || !info.hwndFocus ||
+           info.hwndCapture || info.hwndMenuOwner || info.hwndMoveSize || info.hwndCaret)return nullptr;
+        return info.hwndFocus;
+    }
+};
+
 static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
     CallbackTiming timing{keyboardPeakUs};
     if (code>=0) {
@@ -1777,9 +1804,32 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
             // closed when background UXP focus observation is still pending.
             if(tabInputBlocked(localConfig,foreground))localConfig.editorInput=true;
         }
+        static OpeningMenu opening;
+        static ULONGLONG nextRequest=ULONGLONG(GetCurrentProcessId())<<32;
+        ULONGLONG menuRequest=0;
+        if(opening.request) {
+            if(!visible && commandScope && down && !repeated && logical==VK_ESCAPE &&
+               !keys.modified() && opening.accepts(evidence,foreground,OpeningMenu::inputFocus(foreground),currentEpoch,now) &&
+               !tabInputBlocked(localConfig,foreground)){
+                localConfig.openingEscape=true;
+                menuRequest=opening.request;
+            }
+            if(visible || !commandScope || (down && !repeated) || evidence.menuAck==opening.request)
+                opening.clear();
+        }
         bool unusedPrefix=keys.pending!=-1 && !keys.used;
         bool blocked=routeKey(keys,input.vkCode,down,
                      commandScope,processScope,localConfig,visible,action,GetTickCount64());
+        if(action==HoldBegin && commandScope && !visible && localConfig.overlay &&
+           !localConfig.editorInput && !tabInputBlocked(localConfig,foreground)){
+            if(auto focus=OpeningMenu::inputFocus(foreground)){
+                menuRequest=++nextRequest;
+                opening={menuRequest,now,currentEpoch,foreground,focus,localConfig.overlay};
+            }
+        }else if(action!=Hide){
+            menuRequest=0;
+            if(action==HoldCancel || action==HoldRelease)opening.clear();
+        }
         if(down && !repeated && blocked && !(input.flags&LLKHF_INJECTED) &&
            (key==VK_CAPITAL || (key=='X' && keys.consumed[VK_CAPITAL])))
             chordRelease(key)->press(input.time,epoch);
@@ -1850,7 +1900,7 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
             // Other hooks need the F pair too, or they can mistake Ctrl+F for double Ctrl.
             if(input.vkCode=='F' && (searchOwned || keys.searchConsumed))timing.next(code,message,data,false);
             if((action==FrameCommit || action==FrameRestore) && nativeFrameCommonId==keys.frameId)finishNativeFrame();
-            emit(action,(action==SearchLayers || action==FrameLayers || action==CycleScreenMode)?localConfig.searchFocus:nullptr,(action==SearchLayers || action==FrameLayers || action==CycleScreenMode)?localConfig.searchRoot:nullptr); return 1;
+            emit(action,(action==SearchLayers || action==FrameLayers || action==CycleScreenMode)?localConfig.searchFocus:nullptr,(action==SearchLayers || action==FrameLayers || action==CycleScreenMode)?localConfig.searchRoot:nullptr,false,0,0,menuRequest); return 1;
         }
         if(unusedPrefix && keys.used && action==None)emit(HoldCancel);
     }
@@ -2147,6 +2197,7 @@ static Config parse(const std::string& line) {
         return data.contains(key) ? reinterpret_cast<HWND>(number(data.at(key))) : nullptr;
     };
     next.overlay = reinterpret_cast<HWND>(number(data.at("hwnd")));
+    if(data.contains("menu_ack"))next.menuAck=number(data.at("menu_ack"));
     next.layerMoveActive=data.value("layer_move_active",false);
     next.layerMoveOwner=handle("layer_move_owner");
     if(data.contains("layer_move_epoch"))next.layerMoveEpoch=number(data.at("layer_move_epoch"));
@@ -2385,6 +2436,7 @@ static void writeActions() {
                 ",\"keyboard_gate\":"+(event.key?"true":"false")+"}\n";
             else {
                 line=std::string("{\"type\":\"")+type+"\",\"action\":\""+names[action]+"\"";
+                if(event.menuRequest)line+=",\"menu_request\":"+std::to_string(event.menuRequest);
                 if(action==Configured)line+=",\"configuration_sequence\":"+std::to_string(event.gapMs);
                 if(action==SearchLayers || action==FrameLayers || action==CycleScreenMode)line+=",\"input_guard\":{\"epoch\":"+std::to_string(event.inputEpoch)+",\"root\":"+std::to_string(reinterpret_cast<uintptr_t>(event.root))+",\"focus\":"+std::to_string(reinterpret_cast<uintptr_t>(event.hwnd))+"}";
                 if(action==FrameLayers || action==CycleScreenMode)line+=",\"native_non_input\":"+std::string(event.guardAllowed?"true":"false");
@@ -2686,6 +2738,40 @@ static int selfTest() {
     }
     {
         // S1-1 & S1-2 & S1-5: Tab menu toggle + Caps+D/C/D+C direct clipboard + corner tip.
+        Config cfg;cfg.enabled=true;cfg.overlay=HWND(3);
+        cfg.bindings[0]={Toggle,{VK_TAB},1};
+        cfg.bindings[1]={Hide,{VK_ESCAPE},1};
+        const ULONGLONG id=(1ull<<38)+9;
+        OpeningMenu opening{id,100,7,HWND(1),HWND(2),cfg.overlay};
+        check(opening.accepts(cfg,HWND(1),HWND(2),7,101));
+        check(!opening.accepts(cfg,HWND(1),HWND(4),7,101));
+        check(!opening.accepts(cfg,HWND(4),HWND(2),7,101));
+        check(!opening.accepts(cfg,HWND(1),HWND(2),8,101));
+        check(!opening.accepts(cfg,HWND(1),HWND(2),7,1601));
+        cfg.editorInput=true;check(!opening.accepts(cfg,HWND(1),HWND(2),7,101));
+        cfg.editorInput=false;cfg.menuAck=id;
+        check(!opening.accepts(cfg,HWND(1),HWND(2),7,101));
+        cfg.menuAck=0;
+        KeyMachine k;Action act=None;
+        check(!k.event(VK_ESCAPE,true,true,cfg,false,act,90) && act==None);
+        check(!k.event(VK_ESCAPE,false,true,cfg,false,act,91));
+        check(k.event(VK_TAB,true,true,cfg,false,act,100) && act==HoldBegin);
+        cfg.openingEscape=true;
+        check(k.event(VK_ESCAPE,true,true,cfg,false,act,101) && act==Hide);
+        check(k.event(VK_ESCAPE,true,true,cfg,false,act,102) && act==None);
+        check(k.event(VK_ESCAPE,false,true,cfg,false,act,103) && act==None);
+        check(k.event(VK_TAB,false,true,cfg,false,act,104) && act==HoldCancel);
+        k.event(VK_CONTROL,true,true,cfg,false,act,110);
+        check(!k.event(VK_ESCAPE,true,true,cfg,false,act,111) && act==None);
+        InvocationGate gate;HookEvent begin{},cancel{},pin{};
+        begin.action=HoldBegin;begin.menuRequest=id;cancel.action=Hide;cancel.menuRequest=id;pin.action=HoldPin;
+        check(gate.feed(begin).empty() && gate.feed(cancel).empty() && !gate.due());
+        check(gate.feed(pin).empty());
+        check(gate.feed(begin).empty() && gate.feed(pin).size()==2);
+        const auto sent=gate.feed(cancel);
+        check(sent.size()==1 && sent[0].menuRequest==id);
+    }
+    {
         Config tabCfg;tabCfg.enabled=true;tabCfg.shortcutCornerTip=true;
         tabCfg.bindings[0]={Toggle,{VK_TAB},1};
         tabCfg.bindings[1]={CopyShapeFill,{VK_CAPITAL,'D'},2};

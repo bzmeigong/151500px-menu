@@ -1235,6 +1235,11 @@ class Application(web.Application):
                 if action in ("panel.open","panel.context") or action=="panel.toggle" and not self.desktop.visible:
                     await self.broadcast({"type":"popup.prepare","mode":"context" if action=="panel.context" else "quick"})
                 options={}
+                if 'menu_request' in args:
+                    request=args['menu_request']
+                    if action not in ('panel.hold_begin','panel.hide') or type(request) is not int or not 0<request<2**64:
+                        raise ValueError('无效的菜单请求编号')
+                    options['menu_request']=request
                 tick=args.get('event_tick_ms')
                 if action in ('panel.hold_begin','panel.toggle') and type(tick) is int and 0<tick<2**64:
                     options['trigger_tick']=tick
@@ -1389,7 +1394,7 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
         try:
             event_args = {}
             if isinstance(action, dict):
-                event_args = {key:action[key] for key in ('menu_epoch','cursor','params','after_action','return_to_menu','input_guard','frame_id','frame_solo','event_tick_ms') if key in action}
+                event_args = {key:action[key] for key in ('menu_epoch','cursor','params','after_action','return_to_menu','input_guard','frame_id','frame_solo','event_tick_ms','menu_request') if key in action}
                 action = action['action']
                 if 'menu_epoch' in event_args and (not app.desktop or event_args['menu_epoch'] != app.desktop.menu_epoch):
                     return

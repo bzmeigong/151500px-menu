@@ -219,6 +219,9 @@ class Desktop:
         self.typeset_open = False
         self.restore_pending = False
         self.menu_epoch = 0
+        self.menu_ack = 0
+        self.cancelled_opening = 0
+        self.opening_menu = None
         self.clipboard_mode = ""
         self.caps_tip_visible = False
         self.menu_context_requester=None
@@ -379,6 +382,7 @@ class Desktop:
         with self.native_lock:
             if self.stop.is_set() or not self.native or self.native.poll() is not None:
                 return 0
+            value['menu_ack']=getattr(self,'menu_ack',0)
             # Re-read guard ownership under the lock: a late monitor must
             # never re-arm a guard whose known terminal already requested release.
             guard=self.preview_input_guard
@@ -596,7 +600,11 @@ class Desktop:
                         with self.frame_grant_lock:
                             self.frame_grants[event.get('frame_id')]=dict(event.get('input_guard') or {})
                             while len(self.frame_grants)>8:self.frame_grants.pop(next(iter(self.frame_grants)))
-                    args={key:event[key] for key in ('action','cursor','input_guard','frame_id','frame_solo','event_tick_ms') if key in event}
+                    args={key:event[key] for key in ('action','cursor','input_guard','frame_id','frame_solo','event_tick_ms','menu_request') if key in event}
+                    # The dispatcher may still be constructing this popup.
+                    # Record intent before the queued pin can take focus.
+                    if event['action']=='hide' and event.get('menu_request'):
+                        self.cancelled_opening=event['menu_request']
                     if event['action']=='layer.move.cancel' and 'move_epoch' in event:
                         args['params']={'epoch':event['move_epoch']}
                     self.notify(args if len(args)>1 else event['action'])
@@ -2107,13 +2115,13 @@ class Desktop:
         if not accepted:
             self.menu_context_pending=None
             raise RuntimeError('操作菜单未接收本次窗口数据')
-        self.visible = True
         self.preview_hint_anchor=[bounds[0]+anchor,
             round(bounds[1]+bounds[3]*.5)]
-        if not clipboard_only:self.preview_pending_feedback()
-        self.restore_pending = False
         activate=activate and not bool(_inspection)
         show_popup(self.gui,self.hwnd,root,bounds,activate=activate)
+        self.visible = True
+        self.restore_pending = False
+        if not clipboard_only:self.preview_pending_feedback()
         try:
             if activate:self.gui.SetForegroundWindow(self.hwnd)
         except Exception:
@@ -2351,14 +2359,25 @@ class Desktop:
             except Exception:logging.debug('Windows declined Caps activation',exc_info=True)
 
     @window_transition
-    def hold_begin(self, cursor=None, *, trigger_tick=0):
-        if self.caps_tip_visible:
-            self.update_shortcut_tip(False)
-        if self.visible:
-            self.hide()
-        result=self.open(hold=True,origin=cursor,activate=False,trigger_tick=trigger_tick)
-        self.hold_active = True
-        return result
+    def hold_begin(self, cursor=None, *, trigger_tick=0, menu_request=0):
+        try:
+            if self.caps_tip_visible:
+                self.update_shortcut_tip(False)
+            if menu_request and self.cancelled_opening == menu_request:
+                return {"message": "已取消打开操作菜单"}
+            if self.visible:
+                self.hide()
+            self.opening_menu = None
+            result=self.open(hold=True,origin=cursor,activate=False,trigger_tick=trigger_tick)
+            if menu_request and self.visible:
+                self.opening_menu = (menu_request, self.menu_epoch)
+            self.hold_active = True
+            return result
+        finally:
+            # Retire the hook's early Esc even if the target refused to open.
+            if menu_request:
+                self.menu_ack = menu_request
+                self._native_config()
 
     @window_transition
     def hold_release(self, cursor=None):
@@ -2383,6 +2402,9 @@ class Desktop:
             return {"message": "操作菜单已收起"}
         if not self._scope():
             return self.hide(restore=False)
+        cancelled = self.cancelled_opening
+        if cancelled and self.opening_menu == (cancelled, self.menu_epoch):
+            return self.hide(restore=False, menu_request=cancelled)
         self.hold_active = False
         self._menu_message(self.hwnd, 0x8010, 1, 0)
         self._activate_held_menu()
@@ -2395,7 +2417,10 @@ class Desktop:
         return {"message": "操作菜单已收起"}
 
     @window_transition
-    def hide(self, restore=True):
+    def hide(self, restore=True, *, menu_request=0):
+        if menu_request and (not self.visible or self.opening_menu != (menu_request, self.menu_epoch)):
+            return {"message": "已忽略旧菜单事件"}
+        self.opening_menu = None
         preview=getattr(self,'mask_preview',None)
         if preview:
             preview.cancel()
@@ -2420,6 +2445,11 @@ class Desktop:
         if self.hwnd and self.gui.IsWindow(self.hwnd):
             self.gui.ShowWindow(self.hwnd, 0)
         self._native_config()
+        # SetForegroundWindow during pin can complete inside ShowWindow.
+        # Only our just-hidden menu may hand focus back to its PS owner.
+        if restore and not owned_foreground and foreground == self.target and self.hwnd:
+            owned_foreground = self.gui.GetForegroundWindow() == self.hwnd
+            self.restore_pending = bool(owned_foreground and self.target)
         if restore and owned_foreground and self._is_photoshop(self.target):
             try:
                 if hasattr(self.gui,'PostMessage'):
