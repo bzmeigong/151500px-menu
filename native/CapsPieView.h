@@ -544,7 +544,7 @@ static void drawShapeTools(POINT cursor) {
     if(panelKind!=1 || !shapeToolsReady || !layerAware || !layerCount || !layerKind)return;
     const auto saved=ImGui::GetCursorScreenPos();
     auto* draw=ImGui::GetWindowDrawList();
-    const int count=int(shapeToolRows.size());
+    const int count=int(shapeToolRows.size())-(shapeStyleReady?0:1);
     const float cell=figmaDisplayIconWidth*scale,width=cell*count;
     const float height=figmaDisplayWidgetHeight*scale;
     const float x=pieCenter.x+menuQuickGroupOffset*scale,y=pieCenter.y+(quickGroupY(false)-quickGroupGap)*scale-height;
@@ -556,7 +556,7 @@ static void drawShapeTools(POINT cursor) {
         shapeToolRows[index]={LONG(left.x),LONG(left.y),LONG(right.x),LONG(right.y)};
         const bool hover=enabled && shapeToolHit(index,cursor);
         MenuControls::segment(draw,left,right,index==0,index+1==count,hover,scale);
-        drawStyledMenuIcon(draw,42+index,{left.x+(cell-menuIconContent*scale)*.5f,y+(height-menuIconContent*scale)*.5f},
+        drawStyledMenuIcon(draw,shapeToolIcons[index],{left.x+(cell-menuIconContent*scale)*.5f,y+(height-menuIconContent*scale)*.5f},
             menuIconContent*scale,tint(enabled?ImGuiCol_Text:ImGuiCol_TextDisabled),tint(hover?ImGuiCol_HeaderHovered:ImGuiCol_Button));
         if(pinned && enabled){
             const auto& rect=shapeToolRows[index];
@@ -947,11 +947,14 @@ static void drawMenu() {
     // while busy and replace the terminal feedback as soon as it clears.
     const bool clipboardReady=holdMode && clipboardChoice.active && !taskBusy && taskRecovery.empty() && !maskPreviewStarted;
     const bool typesetReady=retainTypesetOnCompletion && !taskBusy && !taskFailed && taskRecovery.empty() && !maskPreviewStarted;
-    if((clipboardReady || typesetReady) && busyFeedback){
+    // The style query is a protected Photoshop operation. Its busy snapshot
+    // must not displace the editor or leave the generic spinner on screen.
+    const bool canvasReading=canvasShape.current() && taskRecovery.empty() && !taskFailed && !maskPreviewStarted;
+    if((clipboardReady || typesetReady || (canvasReading && !taskBusy)) && busyFeedback){
         busyFeedback=taskHasResult=taskFailed=false;
         completionStarted=0;notice.clear();taskError.clear();previewProgress.clear();
     }
-    const bool feedback=(taskBusy && !showingTextProof()) || busyFeedback;
+    const bool feedback=!canvasReading && ((taskBusy && !showingTextProof()) || busyFeedback);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize,holdMode || feedback?0.f:scale);
     ImGui::Begin("##menu",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoSavedSettings|((holdMode || feedback)?ImGuiWindowFlags_NoBackground:0));
     ImGui::PopStyleVar();

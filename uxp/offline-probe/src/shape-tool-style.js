@@ -18,37 +18,56 @@ function validateStyle(value,toolPaint) {
 function solid([red,grain,blue]) {
   return {_obj:'solidColorLayer',color:{_obj:'RGBColor',red,grain,blue}};
 }
-function optionsFor(style,old,toolPaint) {
-  const descriptor=value=>Array.isArray(value)?solid(value):toolPaint.build(value);
-  const shape=old.shapeStyle || {},stroke=shape.strokeStyle || {};
-  return {_obj:'currentToolOptions',geometryToolMode:{_enum:'geometryToolMode',_value:'shape'},makeShapeLayers:true,
-    shapeStyle:{_obj:'shapeStyle',fillContents:style.fill?descriptor(style.fill):shape.fillContents || solid([0,0,0]),
-      strokeStyle:{strokeStyleVersion:2,...stroke,_obj:'strokeStyle',
-        fillEnabled:!!style.fill,strokeEnabled:!!style.stroke,
-        strokeStyleLineWidth:{_unit:'pixelsUnit',_value:style.width},
-        strokeStyleLineDashSet:style.dash==='dashed'?[4,2].map(_value=>({_unit:'noneUnit',_value})):[],
-        strokeStyleContent:style.stroke?descriptor(style.stroke):stroke.strokeStyleContent || solid([0,0,0])}}};
+function readStyle(options,paint) {
+  const shape=options?.shapeStyle,stroke=shape?.strokeStyle;
+  if(typeof stroke?.fillEnabled!=='boolean' || typeof stroke.strokeEnabled!=='boolean' ||
+     stroke.strokeStyleLineWidth?._unit!=='pixelsUnit')throw Error('未能读取形状工具设置');
+  return validateStyle({
+    fill:stroke.fillEnabled?paint.read(shape.fillContents):null,
+    stroke:stroke.strokeEnabled?paint.read(stroke.strokeStyleContent):null,
+    width:stroke.strokeStyleLineWidth._value,
+    dash:stroke.strokeStyleLineDashSet?.length?'dashed':'solid'
+  },paint);
 }
-function matches(options,style,toolPaint) {
-  function color(paint,rgb) {
-    if(!rgb)return true;
-    if(!Array.isArray(rgb))return toolPaint.matches(paint,rgb);
-    const c=paint?.color;
-    return paint?._obj==='solidColorLayer' && c?._obj==='RGBColor' &&
-      [c.red,c.grain??c.green,c.blue].every((n,i)=>Number.isFinite(n) && Math.abs(n-rgb[i])<.51);
+function optionsFor(style,old,paint) {
+  const shape=old.shapeStyle,stroke=shape.strokeStyle;
+  function descriptor(value,previous) {
+    if(!value)return previous || solid([0,0,0]);
+    // Keep the exact existing paint when a different control was edited.
+    if(previous && sameDescriptor(paint.read(previous),value))return previous;
+    return Array.isArray(value)?solid(value):paint.build(value);
   }
-  // Photoshop 24 returns dash multiples as unit doubles, even for a list of plain numbers.
+  const existing=stroke.strokeStyleLineDashSet;
+  const dash=style.dash==='solid'?[]:existing?.length?existing:[4,2].map(_value=>({_unit:'noneUnit',_value}));
+  return {_obj:'currentToolOptions',geometryToolMode:{_enum:'geometryToolMode',_value:'shape'},makeShapeLayers:true,
+    shapeStyle:{...shape,fillContents:descriptor(style.fill,shape.fillContents),
+      strokeStyle:{...stroke,fillEnabled:!!style.fill,strokeEnabled:!!style.stroke,
+        strokeStyleLineWidth:{_unit:'pixelsUnit',_value:style.width},strokeStyleLineDashSet:dash,
+        strokeStyleContent:descriptor(style.stroke,stroke.strokeStyleContent)}}};
+}
+function matches(options,style,paint,expectedDash) {
+  function color(raw,value) {
+    if(!value)return true;
+    return Array.isArray(value)?sameDescriptor(paint.read(raw),value):paint.matches(raw,value);
+  }
   const multiple=v=>v?._unit==='noneUnit'?v._value:v;
   const shape=options?.shapeStyle,s=shape?.strokeStyle,dash=s?.strokeStyleLineDashSet || [];
-  return options?.geometryToolMode?._value==='shape' && options.makeShapeLayers===true &&
-    s?.strokeEnabled===!!style.stroke && s.fillEnabled===!!style.fill &&
+  return shapeMode(options) && s?.strokeEnabled===!!style.stroke && s.fillEnabled===!!style.fill &&
     color(shape.fillContents,style.fill) && color(s.strokeStyleContent,style.stroke) &&
     s.strokeStyleLineWidth?._unit==='pixelsUnit' && Math.abs(s.strokeStyleLineWidth._value-style.width)<.01 &&
-    (style.dash==='dashed'?dash.length===2 && multiple(dash[0])===4 && multiple(dash[1])===2:dash.length===0);
+    sameDescriptor(dash.map(multiple),expectedDash.map(multiple));
 }
-async function applyStyle(ps,tool,style,checkTarget,checkLive,toolPaint) {
-  validateStyle(style,toolPaint);
-  if([style.fill,style.stroke].some(v=>v?.kind==='pattern'))await toolPaint.patterns();
+function shapeMode(options){
+  return options?.geometryToolMode?._value==='shape' && options.makeShapeLayers===true;
+}
+function uncertain() {
+  const error=Error('形状工具设置或恢复结果待核对，请检查工具选项');
+  error.resultUnknown=true;
+  return error;
+}
+function createToolStyle(ps,paint,tools) {
+  let snapshot=null;
+  const active=()=>ps.app.currentTool?.id;
   async function action(descriptor) {
     const [result]=await ps.action.batchPlay([{...descriptor,_options:{dialogOptions:'dontDisplay'}}],{});
     if(!result || result._obj==='error')throw Error('Photoshop 未确认形状工具设置');
@@ -56,37 +75,168 @@ async function applyStyle(ps,tool,style,checkTarget,checkLive,toolPaint) {
   }
   const read=async()=>(await action({_obj:'get',_target:[
     {_property:'tool'},{_ref:'application',_enum:'ordinal',_value:'targetEnum'}]})).currentToolOptions;
-  const set=to=>action({_obj:'set',_target:[{_ref:tool}],to});
-  const live=()=>{if(ps.app.currentTool?.id!==tool)throw Error('形状工具已切换');};
-  live();
-  const original=await read();
-  if(!original?.geometryToolMode || !original.shapeStyle)throw Error('Photoshop 未提供可恢复的形状工具设置');
-  const next=optionsFor(style,original,toolPaint);
-  await checkTarget();checkLive();live();
-  try {
-    await set(next);
-    const actual=await read();
-    live();
-    if(!matches(actual,style,toolPaint)){
-      const line=actual?.shapeStyle?.strokeStyle;
-      const values=[actual?.geometryToolMode?._value,actual?.makeShapeLayers,line?.fillEnabled,line?.strokeEnabled,
-        line?.strokeStyleLineWidth,line?.strokeStyleLineDashSet,actual?.shapeStyle?.fillContents?._obj,line?.strokeStyleContent?._obj];
-      throw Error('形状工具设置回读不一致 '+JSON.stringify(values).slice(0,240));
-    }
-  }catch(error){
-    try{
-      live();
-      if(!sameDescriptor(await read(),original)){
-        await checkTarget();checkLive();live();
-        await set(original);
-        if(!sameDescriptor(await read(),original))throw Error('restore');
-        live();
-      }
-    }catch(_){
-      const pending=Error('形状工具设置或恢复结果待核对，请检查 U 工具选项');
-      pending.resultUnknown=true;throw pending;
-    }
-    throw error;
+  const live=tool=>{if(active()!==tool)throw Error('形状工具已切换');};
+  async function select(tool) {
+    if(active()!==tool)await action({_obj:'select',_target:[{_ref:tool}]});
+    live(tool);
   }
+  // PS 24 shares the shape descriptor between the geometry tools and pen.
+  // A direct Set on triangleTool can open Photoshop's program-error dialog.
+  async function setShared(shared,to) {
+    live(shared);
+    await action({_obj:'set',_target:[{_ref:shared}],to});
+    live(shared);
+  }
+  // Photoshop applies a tool's shapeStyle to selected vector layers, even
+  // when the command explicitly targets a tool. Reselecting them also loads
+  // their old paint back into the tool. Separate selection only on commit.
+  async function containsShape(ids) {
+    const rows=await ps.action.batchPlay(ids.map(_id=>({_obj:'get',_target:[
+      {_ref:'property',_property:'layerKind'},{_ref:'layer',_id}],_options:{dialogOptions:'dontDisplay'}})),{});
+    if(rows.length!==ids.length || rows.some(row=>!Number.isInteger(row?.layerKind)))
+      throw Error('无法确认图层类型，未设置绘制工具');
+    return rows.some(row=>row.layerKind===4 || row.layerKind===11);
+  }
+  async function restoreSelection(target,check) {
+    const ids=target.layer_ids.filter(id=>id!==target.active_layer_id).concat(target.active_layer_id);
+    for(let i=0;i<ids.length;i++){
+      const doc=ps.app.activeDocument;
+      if(doc.id!==target.document_id || doc.activeLayers.length!==i ||
+        Array.from(doc.activeLayers,l=>l.id).some(id=>!ids.slice(0,i).includes(id)))throw uncertain();
+      await action({_obj:'select',_target:[{_ref:'layer',_id:ids[i]}],makeVisible:false,
+        ...(i?{selectionModifier:{_enum:'selectionModifierType',_value:'addToSelection'}}:{})});
+    }
+    await check();
+  }
+  async function run(request,tool,check) {
+    const entry=active();
+    // Mode is shared by geometry tools, but the pen has an independent mode.
+    const shared=tool==='penTool'?'penTool':'rectangleTool';
+    const enableShape=()=>setShared(shared,{_obj:'currentToolOptions',
+      geometryToolMode:{_enum:'geometryToolMode',_value:'shape'},makeShapeLayers:true});
+    async function restore(original) {
+      live(shared);
+      if(sameDescriptor(await read(),original))return;
+      await setShared(shared,original);
+      if(!sameDescriptor(await read(),original))throw uncertain();
+    }
+    if(!entry || !tools.includes(tool))throw Error('当前工具不可用');
+    const style=request.tool_style;
+    const inspect=request.inspect_tool===true;
+    const target=request.target;
+    const binding=[target.session,target.document_id,target.active_layer_id,target.layer_ids,tool];
+    if(inspect){
+      snapshot=null;
+      let previous;
+      try{
+        if(!tools.includes(entry))await select(shared);
+        let options=await read();
+        if(!shapeMode(options)){
+          // In path mode Photoshop omits shapeStyle. Expose it temporarily
+          // inside this modal and restore mode and tool before replying.
+          if(active()!==shared){await select(shared);options=await read();}
+          if(!shapeMode(options)){
+            if(!options?.geometryToolMode)throw Error('无法读取当前绘制模式');
+            await check();
+            previous=options;
+            await enableShape();
+            options=await read();
+            if(!shapeMode(options))throw Error('无法读取形状模式');
+          }
+        }
+        const value=readStyle(options,paint);
+        await check();
+        snapshot={binding,id:request.id,value};
+        return {tool_style:value,style_source:request.id,restored:true};
+      }finally{
+        try{
+          if(previous)await restore(previous);
+          if(active()!==entry){live(shared);await select(entry);}
+        }catch(_){snapshot=null;throw uncertain();}
+      }
+    }
+    if(!style && tool!=='penTool'){
+      await select(tool);
+      return {};
+    }
+    if(style && (!snapshot || snapshot.id!==request.style_source || !sameDescriptor(binding,snapshot.binding)))
+      throw Error('形状面板已失效，请重新打开');
+    const observed=snapshot;
+    snapshot=null;
+    if(style && [style.fill,style.stroke].some(v=>v?.kind==='pattern'))await paint.patterns();
+    await check();
+    let previous,original,wrote=false,detached=false,history;
+    function verifyDocument() {
+      const doc=ps.app.activeDocument;
+      if(doc.id!==target.document_id || doc.activeHistoryState.id!==history ||
+          (detached && doc.activeLayers.length!==0))throw uncertain();
+    }
+    const verifyTarget=()=>check(detached?verifyDocument:undefined);
+    try{
+      await select(shared);
+      original=await read();
+      live(shared);
+      if(!original?.geometryToolMode)throw Error('未能读取工具设置');
+      if(!shapeMode(original)){
+        await check();
+        previous=original;
+        await enableShape();
+        original=await read();
+        if(!shapeMode(original))throw Error('未能启用形状模式');
+      }
+      if(style && !sameDescriptor(observed.value,readStyle(original,paint)))throw Error('形状设置已改变，请重新打开');
+      let dash=original.shapeStyle?.strokeStyle?.strokeStyleLineDashSet || [];
+      if(style && !sameDescriptor(style,observed.value)){
+        const next=optionsFor(style,original,paint);
+        dash=next.shapeStyle.strokeStyle.strokeStyleLineDashSet;
+        const separate=await containsShape(target.layer_ids);
+        await check();
+        history=ps.app.activeDocument.activeHistoryState.id;
+        if(!Number.isInteger(history))throw Error('无法核对当前历史记录');
+        verifyDocument();
+        if(separate){
+          detached=true;
+          await action({_obj:'selectNoLayers',_target:[{_ref:'layer',_enum:'ordinal',_value:'targetEnum'}]});
+          verifyDocument();
+          // The unselected tool can have different defaults. Roll back to
+          // those defaults on failure, never to an existing layer's paint.
+          original=await read();
+          if(!shapeMode(original))throw Error('无法读取新形状默认设置');
+        }
+        await verifyTarget();
+        verifyDocument();
+        wrote=true;
+        await setShared(shared,next);
+        verifyDocument();
+      }
+      await select(tool);
+      const actual=await read();
+      live(tool);
+      if(!shapeMode(actual) || style && !matches(actual,style,paint,dash))throw Error('形状工具设置回读不一致');
+      if(wrote)verifyDocument();
+      return {shape_mode:true,...(style?{style_verified:true}:{}),...(detached?{selection_cleared:true}:{})};
+    }catch(error){
+      try{
+        if(active()!==shared && active()!==tool && active()!==entry)throw uncertain();
+        if(wrote || previous){
+          await verifyTarget();
+          await select(shared);
+          if(wrote){
+            verifyDocument();
+            await restore(original);
+            verifyDocument();
+          }
+          if(previous)await restore(previous);
+        }
+        await select(entry);
+        if(detached){
+          verifyDocument();
+          await restoreSelection(target,check);
+        }
+      }catch(_){throw uncertain();}
+      throw error;
+    }
+  }
+  return run;
 }
-module.exports={validateStyle,applyStyle};
+module.exports={validateStyle,createToolStyle};

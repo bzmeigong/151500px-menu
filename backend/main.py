@@ -620,6 +620,35 @@ class Application(web.Application):
             return heartbeat.get('phase')=='ready' and int(heartbeat['session'].split('-')[0])>=started_at_ms
         except (OSError,ValueError,RuntimeError,KeyError):return False
 
+    async def read_canvas_shape(self,args):
+        from .commands import SHAPE_TOOLS, shape_tool_style
+        epoch=args['menu_epoch']
+        name=args['params']['tool']
+        if name not in SHAPE_TOOLS or not isinstance(self.bridge,UxpBridge):return
+        reply={'type':'canvas.shape.style','epoch':epoch,'tool':name}
+        self.canvas_shape_source=None
+        try:
+            self.require_uxp_enabled()
+            if self.operation_lock.locked() or self.bridge.busy or self.photoshop_launcher.active:
+                raise TaskCancelled('Photoshop 正忙')
+            async def check(target):
+                async with self.panel_lock:
+                    if epoch!=self.desktop.menu_epoch:raise TaskCancelled('画布菜单已关闭')
+                    await asyncio.to_thread(self.desktop.require_action_focus)
+                    await asyncio.to_thread(self.desktop.require_menu_layer_target,name,target)
+            async with self.operation_lock:
+                await asyncio.to_thread(self.desktop.require_action_focus)
+                result=await self.bridge.execute(name,before_dispatch=check,inspect_tool=True)
+                await check(result['target'])
+                values=json.loads(result['result'])
+                reply['style']=shape_tool_style(values['tool_style'])
+                self.canvas_shape_source=(epoch,name,values['style_source'])
+        except Exception:
+            reply.pop('style',None)
+            logging.exception('Failed to read Photoshop canvas shape defaults')
+        if self.desktop.visible and self.desktop.menu_epoch==epoch:
+            self.desktop._send_menu_event(reply)
+
     async def clipboard_action(self, name, args):
         if not self.desktop:return
         import time
@@ -1182,6 +1211,8 @@ class Application(web.Application):
                             if not return_to_menu and not (gradient and frame_preview.gradient_target and
                                     not self.desktop.visible and not self.desktop.menu_tools_active and
                                     not self.desktop.mask_preview):
+                                if name in SHAPE_TOOLS and args.get('params'):
+                                    self.desktop.begin_shape_draw(args['menu_epoch'])
                                 await asyncio.to_thread(self.desktop.hide)
                     # Frozen menu targets stay bound; direct UXP Caps actions capture
                     # in their single request and revalidate inside the write transaction.
@@ -1201,8 +1232,19 @@ class Application(web.Application):
                             if terminal.get('verified') is not True or terminal.get('cancelled'):
                                 raise RuntimeError('颜色结果未确认，未恢复普通菜单')
                     elif name in SHAPE_TOOLS and args.get('params'):
-                        result=await self.bridge.execute(name,before_dispatch=before_dispatch,frozen_target=frozen_target,
-                                                         tool_style=args['params'])
+                        source=getattr(self,'canvas_shape_source',None)
+                        if not source or source[:2]!=(args['menu_epoch'],name):
+                            raise TaskCancelled('请重新打开形状面板读取当前工具设置')
+                        self.canvas_shape_source=None
+                        confirmed=False
+                        try:
+                            result=await self.bridge.execute(name,before_dispatch=before_dispatch,frozen_target=frozen_target,
+                                                             tool_style=args['params'],style_source=source[2])
+                            proof=json.loads(result['result'])
+                            confirmed=(proof.get('verified') is True and proof.get('shape_mode') is True and
+                                       proof.get('style_verified') is True and proof.get('tool')==name[5:]+'Tool')
+                        finally:
+                            self.desktop.finish_shape_draw(args['menu_epoch'],confirmed)
                     elif frozen_target is not None:
                         result=await self.bridge.execute(name,before_dispatch=before_dispatch,frozen_target=frozen_target)
                     elif isinstance(self.bridge,UxpBridge) and 'menu_epoch' not in args:
@@ -1410,6 +1452,9 @@ async def run(port=15151, headless=False, no_desktop=False, runtime=None, open_c
             mapping['document.new'] = 'document.new'
             move=getattr(app,'layer_move',None)
             if move:move.before_action(action)
+            if action=='canvas.shape.read':
+                await app.read_canvas_shape(event_args)
+                return
             if action=='text.thumbnail':
                 if not getattr(app,'menu_tools',None):
                     from .menu_tools import MenuTools

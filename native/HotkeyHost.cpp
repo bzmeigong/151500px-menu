@@ -20,13 +20,19 @@
 #include "FrameKeyProtocol.h"
 #include "CapsMenuKeys.h"
 #include "GradientNavigation.h"
+#include "ShapeDrawInput.h"
 #include "TextThumbnailObserver.h"
 
 enum Action { None, Toggle, Hide, Select, Color, Top, Bottom, Context, Dismiss, Ready, Error, Configured, PanelClick, HoldBegin, HoldRelease, HoldCancel, HoldPin, CapsTrace, HookHealth, CapsState, ActivationTrace, SelectAbove, SelectBelow, MoveUp, MoveDown, CopyShapeFill, CopyStyle, CopyFillStyle, PasteStyle, EditStyle, TriggerTrace, ExtendAbove, ExtendBelow, ConvertSmartObject, HoldReveal, SearchLayers, LanguageProtect, LanguageActivity, LanguageEditEnd, SearchTrace, FrameLayers, FrameCommit, FrameRestore, CycleScreenMode, TextThumbnail, TextThumbnailTrace, CutMove, CancelLayerMove, CapsTipShow, CapsTipHide, HookReconciled, HookDeaf, HookMissedInPs, RenameLayer };
 static const char* names[] = {"", "toggle", "hide", "select", "color", "moveToTop", "moveToBottom", "context", "dismiss", "hooks", "configuration", "settings", "panel.click", "hold_begin", "hold_release", "hold_cancel", "hold_pin", "caps.trace", "hook.health", "caps.state", "activation.trace", "selectAbove", "selectBelow", "moveUp", "moveDown", "copyShapeFill", "copyStyle", "copyFillStyle", "pasteStyle", "editStyle", "trigger.trace", "extendAbove", "extendBelow", "convertSmartObject", "hold_reveal", "tools.search", "input.language.protect", "input.language.activity", "input.language.edit_end", "search.trace", "layer.frame", "layer.frame.commit", "layer.frame.restore", "view.screenMode", "text.thumbnail", "text.thumbnail.trace", "cutMove", "layer.move.cancel", "caps.tip.show", "caps.tip.hide", "hook.reconciled", "hook.deaf", "hook.missed_in_ps", "renameLayer"};
 static_assert(std::size(names) == static_cast<size_t>(RenameLayer) + 1, "Action enum and names[] must stay aligned");
 struct Binding { Action action=None; std::array<int,6> keys{}; int count=0; };
-struct Config { bool enabled=false, textInput=false,colorEditor=false,menuTools=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true,shortcutCornerTip=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0,menuAck=0; bool openingEscape=false; std::array<Binding,19> bindings{}; bool layerMoveActive=false; HWND layerMoveOwner=nullptr; ULONGLONG layerMoveEpoch=0; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
+static ShapeDrawInput shapeDraw;
+struct Config {
+    HWND shapeDrawOwner=nullptr;
+    ULONGLONG shapeDrawEpoch=0;
+    bool shapeDrawReady=false;
+    bool enabled=false, textInput=false,colorEditor=false,menuTools=false,diagnostic=false,remoteCompatibility=false,searchAllowed=false,editorInput=false,typesetOpen=false,imeHook=true,shortcutCornerTip=true; HWND overlay=nullptr,gradient=nullptr,gradientOwner=nullptr,textToolOwner=nullptr,guardOwner=nullptr,guardPanel=nullptr,searchRoot=nullptr,searchFocus=nullptr; ULONGLONG sequence=0,searchEpoch=0,menuAck=0; bool openingEscape=false; std::array<Binding,19> bindings{}; bool layerMoveActive=false; HWND layerMoveOwner=nullptr; ULONGLONG layerMoveEpoch=0; bool evidenceFresh=true,frameThread=false,capsMenuKeys=false; TextThumbnailObserver::Request thumbnail{}; };
 static TextThumbnailGesture::Clicks thumbnailClicks;
 static TextThumbnailObserver::Observer thumbnailObserver;
 // Opt-in remote clicks qualify only on a matching release in the same verified
@@ -1565,6 +1571,8 @@ static LRESULT CALLBACK keyboard(int code,WPARAM message,LPARAM data) {
         const auto& input=*reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
         const bool down=message==WM_KEYDOWN || message==WM_SYSKEYDOWN;
         const auto key=input.vkCode&255;
+        if(shapeDraw.owner && down && key!=VK_LSHIFT && key!=VK_RSHIFT && key!=VK_SHIFT &&
+           key!=VK_LMENU && key!=VK_RMENU && key!=VK_MENU)shapeDraw.cancel();
         const auto epoch=keyboardEpoch.fetch_add(1,std::memory_order_release)+1;
         if(!down){
             if(auto* chord=chordRelease(key))chord->clear();
@@ -1924,6 +1932,52 @@ static bool thumbnailFocusReady(HWND owner,HWND panel,bool release) {
         (wcscmp(name,L"Photoshop")==0 || wcscmp(name,L"PSViewC")==0 || wcscmp(name,L"OWL.Palette")==0);
 }
 
+// Match Photoshop's image child, excluding palettes, rulers and other
+// windows that happen to be owned by the same process.
+static HWND shapeCanvasImage(HWND owner,POINT at,RECT& bounds){
+    if(!owner || GetForegroundWindow()!=owner || !photoshopProcessWindowFast(owner) ||
+       !photoshop(owner) || IsWindowVisible(config.overlay) || !config.enabled ||
+       config.editorInput || config.gradient)return nullptr;
+    const auto hit=WindowFromPoint(at);
+    if(!hit || GetAncestor(hit,GA_ROOT)!=owner || !photoshopProcessWindowFast(hit))return nullptr;
+    const auto view=GradientNavigation::windowClass(hit,L"PSViewC")?hit:GetParent(hit);
+    RECT surface{};
+    if(!GradientNavigation::windowClass(view,L"PSViewC") || !GetWindowRect(view,&surface))return nullptr;
+    const auto image=GradientNavigation::findImage(view,surface,bounds);
+    return image && (hit==view || hit==image) && PtInRect(&bounds,at)?image:nullptr;
+}
+// The PSViewC parent handles native shape drags. Address it directly so
+// the real cursor never jumps and input cannot land on a different app.
+static HWND shapeDragView=nullptr,shapeDragOwner=nullptr;
+static bool shapeButton(HWND view,UINT message,POINT at){
+    if(!ScreenToClient(view,&at))return false;
+    WPARAM flags=message==WM_LBUTTONUP?0:MK_LBUTTON;
+    if(GetAsyncKeyState(VK_SHIFT)&0x8000)flags|=MK_SHIFT;
+    return PostMessageW(view,message,flags,MAKELPARAM(at.x,at.y))!=0;
+}
+static void stopShapeDrag(){
+    if(shapeDragView && GetAncestor(shapeDragView,GA_ROOT)==shapeDragOwner &&
+       photoshopProcessWindowFast(shapeDragView))PostMessageW(shapeDragView,WM_CANCELMODE,0,0);
+    shapeDragOwner=shapeDragView=nullptr;
+}
+static void deliverShapePress(const ShapeDrawInput::Gesture& press) {
+    RECT bounds{};
+    POINT end=press.end;
+    if(!press.released && !GetCursorPos(&end))return;
+    if(shapeCanvasImage(press.owner,press.start,bounds)!=press.image ||
+       !EqualRect(&bounds,&press.bounds) || shapeCanvasImage(press.owner,end,bounds)!=press.image)return;
+    const auto view=GetParent(press.image);
+    if(!GradientNavigation::windowClass(view,L"PSViewC") || !shapeButton(view,WM_LBUTTONDOWN,press.start))return;
+    shapeDragView=view;
+    shapeDragOwner=press.owner;
+    if((end.x!=press.start.x || end.y!=press.start.y) && !shapeButton(view,WM_MOUSEMOVE,end)){
+        stopShapeDrag();return;
+    }
+    if(press.released){
+        if(!shapeButton(view,WM_LBUTTONUP,end))stopShapeDrag();
+        shapeDragOwner=shapeDragView=nullptr;
+    }
+}
 static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
     CallbackTiming timing{pointerPeakUs};
     if (code>=0) {
@@ -1936,6 +1990,25 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
                   message==WM_MBUTTONUP || message==WM_MBUTTONDOWN?2:-1;
         bool up=message==WM_LBUTTONUP || message==WM_RBUTTONUP || message==WM_MBUTTONUP;
         const auto& mouse=*reinterpret_cast<const MSLLHOOKSTRUCT*>(data);
+        if(shapeDragView){
+            if(foreground!=shapeDragOwner || !IsWindowVisible(shapeDragView) ||
+               GetAncestor(shapeDragView,GA_ROOT)!=shapeDragOwner || !photoshopProcessWindowFast(shapeDragView) ||
+               message==WM_LBUTTONDOWN)stopShapeDrag();
+            else if(message==WM_MOUSEMOVE || message==WM_LBUTTONUP){
+                if(!shapeButton(shapeDragView,UINT(message),mouse.pt))stopShapeDrag();
+                if(up)shapeDragOwner=shapeDragView=nullptr;
+            }
+        }
+        if(message==WM_LBUTTONUP && shapeDraw.release(mouse.pt))return 1;
+        if(shapeDraw.owner){
+            if(now>shapeDraw.deadline || (foreground!=shapeDraw.owner && foreground!=config.overlay) ||
+               message==WM_MOUSEWHEEL || message==WM_MOUSEHWHEEL || (index>0 && !up))shapeDraw.cancel();
+            else if(message==WM_LBUTTONDOWN){
+                RECT bounds{};
+                const auto image=shapeCanvasImage(shapeDraw.owner,mouse.pt,bounds);
+                if(shapeDraw.press(image,mouse.pt,bounds))return 1;
+            }
+        }
         // The modal host cannot service its temporary tools. Own the full
         // click pair, even if the key, focus or preview changes before up.
         // Never give a pending rotation press to the underlying paint or
@@ -2199,6 +2272,9 @@ static Config parse(const std::string& line) {
     };
     next.overlay = reinterpret_cast<HWND>(number(data.at("hwnd")));
     if(data.contains("menu_ack"))next.menuAck=number(data.at("menu_ack"));
+    next.shapeDrawOwner=handle("shape_draw_owner");
+    if(data.contains("shape_draw_epoch"))next.shapeDrawEpoch=number(data.at("shape_draw_epoch"));
+    next.shapeDrawReady=data.value("shape_draw_ready",false);
     next.layerMoveActive=data.value("layer_move_active",false);
     next.layerMoveOwner=handle("layer_move_owner");
     if(data.contains("layer_move_epoch"))next.layerMoveEpoch=number(data.at("layer_move_epoch"));
@@ -2477,6 +2553,30 @@ static void sampleCapsState(bool force=false) {
     }
 }
 static int selfTest() {
+    {
+        const auto ps=reinterpret_cast<HWND>(1),image=reinterpret_cast<HWND>(2);
+        ShapeDrawInput first;
+        check(!first.press(image,{10,20},{}));
+        first.update(3,ps,false,100);
+        check(first.press(image,{10,20},{}) && first.release({80,90}));
+        first.update(3,ps,false,200);
+        auto ended=first.update(3,ps,true,300);
+        check(ended.image==image && ended.start.x==10 && ended.end.y==90 && ended.released);
+        check(!first.update(3,ps,true,301).image && !first.press(image,{},{}) && !first.release({}));
+        for(int i=4;i<8;i++){
+            first.update(i,ps,false,500);
+            check(first.press(image,{},{}));
+            if(i==4)first.cancel();
+            if(i==5)first.update(0,nullptr,false,550);
+            if(i==6)first.update(i,image,false,550);
+            check(!first.update(i,ps,true,i==7?3300:600).image);
+            check(first.release({}) && !first.release({}));
+        }
+        first.update(8,ps,false,700);
+        check(first.press(image,{1,2},{}));
+        auto held=first.update(8,ps,true,710);
+        check(held.image==image && !held.released);
+    }
     {
         keyPressedAt['R']=3100;
         check(!releaseObserved('R',3000,2900,false,true));
@@ -3653,6 +3753,12 @@ static void hookThreadMain(HookThreadStart* start) {
             if(next) {
                 if(!next->enabled || !next->remoteCompatibility) remoteClick.workspace=0;
                 config=*next;
+                if(shapeDragView && (!config.enabled || shapeDragOwner!=config.shapeDrawOwner ||
+                   !config.shapeDrawReady || config.shapeDrawEpoch!=shapeDraw.serial))stopShapeDrag();
+                const auto press=shapeDraw.update(config.shapeDrawEpoch,
+                    config.enabled && !config.gradient && !config.editorInput?config.shapeDrawOwner:nullptr,
+                    config.shapeDrawReady,GetTickCount64());
+                if(press.image)deliverShapePress(press);
                 if(!IsWindowVisible(config.overlay)) dismissPending=false;
             }
         } else if(m.message==rawChordReleaseMessage) {
@@ -3764,6 +3870,9 @@ static void hookThreadMain(HookThreadStart* start) {
                 }
             }
         } else if(m.message==activationSyncMessage) {
+            if(shapeDragOwner && reinterpret_cast<HWND>(m.lParam)!=shapeDragOwner)stopShapeDrag();
+            if(shapeDraw.owner && reinterpret_cast<HWND>(m.lParam)!=shapeDraw.owner &&
+               reinterpret_cast<HWND>(m.lParam)!=config.overlay)shapeDraw.cancel();
             observeActivation(reinterpret_cast<HWND>(m.lParam),m.wParam!=0,GetTickCount64());
         } else {
             TranslateMessage(&m);

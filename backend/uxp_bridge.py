@@ -340,10 +340,11 @@ class UxpTransport:
                     raise RuntimeError('渐变导航会话或插件版本已改变，未恢复工具')
                 if payload.get('frame_solo') and version(heartbeat.get('probe_version'))<(0,3,114):raise RuntimeError('Shift+F 图层隔离需要加载 UXP 0.3.114 或更高版本')
                 if payload.get('exit_isolation') and version(heartbeat.get('probe_version'))<(0,3,116):raise RuntimeError('点击退出隔离需要 UXP 0.3.116')
-                if 'tool_style' in payload and (payload.get('command') not in SHAPE_TOOLS or
-                        version(heartbeat.get('probe_version'))<(0,3,256) or
+                if ('tool_style' in payload or 'inspect_tool' in payload or payload.get('command')=='tool.pen') and (
+                        payload.get('command') not in SHAPE_TOOLS or
+                        version(heartbeat.get('probe_version'))<(0,3,257) or
                         (payload.get('target') or {}).get('session')!=heartbeat.get('session')):
-                    raise RuntimeError('形状工具设置需要当前 Photoshop 会话加载 UXP 0.3.256')
+                    raise RuntimeError('形状工具设置需要当前 Photoshop 会话加载 UXP 0.3.257')
                 if payload.get('command') in SHAPE_TOOLS and version(heartbeat.get('probe_version'))<(0,3,107):
                     raise RuntimeError('形状工具需要更新并重启PS加载UXP0.3.107')
                 if payload.get('command')=='layer.focus' and (version(heartbeat.get('probe_version'))<(0,3,57) or payload.get('target',{}).get('session')!=heartbeat.get('session')):
@@ -976,7 +977,7 @@ class UxpBridge(PhotoshopBridge):
         self._captured_app=target['session']
         return {**target,'instance_binding':target['session']}
 
-    def _execute(self, action, before_publish=None, *, tool_style=None):
+    def _execute(self, action, before_publish=None, *, tool_style=None, inspect_tool=False, style_source=None):
         if self.focus_guard:self.focus_guard()
         if not self._captured_target:raise RuntimeError('未固定 UXP 目标')
         direct=self._captured_target.get('capture_current') is True
@@ -987,11 +988,21 @@ class UxpBridge(PhotoshopBridge):
         if tool_style is not None:
             if action not in SHAPE_TOOLS or direct:raise ValueError('形状工具缺少固定目标')
             payload['tool_style']=tool_style
+            if style_source:payload['style_source']=style_source
+        if inspect_tool:
+            if action not in SHAPE_TOOLS or direct or tool_style is not None:raise ValueError('无效的形状设置读取')
+            payload['inspect_tool']=True
         self.transport.task_id=self._active_task_id
         self._uxp_worker_active=True
         try:
             if before_publish:payload['before_publish']=before_publish
             response=self.transport.call('set_label',**payload)
+            if inspect_tool or action=='tool.pen':
+                proof=response.get('result',{})
+                if (proof.get('verified') is not True or proof.get('tool')!=action.split('.')[1]+'Tool' or
+                    (inspect_tool and proof.get('restored') is not True) or
+                    (not inspect_tool and proof.get('shape_mode') is not True)):
+                    raise UxpResultUnknown('形状工具状态回执待核对，不重发')
             if tool_style is not None and (response.get('result',{}).get('style_verified') is not True or
                     response['result'].get('tool')!=action.split('.')[1]+'Tool'):
                 raise UxpResultUnknown('形状工具参数回执待核对，不重发')
@@ -1054,19 +1065,19 @@ class UxpBridge(PhotoshopBridge):
         self._captured_app=target['session']
         return {**self._captured_target,'instance_binding':target['session']}
 
-    async def execute(self, action, before_dispatch=None, enqueue=False, frozen_target=None, capture_current=False, tool_style=None):
+    async def execute(self, action, before_dispatch=None, enqueue=False, frozen_target=None, capture_current=False, tool_style=None, inspect_tool=False, style_source=None):
         if action=='document.recent':raise ValueError('请从首页最近预设列表选择尺寸')
         if self.execution_guard:self.execution_guard()
-        if tool_style is not None:
+        if tool_style is not None or inspect_tool:
             from .commands import shape_tool_style
             if action not in SHAPE_TOOLS or capture_current or enqueue:raise ValueError('形状工具设置需要画布菜单')
-            style=shape_tool_style(tool_style)
+            style=None if inspect_tool else shape_tool_style(tool_style)
             capture=None
             if frozen_target is not None:
                 frozen={**frozen_target,'layer_ids':list(frozen_target.get('layer_ids',[]))}
                 capture=lambda:self._bind_menu_target(frozen)
             return await self._execute_task(action,before_dispatch,capture=capture,
-                                            execute=lambda _:self._execute(action,tool_style=style))
+                                            execute=lambda _:self._execute(action,tool_style=style,inspect_tool=inspect_tool,style_source=style_source))
         if action in READ_ONLY_PAINT_COPY:
             installed,session=await asyncio.to_thread(self.clipboard_protocol)
             if installed>=SMART_CLIPBOARD_VERSION:

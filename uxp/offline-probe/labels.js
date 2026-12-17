@@ -1,6 +1,6 @@
 // Experimental executor: only fixed-target labels, no arbitrary scripts.
 const {extendedLabelColors,selectionKind,selectionQuickMask,nativeSelectionContext,nativeCapture,nativeSelectionProperty}=require('./src/layer-context.js');
-const {validateStyle,applyStyle}=require('./src/shape-tool-style.js');
+const {validateStyle,createToolStyle}=require('./src/shape-tool-style.js');
 const createLayerSearch=require('./src/search.js');
 const createLayerView=require('./src/layer-view.js');
 const createInterfacePreferences=require('./src/interface-preferences.js');
@@ -35,8 +35,9 @@ module.exports = function createLabels(ps, session, options={}) {
     'adjustment.hueSaturation','adjustment.colorBalance','adjustment.blackWhite'];
   const shapeTools=new Map([
     ['tool.rectangle','rectangleTool'],['tool.ellipse','ellipseTool'],['tool.triangle','triangleTool'],
-    ['tool.polygon','polygonTool'],['tool.line','lineTool']
+    ['tool.polygon','polygonTool'],['tool.line','lineTool'],['tool.pen','penTool']
   ]);
+  const runShapeTool=createToolStyle(ps,shapePaint.toolPaint,[...shapeTools.values()]);
   const executeLayerCommand=createLayerCommand(ps,session,{extendedColors,nativeSelection,capture,selectionContext,
     creationTree,inheritedLabels,quickCommands,shapeTools,selectShapeTool});
   // Scalar lookup hints only, bounded for long sessions. A hint never supplies
@@ -472,31 +473,35 @@ module.exports = function createLabels(ps, session, options={}) {
     }
     const style=request.tool_style===undefined?null:validateStyle(request.tool_style,shapePaint.toolPaint);
     // A plain tool selection never changes the current tool's defaults.
-    if(!style && ps.app.currentTool.id===tool){
+    if(!style && !request.inspect_tool && tool!=='penTool' && ps.app.currentTool.id===tool){
       await checkTarget();
       return {verified:true,tool,already_active:true,timings_ms:{target_ms:Date.now()-started}};
     }
+    // Some hosts wrap errors thrown across executeAsModal and discard custom
+    // properties. Preserve unknown restoration outcomes across that boundary.
+    let pending;
     const result=await ps.core.executeAsModal(async context=>{
       const entered=Date.now();
       timings.modal_wait_ms=entered-started;
-      if(context.isCancelled)throw Error('Cancelled or expired');
-      await checkTarget();
-      if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+      const check=async verifyDetached=>{
+        if(context.isCancelled)throw Error('Cancelled or expired');
+        if(verifyDetached)verifyDetached();
+        else await checkTarget();
+        if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
+      };
+      await check();
       const selectedAt=Date.now();
       timings.target_ms=selectedAt-entered;
-      if(ps.app.currentTool.id!==tool){
-        const [response]=await ps.action.batchPlay([{_obj:'select',_target:[{_ref:tool}],
-          _options:{dialogOptions:'dontDisplay'}}],{});
-        if(!response || response._obj==='error' || ps.app.currentTool.id!==tool)
-          throw Error('Photoshop 未确认所选形状工具');
+      try {
+        const extra=await runShapeTool(request,tool,check);
+        timings.select_ms=Date.now()-selectedAt;
+        timings.readback_ms=0;
+        return {verified:true,tool,...extra,timings_ms:timings};
+      }catch(error){
+        if(error.resultUnknown)pending=error;
+        throw error;
       }
-      timings.select_ms=Date.now()-selectedAt;
-      if(style)await applyStyle(ps,tool,style,checkTarget,()=>{
-        if(context.isCancelled || Date.now()>request.expires_at_ms)throw Error('Cancelled or expired');
-      },shapePaint.toolPaint);
-      timings.readback_ms=Date.now()-selectedAt-timings.select_ms;
-      return {verified:true,tool,...(style?{style_verified:true}:{}),timings_ms:timings};
-    },{commandName:'Menu shape tool',timeOut:0,interactive:true});
+    },{commandName:'Menu shape tool',timeOut:0,interactive:true}).catch(error=>{throw pending || error;});
     timings.modal_exit_ms=Date.now()-started-timings.modal_wait_ms-timings.target_ms-timings.select_ms-timings.readback_ms;
     return result;
   }

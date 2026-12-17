@@ -6,7 +6,9 @@ struct CanvasShapePanel {
     LPARAM epoch=0;
     POINT anchor{};
     RECT bounds{};
-    bool entered=false;
+    bool entered=false,loaded=false;
+    ULONGLONG started=0;
+    std::string error;
     bool enabled[2]={true,false};
     ShapeColorEditor paints;
     Json& color(){return paints.current().at("rgb");}
@@ -38,12 +40,8 @@ struct CanvasShapePanel {
             if(!shapeToolHit(i,point))continue;
             *this={};
             tool=i;epoch=menuEpoch;anchor=point;
-            if(shapeToolActions[i]==std::string_view("tool.line")){channel=1;enabled[0]=false;enabled[1]=true;}
-            const Json solid={{"kind","solid"},{"enabled",true},{"rgb",Json::array({0,0,0})}};
-            paints.original=paints.draft={{"fill",solid},{"stroke",solid}};
-            paints.channel=channel;paints.gradientEditor=true;paints.patterns=canvasPatterns;
-            for(const auto& name:paints.patterns)if(name.is_string())requireText(name.get<std::string>());
-            syncHex();
+            started=GetTickCount64();
+            if(!selfTest)send("canvas.shape.read",Json{{"tool",shapeToolActions[i]}});
             pinned=true;renderedHit=pendingHit=-1;pieReady=false;
             hoverTip.reset();tipVisual.reset();
             publishCapsMenuKeys(false);
@@ -51,15 +49,45 @@ struct CanvasShapePanel {
         }
         return false;
     }
+    void receive(const Json& event){
+        if(!active() || loaded || !error.empty() || epoch!=menuEpoch || holdFinished || !holdMode ||
+           epoch!=event.value("epoch",LPARAM(-1)) || event.value("tool","")!=shapeToolActions[tool])return;
+        if(!event.contains("style")){
+            error="未能读取形状设置，请按 Esc 重试";
+            return;
+        }
+        const auto& options=event.at("style");
+        width=options.at("width").get<double>();
+        dash=options.at("dash")=="dashed"?1:0;
+        for(int i=0;i<2;i++){
+            const auto* key=i?"stroke":"fill";
+            const auto& value=options.at(key);
+            enabled[i]=!value.is_null();
+            if(value.is_object()){
+                paints.draft[key]=value;
+                if(value.at("kind")=="gradient"){
+                    paints.methodExplicit[i]=true;
+                    paints.lastStops[i]=value.at("stops");
+                }
+            }else paints.draft[key]={{"kind","solid"},{"enabled",true},
+                {"rgb",enabled[i]?value:Json::array({0,0,0})}};
+        }
+        channel=enabled[1] && (!enabled[0] || shapeToolActions[tool]==std::string_view("tool.line"))?1:0;
+        paints.original=paints.draft;
+        paints.channel=channel;paints.gradientEditor=true;paints.patterns=canvasPatterns;
+        for(const auto& name:paints.patterns)if(name.is_string())requireText(name.get<std::string>());
+        syncHex();
+        loaded=true;
+    }
     Json payload() const {
         return {{"fill",value(0)},{"stroke",value(1)},
             {"width",width},{"dash",dash?"dashed":"solid"}};
     }
     bool current() const {
-        return active() && epoch==menuEpoch && holdMode && !holdFinished && shapeStyleReady && shapeToolsEnabled();
+        return active() && epoch==menuEpoch && holdMode && !holdFinished && shapeStyleReady && panelKind==1 && !inputFocused;
     }
     void leave(POINT cursor,bool blocked,bool foreground){
-        if(!current() || !foreground || IsRectEmpty(&bounds))return;
+        if(!current() || !loaded || !shapeToolsEnabled() || !foreground || IsRectEmpty(&bounds))return;
         if(PtInRect(&bounds,cursor)){entered=true;return;}
         if(!entered || blocked || !valid())return;
         const auto action=shapeToolActions[tool];
@@ -75,6 +103,17 @@ struct CanvasShapePanel {
         }
         MenuControls::PanelStyle style(scale);
         const float pad=MenuControls::PanelStyle::padding(scale),gap=menuPanelGap*scale,h=menuControlHeight*scale;
+        if(!loaded || !shapeToolsEnabled()){
+            if(!loaded && GetTickCount64()-started>6000)error="读取超时，请按 Esc 重试";
+            const char* message=error.empty()?"正在读取形状设置…":error.c_str();
+            const float w=std::max(menuPanelWidth*scale,ImGui::CalcTextSize(message).x)+2*pad;
+            const float x=std::clamp(float(anchor.x)-w*.5f,pos.x,std::max(pos.x,pos.x+size.x-w));
+            const float y=std::clamp(float(anchor.y)-pad-h*.5f,pos.y,std::max(pos.y,pos.y+size.y-h-2*pad));
+            MenuControls::panelFrame(ImGui::GetWindowDrawList(),{x,y},{x+w,y+h+2*pad},scale);
+            ImGui::SetCursorScreenPos({x+pad,y+pad});
+            ImGui::TextUnformatted(message);
+            return;
+        }
         if(paints.patterns.empty() && !canvasPatterns.empty())paints.patterns=canvasPatterns;
         const bool full=enabled[channel] && paints.current().at("kind")=="gradient";
         // Reserve space for the largest editor before positioning the header. Switching

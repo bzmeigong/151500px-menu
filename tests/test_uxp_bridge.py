@@ -1023,6 +1023,26 @@ class UxpBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge.execute('tool.rectangle',frozen_target=self.target)
         self.assertNotIn('tool_style',self.bridge.transport.call.call_args.kwargs)
         self.bridge._application.assert_not_called()
+    async def test_canvas_shape_read_and_shape_pen_use_current_target(self):
+        style={'fill':[107,72,84],'stroke':None,'width':1,'dash':'solid'}
+        def respond(operation,**kw):
+            self.assertEqual(operation,'set_label')
+            self.assertEqual(kw['command'],'tool.pen')
+            self.assertEqual(kw['target']['active_layer_id'],2)
+            result={'verified':True,'tool':'penTool'}
+            if kw.get('inspect_tool'):
+                self.assertNotIn('tool_style',kw)
+                result.update(restored=True,tool_style=style,style_source='sample')
+            else:
+                self.assertEqual(kw['style_source'],'sample')
+                result.update(shape_mode=True,style_verified=True)
+            return {'result':result}
+        self.bridge.transport.call.side_effect=respond
+        result=await self.bridge.execute('tool.pen',frozen_target=self.target,inspect_tool=True)
+        self.assertEqual(json.loads(result['result'])['tool_style'],style)
+        await self.bridge.execute('tool.pen',frozen_target=self.target,tool_style=style,style_source='sample')
+        self.bridge._application.assert_not_called()
+
     async def test_all_menu_actions_use_uxp(self):
         for action in ('label.red','label.none','color','select','moveToTop','moveToBottom'):
             result=await self.bridge.execute(action)

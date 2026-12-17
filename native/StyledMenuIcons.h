@@ -1267,6 +1267,22 @@ static constexpr FigmaPathCommand styledPath108_3[] = {
     {'M', 5.40000000f, 5.20000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
     {'L', 7.80000000f, 5.20000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
 };
+static constexpr FigmaPathCommand styledPath109_0[] = {
+    {'M', 0.80000000f, 8.20000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
+    {'L', 2.00000000f, 3.10000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
+    {'L', 5.00000000f, 1.90000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
+    {'L', 7.10000000f, 4.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
+    {'L', 5.90000000f, 7.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
+    {'Z', 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
+};
+static constexpr FigmaPathCommand styledPath109_1[] = {
+    {'M', 0.80000000f, 8.20000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
+    {'L', 4.10000000f, 4.90000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
+};
+static constexpr FigmaPathCommand styledPath109_3[] = {
+    {'M', 5.80000000f, 0.50000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
+    {'L', 8.50000000f, 3.20000000f, 0.00000000f, 0.00000000f, 0.00000000f, 0.00000000f},
+};
 
 static void styledPath(ImDrawList* draw,const FigmaPathCommand* path,int count,ImVec2 at,float unit,ImU32 ink,float stroke) {
     auto point=[&](float x,float y){return ImVec2{at.x+x*unit,at.y+y*unit};};
@@ -1921,6 +1937,12 @@ static void drawStyledMenuIcon(ImDrawList* draw,int icon,ImVec2 at,float size,Im
         styledPath(draw,styledPath108_1,sizeof(styledPath108_1)/sizeof(*styledPath108_1),at,unit,color(0.00000000f),strokeWidth(1.00000000f));
         styledPath(draw,styledPath108_2,sizeof(styledPath108_2)/sizeof(*styledPath108_2),at,unit,color(0.00000000f),strokeWidth(1.00000000f));
         styledPath(draw,styledPath108_3,sizeof(styledPath108_3)/sizeof(*styledPath108_3),at,unit,color(0.00000000f),strokeWidth(1.00000000f));
+        break;
+    case 109:
+        styledPath(draw,styledPath109_0,sizeof(styledPath109_0)/sizeof(*styledPath109_0),at,unit,color(0.00000000f),strokeWidth(1.00000000f));
+        styledPath(draw,styledPath109_1,sizeof(styledPath109_1)/sizeof(*styledPath109_1),at,unit,color(0.00000000f),strokeWidth(1.00000000f));
+        draw->AddCircleFilled(p(4.10000000f,4.90000000f),1.00000000f*unit,color(0.00000000f),32);
+        styledPath(draw,styledPath109_3,sizeof(styledPath109_3)/sizeof(*styledPath109_3),at,unit,color(0.00000000f),strokeWidth(1.00000000f));
         break;
     }
 }

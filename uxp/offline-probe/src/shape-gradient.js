@@ -1659,7 +1659,18 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       return summary;
     } catch(error) {if(uncertain)error.resultUnknown=true;throw error;}
   }
-  const toolPaint={patterns,validate:validatePaint,build:value=>build(value,null),matches(raw,wanted){
+  const toolPaint={patterns,validate:validatePaint,build:value=>build(value,null),read(raw){
+    const decoded=paint(raw);
+    if(!decoded)throw Error('无法识别形状工具颜色');
+    if(decoded.kind==='solid'){
+      if(!decoded.rgb)throw Error('当前工具颜色无法用 RGB 表示');
+      return decoded.rgb;
+    }
+    const value={...gradientDetail(decoded,raw),enabled:true};
+    if(value.stops?.some(v=>!v.rgb))throw Error('当前工具渐变无法用 RGB 表示');
+    validatePaint(value);
+    return value;
+  },matches(raw,wanted){
     const actual=paint(raw);
     return !!actual && samePaint({...gradientDetail(actual,raw),enabled:true},wanted);
   }};

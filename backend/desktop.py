@@ -219,6 +219,7 @@ class Desktop:
         self.typeset_open = False
         self.restore_pending = False
         self.menu_epoch = 0
+        self.shape_draw = None
         self.menu_ack = 0
         self.cancelled_opening = 0
         self.opening_menu = None
@@ -383,6 +384,9 @@ class Desktop:
             if self.stop.is_set() or not self.native or self.native.poll() is not None:
                 return 0
             value['menu_ack']=getattr(self,'menu_ack',0)
+            draw=getattr(self,'shape_draw',None)
+            if draw and draw[:3]==(self.menu_epoch,self.target,self.hook_generation):
+                value.update(shape_draw_epoch=draw[0],shape_draw_owner=draw[1],shape_draw_ready=draw[3])
             # Re-read guard ownership under the lock: a late monitor must
             # never re-arm a guard whose known terminal already requested release.
             guard=self.preview_input_guard
@@ -2415,6 +2419,25 @@ class Desktop:
         if self.hold_active:
             return self.hide(restore=False)
         return {"message": "操作菜单已收起"}
+
+    @window_transition
+    def begin_shape_draw(self,epoch):
+        if not self.visible or epoch!=self.menu_epoch or not self.target or not self.hwnd:
+            raise RuntimeError('形状菜单已关闭')
+        # Publish before hiding. Photoshop may still be switching tools when
+        # the first canvas press arrives. Only this menu can release it.
+        self.shape_draw=(epoch,self.target,self.hook_generation,False)
+        self._native_config()
+
+    @window_transition
+    def finish_shape_draw(self,epoch,verified):
+        draw=self.shape_draw
+        if not draw or draw[0]!=epoch:return
+        self.shape_draw=None
+        if (verified and not self.visible and draw[:3]==(self.menu_epoch,self.target,self.hook_generation)
+                and self.gui.GetForegroundWindow()==self.target and self.gui.IsWindowEnabled(self.target)):
+            self.shape_draw=(*draw[:3],True)
+        self._native_config()
 
     @window_transition
     def hide(self, restore=True, *, menu_request=0):

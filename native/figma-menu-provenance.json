@@ -899,11 +899,18 @@
       "asset": "native/figma-inspired-assets/type-ordinals.svg",
       "sha256": "535946b9100e9ece6fefd168498468315a8953212e02516a907aefe2e842006a",
       "adaptation": "Nine-unit grid, one-unit linework and original monochrome tones"
+    },
+    {
+      "operation": "tool.pen",
+      "authorship": "Figma-style extension, not an original component",
+      "asset": "native/figma-inspired-assets/tool-pen.svg",
+      "sha256": "d333c7e8996e514985efb6409f9104e008fa798a88efeaf50cabe7d6fc891f31",
+      "adaptation": "Shape pen nib and ferrule on the shared nine-unit grid."
     }
   ],
   "extension_source": {
     "file": "native/figma-inspired-icons.json",
-    "sha256": "610e21940e2c094f9a72058bbd7dcb22d15fefaa56fc550b830f6890b3ded11c",
+    "sha256": "2bbb50a0e2223a541f3f0c514c71b88475d6bcca0d67634d091549c41912980f",
     "reference_nodes": [
       "809:619",
       "346:6",

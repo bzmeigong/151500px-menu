@@ -37,6 +37,7 @@ SHAPE_TOOLS = {
     'tool.triangle': {'label': '三角形工具'},
     'tool.polygon': {'label': '多边形工具'},
     'tool.line': {'label': '直线工具'},
+    'tool.pen': {'label': '形状钢笔'},
 }
 PAINT_PARTS = {'Fill':'填充','Stroke':'描边','StrokeColor':'描边颜色','FillStyle':'填充和图层样式'}
 PAINT_CLIPBOARD = {'shape.'+verb+part:{'label':label+title}

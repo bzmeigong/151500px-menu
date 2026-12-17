@@ -16,6 +16,31 @@ def pie_bounds(*args, **kwargs):
 
 
 class MenuFocusTests(unittest.TestCase):
+    def test_shape_press_requires_verified_current_menu_and_workspace(self):
+        desktop=Desktop('http://localhost',lambda action:None)
+        desktop.gui=Mock()
+        desktop.target=42
+        desktop.hwnd=76
+        desktop._native_config=Mock()
+        for epoch,case in enumerate(('verified','fail','reopen','hook','foreground','disabled'),1):
+            desktop.gui.GetForegroundWindow.return_value=42
+            desktop.gui.IsWindowEnabled.return_value=True
+            desktop.visible=True
+            desktop.menu_epoch=epoch
+            desktop.begin_shape_draw(epoch)
+            pending=desktop.shape_draw
+            self.assertEqual(pending,(epoch,42,desktop.hook_generation,False))
+            desktop.finish_shape_draw(epoch-1,True)
+            self.assertEqual(desktop.shape_draw,pending)
+            desktop.visible=False
+            if case=='reopen':desktop.menu_epoch+=1
+            if case=='hook':desktop.hook_generation+=1
+            if case=='foreground':desktop.gui.GetForegroundWindow.return_value=55
+            if case=='disabled':desktop.gui.IsWindowEnabled.return_value=False
+            desktop.finish_shape_draw(epoch,case!='fail')
+            self.assertEqual(desktop.shape_draw,(*pending[:3],True) if case=='verified' else None)
+        with self.assertRaises(RuntimeError):desktop.begin_shape_draw(epoch)
+
     def test_early_first_frame_waits_for_its_own_open_timing(self):
         desktop=Desktop('http://localhost',lambda action:None)
         desktop.hook_event_log=Mock()
@@ -444,6 +469,34 @@ class MenuFocusTests(unittest.TestCase):
 
 
 class MenuReopenTests(unittest.IsolatedAsyncioTestCase):
+    async def test_canvas_shape_query_is_bound_to_the_open_menu(self):
+        from backend.uxp_bridge import UxpBridge
+        bridge=Mock(spec=UxpBridge)
+        bridge.busy=False
+        desktop=SimpleNamespace(menu_epoch=8,visible=True,require_action_focus=Mock(),
+                                require_menu_layer_target=Mock(),_send_menu_event=Mock())
+        app=SimpleNamespace(bridge=bridge,desktop=desktop,require_uxp_enabled=Mock(),
+                            operation_lock=asyncio.Lock(),panel_lock=asyncio.Lock(),
+                            photoshop_launcher=SimpleNamespace(active=False))
+        style={'fill':[107,72,84],'stroke':None,'width':1,'dash':'solid'}
+        request={'menu_epoch':8,'params':{'tool':'tool.pen'}}
+        async def execute(name,before_dispatch,inspect_tool):
+            self.assertTrue(inspect_tool)
+            await before_dispatch({'active_layer_id':3})
+            if reopen:desktop.menu_epoch+=1
+            return {'target':{'active_layer_id':3},'result':json.dumps({'tool_style':style,'style_source':'stamp'})}
+        bridge.execute=execute
+        reopen=False
+        await Application.read_canvas_shape(app,request)
+        desktop._send_menu_event.assert_called_once_with({'type':'canvas.shape.style','epoch':8,'tool':'tool.pen','style':style})
+        self.assertEqual(app.canvas_shape_source,(8,'tool.pen','stamp'))
+        desktop._send_menu_event.reset_mock()
+        reopen=True
+        with self.assertLogs(level='ERROR'):
+            await Application.read_canvas_shape(app,request)
+        self.assertIsNone(app.canvas_shape_source)
+        desktop._send_menu_event.assert_not_called()
+
     async def test_busy_feedback_precedes_target_read_and_menu_can_reopen(self):
         with tempfile.TemporaryDirectory() as folder:
             started, release = asyncio.Event(), asyncio.Event()

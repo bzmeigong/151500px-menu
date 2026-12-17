@@ -2581,7 +2581,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
     }
     quickMask=127;inputFocused=true;holdFinished=false;numberFrame(ImGuiKey_None,false);
     if(quickEnabled(0))throw std::runtime_error("Quick action bypassed input protection");
-    inputFocused=false;panelKind=1;shapeToolsReady=true;
+    inputFocused=false;panelKind=1;shapeToolsReady=shapeStyleReady=true;
     const auto priorKind=layerKind,priorCount=layerCount;
     layerKind=6;layerCount=1;setHoldMode(true);numberFrame(ImGuiKey_None,false);holdMoved=true;
     const auto firstShape=shapeToolRows.front();
@@ -2615,8 +2615,16 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
         const auto count=testedActions.size();
         if(canvasShape.active() || shapePanelVisible() || !canvasShape.begin(pos) || !pinned)
             throw std::runtime_error("Canvas tool options were not right-click only");
+        const Json sample={{"fill",Json::array({107,72,84})},{"stroke",nullptr},{"width",3.5},{"dash","solid"}};
+        Json event={{"tool",shapeToolActions[i]},{"style",sample},{"epoch",menuEpoch-1}};
+        canvasShape.receive(event);
+        if(canvasShape.loaded)throw std::runtime_error("Accepted stale canvas settings");
+        busyFeedback=true;taskBusy=true;numberFrame(ImGuiKey_None,false);
+        taskBusy=false;
+        event["epoch"]=menuEpoch;canvasShape.receive(event);
+        if(!canvasShape.loaded || canvasShape.payload()!=sample)throw std::runtime_error("Canvas settings did not follow Photoshop");
         finishHold(pos);numberFrame(ImGuiKey_None,false);
-        if(!PtInRect(&canvasShape.bounds,pos) || count!=testedActions.size() || !canvasShape.current())
+        if(busyFeedback || !PtInRect(&canvasShape.bounds,pos) || count!=testedActions.size() || !canvasShape.current())
             throw std::runtime_error("Canvas tool options lost their anchor or committed on key up");
         if(i==0){
             auto& paints=canvasShape.paints;
