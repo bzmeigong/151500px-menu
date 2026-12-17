@@ -2894,12 +2894,12 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
        capsRows[10].right>=holdRows[1].left || quickRows[0].left<=holdRows[1].right)
         throw std::runtime_error("Left-edge Caps changed the original control layout");
     shapePanelOpen=true;numberFrame(ImGuiKey_None,false);
-    if(shapeEditor.bounds.left<=shapeModeBounds.right || shapeEditor.bounds.top!=shapeModeBounds.top)
+    if(shapeEditor.bounds.left<=shapeModeBounds.right || shapeEditor.bounds.top>shapeModeBounds.top+1 || shapeEditor.bounds.bottom<=shapeModeBounds.top)
         throw std::runtime_error("Left-dock Caps menu lost the right-hand editor or pointer anchor");
     {
         const auto& picker=perceptualPicker.wheelBounds;
         const auto& square=perceptualPicker.squareBounds;
-        if(IsRectEmpty(&picker) || std::abs((square.right-square.left)-(square.bottom-square.top))>1 ||
+        if(IsRectEmpty(&picker) || picker.right-picker.left<(menuPanelWidth-2*menuControlPadding)*scale-4 || std::abs((square.right-square.left)-(square.bottom-square.top))>1 ||
            std::abs((picker.left-shapeEditor.bounds.left)-(shapeEditor.bounds.right-picker.right))>2 ||
            shapeEditor.bounds.bottom>ImGui::GetMainViewport()->Pos.y+ImGui::GetMainViewport()->Size.y)
             throw std::runtime_error("Right-docked solid picker has asymmetric margins, distortion or overflow");
@@ -3072,7 +3072,7 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
     const auto edgeSelection=holdRows[0];const auto edgeEntry=shapeModeRows[0];
     pointer((edgeEntry.left+edgeEntry.right)*.5f,(edgeEntry.top+edgeEntry.bottom)*.5f);
     if(!shapePanelOpen || shapeEditor.bounds.left<shapeModeBounds.right ||
-        std::abs(shapeEditor.bounds.top-shapeModeBounds.top)>1 || !EqualRect(&edgeEntry,&shapeExpansion.bounds))
+        shapeEditor.bounds.top>shapeModeBounds.top+1 || shapeEditor.bounds.bottom<=shapeModeBounds.top || !EqualRect(&edgeEntry,&shapeExpansion.bounds))
         throw std::runtime_error("Edge layout did not anchor to its actual entry: open="+std::to_string(shapePanelOpen)+" panel="+std::to_string(shapeEditor.bounds.left)+" center="+std::to_string(pieCenter.x)+" entry="+std::to_string(edgeEntry.left)+" expanded="+std::to_string(shapeExpansion.bounds.left)+" viewport right="+std::to_string(ImGui::GetMainViewport()->Pos.x+ImGui::GetMainViewport()->Size.x));
     pointer(-1000,-1000);
     pieAnchorX+=LONG(12*scale);numberFrame(ImGuiKey_None,false);

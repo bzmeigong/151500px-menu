@@ -190,7 +190,12 @@ static bool canvasShapeEditing(){return canvasShape.active();}
 
 static void resetMenu() {
     canvasShape={};
-    if(window)RemovePropW(window,canvasShapeProperty);
+    if(window){
+        RemovePropW(window,canvasShapeProperty);
+        RemovePropW(window,shapeExitEpoch);
+        RemovePropW(window,shapeExitMin);
+        RemovePropW(window,shapeExitMax);
+    }
     hoverTip.reset();tipVisual.reset();
     busyFeedback=taskBusy;
     retainTypesetOnCompletion=false;

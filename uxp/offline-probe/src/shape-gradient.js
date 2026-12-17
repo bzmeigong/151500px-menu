@@ -260,6 +260,16 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     if(!Array.isArray(value))return {kind:value===undefined?'missing':'other'};
     return {count:value.length,items:value.slice(0,32).map(item)};
   }
+  // PS 24 serializes the interpolation of an effect as the four-character
+  // key gs99. The adjustment-layer key alone is silently ignored on set.
+  function effectMethod(effect) {
+    return effect?.$gs99 ?? effect?.gs99 ?? effect?.gradientsInterpolationMethod;
+  }
+  function setEffectMethod(effect,method) {
+    const key=Object.hasOwnProperty.call(effect,'gs99')?'gs99':'$gs99';
+    effect[key]=method;
+    if('gradientsInterpolationMethod' in effect)effect.gradientsInterpolationMethod=method;
+  }
   function effectStructure(effects) {
     const fill=effects?.gradientFill,gradient=fill?.gradient;
     return {
@@ -267,7 +277,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       multi_present:effects!=null && Object.prototype.hasOwnProperty.call(effects,'gradientFillMulti'),
       fill_class:shapeClass(fill),enabled:shapeBoolean(fill?.enabled),present:shapeBoolean(fill?.present),
       gradient_class:shapeClass(gradient),form:shapeToken(gradient?.gradientForm?._value,['customStops','colorNoise']),
-      interpolation:shapeToken(fill?.gradientsInterpolationMethod?._value,['classic','linear','perceptual']),
+      interpolation:shapeToken(effectMethod(fill)?._value,['classic','linear','perceptual']),
       style:shapeToken(fill?.type?._value,gradientStyles),smoothness:shapeNumber(gradient?.interfaceIconFrameDimmed,0,4096,true),
       units:{angle:shapeUnit(fill?.angle),scale:shapeUnit(fill?.scale),
         horizontal_offset:shapeUnit(fill?.offset?.horizontal),vertical_offset:shapeUnit(fill?.offset?.vertical)},
@@ -308,7 +318,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       if(!hasUnit(effect.offset?.horizontal,'percentUnit') || !hasUnit(effect.offset?.vertical,'percentUnit'))return reject('offset_unit');
       if((effect.gradient.transparency || []).some(stop=>!hasUnit(stop?.opacity,'percentUnit')))return reject('opacity_unit');
       stage='paint_decode';
-      const raw={...effect,_obj:'gradientLayer'},basic=paint(raw);
+      const raw={...effect,_obj:'gradientLayer',gradientsInterpolationMethod:effectMethod(effect)},basic=paint(raw);
       if(!basic){
         if(!diagnostic)return null;
         const colors=raw.gradient.colors;
@@ -614,6 +624,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       validatePaint(fill);
       if(!fill.stops.every(stop=>stop.rgb))throw Error('仅支持 RGB 渐变填充转换');
       const overlay={...firstOverlay(),...clone(state.fill),_obj:'gradientFill',enabled:true,present:true,showInDialog:true};
+      if(state.fill.gradientsInterpolationMethod)setEffectMethod(overlay,state.fill.gradientsInterpolationMethod);
       if(!samePaint(overlayPaint({gradientFill:overlay}),fill))throw Error('当前渐变无法无损转换为图层样式');
       if(!state.vector && !state.plain)throw Error('无法核对矢量蒙版，未转换');
       conversion={overlay,solid:{kind:'solid',enabled:true,rgb:fill.stops[0].rgb}};
@@ -648,7 +659,7 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       opacity_stops:hasChange('opacity_stops')?value.opacity_stops:undefined};
     const built=build(changes,{...effect,_obj:'gradientLayer'});
     for(const [key,field] of Object.entries(effectOptionKeys))if(key in changedOptions)effect[field]=built[field];
-    if(hasChange('method'))effect.gradientsInterpolationMethod=built.gradientsInterpolationMethod;
+    if(hasChange('method'))setEffectMethod(effect,built.gradientsInterpolationMethod);
     if('smoothness' in changedOptions)effect.gradient.interfaceIconFrameDimmed=built.gradient.interfaceIconFrameDimmed;
     if(hasChange('stops'))effect.gradient.colors=built.gradient.colors;
     if(hasChange('opacity_stops'))effect.gradient.transparency=built.gradient.transparency.map((stop,i)=>
@@ -663,6 +674,8 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
       if(Object.keys(effect.offset).every(k=>k==='_obj'))delete effect.offset;
     }
     delete effect.gradientsInterpolationMethod;
+    delete effect.$gs99;
+    delete effect.gs99;
     delete effect.gradient.interfaceIconFrameDimmed;
     for(const [key,owned] of Object.entries(effectStopKeys)) {
       const extras=(effect.gradient[key] || []).map(stop=>Object.fromEntries(Object.entries(stop)

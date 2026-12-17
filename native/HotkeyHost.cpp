@@ -1934,17 +1934,50 @@ static bool thumbnailFocusReady(HWND owner,HWND panel,bool release) {
 
 // Match Photoshop's image child, excluding palettes, rulers and other
 // windows that happen to be owned by the same process.
-static HWND shapeCanvasImage(HWND owner,POINT at,RECT& bounds){
-    if(!owner || GetForegroundWindow()!=owner || !photoshopProcessWindowFast(owner) ||
-       !photoshop(owner) || IsWindowVisible(config.overlay) || !config.enabled ||
+static HWND shapeCanvasImage(HWND owner,POINT at,RECT& bounds,bool exiting=false){
+    const auto fg=GetForegroundWindow();
+    if(!owner || (fg!=owner && !(exiting && fg==config.overlay)) || !photoshopProcessWindowFast(owner) ||
+       !photoshop(owner) || (!exiting && IsWindowVisible(config.overlay)) || !config.enabled ||
        config.editorInput || config.gradient)return nullptr;
-    const auto hit=WindowFromPoint(at);
+    auto hit=WindowFromPoint(at);
+    if(exiting && hit==config.overlay){
+        // Resolve only children of the verified workspace, never click
+        // through a palette. Recheck the exposed image after confirmation.
+        hit=owner;
+        for(int i=0;i<16 && hit;++i){
+            if(GradientNavigation::windowClass(hit,L"PSViewC"))break;
+            POINT local=at;
+            if(!ScreenToClient(hit,&local))return nullptr;
+            auto child=ChildWindowFromPointEx(hit,local,CWP_SKIPINVISIBLE|CWP_SKIPTRANSPARENT);
+            if(!child || child==hit)return nullptr;
+            hit=child;
+        }
+    }
     if(!hit || GetAncestor(hit,GA_ROOT)!=owner || !photoshopProcessWindowFast(hit))return nullptr;
     const auto view=GradientNavigation::windowClass(hit,L"PSViewC")?hit:GetParent(hit);
     RECT surface{};
     if(!GradientNavigation::windowClass(view,L"PSViewC") || !GetWindowRect(view,&surface))return nullptr;
     const auto image=GradientNavigation::findImage(view,surface,bounds);
     return image && (hit==view || hit==image) && PtInRect(&bounds,at)?image:nullptr;
+}
+static bool earlyShapePress(POINT at,ULONGLONG now){
+    const auto menu=config.overlay;
+    if(!menu || !IsWindowVisible(menu) || shapeDraw.ownsUp)return false;
+    auto epoch=reinterpret_cast<ULONG_PTR>(GetPropW(menu,shapeExitEpoch));
+    if(!epoch || (shapeDraw.owner && shapeDraw.serial!=epoch))return false;
+    const auto lo=GetPropW(menu,shapeExitMin),hi=GetPropW(menu,shapeExitMax);
+    if(!lo || !hi)return false;
+    const auto a=reinterpret_cast<ULONG_PTR>(lo)-1,b=reinterpret_cast<ULONG_PTR>(hi)-1;
+    RECT panel{short(LOWORD(a)),short(HIWORD(a)),short(LOWORD(b)),short(HIWORD(b))};
+    if(IsRectEmpty(&panel) || PtInRect(&panel,at))return false;
+    const auto owner=GetWindow(menu,GW_OWNER);
+    RECT bounds{};
+    auto image=shapeCanvasImage(owner,at,bounds,true);
+    if(!image || GetPropW(menu,shapeExitEpoch)!=reinterpret_cast<HANDLE>(epoch))return false;
+    shapeDraw.update(epoch,owner,false,now);
+    if(!shapeDraw.press(image,at,bounds))return false;
+    PostMessageW(menu,shapeExitPress,epoch,MAKELPARAM(at.x,at.y));
+    return true;
 }
 // The PSViewC parent handles native shape drags. Address it directly so
 // the real cursor never jumps and input cannot land on a different app.
@@ -1970,6 +2003,12 @@ static void deliverShapePress(const ShapeDrawInput::Gesture& press) {
     if(!GradientNavigation::windowClass(view,L"PSViewC") || !shapeButton(view,WM_LBUTTONDOWN,press.start))return;
     shapeDragView=view;
     shapeDragOwner=press.owner;
+    // Photoshop can enter sizing on the first move. Give it both a
+    // threshold crossing and the exact endpoint even for a short flick.
+    if(press.released && (std::abs(end.x-press.start.x)>8 || std::abs(end.y-press.start.y)>8) &&
+       !shapeButton(view,WM_MOUSEMOVE,{(press.start.x+end.x)/2,(press.start.y+end.y)/2})){
+        stopShapeDrag();return;
+    }
     if((end.x!=press.start.x || end.y!=press.start.y) && !shapeButton(view,WM_MOUSEMOVE,end)){
         stopShapeDrag();return;
     }
@@ -2000,6 +2039,7 @@ static LRESULT CALLBACK pointer(int code,WPARAM message,LPARAM data) {
             }
         }
         if(message==WM_LBUTTONUP && shapeDraw.release(mouse.pt))return 1;
+        if(message==WM_LBUTTONDOWN && earlyShapePress(mouse.pt,now))return 1;
         if(shapeDraw.owner){
             if(now>shapeDraw.deadline || (foreground!=shapeDraw.owner && foreground!=config.overlay) ||
                message==WM_MOUSEWHEEL || message==WM_MOUSEHWHEEL || (index>0 && !up))shapeDraw.cancel();
@@ -3755,7 +3795,13 @@ static void hookThreadMain(HookThreadStart* start) {
                 config=*next;
                 if(shapeDragView && (!config.enabled || shapeDragOwner!=config.shapeDrawOwner ||
                    !config.shapeDrawReady || config.shapeDrawEpoch!=shapeDraw.serial))stopShapeDrag();
-                const auto press=shapeDraw.update(config.shapeDrawEpoch,
+                // A menu-state refresh may arrive between the outside down
+                // and the backend publishing the same epoch before hide.
+                const bool early=!config.shapeDrawEpoch && config.enabled && !config.gradient && !config.editorInput &&
+                    shapeDraw.drag.image && config.overlay && IsWindowVisible(config.overlay) &&
+                    GetWindow(config.overlay,GW_OWNER)==shapeDraw.owner &&
+                    reinterpret_cast<ULONG_PTR>(GetPropW(config.overlay,shapeExitEpoch))==shapeDraw.serial;
+                const auto press=early?ShapeDrawInput::Gesture{}:shapeDraw.update(config.shapeDrawEpoch,
                     config.enabled && !config.gradient && !config.editorInput?config.shapeDrawOwner:nullptr,
                     config.shapeDrawReady,GetTickCount64());
                 if(press.image)deliverShapePress(press);

@@ -554,6 +554,13 @@ static LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(gradientWindow){
         if(const auto result=gradientWindowMessage(hwnd,msg,wp,lp))return *result;
     }
+    if(msg==shapeExitPress){
+        const auto fg=GetForegroundWindow();
+        if(!gradientWindow && IsWindowVisible(hwnd) && LPARAM(wp)==menuEpoch &&
+           GetPropW(hwnd,shapeExitEpoch)==reinterpret_cast<HANDLE>(wp))
+            canvasShape.leave({short(LOWORD(lp)),short(HIWORD(lp))},false,fg==hwnd || fg==GetWindow(hwnd,GW_OWNER));
+        return 0;
+    }
     if(msg==WM_APP+31){
         if(IsWindowVisible(hwnd) && GetForegroundWindow()==hwnd && lp==menuEpoch)return AllowSetForegroundWindow(static_cast<DWORD>(wp));
         return FALSE;

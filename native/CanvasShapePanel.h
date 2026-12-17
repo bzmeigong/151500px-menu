@@ -86,6 +86,16 @@ struct CanvasShapePanel {
     bool current() const {
         return active() && epoch==menuEpoch && holdMode && !holdFinished && shapeStyleReady && panelKind==1 && !inputFocused;
     }
+    void publishExit(bool ready){
+        if(selfTest || !window)return;
+        if(!ready){RemovePropW(window,shapeExitEpoch);return;}
+        const auto lo=shapePointHandle(bounds.left,bounds.top),hi=shapePointHandle(bounds.right,bounds.bottom);
+        if(GetPropW(window,shapeExitEpoch)==reinterpret_cast<HANDLE>(epoch) &&
+           GetPropW(window,shapeExitMin)==lo && GetPropW(window,shapeExitMax)==hi)return;
+        RemovePropW(window,shapeExitEpoch);
+        if(SetPropW(window,shapeExitMin,lo) && SetPropW(window,shapeExitMax,hi))
+            SetPropW(window,shapeExitEpoch,reinterpret_cast<HANDLE>(epoch));
+    }
     void leave(POINT cursor,bool blocked,bool foreground){
         if(!current() || !loaded || !shapeToolsEnabled() || !foreground || IsRectEmpty(&bounds))return;
         if(PtInRect(&bounds,cursor)){entered=true;return;}
@@ -182,6 +192,8 @@ struct CanvasShapePanel {
         const bool foreground=fg==window || (owner && fg==owner && IsWindowEnabled(owner));
         const bool blocked=ImGui::IsPopupOpen("",ImGuiPopupFlags_AnyPopupId) || paints.gradientDragging || ImGui::IsAnyItemActive() || ImGui::GetIO().WantTextInput ||
             (GetAsyncKeyState(VK_LBUTTON)&0x8000) || (GetAsyncKeyState(VK_RBUTTON)&0x8000);
+        if(PtInRect(&bounds,point))entered=true;
+        publishExit(entered && valid() && !blocked && foreground && shapeToolsEnabled());
         leave(point,blocked,foreground);
     }
 };

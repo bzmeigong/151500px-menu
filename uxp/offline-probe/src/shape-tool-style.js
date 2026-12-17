@@ -69,7 +69,7 @@ function createToolStyle(ps,paint,tools) {
   let snapshot=null;
   const active=()=>ps.app.currentTool?.id;
   async function action(descriptor) {
-    const [result]=await ps.action.batchPlay([{...descriptor,_options:{dialogOptions:'dontDisplay'}}],{});
+    const [result]=await ps.action.batchPlay([{...descriptor,_options:{dialogOptions:'dontDisplay'}}],{synchronousExecution:true});
     if(!result || result._obj==='error')throw Error('Photoshop 未确认形状工具设置');
     return result;
   }
@@ -92,7 +92,7 @@ function createToolStyle(ps,paint,tools) {
   // their old paint back into the tool. Separate selection only on commit.
   async function containsShape(ids) {
     const rows=await ps.action.batchPlay(ids.map(_id=>({_obj:'get',_target:[
-      {_ref:'property',_property:'layerKind'},{_ref:'layer',_id}],_options:{dialogOptions:'dontDisplay'}})),{});
+      {_ref:'property',_property:'layerKind'},{_ref:'layer',_id}],_options:{dialogOptions:'dontDisplay'}})),{synchronousExecution:true});
     if(rows.length!==ids.length || rows.some(row=>!Number.isInteger(row?.layerKind)))
       throw Error('无法确认图层类型，未设置绘制工具');
     return rows.some(row=>row.layerKind===4 || row.layerKind===11);

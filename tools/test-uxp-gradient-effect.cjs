@@ -352,6 +352,18 @@ async function main() {
     f.native().layerFXVisible=false;
     assert.equal((await f.labels.observeEffectGradient(f.target,true)).available,false);
   }
+  {
+    const f=fixture(),fx=f.native().layerEffects.gradientFill;
+    fx.$gs99=enumeration('gradientInterpolationMethodType','linear');
+    const obs=await f.labels.observeEffectGradient(f.target,true);
+    assert.equal(obs.gradient.method,'linear');
+    const stack=['classic','perceptual','linear'].map(method=>({...obs.stack[0],gradient:{...clone(obs.gradient),method}}));
+    await f.write(obs,obs.gradient,{effect_gradient:{revision:obs.revision,gradient:obs.gradient,stack}});
+    const expected=['classic','perceptual','linear'];
+    assert.deepEqual(f.native().layerEffects.gradientFillMulti.map(e=>e.$gs99._value),expected);
+    const pair=await f.labels.observeEffectGradient(f.target,true);
+    assert.deepEqual(pair.overlays.map(e=>e.method),expected);
+  }
   for(const mode of ['edit','corrupt','stale','invalid','legacy']){
     const f=fixture(),obs=await f.labels.observeEffectGradient(f.target,mode!=='legacy');
     const original={source:0,enabled:true,mode:'multiply',opacity:87};

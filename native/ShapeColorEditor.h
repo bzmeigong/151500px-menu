@@ -982,19 +982,9 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
     }
     const float historyTileH=kind=="gradient"?13.f:16.f;
     const float historyHeight=showHistory && historyRows?PaintHistory::inlineHeight(historyRows,historyTileH,scale)+gap:0.f;
-    float width=std::floor(std::min(preferredWidth,available));
-    if(solidRgb && alignRight){
-        // The header stays at the entry. If a single row of values makes the
-        // picker too tall, wrap Hex and size the whole panel to the square.
-        const float padding=2*menuControlPadding*scale;
-        const float room=windowPos.y+windowSize.y-12*scale-shapeModeBounds.top-actionHeight;
-        const float budget=room-padding-toolsHeight-iconRow-historyHeight-gap-(shapeEditor.channel?row:0);
-        const float excess=perceptualSquareSide(width-padding)+row-budget;
-        if(excess>gap){
-            const float minimum=padding+std::max({3*rgbMinimum,hexMinimum,4*cell+2*gap});
-            width=std::min(width,std::max(std::ceil(minimum),std::floor(width-excess-row)));
-        }
-    }
+    // Width follows horizontal space only. A low entry must not resize
+    // either the panel or the hue/saturation control inside it.
+    const float width=std::floor(std::min(preferredWidth,available));
     const float colorSquare=perceptualSquareSide(width-2*menuControlPadding*scale);
     const bool wrapActions=shapeEditor.vector && kind!="pattern" && width-2*menuControlPadding*scale<4*cell+2*gap;
     const bool wrapValues=width-2*menuControlPadding*scale<valuesWidth;
@@ -1025,23 +1015,26 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
     float bottom=windowPos.y+windowSize.y-12*scale;
     if(open && !IsRectEmpty(&shapeEditor.maskBounds) && at.x<shapeEditor.maskBounds.right &&
        at.x+width>shapeEditor.maskBounds.left)bottom=std::min(bottom,shapeEditor.maskBounds.top-gap);
-    if(open && !alignRight)
-        at.y=std::max(windowPos.y+12*scale,std::min(at.y,bottom-placementHeight));
+    if(open){
+        // All paint types share one header. Keep it level with the entry
+        // where a full RGB editor fits, otherwise lift it by the shortfall.
+        const float rgbHeight=2*menuControlPadding*scale+toolsHeight+(shapeEditor.vector?row:0)+
+            colorSquare+(wrapValues?2:1)*row+iconRow*(layoutWrapActions?2:1)+
+            PaintHistory::inlineHeight(2,16.f,scale)+2*gap;
+        const float reserve=alignRight && !nativeChannels?actionHeight+rgbHeight:placementHeight;
+        at.y=std::max(windowPos.y+12*scale,std::min(at.y,bottom-reserve));
+    }
     const bool detailed=kind=="gradient" && shapeEditor.current().contains("options") && shapeEditor.current().contains("opacity_stops");
     const bool simpleGradient=!shapeDirectGradient && detailed;
     const bool gradientRgb=open && kind=="gradient" && !nativeChannels && !browseOther && !simpleGradient;
     const bool fixedRgbPicker=solidRgb || gradientRgb;
-    float pickerReduction=0.f;
     bool fixedScroll=false;
     if(fixedRgbPicker){
-        // A narrower picker also gets shorter. Decide scrollbar visibility once
-        // from unscrolled width and the same budget, never from the prior frame,
-        // preventing 60 Hz scrollbar/picker-size oscillation in solid or gradient mode.
+        // Scroll overflow in a short workspace instead of shrinking the square.
+        const float sharedHeight=content+gap;
         const float room=std::max(0.f,bottom-at.y-actionHeight);
-        const float sharedHeight=content+gap+(!solidRgb && shapeEditor.vector && !shapeEditor.channel?row:0.f);
-        pickerReduction=std::clamp(std::ceil(sharedHeight-room),0.f,std::max(0.f,colorSquare-40.f*scale));
-        height=std::min(room,content+gap-pickerReduction);
-        fixedScroll=sharedHeight-pickerReduction>room+.5f;
+        height=std::min(room,content+gap);
+        fixedScroll=sharedHeight>room+.5f;
     }
     if(open && at.y+height+actionHeight>bottom){
         height=std::max(0.f,std::min(height,bottom-at.y-actionHeight));
@@ -1131,8 +1124,7 @@ static void drawShapeEditorPanel(const RECT& anchor,bool open,bool showMask,bool
         } else {
         Json& c=paintKind=="solid"?p["rgb"]:p["stops"][shapeEditor.stop]["rgb"];
         const float reserve=(wrapValues?2:1)*row+iconRow*(wrapActions?2:1)+(shapeEditor.channel?row:0.f)+historyHeight;
-        const float pickerWidth=fixedRgbPicker?std::max(120*scale,inner-pickerReduction):std::min(inner,std::max(120*scale,ImGui::GetContentRegionAvail().y-reserve+(2*menuPanelGap+menuHueBarWidth+menuHarmonyLaneWidth)*scale));
-        if(solidRgb && pickerWidth<inner)ImGui::SetCursorPosX(ImGui::GetCursorPosX()+std::floor((inner-pickerWidth)*.5f));
+        const float pickerWidth=fixedRgbPicker?inner:std::min(inner,std::max(120*scale,ImGui::GetContentRegionAvail().y-reserve+(2*menuPanelGap+menuHueBarWidth+menuHarmonyLaneWidth)*scale));
         ImGui::SetNextItemWidth(pickerWidth);
         if(drawShapePicker(c,pickerWidth))shapeEditor.colorChanged();
         const std::string hexKey=std::to_string(shapeEditor.channel)+paintKind+std::to_string(shapeEditor.stop);
