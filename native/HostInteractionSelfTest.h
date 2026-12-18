@@ -2633,10 +2633,12 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             if(header.top!=canvasShape.bounds.top || header.left!=canvasShape.bounds.left)
                 throw std::runtime_error("Canvas channel moved while switching to gradient");
             if(canvasShape.value(0).at("opacity_stops").size()!=2)throw std::runtime_error("Missing tool gradient");
-            if(!canvasShape.gradient() || canvasShape.wantsEditor(true,false) ||
-               canvasShape.wantsEditor(false,false) || canvasShape.wantsEditor(true,true) ||
-               !canvasShape.wantsEditor(true,false))
-                throw std::runtime_error("Gradient dock must require an unblocked pointer entry");
+            canvasShape.timelineBounds={10,40,570,92};
+            const POINT timeline{110,65},paintButton{110,26};
+            if(!canvasShape.gradient() || canvasShape.wantsEditor(timeline,false) ||
+               canvasShape.wantsEditor(paintButton,false) || canvasShape.wantsEditor(timeline,true) ||
+               !canvasShape.wantsEditor(timeline,false))
+                throw std::runtime_error("Gradient dock must expand on the timeline, not its paint buttons");
             auto dock=canvasShape;
             dock.dock=CanvasShapePanel::Dock::offer;
             dock.entered=true;
@@ -2654,6 +2656,10 @@ static void runHostInteractionSelfTest(ImGuiIO& io,HostFontAtlas& fontAtlas) {
             testedActions.pop_back();holdFinished=false;
             paints.patterns=Json::array({"Leaves"});paints.mode(2);numberFrame(ImGuiKey_None,false);
             if(canvasShape.value(0).at("name")!="Leaves")throw std::runtime_error("Missing tool pattern");
+            paints.mode(0);
+            if(canvasShape.payload()!=sample)throw std::runtime_error("Tool lost its solid fill");
+            paints.mode(1);
+            if(canvasShape.payload()!=original)throw std::runtime_error("Tool lost its gradient on switching back");
             paints.mode(0);
         }
         const POINT out{canvasShape.bounds.right+2,canvasShape.bounds.top};

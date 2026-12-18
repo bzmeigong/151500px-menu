@@ -8,7 +8,7 @@ struct CanvasShapePanel {
     RECT bounds{};
     enum class Dock { compact, offer, editor };
     Dock dock=Dock::compact;
-    RECT compactFrame{},editorFrame{};
+    RECT compactFrame{},editorFrame{},timelineBounds{};
     bool outsideRail=false;
     bool entered=false,loaded=false;
     ULONGLONG started=0;
@@ -93,7 +93,8 @@ struct CanvasShapePanel {
     bool gradient() const {
         return loaded && enabled[channel] && paints.draft.at(channel?"stroke":"fill").at("kind")=="gradient";
     }
-    bool wantsEditor(bool inside,bool blocked){
+    bool wantsEditor(POINT cursor,bool blocked){
+        const bool inside=PtInRect(&timelineBounds,cursor);
         if(!inside)outsideRail=true;
         return outsideRail && inside && !blocked;
     }
@@ -120,10 +121,11 @@ struct CanvasShapePanel {
             const auto dpi=UINT(std::lround(96*ImGui_ImplWin32_GetDpiScaleForHwnd(owner)));
             editorFrame=gradientOfferFrame(owner,dpi);
             frame=GradientPanel::dockTimeline(editorFrame,dpi,true);
+            timelineBounds={};
             outsideRail=!PtInRect(&frame,cursor);
             next=Dock::offer;
-        }else if(dock==Dock::offer && wantsEditor(WindowFromPoint(cursor)==window,
-            ((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000)!=0)){
+        }else if(dock==Dock::offer && !IsRectEmpty(&timelineBounds) && wantsEditor(cursor,
+            WindowFromPoint(cursor)!=window || ((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000)!=0)){
             frame=editorFrame;next=Dock::editor;
         }else return;
         publishExit(false);
@@ -224,22 +226,27 @@ struct CanvasShapePanel {
         MenuControls::panelFrame(ImGui::GetWindowDrawList(),pos,{pos.x+leftWidth,pos.y+size.y},scale);
         ImGui::SetCursorScreenPos(body);
         ImGui::BeginChild("##tool-timeline",{leftWidth-2*pad,size.y-2*pad});
+        if(paintControls(body,true)!=2){ImGui::EndChild();return;}
         if(edit){
-            if(paintControls(body,true)!=2){ImGui::EndChild();return;}
             ImGui::SameLine(0,menuPanelGap*scale);
             lineControls(std::min(pos.x+leftWidth-pad,ImGui::GetCursorScreenPos().x+170*scale));
         }else{
-            ImGui::TextUnformatted("移入编辑渐变");
             ImGui::SameLine(0,2*menuPanelGap*scale);
-            ImGui::TextDisabled("在画布上拖动绘制");
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("移入渐变条编辑，或直接在画布上绘制");
         }
         // Embed the tool draft only. Never open a layer preview or publish
         // gradient.update while editing the next shape's defaults.
         auto& g=paints.gradients[channel];
         g.overlay=true;g.channel=channel;g.embeddedPaint=&paints.current();
         const auto method=g.paint().at("method");
-        if(!edit)g.timeline(scale,false);
-        else gradientControls(g,pos,{leftWidth,size.y});
+        if(!edit){
+            // Only the timeline expands. Keep the channel and paint buttons
+            // stationary for the entire pointer press and release.
+            g.timeline(scale,false);
+            const auto lo=ImGui::GetItemRectMin(),hi=ImGui::GetItemRectMax();
+            timelineBounds={LONG(lo.x),LONG(lo.y),LONG(hi.x),LONG(hi.y)};
+        }else gradientControls(g,pos,{leftWidth,size.y});
         ImGui::EndChild();
         if(edit){
             const ImVec2 pickerAt={pos.x+leftWidth+menuPanelGap*scale,pos.y};
