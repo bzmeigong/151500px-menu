@@ -63,6 +63,10 @@ function fixture(historyIds=[88,89,90]) {
       return [...await this.batchPlay([descriptors[0]]),...await this.batchPlay([descriptors[1]])];
     }
     const [d]=descriptors;
+    if(events.includes('rollback') && flags.rollbackReadBusy && ['multiGet','get'].includes(d._obj)){
+      flags.rollbackReadBusy--;
+      throw Error('temporary read failure');
+    }
     if(d._obj==='multiGet'){
       assert.deepEqual(d._target._ref,[{_ref:'layer',_id:9},{_ref:'document',_id:7}]);
       if(d.extendedReference[0].length===3)return [clone(native)];
@@ -206,6 +210,7 @@ async function verifyDurableReceipt(rollbackLost) {
   const result=await submit(request),durable=JSON.parse(files.get('result-'+id+'.json'));
   assert.equal(result.phase,'failed');
   assert.equal(result.result_unknown,rollbackLost);
+  assert.deepEqual(result.execution_exit,{schema:1,engine:'uxp-modal',exited:true});
   assert.match(result.error,/叠加渐变或保留样式读回不符/);
   assert.deepEqual(phases,['accepted','failed']);
   assert.deepEqual(result,durable);
@@ -512,6 +517,30 @@ async function main() {
   assert.deepEqual(await ready.write(observed,edit(observed)),{verified:true,count:1,placement_moves:0,target:ready.target});
   assert.deepEqual(ready.events,['suspend','set','commit']);
   assert.deepEqual(ready.propertyReads,[]);
+  for(const changed of [false,true]){
+    const delayed=fixture(),start=await delayed.read();
+    delayed.flags.afterCommit=doc=>{
+      const states=doc.historyStates;
+      let first=true;
+      Object.defineProperty(doc,'historyStates',{get(){
+        if(first){first=false;return states.slice(0,-1);}
+        return states;
+      }});
+      if(changed)delayed.native().layerEffects.dropShadow.angle++;
+    };
+    const write=delayed.write(start,edit(start));
+    if(changed)await assert.rejects(write,error=>error.resultUnknown===true);
+    else assert.equal((await write).verified,true);
+    assert.deepEqual(delayed.events,['suspend','set','commit']);
+  }
+  {
+    const retry=fixture(),start=await retry.read();
+    retry.flags.reject=true;
+    retry.flags.rollbackReadBusy=2; // Both multiGet and its get-layer fallback.
+    await assert.rejects(retry.write(start,edit(start)),error=>!error.resultUnknown && /native error/.test(error.message));
+    assert.equal(retry.flags.rollbackReadBusy,0);
+    assert.deepEqual(retry.events,['suspend','set','rollback']);
+  }
   assert.deepEqual(ready.doc.historyStates.map(state=>state.id),[88,89,90,91]);
   const after=clone(ready.native()),oldEffect=before.layerEffects.gradientFill,newEffect=after.layerEffects.gradientFill;
   assert.deepEqual(newEffect.mode,oldEffect.mode);assert.deepEqual(newEffect.opacity,oldEffect.opacity);
