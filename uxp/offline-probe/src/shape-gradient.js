@@ -362,20 +362,26 @@ function createShapePaint(ps,session,capture,selectionContext,legacyPreview=fals
     const active=effectHistory(doc);
     const history=doc.historyStates,count=history?.length;
     if(!Number.isSafeInteger(count) || count<1)throw Error('叠加渐变历史顺序不可确认');
-    const states=Array.from({length:count},(_,index)=>history[index]?.id);
+    let snapshots=0;
+    const states=Array.from({length:count},(_,index)=>{
+      const state=history[index];
+      if(index===snapshots && state?.snapshot===true)snapshots++;
+      return state?.id;
+    });
     const index=states.indexOf(active);
     if(index<0 || states.some(id=>!Number.isSafeInteger(id) || id<=0) ||
       new Set(states).size!==count || history.length!==count || effectHistory(doc)!==active)
       throw Error('叠加渐变历史顺序不可确认');
-    return {active,atTip:index===states.length-1,applied:states.slice(0,index+1)};
+    return {active,atTip:index===states.length-1,applied:states.slice(0,index+1),snapshots};
   }
   function oneEffectHistoryStep(before,after) {
     const previous=after.applied.slice(0,-1);
     const trimmed=before.applied.length-previous.length;
-    // Applying from an undone state replaces its redo branch. A full history
-    // can also drop its single oldest entry when the new entry is appended.
+    // At the history limit Photoshop keeps the leading snapshots and drops
+    // the oldest ordinary state. The immediate undo target must still match.
     return after.atTip && !before.applied.includes(after.active) && previous.at(-1)===before.active &&
-      (trimmed===0 || trimmed===1) && previous.every((id,index)=>id===before.applied[index+trimmed]);
+      before.snapshots===after.snapshots && (trimmed===0 || trimmed===1) &&
+      previous.every((id,index)=>id===before.applied[index+(index<before.snapshots?0:trimmed)]);
   }
   function effectRowDiagnostic(row) {
     return {

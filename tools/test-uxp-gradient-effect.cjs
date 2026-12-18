@@ -2,6 +2,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
 const createLabels=require('../uxp/offline-probe/labels.js');
+const {effectPayload}=require('../uxp/offline-probe/src/core.js');
 
 const unit=(name,value)=>({_unit:name,_value:value});
 const enumeration=(name,value)=>({_enum:name,_value:value});
@@ -10,6 +11,15 @@ const stop=(location,red)=>({_obj:'colorStop',color:color(red),location,midpoint
   type:enumeration('colorStopType','userStop')});
 const transparency=(location,value)=>({_obj:'transferSpec',location,midpoint:50,opacity:unit('percentUnit',value)});
 const clone=structuredClone;
+
+for(const key of ['innerShadowMulti','dropShadowMulti']){
+  const slot={enabled:false,present:false,transferSpec:{_obj:'shapeCurveType',name:'线性'}};
+  assert.equal(effectPayload({[key]:[slot]})[key],undefined);
+  for(const change of [{present:true},{enabled:true},{transferSpec:{name:'线性',curve:[]}},{transferSpec:{name:'Private'}}]){
+    const list=[{...slot,...change}];
+    assert.equal(effectPayload({[key]:list})[key],list);
+  }
+}
 
 function fixture(historyIds=[88,89,90]) {
   const anchor={id:9,name:'Paint',isBackgroundLayer:false},sibling={id:10};
@@ -558,6 +568,24 @@ async function main() {
   capped.flags.afterCommit=doc=>doc.historyStates.shift();
   assert.equal((await capped.write(atLimit,edit(atLimit))).verified,true);
   assert.deepEqual(capped.doc.historyStates.map(state=>state.id),[89,90,91]);
+
+  // Snapshots stay pinned above the rolling list of normal history states.
+  for(const snapshots of [1,2]) {
+    const pinned=fixture([85,86,87,88,89,90]);
+    pinned.doc.historyStates.forEach((state,i)=>{state.snapshot=i<snapshots;});
+    const observed=await pinned.read();
+    pinned.flags.afterCommit=doc=>doc.historyStates.splice(snapshots,1);
+    assert.equal((await pinned.write(observed,edit(observed))).verified,true);
+    assert.deepEqual(pinned.events,['suspend','set','commit']);
+    assert.equal(pinned.doc.historyStates.at(-2).id,90);
+  }
+  for(const [start,count] of [[0,1],[2,1],[1,2]]) {
+    const invalid=fixture([86,87,88,89,90]);
+    invalid.doc.historyStates.forEach((state,i)=>{state.snapshot=i===0;});
+    const observed=await invalid.read();
+    invalid.flags.afterCommit=doc=>doc.historyStates.splice(start,count);
+    await assert.rejects(invalid.write(observed,edit(observed)),error=>error.resultUnknown===true);
+  }
 
   const unreadable=fixture([88,89]),unbound=await unreadable.read();
   await assert.rejects(unreadable.write(unbound,edit(unbound)),error=>
